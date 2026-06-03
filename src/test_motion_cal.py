@@ -34,13 +34,16 @@ def project(H, x, y):
     return cv2.perspectiveTransform(pt, np.array(H))[0][0]
 
 
-def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0):
+def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
+                       net_y=0.0):
     if (x_m < -margin or x_m > court_w + margin or
         y_m < -margin or y_m > court_h + margin):
         return None
     x_m = max(0, min(court_w, x_m))
     y_m = max(0, min(court_h, y_m))
     if half_court:
+        if net_y > court_h / 2:            # red en y=court_h: rota 180° al canónico
+            x_m, y_m = court_w - x_m, court_h - y_m
         front = y_m < court_h / 3
         col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -50,7 +53,7 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0)
         side, local_y = "A", y_m
     else:
         side, local_y = "B", court_h - y_m
-    front = local_y > court_h / 4
+    front = local_y > court_h / 3
     col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
     if side == "A":
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -141,6 +144,10 @@ tests = [
     ((7.5, 7.5),  "A2"), ((4.5, 7.5),  "A3"), ((1.5, 7.5),  "A4"),
     ((1.5, 16.5), "B1"), ((4.5, 16.5), "B6"), ((7.5, 16.5), "B5"),
     ((1.5, 10.5), "B2"), ((4.5, 10.5), "B3"), ((7.5, 10.5), "B4"),
+    # Guardas de frontera ataque/zaga: a 5 m del fondo (1 m DETRÁS de la línea
+    # de ataque a 6 m) la jugadora es ZAGUERA -> zona 6, no 3. Cae en la franja
+    # 4.5-6 m que el umbral viejo court_h/4 etiquetaba mal como delantera.
+    ((4.5, 5.0), "A6"), ((4.5, 13.0), "B6"),
 ]
 zones_ok = True
 for (xm, ym), exp in tests:

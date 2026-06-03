@@ -12,7 +12,8 @@ from pathlib import Path
 
 CORNER_NAMES = ["cercana_izq", "cercana_der", "lejana_der", "lejana_izq"]
 
-def calibrate(video_path, out_path, half_court=False, frame_idx=None):
+def calibrate(video_path, out_path, half_court=False, frame_idx=None,
+              net_side="far"):
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx or total // 2)
@@ -60,6 +61,11 @@ def calibrate(video_path, out_path, half_court=False, frame_idx=None):
            else np.float32([[cw, 0], [cw, ch], [0, ch], [0, 0]]))
     H, _ = cv2.findHomography(src, dst)
 
+    # En media cancha el dst manda cercana->y=court_h y lejana->y=0, así que la
+    # red en el extremo lejano = y=0 y en el cercano = y=court_h. Cancha
+    # completa: red al medio (court_h/2).
+    net_y = (court_h / 2.0 if not half_court
+             else (0.0 if net_side == "far" else float(court_h)))
     cal = {
         "video_reference": Path(video_path).name,
         "frame_shape": list(frame.shape[:2]),
@@ -68,6 +74,7 @@ def calibrate(video_path, out_path, half_court=False, frame_idx=None):
         "pixel_corners": src.astype(int).tolist(),
         "homography_matrix": H.tolist(),
         "half_court": half_court,
+        "net_y": net_y,
     }
     Path(out_path).write_text(json.dumps(cal, indent=2))
     print(f"\n[✓] Calibración guardada en {out_path}")
@@ -77,6 +84,9 @@ if __name__ == "__main__":
     p.add_argument("video")
     p.add_argument("--out", required=True)
     p.add_argument("--half-court", action="store_true")
+    p.add_argument("--net-side", choices=["far", "near"], default="far",
+                   help="MEDIA cancha: extremo donde está la RED. far=lejana "
+                        "(default), near=cercana a cámara.")
     p.add_argument("--frame", type=int, default=None)
     a = p.parse_args()
-    calibrate(a.video, a.out, a.half_court, a.frame)
+    calibrate(a.video, a.out, a.half_court, a.frame, a.net_side)

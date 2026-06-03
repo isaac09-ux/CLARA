@@ -288,6 +288,50 @@ def detect_orientation(points, heights, frame_shape):
     return float(top.mean()) > float(bot.mean())
 
 
+def detect_net_side(frame, H, court_w, court_h, ppm, verbose=True):
+    """Borde donde está la RED en MEDIA cancha, por la LÍNEA DE ATAQUE.
+
+    No hay detector de red, y toda señal de jugadoras/balón se confunde con la
+    distancia a cámara. La señal NO confundida es geométrica: la línea de ataque
+    está pintada a 3 m de la red = court_h/3 de UN extremo y court_h*2/3 del
+    otro. Rectificando el frame a vista cenital (warpPerspective con H) las
+    líneas pintadas quedan HORIZONTALES; el extremo que tiene una línea fuerte a
+    court_h/3 de su borde es la red.
+
+    Conservador a propósito: solo decide si hay un ganador claro; si la línea es
+    ambigua (mal pintada, escorzo del extremo lejano, poca luz) devuelve None y
+    el llamador usa el default avisando que se verifique el QC o se pase
+    --net-side. Devuelve net_y in {0.0, court_h} o None.
+    """
+    if frame is None:
+        return None
+    cw, ch = int(round(court_w * ppm)), int(round(court_h * ppm))
+    if cw < 2 or ch < 6:
+        return None
+    top = cv2.warpPerspective(frame, np.array(H, np.float64), (cw, ch))
+    gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY)
+    # Respuesta a línea horizontal por fila: |gradiente vertical| promediado en x.
+    row_resp = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)).mean(axis=1)
+    band = max(2, int(round(0.5 * ppm)))        # ±0.5 m alrededor de lo esperado
+    a = int(round(court_h / 3 * ppm))           # ataque si la red está en y=0
+    b = int(round(court_h * 2 / 3 * ppm))       # ataque si la red está en y=ch
+    s_a = float(row_resp[max(0, a - band):a + band].max()) if a < ch else 0.0
+    s_b = float(row_resp[max(0, b - band):b + band].max()) if b < ch else 0.0
+    hi, lo = max(s_a, s_b), min(s_a, s_b)
+    if hi < 1e-3 or lo / (hi + 1e-9) > 0.8:     # sin línea o empate -> no decide
+        if verbose:
+            print("[motion-cal] red: línea de ataque ambigua "
+                  f"(resp {s_a:.3f} vs {s_b:.3f}) -> uso default y=0. "
+                  "Verifica el QC o pasa --net-side {far,near}.")
+        return None
+    net_y = 0.0 if s_a > s_b else float(court_h)
+    if verbose:
+        edge = "cerca/y=0" if net_y == 0.0 else "lejos/y=court_h"
+        print(f"[motion-cal] red: línea de ataque -> red en {edge} "
+              f"(resp {s_a:.3f} vs {s_b:.3f})")
+    return net_y
+
+
 def _line(p, q):
     """Recta homogénea por dos puntos (cross product)."""
     return np.cross([p[0], p[1], 1.0], [q[0], q[1], 1.0])
@@ -467,7 +511,7 @@ def auto_calibrate_motion(video_path, person_model="yolo26m.pt",
                           conf=DEFAULT_CONF, ppm=40, court_size="auto",
                           density_percentile=75, snap_lines=False,
                           corner_method="hull", trim_pct=5.0,
-                          flip_vertical=None, device="auto",
+                          flip_vertical=None, net_side="auto", device="auto",
                           qc_path=None, verbose=True):
     """Deduce la cancha de DÓNDE se mueven las jugadoras y arma la homografía.
 
@@ -526,16 +570,33 @@ def auto_calibrate_motion(video_path, person_model="yolo26m.pt",
             print("[motion-cal] ✗ No se pudo calcular homografía.")
         return None
 
+    # Lado de la RED. Cancha completa: la red va al medio (court_h/2). Media
+    # cancha: depende de desde dónde se grabó, así que se detecta (línea de
+    # ataque) o se fuerza con net_side. far=red en y=0 (lejana a cámara tras el
+    # flip), near=red en y=court_h.
+    if not half_court:
+        net_y = court_h / 2.0
+    elif net_side == "far":
+        net_y = 0.0
+    elif net_side == "near":
+        net_y = float(court_h)
+    else:                                  # auto
+        net_y = detect_net_side(qc_frame, H, court_w, court_h, ppm, verbose)
+        if net_y is None:
+            net_y = 0.0
+
     if verbose:
         print(f"[motion-cal] ✓ Calibrado: cancha {court_w:.0f}x{court_h:.0f}m "
-              f"{'[HALF]' if half_court else '[FULL]'}, flip={flip}")
+              f"{'[HALF]' if half_court else '[FULL]'}, flip={flip}"
+              f"{f', red en y={net_y:.0f}m' if half_court else ''}")
         print(f"[motion-cal]   Esquinas (px): {corners.astype(int).tolist()}")
 
     if qc_path is not None and qc_frame is not None:
         cv2.imwrite(str(qc_path),
-                    draw_qc_overlay(qc_frame, H, ppm, (court_w, court_h)))
+                    draw_qc_overlay(qc_frame, H, ppm, (court_w, court_h), net_y))
         if verbose:
-            print(f"[motion-cal]   QC overlay guardado en {qc_path} — REVÍSALO.")
+            print(f"[motion-cal]   QC overlay guardado en {qc_path} — REVÍSALO "
+                  "(la línea naranja debe caer sobre la RED real).")
 
     return {
         "_comment": "Generado por court_motion_calibration.py (auto-cal por movimiento, sin entrenar)",
@@ -545,6 +606,7 @@ def auto_calibrate_motion(video_path, person_model="yolo26m.pt",
         "pixels_per_meter": ppm,
         "homography_matrix": H,
         "half_court": half_court,
+        "net_y": net_y,
         "court_horizon_y": None,
         # pixel_corners a nivel raíz: activa el filtro de balón por imagen
         # (ball_valid_region en clara.py). El backend de segmentación lo omite.
@@ -590,6 +652,11 @@ if __name__ == "__main__":
                    help="recorte de outliers extremos (percentil) para el casco")
     p.add_argument("--flip-vertical", action="store_true",
                    help="fuerza zona CERCANA arriba (default: auto)")
+    p.add_argument("--net-side", choices=["auto", "far", "near"], default="auto",
+                   help="MEDIA cancha: extremo donde está la RED. auto=detecta "
+                        "por la línea de ataque (default); far=lejana a cámara "
+                        "(y=0); near=cercana a cámara (y=court_h). Si el QC no "
+                        "cae sobre la red real, fuérzalo.")
     p.add_argument("--device", default="auto",
                    help="auto|cpu|cuda|0 para la pasada de YOLO")
     a = p.parse_args()
@@ -598,7 +665,7 @@ if __name__ == "__main__":
         a.video, person_model=a.person_model, vballnet_model=a.vballnet_model,
         n_sample_frames=a.frames, conf=a.conf, ppm=a.ppm, court_size=a.court_size,
         density_percentile=a.density_percentile, snap_lines=a.snap_lines,
-        flip_vertical=True if a.flip_vertical else None,
+        flip_vertical=True if a.flip_vertical else None, net_side=a.net_side,
         device=a.device, qc_path=a.qc)
     if cal is None:
         print("\n✗ Auto-calibración por movimiento falló. Usa calibración manual.")
