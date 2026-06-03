@@ -8,7 +8,7 @@ segmentación de cancha pre-entrenada falla (la cancha sale con <6.5% del frame 
 las líneas de basket confunden al modelo de apariencia).
 
 IDEA: en vez de mirar cómo se VE la cancha, deducimos DÓNDE está a partir de
-DÓNDE se mueven las jugadoras. Pasada ligera de YOLO11m sobre frames muestreados
+DÓNDE se mueven las jugadoras. Pasada ligera de YOLO26m sobre frames muestreados
 → punto de pie por jugadora → densidad 2D → la huella densa ES la cancha. Es
 robusto a las líneas pintadas porque usa movimiento, no apariencia.
 
@@ -22,7 +22,7 @@ Convención de coordenadas (idéntica a court_segmentation.py):
     lejana  (arriba en imagen) -> y = 0
     x: 0 lateral izquierda -> court_w lateral derecha
 
-CPU y GPU: la pasada de YOLO11m auto-selecciona device (cuda si hay, si no cpu),
+CPU y GPU: la pasada de YOLO26m auto-selecciona device (cuda si hay, si no cpu),
 configurable con --device. Toda la geometría (densidad, esquinas, homografía,
 Hough) es OpenCV/CPU e independiente del device.
 
@@ -63,7 +63,7 @@ from court_segmentation import (
 )
 
 DEFAULT_CONF = 0.25
-PERSON_CLASS = 0             # clase 'person' en COCO/yolo11
+PERSON_CLASS = 0             # clase 'person' en COCO/yolo26
 # La cancha (huella de movimiento) debe ocupar al menos ~6% del frame para no
 # calibrar sobre ruido (mismo criterio que court_segmentation.MIN_AREA_FRAC).
 MIN_AREA_FRAC = 0.06
@@ -117,10 +117,10 @@ def _resolve_device(device):
         return "cpu"
 
 
-def collect_foot_points(video_path, person_model="yolo11m.pt",
+def collect_foot_points(video_path, person_model="yolo26m.pt",
                         n_sample_frames=200, conf=DEFAULT_CONF,
                         device="auto", verbose=True):
-    """Pasada ligera de YOLO11m sobre frames muestreados (sin ROI ni calibración).
+    """Pasada ligera de YOLO26m sobre frames muestreados (sin ROI ni calibración).
 
     Devuelve (points, heights, frame_shape, qc_frame):
       - points:   (N,2) float32 punto de pie (bbox_cx, bbox_y2) por jugadora.
@@ -426,7 +426,7 @@ def refine_corners_to_lines(frame, corners, band_px=40,
 # ============================================================
 #  AUTO-CALIBRACIÓN POR MOVIMIENTO
 # ============================================================
-def auto_calibrate_motion(video_path, person_model="yolo11m.pt",
+def auto_calibrate_motion(video_path, person_model="yolo26m.pt",
                           vballnet_model=None, n_sample_frames=200,
                           conf=DEFAULT_CONF, ppm=40, court_size="auto",
                           density_percentile=75, snap_lines=False,
@@ -525,8 +525,8 @@ if __name__ == "__main__":
     p.add_argument("--out", default="cal_motion.json")
     p.add_argument("--qc", default="cal_check.jpg",
                    help="ruta del overlay de control de calidad")
-    p.add_argument("--person-model", default="yolo11m.pt",
-                   help="modelo YOLO de personas (default yolo11m.pt)")
+    p.add_argument("--person-model", default="yolo26m.pt",
+                   help="modelo YOLO de personas (default yolo26m.pt)")
     p.add_argument("--vballnet-model", default=None,
                    help="modelo VballNet .onnx (opcional, actividad de balón)")
     p.add_argument("--frames", type=int, default=200)

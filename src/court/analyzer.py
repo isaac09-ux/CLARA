@@ -10,7 +10,7 @@ con menos robustez:
 
   • Jugadores + ByteTrack:
         aquí -> YOLO(player_model).track(tracker="bytetrack.yaml", classes=[0])
-        clara.py -> YOLO11m + `bytetrack_clara.yaml` (track_buffer tuneado) +
+        clara.py -> YOLO26m + `bytetrack_clara.yaml` (track_buffer tuneado) +
                     filtro de ROI por polígono + stitch_tracks() (cose IDs
                     fragmentados) + pose (rtmlib). MÁS ROBUSTO.
   • Balón:
@@ -67,7 +67,7 @@ from .court_geometry import (classify_zone, side_of, in_court,
 
 class CLARACourtAnalyzer:
     def __init__(self, calibrator,
-                 player_model_path="yolov8x.pt",
+                 player_model_path="yolo26m.pt",
                  ball_model_path=None,
                  player_conf=0.30, ball_conf=0.25,
                  tracker="bytetrack.yaml",
