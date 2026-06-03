@@ -37,6 +37,11 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 - **Quality scoring** 0-100 self-evaluation
 - **Biomechanical analytics**: torso lean, stance width, knee flexion
 
+> **Rama hermana — CLARA-VLM** (`src/clara_vlm.py`, guía en `docs/clara_vlm.md`):
+> percepción *semántica* con Gemini — lee tendencias, patrones y debilidades de un
+> clip rival → scouting estructurado en JSON. Corre **independiente** de esta rama
+> CV (no usa YOLO/homografía/calibración); LUCÍA fusiona ambas por `clip_id`.
+
 ## Quick start
 
 ```bash
@@ -169,13 +174,15 @@ clara/
 │   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
 │   ├── jersey_id.py          — jersey number identification
 │   ├── setup_calibration.py  — interactive calibration
-│   └── extract_frames.py     — frame extraction for training
+│   ├── extract_frames.py     — frame extraction for training
+│   └── clara_vlm.py          — CLARA-VLM: semantic scouting via Gemini (independent branch)
 ├── roster.example.json       — roster template for --identify
 ├── calibration/              — example calibration JSONs
 ├── docs/
 │   ├── architecture.md
 │   ├── training.md           — custom YOLO training guide
-│   └── vballnet.md           — VballNet integration notes
+│   ├── vballnet.md           — VballNet integration notes
+│   └── clara_vlm.md          — CLARA-VLM (Gemini) setup & usage
 └── clara_train_colab.ipynb   — Colab notebook for YOLO training
 ```
 

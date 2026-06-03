@@ -17,3 +17,6 @@ scipy>=1.10.0
 
 # Optional: ViT appearance embeddings (--vit) — re-ID/cosido y equipo por apariencia
 transformers>=4.30.0
+
+# Optional: CLARA-VLM (rama de percepción semántica con Gemini) — scouting de clip rival
+google-genai>=1.0.0

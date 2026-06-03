@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **CLARA-VLM — rama de percepción semántica con Gemini** (`src/clara_vlm.py`;
+  guía en `docs/clara_vlm.md`): rama COMPLEMENTARIA a la rama CV de CLARA. En vez
+  de medir con precisión (metros, trayectoria del balón, heatmaps), usa **Gemini**
+  (Files API + `generate_content`) para LEER el juego de un clip de partido rival y
+  devolver **scouting estructurado en JSON**: saque, recepción, armado, ataque,
+  bloqueo, defensa de campo, rotaciones, jugadoras a neutralizar/atacar y
+  recomendaciones tácticas — con un campo `confianza` (alta/media/baja) por bloque
+  y un bloque `limitaciones` (un solo clip infiere, no certifica). Corre
+  INDEPENDIENTE: no necesita YOLO, homografía ni calibración. La salida lleva
+  `source`/`clip_id` para que LUCÍA la fusione con el JSON métrico de CLARA-CV.
+  Requiere `google-genai` y `GEMINI_API_KEY`. Modelo default `gemini-3-pro`
+  (requiere billing); para probar gratis pasa un modelo Flash con `--model`.
+
 - **Auto-calibración por SAM 3** (`src/sam_court_calibration.py`; flag
   `--court-sam <sam3.pt>` en `clara.py`): cuarto backend de calibración SIN
   entrenar y el MÁS ROBUSTO en gimnasios multiuso / ángulo oblicuo. SAM 3
