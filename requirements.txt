@@ -14,6 +14,12 @@ rtmlib>=0.0.13
 # lo instala ultralytics para YOLO.
 pillow>=10.0.0
 
+# Optional: cuantización dinámica INT8 en CPU para GLM-OCR (--identify sin GPU).
+# Reemplaza el torch.quantization.quantize_dynamic deprecado de PyTorch por
+# torchao (quantize_ + Int8DynamicActivationInt8WeightConfig). Si no está
+# instalado, jersey_id cae a float32 sin romperse — solo pierdes el speedup INT8.
+torchao>=0.9.0
+
 # Optional: post-procesadores que usan scipy.signal.find_peaks —
 # touch_machine.py (picos de aceleración del balón) y jump_index.py (despegues
 # en la y de cadera, índice de salto relativo).
