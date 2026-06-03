@@ -33,7 +33,7 @@ pipeline principal:
 
 | Etapa | `analyzer.py` (volleyball_analytics) | `clara.py` (producción) |
 |---|---|---|
-| Jugadores + tracking | `YOLO.track(bytetrack.yaml, classes=[0])` | YOLO11m + `bytetrack_clara.yaml` tuneado + ROI por polígono + `stitch_tracks()` + pose |
+| Jugadores + tracking | `YOLO.track(bytetrack.yaml, classes=[0])` | YOLO26m + `bytetrack_clara.yaml` tuneado + ROI por polígono + `stitch_tracks()` + pose |
 | Balón | 1 `YOLO.predict` por frame, máx conf | backends `yolo`/`vballnet` + `filter_ball_tracks()` + `reconstruct_trajectory()` |
 | Proyección | `cal.image_to_court()` | `project(H, ...)` |
 | Zonas | `classify_zone()` → enteros 1–6 | `zone_for_court_pos()` → strings `"A4"` |
