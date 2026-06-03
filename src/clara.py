@@ -115,7 +115,9 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0)
         side, local_y = "A", y_m
     else:
         side, local_y = "B", court_h - y_m
-    front = local_y > court_h / 4
+    # local_y mide desde el fondo (0) hasta la red (court_h/2). La línea de
+    # ataque FIVB está a 3 m de la red = 6 m del fondo = court_h/3 (cancha 18 m).
+    front = local_y > court_h / 3
     col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
     if side == "A":
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
