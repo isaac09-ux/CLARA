@@ -14,3 +14,6 @@ easyocr>=1.7.0
 
 # Optional: touch_machine.py post-procesador (detección de picos de aceleración)
 scipy>=1.10.0
+
+# Optional: ViT appearance embeddings (--vit) — re-ID/cosido y equipo por apariencia
+transformers>=4.30.0

@@ -432,7 +432,8 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
 # ============================================================
 #  TRACK STITCHING
 # ============================================================
-def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5):
+def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
+                  track_embeddings=None, min_sim=0.55):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos.
@@ -456,6 +457,11 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5):
     """
     if len(raw_tracks) < 2:
         return raw_tracks
+
+    # Gate de apariencia opcional (ViT): solo se importa si hay embeddings.
+    cos = None
+    if track_embeddings:
+        from vit_processor import cosine as cos
 
     # Ordenar samples de cada track por frame
     tracks = {}
@@ -498,6 +504,12 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5):
                                 a_end_pos[1] - b_start_pos[1])
                 if dist > max_jump_m:
                     continue
+                # Gate de apariencia (ViT): no unir fragmentos que se ven distintos.
+                if cos is not None:
+                    ea = track_embeddings.get(tid_a)
+                    eb = track_embeddings.get(tid_b)
+                    if ea is not None and eb is not None and cos(ea, eb) < min_sim:
+                        continue
                 # de los candidatos, preferir el de menor hueco temporal
                 if best_gap is None or gap < best_gap:
                     best_gap = gap
@@ -587,6 +599,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_model=None,
         court_seg_model=None,
         court_motion=False,
+        vit=False,
+        vit_model="facebook/dinov2-small",
+        vit_device="cpu",
         roi_margin_m=2.0,
         use_roi=True,
         save_diagnostic=True):
@@ -693,6 +708,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print("⚠ rtmlib no disponible. pip install rtmlib")
             pose_mode = "none"
 
+    # Embeddings de apariencia (ViT) para re-ID/cosido y equipo. Pesado en CPU:
+    # se acota a VIT_MAX_OBS muestras por track (suficiente para la mediana).
+    vit_embedder = None
+    if vit:
+        try:
+            from vit_processor import ViTEmbedder
+            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_device)
+        except ImportError as e:
+            print(f"⚠ ViT no disponible ({e}). pip install transformers")
+            vit = False
+    vit_obs = defaultdict(int)
+    VIT_MAX_OBS = 20
+
     raw_tracks = defaultdict(list)
     rejected_counts = defaultdict(int)
     ball_detections = []
@@ -772,7 +800,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         "bbox": [float(x1), float(y1), float(x2), float(y2)],
                     }
                     raw_tracks[tid].append(sample)
-                    if pose_estimator:
+                    if pose_estimator or vit_embedder:
                         valid_persons.append((tid, sample,
                                               [float(x1), float(y1),
                                                float(x2), float(y2)]))
@@ -813,6 +841,25 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     except Exception as e:
                         if samples_processed % 50 == 0:
                             print(f"⚠ Pose error frame {actual_frame}: {e}")
+
+            # ─── Embeddings de apariencia (ViT) ───
+            if vit_embedder and valid_persons:
+                frame_img = getattr(r, "orig_img", None)
+                if frame_img is not None:
+                    todo = [(tid, s, bb) for (tid, s, bb) in valid_persons
+                            if vit_obs[tid] < VIT_MAX_OBS]
+                    if todo:
+                        crops = [frame_img[int(b[1]):int(b[3]), int(b[0]):int(b[2])]
+                                 for (_, _, b) in todo]
+                        try:
+                            embs = vit_embedder.embed_batch(crops)
+                            for (tid, s, _), emb in zip(todo, embs):
+                                if np.any(emb):
+                                    s["vit_emb"] = emb        # np.ndarray (en memoria)
+                                    vit_obs[tid] += 1
+                        except Exception as e:
+                            if samples_processed % 50 == 0:
+                                print(f"⚠ ViT error frame {actual_frame}: {e}")
 
         samples_processed += 1
         if samples_processed % 200 == 0:
@@ -881,16 +928,32 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
     (out / "raw_tracks.json").write_text(json.dumps(
-        {str(tid): s for tid, s in raw_tracks.items()}, indent=2))
+        {str(tid): [{k: v for k, v in samp.items() if k != "vit_emb"}
+                    for samp in s]
+         for tid, s in raw_tracks.items()}, indent=2))
     # Oclusiones de voleibol (red, bloqueos) pasan facil de 1.5 s y la jugadora
     # se mueve mas de 2.5 m durante una larga. Barrido sobre raw_tracks.json de
     # test.mp4: 3s/4m deja 14 tracks (6 jugadoras reales), 5s/6m baja a 8 SIN
     # subir el spread espacial maximo (4.08 m, identico) -> fusiona fragmentos
     # sin unir jugadoras distintas; 8s/8m ya colapsa a 4 (over-merge). 5/6 es
     # el optimo medido.
+    # Embeddings de apariencia por track (mediana) para el gate de cosido.
+    track_emb_pre = {}
+    if vit_embedder:
+        from vit_processor import aggregate_track_embeddings
+        track_emb_pre = aggregate_track_embeddings(raw_tracks)
     raw_tracks = stitch_tracks(raw_tracks, fps, stride,
-                               max_gap_s=5.0, max_jump_m=6.0)
+                               max_gap_s=5.0, max_jump_m=6.0,
+                               track_embeddings=track_emb_pre or None)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
+
+    # Equipo por apariencia: clustering de los embeddings ya cosidos en 2 grupos.
+    track_emb, teams, team_sep = {}, {}, 0.0
+    if vit_embedder:
+        from vit_processor import aggregate_track_embeddings, assign_teams
+        track_emb = aggregate_track_embeddings(raw_tracks)
+        if len(track_emb) >= 2:
+            teams, team_sep = assign_teams(track_emb)
 
     # ─── Filtrado de tracks ───
     min_samples = 15
@@ -1102,6 +1165,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                          sorted(zones.items(), key=lambda x: -x[1])}
                         if ztot else {})
         side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
+        # Equipo por APARIENCIA (ViT) si el clustering separó bien (team_sep);
+        # si no, None y el coach se guía por `side` (geometría).
+        team = teams.get(tid) if team_sep >= 0.15 else None
+        emb = track_emb.get(tid)
         # Fiabilidad del track: distingue una jugadora bien seguida de un
         # fragmento corto, para que el coach sepa de cuales datos fiarse.
         reliability = ("alta" if len(samples) >= 50 else
@@ -1112,11 +1179,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "reliability": reliability,
             "distance_m": round(dist_m, 1),
             "avg_speed_m_per_s": speed,
-            "side": side, "dominant_zone": dom,
+            "side": side, "team": team, "dominant_zone": dom,
             "zone_profile_pct": zone_profile,
             "avg_court_pos_m": [round(float(xs.mean()), 2),
                                 round(float(ys.mean()), 2)],
             "pose_stats": pose_stats.get(tid),
+            # Embedding de apariencia (re-ID / acción downstream). None sin --vit.
+            "appearance_embedding": ([round(float(v), 4) for v in emb]
+                                     if emb is not None else None),
         })
     metrics["tracks"].sort(key=lambda t: -t["samples"])
 
@@ -1478,6 +1548,14 @@ if __name__ == "__main__":
                         "gimnasios multiuso/oblicuos donde --court-seg-model "
                         "falla. Fallback tras keypoints/segmentacion; mismo "
                         "cal.json. Usa --vballnet-model si se da como pista extra.")
+    p.add_argument("--vit", action="store_true",
+                   help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
+                        "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
+                        "apariencia. Pesado en CPU (usa GPU si puedes). Requiere "
+                        "'pip install transformers'.")
+    p.add_argument("--vit-model", default="facebook/dinov2-small",
+                   help="Modelo ViT de HuggingFace (default dinov2-small).")
+    p.add_argument("--vit-device", default="cpu", help="cpu|cuda para el ViT.")
     p.add_argument("--out", default="out")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--person-conf", type=float, default=0.4)
@@ -1517,5 +1595,8 @@ if __name__ == "__main__":
         court_model=a.court_model,
         court_seg_model=a.court_seg_model,
         court_motion=a.court_motion,
+        vit=a.vit,
+        vit_model=a.vit_model,
+        vit_device=a.vit_device,
         roi_margin_m=a.roi_margin,
         use_roi=not a.no_roi)
