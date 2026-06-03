@@ -599,6 +599,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_model=None,
         court_seg_model=None,
         court_motion=False,
+        court_sam=None,
         vit=False,
         vit_model="facebook/dinov2-small",
         vit_device="cpu",
@@ -613,7 +614,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # (segmentacion pre-entrenada, sin entrenar), intentar calibrar solo.
     # Si funciona, se usa esa calibracion. Si falla, cae al cal.json manual
     # (si existe) o aborta pidiendo MIRA.
-    if court_model is not None or court_seg_model is not None or court_motion:
+    if (court_model is not None or court_seg_model is not None
+            or court_motion or court_sam is not None):
         auto_cal = None
 
         if court_model is not None:
@@ -639,6 +641,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             auto_cal = auto_calibrate_motion(video_path,
                                              vballnet_model=vballnet_model,
                                              qc_path=str(out / "cal_check.jpg"))
+
+        # Fallback por SAM3: segmenta el PISO con prompt de texto (ignora las
+        # lineas de basket que envenenan a los otros metodos). El mas robusto en
+        # gimnasios multiuso/oblicuos. Lento en CPU. Mismo cal.json y convencion.
+        if auto_cal is None and court_sam is not None:
+            from sam_court_calibration import auto_calibrate_sam
+            print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
+            auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
+                                          device="cpu",
+                                          qc_path=str(out / "cal_check.jpg"))
 
         if auto_cal is not None:
             cal = auto_cal
@@ -1550,6 +1562,12 @@ if __name__ == "__main__":
                         "gimnasios multiuso/oblicuos donde --court-seg-model "
                         "falla. Fallback tras keypoints/segmentacion; mismo "
                         "cal.json. Usa --vballnet-model si se da como pista extra.")
+    p.add_argument("--court-sam", default=None,
+                   help="Pesos SAM3 (sam3.pt, gateado de facebook/sam3) para "
+                        "auto-calibracion por SEGMENTACION DEL PISO con SAM3. El "
+                        "metodo mas robusto en gimnasios multiuso/oblicuos donde "
+                        "los demas fallan. Lento en CPU (~3-4 min/frame). Mismo "
+                        "cal.json. Se usa como fallback final de la cadena.")
     p.add_argument("--vit", action="store_true",
                    help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
                         "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
@@ -1583,9 +1601,10 @@ if __name__ == "__main__":
                         "comportamiento previo: solo is_in_court).")
     a = p.parse_args()
     if (a.calibration is None and a.court_model is None and
-            a.court_seg_model is None and not a.court_motion):
+            a.court_seg_model is None and not a.court_motion
+            and a.court_sam is None):
         p.error("Se requiere --calibration cal.json, --court-model, "
-                "--court-seg-model o --court-motion")
+                "--court-seg-model, --court-motion o --court-sam")
     run(a.video, a.calibration, a.out, a.stride,
         a.person_conf, a.ball_conf,
         ball_detector=a.ball_detector,
@@ -1597,6 +1616,7 @@ if __name__ == "__main__":
         court_model=a.court_model,
         court_seg_model=a.court_seg_model,
         court_motion=a.court_motion,
+        court_sam=a.court_sam,
         vit=a.vit,
         vit_model=a.vit_model,
         vit_device=a.vit_device,
