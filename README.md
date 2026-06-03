@@ -93,6 +93,34 @@ numbers present in the roster count, so OCR misreads are discarded and rival
 players (not in the roster) stay anonymous on purpose. Output per track:
 `identity = {number, name, confidence, votes, weight}`.
 
+**OCR engine:** jersey numbers are read with [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
+(`zai-org/GLM-OCR`, a Z.ai multimodal OCR model) loaded via `transformers` —
+fully local, no API key. Needs `transformers>=5.1.0`, `torch` and `pillow`
+(`pip install -r requirements.txt`). It uses CUDA/MPS automatically if present;
+on CPU it's slower, so raise `--id-stride` / `--stride`.
+
+### Standalone: descubrir el roster (`jersey_id.py`)
+
+`jersey_id.py` is also runnable on its own to **discover the numbers** in a
+video or image(s) without a pre-known roster:
+
+```bash
+# Open-set: escupe TODOS los dorsales que detecta (1-99)
+python src/jersey_id.py partido.mp4 --stride 6 --out roster_detectado.json
+
+# Conjunto cerrado + nombres: filtra por tu roster y nombra a las jugadoras
+python src/jersey_id.py partido.mp4 --roster roster.json
+
+# También acepta una imagen o una carpeta de imágenes
+python src/jersey_id.py fotos_equipo/
+```
+
+It detects people with YOLO (`--detector`, default `yolo26m.pt`), tracks them
+across the video so reads accumulate per player, runs GLM-OCR on each torso
+crop, and prints a roster table (`#número  nombre  tracks  conf  peso`). Without
+`--roster` names default to `#<número>`; with `--roster` they map to your
+players. Use `--out` to also dump JSON (`{roster, tracks}`).
+
 ## Ball detector comparison
 
 | Detector | Setup | Recall (own gym) | Recall (new gym) | Training |
@@ -184,7 +212,7 @@ clara/
 │   ├── touch_machine.py      — touch & rally detection (post-processor)
 │   ├── ball_vballnet.py      — VballNet adapter
 │   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
-│   ├── jersey_id.py          — jersey number identification
+│   ├── jersey_id.py          — jersey number identification (GLM-OCR, ejecutable)
 │   ├── setup_calibration.py  — interactive calibration
 │   └── extract_frames.py     — frame extraction for training
 ├── roster.example.json       — roster template for --identify
