@@ -197,3 +197,77 @@ All near the top of `touch_machine.py`:
 > Note: CLARA already emits its own ball-heuristic `rallies`/`play_summary`
 > (segmented from ball motion). `touch_machine`'s `rallies[]` are a separate,
 > touch-based view of play — keep the two distinct when reading the JSON.
+
+---
+
+## jump_index (relative jump height)
+
+`src/jump_index.py` is a **standalone post-processor**, like `touch_machine`: it
+reads the `raw_tracks.json` CLARA dumps and ranks players by vertical spring. It
+never re-reads the video, so you can re-tune thresholds and re-run it in seconds.
+
+### What it measures (and what it does not)
+
+- **Yes** — a **relative** jump index: what fraction of her own pixel height a
+  player's body rises on each takeoff. Good for **comparing** players/prospects
+  and tracking whether a player's spring improves match to match.
+- **No** — height in centimeters. With a single camera calibrated to the floor,
+  a jumping player leaves that plane and perspective distorts her; honest cm
+  needs more geometry. The relative index sidesteps this by normalizing by the
+  player's own on-screen size (which scales with distance just like the jump).
+
+### How it works
+
+1. **Signal** — hip-center `y` (keypoints 11/12, the most reliable). In image
+   space `y` grows downward, so a jump makes `y` **drop**.
+2. **Scale** — the track's median bbox height (≈ standing height in px). It
+   scales with distance just like the jump, so the ratio is ~distance-invariant.
+   Falls back to `~5 ×` torso length when a frame has no bbox.
+3. **Local baseline** — the lowest body position in a window around each peak
+   (feet planted), computed **locally** so walking toward/away from the camera
+   (which also moves `y`) isn't mistaken for a jump.
+4. **Peaks** — `scipy.signal.find_peaks` on the inverted signal; each peak is a
+   takeoff, kept only if it rises past a fraction of standing height.
+
+### Prerequisites (auto-satisfied by CLARA with `--pose rtmlib`)
+
+`raw_tracks.json` is a dict `{track_id: [samples]}`; each sample carries the
+fields `jump_index` reads:
+
+| Field | Provides |
+|---|---|
+| `frame` | the sampled frame number |
+| `bbox` | `[x1, y1, x2, y2]` — `y2 - y1` is the standing-height scale |
+| `pose` | `{"kp": [[x, y], …], "sc": […], "avg": …}` — 17 COCO keypoints |
+
+`clara.py` writes `raw_tracks.json` to the `--out` dir on every run; the `pose`
+block is only present when CLARA ran with `--pose rtmlib`. Run with a low
+`--stride` so takeoffs aren't sampled away.
+
+### Install & run
+
+```bash
+pip install scipy        # only required extra (numpy comes with CLARA)
+
+python src/jump_index.py results/raw_tracks.json
+# prints a ranked table: dorsal · nombre · salto máx · top3 · #saltos · muestras
+
+python src/jump_index.py results/raw_tracks.json --roster roster.json --out jump.json
+# --roster names known jerseys (opponents stay anonymous); --out saves the JSON
+```
+
+Each player entry holds `max_index`, `topN_mean_index` (average of the best
+jumps), `n_jumps`, `scale_px`, `pose_samples`, and a `jumps[]` list of the top
+takeoffs (`frame`, `rise_px`, `index`). Players with too few reliable pose
+frames are dropped; players who never leave the ground stay with `n_jumps: 0`.
+
+### Tuning knobs
+
+All near the top of `jump_index.py`:
+
+- `MIN_KP_CONF` (0.30) — minimum per-keypoint confidence to trust a hip/shoulder.
+- `MIN_POSE_SAMPLES` (20) — pose frames a track needs before it's evaluated.
+- `JUMP_MIN_PROMINENCE_FRAC` (0.08) — a peak counts if it rises ≥ 8% of height.
+- `JUMP_MIN_SPACING_FRAMES` (10) — minimum frames between takeoffs.
+- `BASELINE_WIN` (20) — window for the local "feet planted" floor estimate.
+- `TOPN` (3) — how many best jumps to average into `topN_mean_index`.

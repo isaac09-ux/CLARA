@@ -201,6 +201,25 @@ It adds `touches[]` (frame, position, attributed `track_id`) and `rallies[]`
 `ball_track` + `track_samples`, both emitted by default. See
 [docs/integrations.md](docs/integrations.md#touch_machine-touch--rally-detection).
 
+## Jump index (post-processor)
+
+`src/jump_index.py` ranks players by how high they spring **relative to their
+own height**, straight from the pose keypoints CLARA already saves in
+`raw_tracks.json` when run with `--pose rtmlib`:
+
+```bash
+pip install scipy
+python src/jump_index.py results/raw_tracks.json --roster roster.json
+```
+
+It finds each takeoff as a dip in hip-center `y` (in image space, jumping makes
+`y` decrease) and normalizes the rise by the player's standing height in pixels,
+so the index is comparable across players and ~invariant to camera distance. It
+reports a **relative index, not centimeters** — a single floor-calibrated camera
+can't honestly recover cm once a player leaves the ground. `--out jump.json`
+saves the ranking. See
+[docs/integrations.md](docs/integrations.md#jump_index-relative-jump-height).
+
 ## GPU integrada + CPU (`--device`)
 
 CLARA **reparte la inferencia entre la GPU integrada y la CPU**, sea cual sea tu
@@ -234,6 +253,7 @@ clara/
 │   ├── device_utils.py       — selección de dispositivo (GPU integrada + CPU)
 │   ├── clara_report.py       — HTML report generator
 │   ├── touch_machine.py      — touch & rally detection (post-processor)
+│   ├── jump_index.py         — relative jump-height index (post-processor)
 │   ├── ball_vballnet.py      — VballNet adapter
 │   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
 │   ├── jersey_id.py          — jersey number identification (GLM-OCR, ejecutable)
