@@ -34,13 +34,16 @@ def project(H, x, y):
     return cv2.perspectiveTransform(pt, np.array(H))[0][0]
 
 
-def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0):
+def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
+                       net_y=0.0):
     if (x_m < -margin or x_m > court_w + margin or
         y_m < -margin or y_m > court_h + margin):
         return None
     x_m = max(0, min(court_w, x_m))
     y_m = max(0, min(court_h, y_m))
     if half_court:
+        if net_y > court_h / 2:            # red en y=court_h: rota 180° al canónico
+            x_m, y_m = court_w - x_m, court_h - y_m
         front = y_m < court_h / 3
         col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,

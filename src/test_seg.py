@@ -37,7 +37,8 @@ def project(H, x, y):
     return cv2.perspectiveTransform(pt, np.array(H))[0][0]
 
 
-def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0):
+def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
+                       net_y=0.0):
     if (x_m < -margin or x_m > court_w + margin or
         y_m < -margin or y_m > court_h + margin):
         return None
@@ -45,6 +46,8 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0)
     y_m = max(0, min(court_h, y_m))
 
     if half_court:
+        if net_y > court_h / 2:            # red en y=court_h: rota 180° al canónico
+            x_m, y_m = court_w - x_m, court_h - y_m
         front = y_m < court_h / 3
         col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -141,6 +144,39 @@ for (xm, ym), exp in tests:
           f"(esperado {exp}){flag}")
 ok &= zones_ok
 print("RESULTADO ZONAS:", "OK" if zones_ok else "ERROR")
+
+print("\n" + "=" * 60)
+print("3b) MEDIA CANCHA: zonas con la RED en cualquiera de los dos bordes")
+print("=" * 60)
+# Cancha 9x9. net_y=0 -> red en y=0 (caso canónico). La línea de ataque está a
+# court_h/3=3 m de la red, así que front = y<3.
+HW, HH = 9, 9
+half_tests = [
+    ((1.5, 1.5), "A4"), ((4.5, 1.5), "A3"), ((7.5, 1.5), "A2"),  # delanteras
+    ((1.5, 7.5), "A5"), ((4.5, 7.5), "A6"), ((7.5, 7.5), "A1"),  # zagueras
+    ((4.5, 2.5), "A3"), ((4.5, 5.0), "A6"),   # guarda de frontera ataque/zaga
+]
+half_ok = True
+for (xm, ym), exp in half_tests:
+    z = zone_for_court_pos(xm, ym, HW, HH, half_court=True, net_y=0.0)
+    good = (z == exp)
+    half_ok &= good
+    print(f"  net_y=0  ({xm:>4},{ym:>4}) -> {z} (esperado {exp})"
+          f"{'' if good else '   <-- MAL'}")
+# Invariancia: la MISMA jugadora física con la red en el borde opuesto (net_y=9)
+# tiene coords rotadas 180° (9-x, 9-y) y DEBE recibir la misma zona. Esto cubre
+# el caso 'no siempre grabo desde el mismo lado'.
+sym_ok = True
+for (xm, ym), exp in half_tests:
+    z0 = zone_for_court_pos(xm, ym, HW, HH, half_court=True, net_y=0.0)
+    z1 = zone_for_court_pos(HW - xm, HH - ym, HW, HH, half_court=True, net_y=HH)
+    good = (z0 == z1)
+    sym_ok &= good
+    print(f"  red en y=0 {z0}  ==  red en y=9 {z1} (rot 180°)"
+          f"{'' if good else '   <-- MAL'}")
+half_ok &= sym_ok
+ok &= half_ok
+print("RESULTADO MEDIA CANCHA:", "OK" if half_ok else "ERROR")
 
 print("\n" + "=" * 60)
 print("4) flip_vertical invierte cercana<->lejana")

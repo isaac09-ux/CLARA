@@ -158,9 +158,16 @@ def homography_from_corners(corners, ppm=40, flip_vertical=False):
 # ============================================================
 #  QC OVERLAY  (proyecta la cancha de vuelta sobre el frame)
 # ============================================================
-def draw_qc_overlay(frame, H, ppm=40, court_size=(9, 18)):
-    """Dibuja perímetro + red + líneas de ataque proyectadas (control de calidad)."""
+def draw_qc_overlay(frame, H, ppm=40, court_size=(9, 18), net_y=None):
+    """Dibuja perímetro + red + líneas de ataque proyectadas (control de calidad).
+
+    net_y es el borde donde está la red en metros. Default None -> ch/2 (cancha
+    completa: red al medio). En media cancha se pasa el borde detectado (0 o ch)
+    para que la línea naranja de la red caiga donde de verdad está — verifícala.
+    """
     cw, ch = court_size
+    if net_y is None:
+        net_y = ch / 2
     Hinv = np.linalg.inv(np.array(H))
 
     def to_img(pts_m):
@@ -170,11 +177,12 @@ def draw_qc_overlay(frame, H, ppm=40, court_size=(9, 18)):
     out = frame.copy()
     peri = to_img([[0, 0], [cw, 0], [cw, ch], [0, ch]])
     cv2.polylines(out, [peri.reshape(-1, 1, 2)], True, (0, 220, 0), 3)
-    net = to_img([[0, ch / 2], [cw, ch / 2]])
+    net = to_img([[0, net_y], [cw, net_y]])
     cv2.line(out, tuple(net[0]), tuple(net[1]), (90, 200, 255), 3)
-    for ay in (ch / 2 - 3, ch / 2 + 3):     # líneas de ataque a 3 m de la red
-        al = to_img([[0, ay], [cw, ay]])
-        cv2.line(out, tuple(al[0]), tuple(al[1]), (0, 220, 0), 1)
+    for ay in (net_y - 3, net_y + 3):       # líneas de ataque a 3 m de la red
+        if 0 <= ay <= ch:                   # en media cancha solo una cae dentro
+            al = to_img([[0, ay], [cw, ay]])
+            cv2.line(out, tuple(al[0]), tuple(al[1]), (0, 220, 0), 1)
     return out
 
 

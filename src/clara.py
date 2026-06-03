@@ -97,7 +97,8 @@ def project(H, x, y):
     return cv2.perspectiveTransform(pt, np.array(H))[0][0]
 
 
-def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0):
+def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
+                       net_y=0.0):
     if (x_m < -margin or x_m > court_w + margin or
         y_m < -margin or y_m > court_h + margin):
         return None
@@ -105,6 +106,14 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0)
     y_m = max(0, min(court_h, y_m))
 
     if half_court:
+        # net_y indica en qué borde está la red (0 o court_h); lo fija la
+        # calibración porque no siempre se graba desde el mismo lado. El caso
+        # canónico es red en y=0 (jugadora mira hacia -y). Si la red está en
+        # y=court_h, rotamos 180° (x e y) para reusar EXACTAMENTE el mismo
+        # mapeo: la rotación también espeja izq/der, que es justo lo que cambia
+        # cuando se invierte la dirección de ataque.
+        if net_y > court_h / 2:
+            x_m, y_m = court_w - x_m, court_h - y_m
         front = y_m < court_h / 3
         col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -682,6 +691,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     ppm = cal["pixels_per_meter"]
     half_court = cal.get("half_court", False)
     court_horizon_y = cal.get("court_horizon_y", None)
+    # Borde donde está la red (metros). En media cancha define qué extremo es
+    # frente vs zaga; lo fija la calibración (ver detect_net_side). Default 0.0
+    # = red en y=0 (compatibilidad con cal.json viejos).
+    net_y = cal.get("net_y", 0.0)
 
     # ROI de zona de juego en píxeles de imagen. Descarta público/banca/equipo
     # lejano que se proyecta dentro del rango de cancha pero está fuera de la
@@ -1015,7 +1028,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         filtered[tid] = in_court
         for s in in_court:
             z = zone_for_court_pos(s["court_x"], s["court_y"],
-                                    court_w, court_h, half_court, margin=0.5)
+                                    court_w, court_h, half_court, margin=0.5,
+                                    net_y=net_y)
             if z:
                 zone_visits[z] += 1
                 if s["frame"] < half_frame:
@@ -1193,7 +1207,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         zones = defaultdict(int)
         for s in samples:
             z = zone_for_court_pos(s["court_x"], s["court_y"],
-                                    court_w, court_h, half_court, margin=0.5)
+                                    court_w, court_h, half_court, margin=0.5,
+                                    net_y=net_y)
             if z:
                 zones[z] += 1
         dom = max(zones.items(), key=lambda x: x[1])[0] if zones else None
@@ -1249,21 +1264,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                  court_w, court_h, margin=1.0)]
     save_topdown(filtered, ball_floor, court_w, court_h, ppm,
                  out / "topdown.png", title="Total",
-                 metrics=metrics, half_court=half_court)
+                 metrics=metrics, half_court=half_court, net_y=net_y)
     first = {tid: [s for s in ss if s["frame"] < half_frame]
              for tid, ss in filtered.items()}
     first = {k: v for k, v in first.items() if len(v) >= 5}
     save_topdown(first, [b for b in ball_floor if b["frame"] < half_frame],
                  court_w, court_h, ppm,
                  out / "topdown_first_half.png", title="Primera mitad",
-                 half_court=half_court)
+                 half_court=half_court, net_y=net_y)
     second = {tid: [s for s in ss if s["frame"] >= half_frame]
               for tid, ss in filtered.items()}
     second = {k: v for k, v in second.items() if len(v) >= 5}
     save_topdown(second, [b for b in ball_floor if b["frame"] >= half_frame],
                  court_w, court_h, ppm,
                  out / "topdown_second_half.png", title="Segunda mitad",
-                 half_court=half_court)
+                 half_court=half_court, net_y=net_y)
 
     if save_diagnostic:
         save_diagnostic_frame(video_path, cal, rejected_counts,
@@ -1380,7 +1395,7 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
 
 
 def save_topdown(tracks, ball, court_w, court_h, ppm, path,
-                 title="", metrics=None, half_court=False):
+                 title="", metrics=None, half_court=False, net_y=0.0):
     court_W = int(court_w * ppm)
     court_H = int(court_h * ppm)
     pad = 50
@@ -1409,6 +1424,18 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             "A5": (1.5, 1.5), "A6": (4.5, 1.5), "A1": (7.5, 1.5),
             "B4": (7.5, 10.5), "B3": (4.5, 10.5), "B2": (1.5, 10.5),
             "B5": (7.5, 16.5), "B6": (4.5, 16.5), "B1": (1.5, 16.5),
+        }
+    elif net_y is not None and net_y > court_h / 2:
+        # Red en el borde de ABAJO (y=court_h): línea de ataque hacia arriba y
+        # zonas rotadas 180° respecto al canónico, igual que zone_for_court_pos.
+        att = int(3 * ppm)
+        cv2.line(img, (cx0, cy0 + court_H), (cx0 + court_W, cy0 + court_H),
+                 PAL_OXBLOOD, 3)
+        cv2.line(img, (cx0, cy0 + court_H - att),
+                 (cx0 + court_W, cy0 + court_H - att), PAL_DARK, 1)
+        zones_pos = {
+            "A4": (7.5, 7.5), "A3": (4.5, 7.5), "A2": (1.5, 7.5),
+            "A5": (7.5, 1.5), "A6": (4.5, 1.5), "A1": (1.5, 1.5),
         }
     else:
         cv2.line(img, (cx0, cy0), (cx0 + court_W, cy0), PAL_OXBLOOD, 3)
