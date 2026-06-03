@@ -93,6 +93,58 @@ numbers present in the roster count, so OCR misreads are discarded and rival
 players (not in the roster) stay anonymous on purpose. Output per track:
 `identity = {number, name, confidence, votes, weight}`.
 
+**OCR engine:** jersey numbers are read with [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
+(`zai-org/GLM-OCR`, a Z.ai multimodal OCR model) loaded via `transformers` —
+fully local, no API key. Needs `transformers>=5.1.0`, `torch` and `pillow`
+(`pip install -r requirements.txt`). It uses CUDA/MPS automatically if present;
+on CPU it's slower, so raise `--id-stride` / `--stride`.
+
+**Device dispatch (GPU + CPU):** GLM-OCR is a PyTorch model, so it follows
+CLARA's vendor-agnostic device split (`device_utils`): the GPU runs the net, the
+CPU runs the rest. `--device` (prefer `auto|gpu|cpu|cuda|mps|xpu|dml`, honors
+`$CLARA_DEVICE`) drives both YOLO and GLM-OCR. By hardware:
+
+| Hardware | `--device` | How |
+|----------|-----------|-----|
+| NVIDIA (discrete/Jetson) | `cuda` / auto | torch CUDA |
+| **AMD discrete (Linux)** | `cuda` / auto | torch-ROCm (HIP shows as cuda) |
+| Apple Silicon | `mps` / auto | torch MPS |
+| **Intel iGPU** | `xpu` / auto | intel-extension-for-pytorch |
+| **AMD iGPU (APU) / any DX12 GPU on Windows** | `dml` / auto | `torch-directml` |
+| AMD/Intel CPU | `cpu` | CPU path (INT8 + all cores) |
+
+Install the right runtime for your hardware (see `requirements.txt`). On AMD
+iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
+(ultralytics doesn't take the DML device) — still a real GPU+CPU split.
+
+**CPU optimizations:** on CPU, GLM-OCR runs with dynamic INT8 quantization, a
+capped image resolution (`--ocr-max-side`, default 448 — fewer vision tokens),
+all cores (`--threads`), and `inference_mode`. Tune for speed: lower
+`--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), and raise `--stride`.
+Disable quantization with `--no-quantize`. Force device with `--device cpu`.
+
+### Standalone: descubrir el roster (`jersey_id.py`)
+
+`jersey_id.py` is also runnable on its own to **discover the numbers** in a
+video or image(s) without a pre-known roster:
+
+```bash
+# Open-set: escupe TODOS los dorsales que detecta (1-99)
+python src/jersey_id.py partido.mp4 --stride 6 --out roster_detectado.json
+
+# Conjunto cerrado + nombres: filtra por tu roster y nombra a las jugadoras
+python src/jersey_id.py partido.mp4 --roster roster.json
+
+# También acepta una imagen o una carpeta de imágenes
+python src/jersey_id.py fotos_equipo/
+```
+
+It detects people with YOLO (`--detector`, default `yolo26m.pt`), tracks them
+across the video so reads accumulate per player, runs GLM-OCR on each torso
+crop, and prints a roster table (`#número  nombre  tracks  conf  peso`). Without
+`--roster` names default to `#<número>`; with `--roster` they map to your
+players. Use `--out` to also dump JSON (`{roster, tracks}`).
+
 ## Ball detector comparison
 
 | Detector | Setup | Recall (own gym) | Recall (new gym) | Training |
@@ -184,7 +236,7 @@ clara/
 │   ├── touch_machine.py      — touch & rally detection (post-processor)
 │   ├── ball_vballnet.py      — VballNet adapter
 │   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
-│   ├── jersey_id.py          — jersey number identification
+│   ├── jersey_id.py          — jersey number identification (GLM-OCR, ejecutable)
 │   ├── setup_calibration.py  — interactive calibration
 │   └── extract_frames.py     — frame extraction for training
 ├── roster.example.json       — roster template for --identify

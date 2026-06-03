@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- **OCR de jersey migrado a GLM-OCR** (`src/jersey_id.py`). El motor de lectura
+  de números pasa de `easyocr` a **`zai-org/GLM-OCR`** (VLM multimodal de Z.ai)
+  cargado vía `transformers` (`GlmOcrForConditionalGeneration` + `AutoProcessor`).
+  Sigue siendo 100% local y sin API key, pero lee mejor en bajo contraste/blur
+  por ser un modelo de visión grande. Como GLM es generativo y no entrega una
+  "confianza" por lectura como easyocr, la derivamos de la probabilidad media
+  de los tokens generados (`output_scores`), de modo que la votación ponderada
+  por confianza por track (y los umbrales `vote_threshold`/`ocr_conf_min`)
+  sigue funcionando igual. Usa GPU (CUDA/MPS) si hay; en CPU es más lento, así
+  que conviene subir `--id-stride`. La interfaz pública (`observe`/`resolve`) no
+  cambia. Nuevas dependencias: `transformers>=5.1.0` (GLM-OCR se añadió en
+  5.1.0) y `pillow`; se elimina `easyocr`.
+
+- **`jersey_id.py` ahora es ejecutable** (CLI) y escupe un roster de números.
+  `python src/jersey_id.py <video|imagen|carpeta>` detecta personas con YOLO,
+  las trackea, corre GLM-OCR sobre cada torso y imprime una tabla de roster
+  (`#número  nombre  tracks  conf  peso`), con `--out` para volcar JSON. Nuevo
+  modo **open-set**: sin `--roster` descubre TODOS los dorsales (1-99) y los
+  nombra `#N`; con `--roster` filtra al conjunto cerrado y pone nombres reales.
+  `JerseyIdentifier(roster_path=None)` activa el modo abierto programáticamente.
+  Funciones nuevas: `run_on_source()` y `build_roster()`.
+
+- **GLM-OCR enchufado al reparto de dispositivo de CLARA** (`device_utils`).
+  GLM-OCR es un modelo PyTorch, así que se dirige igual que YOLO/ViT/SAM: la GPU
+  corre la red y la CPU el resto. `--device` (prefer `auto|gpu|cpu|cuda|mps|xpu|
+  dml`, respeta `$CLARA_DEVICE`) ahora gobierna **YOLO y GLM-OCR** vía
+  `pick_torch_device`. Cobertura por hardware: NVIDIA discreta/Jetson y **AMD
+  discreta (ROCm/Linux)** → `cuda` (HIP se expone como cuda); Apple Silicon →
+  `mps`; **iGPU Intel** → `xpu` (intel-extension-for-pytorch); **iGPU AMD (APU)
+  o cualquier GPU DX12 en Windows** → DirectML vía `torch-directml` (cableado
+  explícito porque torch no la expone como cuda/mps/xpu). CPU AMD/Intel usa la
+  ruta CPU normal. Si el OCR queda en DirectML, la detección YOLO corre en CPU
+  (ultralytics no soporta el device DML) — sigue siendo reparto GPU+CPU. El CLI
+  imprime el banner `device_utils.describe()`.
+
+- **GLM-OCR optimizado para CPU.** Sin GPU el VLM es el cuello de botella, así
+  que: (1) **cuantización dinámica INT8** de las capas Linear del decoder
+  (`quantize_dynamic`, degrada con gracia si no se soporta); (2) tope de
+  resolución del recorte `ocr_max_side=448` — el costo del encoder de visión
+  escala con el área, recortar el lado mayor baja mucho el cómputo sin perder
+  el dorsal; (3) `torch.set_num_threads(todos los cores)`; (4)
+  `torch.inference_mode()` + `low_cpu_mem_usage=True`. Nuevos knobs en
+  `JerseyIdentifier` y en el CLI: `--device`, `--ocr-max-side`, `--no-quantize`,
+  `--threads`, `--max-new-tokens`. `--device` ahora también dirige a GLM-OCR
+  (antes solo a YOLO).
+
 - **Reparto GPU integrada + CPU, vendor-agnóstico** (`device_utils.py`, módulo
   nuevo; flag `--device` / `--no-gpu` en `clara.py`). Antes CLARA solo conocía
   CUDA (NVIDIA discreta) o CPU, y varios motores estaban clavados a `cpu`

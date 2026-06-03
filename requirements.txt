@@ -9,14 +9,18 @@ onnxruntime>=1.16.0
 rtmlib>=0.0.13
 
 # Optional: jersey number identification (--identify)
-# easyocr usa torch, que ultralytics ya instala — no añade peso pesado nuevo.
-easyocr>=1.7.0
+# OCR con GLM-OCR (zai-org/GLM-OCR) vía transformers — modelo VLM 100% local,
+# sin API key. Requiere transformers>=5.1.0 (ver más abajo) + pillow. torch ya
+# lo instala ultralytics para YOLO.
+pillow>=10.0.0
 
 # Optional: touch_machine.py post-procesador (detección de picos de aceleración)
 scipy>=1.10.0
 
-# Optional: ViT appearance embeddings (--vit) — re-ID/cosido y equipo por apariencia
-transformers>=4.30.0
+# ViT appearance embeddings (--vit) y GLM-OCR (--identify).
+# GLM-OCR se añadió en transformers 5.1.0, así que ese es el piso para usar
+# identificación por número de jersey.
+transformers>=5.1.0
 
 # ── Aceleración por GPU integrada (--device auto) ──────────────────────────
 # CLARA reparte la inferencia entre la GPU integrada y la CPU (device_utils.py).
