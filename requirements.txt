@@ -14,7 +14,9 @@ rtmlib>=0.0.13
 # lo instala ultralytics para YOLO.
 pillow>=10.0.0
 
-# Optional: touch_machine.py post-procesador (detección de picos de aceleración)
+# Optional: post-procesadores que usan scipy.signal.find_peaks —
+# touch_machine.py (picos de aceleración del balón) y jump_index.py (despegues
+# en la y de cadera, índice de salto relativo).
 scipy>=1.10.0
 
 # ViT appearance embeddings (--vit) y GLM-OCR (--identify).
