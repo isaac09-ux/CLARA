@@ -328,10 +328,22 @@ class JerseyIdentifier:
         # Cuantización dinámica INT8 (solo CPU): acelera las capas Linear del
         # decoder sin reentrenar. Si la arquitectura no la soporta, seguimos en
         # float32 sin tumbar la carga.
+        #
+        # Vía torchao: `quantize_` + Int8DynamicActivationInt8WeightConfig es el
+        # reemplazo directo del viejo `torch.quantization.quantize_dynamic`,
+        # deprecado en PyTorch. Es int8 dinámico en la activación + int8 en el
+        # peso, así que conserva el speedup y da mejor precisión que weight-only.
+        # Por defecto solo toca las capas Linear, igual que el {torch.nn.Linear}
+        # de antes. Dos sutilezas: (1) `quantize_` MUTA el modelo in-place y
+        # devuelve None — NO reasignar self._model (al revés que quantize_dynamic,
+        # que devolvía una copia); (2) el kernel int8 de torchao rinde mejor con
+        # torch.compile y en CPU puro el perfil de latencia puede diferir del
+        # viejo path — conviene medir antes/después.
         if is_cpu and cpu_quantize:
             try:
-                self._model = torch.quantization.quantize_dynamic(
-                    self._model, {torch.nn.Linear}, dtype=torch.qint8)
+                from torchao.quantization import (
+                    quantize_, Int8DynamicActivationInt8WeightConfig)
+                quantize_(self._model, Int8DynamicActivationInt8WeightConfig())
                 print("[jersey_id] CPU: cuantización dinámica INT8 activa.")
             except Exception as e:
                 print(f"[jersey_id] CPU: cuantización no disponible ({e}); "

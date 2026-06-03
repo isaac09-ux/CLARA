@@ -117,7 +117,8 @@ Install the right runtime for your hardware (see `requirements.txt`). On AMD
 iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
 (ultralytics doesn't take the DML device) — still a real GPU+CPU split.
 
-**CPU optimizations:** on CPU, GLM-OCR runs with dynamic INT8 quantization, a
+**CPU optimizations:** on CPU, GLM-OCR runs with dynamic INT8 quantization (via
+`torchao`, install it for the speedup; otherwise it falls back to float32), a
 capped image resolution (`--ocr-max-side`, default 448 — fewer vision tokens),
 all cores (`--threads`), and `inference_mode`. Tune for speed: lower
 `--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), and raise `--stride`.

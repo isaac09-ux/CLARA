@@ -39,7 +39,10 @@
 
 - **GLM-OCR optimizado para CPU.** Sin GPU el VLM es el cuello de botella, así
   que: (1) **cuantización dinámica INT8** de las capas Linear del decoder
-  (`quantize_dynamic`, degrada con gracia si no se soporta); (2) tope de
+  (vía `torchao` — `quantize_` + `Int8DynamicActivationInt8WeightConfig`, el
+  reemplazo del `torch.quantization.quantize_dynamic` deprecado; degrada con
+  gracia a float32 si torchao no está instalado o la arquitectura no la soporta);
+  (2) tope de
   resolución del recorte `ocr_max_side=448` — el costo del encoder de visión
   escala con el área, recortar el lado mayor baja mucho el cómputo sin perder
   el dorsal; (3) `torch.set_num_threads(todos los cores)`; (4)
