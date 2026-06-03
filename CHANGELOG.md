@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **`jump_index.py` — índice de salto relativo por jugadora** (post-procesador
+  nuevo, `src/jump_index.py`). Lee el `raw_tracks.json` que CLARA ya vuelca y
+  mide cuánto despega cada jugadora respecto a su PROPIA estatura en píxeles, a
+  partir de los keypoints de pose (caderas 11/12) que se guardan con
+  `--pose rtmlib`. No toca CLARA: igual que `touch_machine.py`, es un
+  post-procesador que se re-tunea y re-corre en segundos sin reprocesar el video.
+  Señal = y del centro de cadera (saltar = la y baja); escala = alto mediano del
+  bbox (≈ estatura de pie, así el cociente es ~invariante a la distancia); línea
+  base LOCAL por salto para no confundir el despegue con caminar hacia/desde la
+  cámara; picos con `scipy.signal.find_peaks`. Devuelve un índice RELATIVO
+  (fracción de estatura), NO centímetros —una sola cámara calibrada al piso no
+  recupera cm honestos cuando la jugadora despega del plano—, útil para COMPARAR
+  jugadoras y ver si el resorte mejora partido a partido. CLI:
+  `python src/jump_index.py raw_tracks.json [--roster roster.json] [--out jump.json]`
+  imprime una tabla rankeada y nombra los dorsales del roster (las rivales quedan
+  anónimas). Tests en `tests/test_jump_index.py` (solo numpy + scipy, sin el
+  stack pesado).
+
 - **OCR de jersey migrado a GLM-OCR** (`src/jersey_id.py`). El motor de lectura
   de números pasa de `easyocr` a **`zai-org/GLM-OCR`** (VLM multimodal de Z.ai)
   cargado vía `transformers` (`GlmOcrForConditionalGeneration` + `AutoProcessor`).

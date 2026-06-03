@@ -20,7 +20,9 @@ pillow>=10.0.0
 # instalado, jersey_id cae a float32 sin romperse — solo pierdes el speedup INT8.
 torchao>=0.9.0
 
-# Optional: touch_machine.py post-procesador (detección de picos de aceleración)
+# Optional: post-procesadores que usan scipy.signal.find_peaks —
+# touch_machine.py (picos de aceleración del balón) y jump_index.py (despegues
+# en la y de cadera, índice de salto relativo).
 scipy>=1.10.0
 
 # ViT appearance embeddings (--vit) y GLM-OCR (--identify).
