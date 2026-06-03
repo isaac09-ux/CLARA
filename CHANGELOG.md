@@ -24,6 +24,17 @@
   `JerseyIdentifier(roster_path=None)` activa el modo abierto programáticamente.
   Funciones nuevas: `run_on_source()` y `build_roster()`.
 
+- **GLM-OCR optimizado para CPU.** Sin GPU el VLM es el cuello de botella, así
+  que: (1) **cuantización dinámica INT8** de las capas Linear del decoder
+  (`quantize_dynamic`, degrada con gracia si no se soporta); (2) tope de
+  resolución del recorte `ocr_max_side=448` — el costo del encoder de visión
+  escala con el área, recortar el lado mayor baja mucho el cómputo sin perder
+  el dorsal; (3) `torch.set_num_threads(todos los cores)`; (4)
+  `torch.inference_mode()` + `low_cpu_mem_usage=True`. Nuevos knobs en
+  `JerseyIdentifier` y en el CLI: `--device`, `--ocr-max-side`, `--no-quantize`,
+  `--threads`, `--max-new-tokens`. `--device` ahora también dirige a GLM-OCR
+  (antes solo a YOLO).
+
 - **Reparto GPU integrada + CPU, vendor-agnóstico** (`device_utils.py`, módulo
   nuevo; flag `--device` / `--no-gpu` en `clara.py`). Antes CLARA solo conocía
   CUDA (NVIDIA discreta) o CPU, y varios motores estaban clavados a `cpu`

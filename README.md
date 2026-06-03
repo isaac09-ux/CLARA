@@ -99,6 +99,12 @@ fully local, no API key. Needs `transformers>=5.1.0`, `torch` and `pillow`
 (`pip install -r requirements.txt`). It uses CUDA/MPS automatically if present;
 on CPU it's slower, so raise `--id-stride` / `--stride`.
 
+**CPU optimizations:** on CPU, GLM-OCR runs with dynamic INT8 quantization, a
+capped image resolution (`--ocr-max-side`, default 448 — fewer vision tokens),
+all cores (`--threads`), and `inference_mode`. Tune for speed: lower
+`--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), and raise `--stride`.
+Disable quantization with `--no-quantize`. Force device with `--device cpu`.
+
 ### Standalone: descubrir el roster (`jersey_id.py`)
 
 `jersey_id.py` is also runnable on its own to **discover the numbers** in a

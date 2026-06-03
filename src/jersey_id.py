@@ -61,6 +61,7 @@ torch ya lo instala ultralytics para YOLO; transformers ya es dependencia del
 procesador ViT (--vit). Pillow viene con torchvision/transformers.
 """
 import json
+import os
 import re
 from pathlib import Path
 from collections import defaultdict
@@ -145,17 +146,30 @@ def torso_crop(frame, bbox, pose=None, pad=0.18):
     return frame[iy1:iy2, ix1:ix2]
 
 
-def preprocess_for_ocr(crop, min_side=128):
-    """Prepara el recorte BGR para GLM-OCR: lo deja en color y lo escala si es
-    muy chico. A diferencia de un OCR clásico, un VLM aprovecha la imagen
-    natural en color — nada de gris/binarización; solo subimos resolución de
-    recortes diminutos para no perder los trazos del número."""
+def preprocess_for_ocr(crop, min_side=128, max_side=448):
+    """Prepara el recorte BGR para GLM-OCR: lo deja en color y ajusta su
+    resolución. A diferencia de un OCR clásico, un VLM aprovecha la imagen
+    natural en color — nada de gris/binarización.
+
+    Dos topes:
+    - `min_side`: sube resolución de recortes diminutos para no perder trazos.
+    - `max_side`: BAJA recortes enormes. El costo del encoder de visión escala
+      con el nº de tokens (≈ área en píxeles), así que recortar el lado mayor
+      reduce mucho el cómputo en CPU sin perder el número (un dorsal se lee de
+      sobra a ~448 px). Clave para que GLM-OCR sea usable sin GPU.
+    """
     h, w = crop.shape[:2]
-    short = min(h, w)
+    short, long = min(h, w), max(h, w)
     if short < min_side:
         scale = min_side / short
-        crop = cv2.resize(crop, (int(w * scale), int(h * scale)),
+        crop = cv2.resize(crop, (max(1, int(w * scale)), max(1, int(h * scale))),
                           interpolation=cv2.INTER_CUBIC)
+        h, w = crop.shape[:2]
+        long = max(h, w)
+    if long > max_side:
+        scale = max_side / long
+        crop = cv2.resize(crop, (max(1, int(w * scale)), max(1, int(h * scale))),
+                          interpolation=cv2.INTER_AREA)
     return crop
 
 
@@ -173,7 +187,9 @@ class JerseyIdentifier:
     def __init__(self, roster_path=None, min_crop_px=40,
                  vote_threshold=1.5, min_dominance=0.5,
                  max_obs_per_track=30, ocr_conf_min=0.3,
-                 model_id=GLM_OCR_MODEL, max_new_tokens=32):
+                 model_id=GLM_OCR_MODEL, max_new_tokens=32,
+                 device=None, ocr_max_side=448, cpu_quantize=True,
+                 num_threads=None):
         """
         roster_path       JSON {num: nombre}. Si es None -> modo ABIERTO: se
                           aceptan TODOS los números 1-99 que lea el OCR (sirve
@@ -186,6 +202,13 @@ class JerseyIdentifier:
         ocr_conf_min      confianza mínima (prob. media de tokens) para contar
         model_id          modelo GLM-OCR en Hugging Face Hub
         max_new_tokens    tope de tokens a generar (un número es cortísimo)
+        device            'cuda'/'mps'/'cpu' o None (autodetecta)
+        ocr_max_side      lado máx. del recorte que se manda al OCR (menos tokens
+                          de visión = menos cómputo; clave en CPU)
+        cpu_quantize      en CPU, cuantiza dinámicamente a INT8 las capas Linear
+                          (acelera bastante el decoder en CPU). Degrada con
+                          gracia si la cuantización falla.
+        num_threads       hilos de torch en CPU (None = todos los cores)
         """
         if roster_path is not None:
             self.roster = load_roster(roster_path)
@@ -199,6 +222,7 @@ class JerseyIdentifier:
         self.max_obs_per_track = max_obs_per_track
         self.ocr_conf_min = ocr_conf_min
         self.max_new_tokens = max_new_tokens
+        self.ocr_max_side = ocr_max_side
 
         # votos[tid] = {numero: peso_acumulado};  obs[tid] = lecturas intentadas
         self._votes = defaultdict(lambda: defaultdict(float))
@@ -217,24 +241,44 @@ class JerseyIdentifier:
             ) from e
 
         self._torch = torch
-        # Elige acelerador disponible; en CPU usa float32 (más estable).
-        if torch.cuda.is_available():
+        # Elige acelerador: override explícito o autodetección. En CPU float32.
+        if device:
+            self._device = device
+        elif torch.cuda.is_available():
             self._device = "cuda"
-            dtype = torch.float16
         elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
             self._device = "mps"
-            dtype = torch.float16
         else:
             self._device = "cpu"
-            dtype = torch.float32
+        dtype = torch.float32 if self._device == "cpu" else torch.float16
+
+        # En CPU, exprime todos los cores para los matmuls del transformer.
+        if self._device == "cpu":
+            try:
+                n = num_threads or os.cpu_count() or 1
+                torch.set_num_threads(n)
+            except Exception:
+                pass
 
         print(f"[jersey_id] Cargando GLM-OCR ({model_id}) en {self._device} "
               f"(descarga pesos la 1a vez)...")
         self._processor = AutoProcessor.from_pretrained(model_id)
         self._model = GlmOcrForConditionalGeneration.from_pretrained(
-            model_id, dtype=dtype)
+            model_id, dtype=dtype, low_cpu_mem_usage=True)
         self._model.to(self._device)
         self._model.eval()
+
+        # Cuantización dinámica INT8 (solo CPU): acelera las capas Linear del
+        # decoder sin reentrenar. Si la arquitectura no la soporta, seguimos en
+        # float32 sin tumbar la carga.
+        if self._device == "cpu" and cpu_quantize:
+            try:
+                self._model = torch.quantization.quantize_dynamic(
+                    self._model, {torch.nn.Linear}, dtype=torch.qint8)
+                print("[jersey_id] CPU: cuantización dinámica INT8 activa.")
+            except Exception as e:
+                print(f"[jersey_id] CPU: cuantización no disponible ({e}); "
+                      f"sigo en float32.")
 
     def _read_number_text(self, pil_img):
         """Corre GLM-OCR sobre una imagen PIL. Devuelve (texto, confianza).
@@ -254,7 +298,7 @@ class JerseyIdentifier:
             messages, tokenize=True, add_generation_prompt=True,
             return_dict=True, return_tensors="pt").to(self._device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             gen = self._model.generate(
                 **inputs, max_new_tokens=self.max_new_tokens,
                 do_sample=False, output_scores=True,
@@ -285,7 +329,7 @@ class JerseyIdentifier:
             return
         self._obs[tid] += 1
 
-        proc = preprocess_for_ocr(crop)
+        proc = preprocess_for_ocr(crop, max_side=self.ocr_max_side)
         # GLM-OCR espera RGB; cv2 entrega BGR.
         try:
             from PIL import Image
@@ -484,12 +528,26 @@ def main(argv=None):
     ap.add_argument("--conf", type=float, default=0.35,
                     help="umbral de confianza del detector de personas")
     ap.add_argument("--device", default=None,
-                    help="device para YOLO (cuda/mps/cpu); auto si se omite")
+                    help="device para YOLO y GLM-OCR (cuda/mps/cpu); auto si "
+                         "se omite")
+    ap.add_argument("--ocr-max-side", type=int, default=448,
+                    help="lado máx. del recorte que ve el OCR; bajarlo acelera "
+                         "mucho en CPU (menos tokens de visión)")
+    ap.add_argument("--no-quantize", action="store_true",
+                    help="desactiva la cuantización INT8 dinámica en CPU")
+    ap.add_argument("--threads", type=int, default=None,
+                    help="hilos de torch en CPU (default: todos los cores)")
+    ap.add_argument("--max-new-tokens", type=int, default=32,
+                    help="tope de tokens generados por lectura (un dorsal es "
+                         "cortísimo; bajarlo acelera en CPU)")
     ap.add_argument("--out", default=None,
                     help="escribe el roster como JSON en esta ruta")
     args = ap.parse_args(argv)
 
-    identifier = JerseyIdentifier(roster_path=args.roster)
+    identifier = JerseyIdentifier(
+        roster_path=args.roster, device=args.device,
+        ocr_max_side=args.ocr_max_side, cpu_quantize=not args.no_quantize,
+        num_threads=args.threads, max_new_tokens=args.max_new_tokens)
     mode = "cerrado (roster)" if args.roster else "abierto (descubrir)"
     print(f"[jersey_id] modo {mode}")
 
