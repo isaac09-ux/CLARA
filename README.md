@@ -99,6 +99,24 @@ fully local, no API key. Needs `transformers>=5.1.0`, `torch` and `pillow`
 (`pip install -r requirements.txt`). It uses CUDA/MPS automatically if present;
 on CPU it's slower, so raise `--id-stride` / `--stride`.
 
+**Device dispatch (GPU + CPU):** GLM-OCR is a PyTorch model, so it follows
+CLARA's vendor-agnostic device split (`device_utils`): the GPU runs the net, the
+CPU runs the rest. `--device` (prefer `auto|gpu|cpu|cuda|mps|xpu|dml`, honors
+`$CLARA_DEVICE`) drives both YOLO and GLM-OCR. By hardware:
+
+| Hardware | `--device` | How |
+|----------|-----------|-----|
+| NVIDIA (discrete/Jetson) | `cuda` / auto | torch CUDA |
+| **AMD discrete (Linux)** | `cuda` / auto | torch-ROCm (HIP shows as cuda) |
+| Apple Silicon | `mps` / auto | torch MPS |
+| **Intel iGPU** | `xpu` / auto | intel-extension-for-pytorch |
+| **AMD iGPU (APU) / any DX12 GPU on Windows** | `dml` / auto | `torch-directml` |
+| AMD/Intel CPU | `cpu` | CPU path (INT8 + all cores) |
+
+Install the right runtime for your hardware (see `requirements.txt`). On AMD
+iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
+(ultralytics doesn't take the DML device) — still a real GPU+CPU split.
+
 **CPU optimizations:** on CPU, GLM-OCR runs with dynamic INT8 quantization, a
 capped image resolution (`--ocr-max-side`, default 448 — fewer vision tokens),
 all cores (`--threads`), and `inference_mode`. Tune for speed: lower

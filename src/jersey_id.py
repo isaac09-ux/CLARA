@@ -79,6 +79,47 @@ GLM_OCR_MODEL = "zai-org/GLM-OCR"
 GLM_OCR_PROMPT = "Text Recognition:"
 
 
+def _pick_device(prefer=None):
+    """Device torch ('cuda' | 'mps' | 'xpu' | 'cpu') para GLM-OCR y YOLO.
+
+    GLM-OCR es un modelo PyTorch, así que se reparte igual que el resto de la
+    familia torch de CLARA (YOLO/ViT/SAM): la GPU —integrada o discreta: NVIDIA
+    'cuda', Apple 'mps', Intel iGPU 'xpu'— corre la red y la CPU el resto del
+    pipeline. Reusa `device_utils.pick_torch_device` (que respeta $CLARA_DEVICE)
+    cuando está disponible; si no, autodetecta localmente. Cae a 'cpu' si no hay
+    acelerador o el prefer pedido no existe.
+
+    `prefer`: None/'auto'/'gpu' | 'cpu' | 'cuda' | 'mps' | 'xpu' | 'openvino' |
+    'dml' (los dos últimos, propios de ONNX, se resuelven al mejor torch que
+    haya).
+    """
+    try:
+        from device_utils import pick_torch_device
+        return pick_torch_device(prefer)
+    except Exception:
+        pass
+    # Fallback sin device_utils (mismo orden de preferencia).
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+    p = str(prefer or "auto").strip().lower()
+    if p == "cpu":
+        return "cpu"
+    try:
+        if torch.cuda.is_available() and p in ("auto", "gpu", "cuda"):
+            return "cuda"
+    except Exception:
+        pass
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available() and p in ("auto", "gpu", "mps"):
+        return "mps"
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None and xpu.is_available() and p in ("auto", "gpu", "xpu"):
+        return "xpu"
+    return "cpu"  # prefer explícito no disponible -> CPU
+
+
 def load_roster(path):
     """Lee roster.json -> dict {int numero: str nombre}.
 
@@ -241,19 +282,35 @@ class JerseyIdentifier:
             ) from e
 
         self._torch = torch
-        # Elige acelerador: override explícito o autodetección. En CPU float32.
-        if device:
-            self._device = device
-        elif torch.cuda.is_available():
-            self._device = "cuda"
-        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            self._device = "mps"
-        else:
-            self._device = "cpu"
-        dtype = torch.float32 if self._device == "cpu" else torch.float16
+        # Reparto vendor-agnóstico GPU integrada/discreta + CPU, con la misma
+        # lógica que el resto de CLARA (device_utils). `device` es el "prefer":
+        # auto|gpu|cpu|cuda|mps|xpu|openvino|dml; cae a CPU si no hay acelerador.
+        #   - NVIDIA discreta/Jetson y AMD discreta (ROCm/Linux) -> 'cuda'
+        #   - Apple Silicon -> 'mps'
+        #   - Intel iGPU/dGPU (intel-extension-for-pytorch) -> 'xpu'
+        self._device = _pick_device(device)
+
+        # iGPU AMD (APU) o cualquier GPU DX12 en Windows -> DirectML. torch no la
+        # expone como cuda/mps/xpu, hay que pedir su device aparte (torch-directml).
+        # Solo si no encontramos otro acelerador y el prefer no es CPU explícito.
+        self._dml = None
+        pref = str(device or "auto").strip().lower()
+        if self._device == "cpu" and pref in ("auto", "gpu", "dml", "directml"):
+            try:
+                import torch_directml
+                if torch_directml.is_available():
+                    self._dml = torch_directml.device()
+                    self._device = self._dml  # objeto device, no string
+                    print("[jersey_id] DirectML detectado (iGPU/GPU DX12).")
+            except Exception:
+                pass
+
+        is_cpu = isinstance(self._device, str) and self._device == "cpu"
+        # CPU y DirectML en float32 (estable); cuda/mps/xpu en float16.
+        dtype = torch.float32 if (is_cpu or self._dml is not None) else torch.float16
 
         # En CPU, exprime todos los cores para los matmuls del transformer.
-        if self._device == "cpu":
+        if is_cpu:
             try:
                 n = num_threads or os.cpu_count() or 1
                 torch.set_num_threads(n)
@@ -271,7 +328,7 @@ class JerseyIdentifier:
         # Cuantización dinámica INT8 (solo CPU): acelera las capas Linear del
         # decoder sin reentrenar. Si la arquitectura no la soporta, seguimos en
         # float32 sin tumbar la carga.
-        if self._device == "cpu" and cpu_quantize:
+        if is_cpu and cpu_quantize:
             try:
                 self._model = torch.quantization.quantize_dynamic(
                     self._model, {torch.nn.Linear}, dtype=torch.qint8)
@@ -279,6 +336,12 @@ class JerseyIdentifier:
             except Exception as e:
                 print(f"[jersey_id] CPU: cuantización no disponible ({e}); "
                       f"sigo en float32.")
+
+    @property
+    def device(self):
+        """Device torch resuelto ('cuda'|'mps'|'xpu'|'cpu'). Útil para que el
+        detector de personas (YOLO) use el mismo acelerador."""
+        return self._device
 
     def _read_number_text(self, pil_img):
         """Corre GLM-OCR sobre una imagen PIL. Devuelve (texto, confianza).
@@ -442,6 +505,16 @@ def run_on_source(source, identifier, detector_model="yolo26m.pt",
             "Instala con: pip install ultralytics"
         ) from e
 
+    # Mismo acelerador que GLM-OCR (GPU integrada/discreta o CPU): la red de
+    # detección corre en GPU y la CPU se ocupa del resto, igual que en clara.py.
+    if device is None:
+        device = getattr(identifier, "device", None)
+    # ultralytics solo entiende strings ('cpu'/'cuda'/'mps'/'xpu'/índice). Si el
+    # OCR quedó en DirectML (objeto device), detectamos en CPU y dejamos la iGPU
+    # para el OCR (igual sigue siendo reparto GPU+CPU).
+    if device is not None and not isinstance(device, str):
+        device = "cpu"
+
     model = YOLO(detector_model)
     src = Path(source)
     ext = src.suffix.lower()
@@ -528,8 +601,10 @@ def main(argv=None):
     ap.add_argument("--conf", type=float, default=0.35,
                     help="umbral de confianza del detector de personas")
     ap.add_argument("--device", default=None,
-                    help="device para YOLO y GLM-OCR (cuda/mps/cpu); auto si "
-                         "se omite")
+                    help="prefer de dispositivo: auto|gpu|cpu|cuda|mps|xpu|"
+                         "dml. cuda cubre NVIDIA y AMD-ROCm; xpu = iGPU Intel; "
+                         "dml = iGPU AMD/Intel en Windows (DirectML). Auto si "
+                         "se omite (respeta $CLARA_DEVICE).")
     ap.add_argument("--ocr-max-side", type=int, default=448,
                     help="lado máx. del recorte que ve el OCR; bajarlo acelera "
                          "mucho en CPU (menos tokens de visión)")
@@ -544,17 +619,26 @@ def main(argv=None):
                     help="escribe el roster como JSON en esta ruta")
     args = ap.parse_args(argv)
 
+    # Banner de reparto de dispositivo (mismo que el resto de CLARA).
+    try:
+        from device_utils import describe
+        print(describe(args.device))
+    except Exception:
+        pass
+
     identifier = JerseyIdentifier(
         roster_path=args.roster, device=args.device,
         ocr_max_side=args.ocr_max_side, cpu_quantize=not args.no_quantize,
         num_threads=args.threads, max_new_tokens=args.max_new_tokens)
     mode = "cerrado (roster)" if args.roster else "abierto (descubrir)"
-    print(f"[jersey_id] modo {mode}")
+    print(f"[jersey_id] modo {mode} · device GLM-OCR: {identifier.device}")
 
+    # No pasamos el prefer crudo a YOLO: run_on_source toma el device YA
+    # resuelto del identifier (str torch o device DirectML), así no rompe.
     identities = run_on_source(
         args.source, identifier, detector_model=args.detector,
         stride=args.stride, max_frames=args.max_frames,
-        conf=args.conf, device=args.device)
+        conf=args.conf)
 
     roster = build_roster(identities)
 

@@ -24,6 +24,19 @@
   `JerseyIdentifier(roster_path=None)` activa el modo abierto programáticamente.
   Funciones nuevas: `run_on_source()` y `build_roster()`.
 
+- **GLM-OCR enchufado al reparto de dispositivo de CLARA** (`device_utils`).
+  GLM-OCR es un modelo PyTorch, así que se dirige igual que YOLO/ViT/SAM: la GPU
+  corre la red y la CPU el resto. `--device` (prefer `auto|gpu|cpu|cuda|mps|xpu|
+  dml`, respeta `$CLARA_DEVICE`) ahora gobierna **YOLO y GLM-OCR** vía
+  `pick_torch_device`. Cobertura por hardware: NVIDIA discreta/Jetson y **AMD
+  discreta (ROCm/Linux)** → `cuda` (HIP se expone como cuda); Apple Silicon →
+  `mps`; **iGPU Intel** → `xpu` (intel-extension-for-pytorch); **iGPU AMD (APU)
+  o cualquier GPU DX12 en Windows** → DirectML vía `torch-directml` (cableado
+  explícito porque torch no la expone como cuda/mps/xpu). CPU AMD/Intel usa la
+  ruta CPU normal. Si el OCR queda en DirectML, la detección YOLO corre en CPU
+  (ultralytics no soporta el device DML) — sigue siendo reparto GPU+CPU. El CLI
+  imprime el banner `device_utils.describe()`.
+
 - **GLM-OCR optimizado para CPU.** Sin GPU el VLM es el cuello de botella, así
   que: (1) **cuantización dinámica INT8** de las capas Linear del decoder
   (`quantize_dynamic`, degrada con gracia si no se soporta); (2) tope de
