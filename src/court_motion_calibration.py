@@ -232,6 +232,42 @@ def motion_envelope_mask(points, frame_shape, percentile=75, sigma=25.0,
     return mask
 
 
+def corners_from_points(points, frame_shape, trim_pct=5.0):
+    """Quad de cancha (con PERSPECTIVA) desde la nube de pies — robusto a outliers.
+
+    Arregla los dos fallos del método por densidad: (a) el colapso a una caja
+    alineada a ejes cuando el blob no es cuadrilátero, y (b) el estiramiento a los
+    bordes del frame por pocos jugadores en run-off/banda. Pasos:
+      1) recorta los extremos (percentil trim_pct en x e y) → tira los pocos
+         puntos de run-off que pegarían el quad al borde del frame;
+      2) casco convexo de los sobrevivientes (polígono convexo limpio);
+      3) approxPolyDP creciente hasta 4 vértices → trapecio de cancha (minAreaRect
+         solo como último recurso).
+    Devuelve [TL,TR,BR,BL] o None.
+    """
+    if points is None or len(points) < 8:
+        return None
+    pts = np.asarray(points, np.float32).reshape(-1, 2)
+    lo = np.percentile(pts, trim_pct, axis=0)
+    hi = np.percentile(pts, 100 - trim_pct, axis=0)
+    keep = ((pts[:, 0] >= lo[0]) & (pts[:, 0] <= hi[0]) &
+            (pts[:, 1] >= lo[1]) & (pts[:, 1] <= hi[1]))
+    pts = pts[keep]
+    if len(pts) < 8:
+        return None
+    hull = cv2.convexHull(pts.astype(np.float32))
+    peri = cv2.arcLength(hull, True)
+    quad = None
+    for eps in np.linspace(0.01, 0.10, 12):
+        approx = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(approx) == 4:
+            quad = approx.reshape(-1, 2)
+            break
+    if quad is None:                       # último recurso: caja de área mínima
+        quad = cv2.boxPoints(cv2.minAreaRect(hull))
+    return order_points(quad.astype(np.float32))
+
+
 # ============================================================
 #  3) ORIENTACIÓN + TAMAÑO (media vs completa)
 # ============================================================
@@ -430,6 +466,7 @@ def auto_calibrate_motion(video_path, person_model="yolo26m.pt",
                           vballnet_model=None, n_sample_frames=200,
                           conf=DEFAULT_CONF, ppm=40, court_size="auto",
                           density_percentile=75, snap_lines=False,
+                          corner_method="hull", trim_pct=5.0,
                           flip_vertical=None, device="auto",
                           qc_path=None, verbose=True):
     """Deduce la cancha de DÓNDE se mueven las jugadoras y arma la homografía.
@@ -453,18 +490,26 @@ def auto_calibrate_motion(video_path, person_model="yolo26m.pt",
         ball_pts = collect_ball_points(video_path, vballnet_model,
                                        foot_bbox=(x0, y0, x1, y1), verbose=verbose)
 
-    mask = motion_envelope_mask(points, frame_shape, density_percentile,
-                                extra_points=ball_pts)
-    if mask.sum() < MIN_AREA_FRAC * frame_shape[0] * frame_shape[1] * 255:
-        if verbose:
-            print("[motion-cal] ✗ Envolvente de movimiento demasiado chica.")
-        return None
-
-    corners = corners_from_mask(mask)
-    if corners is None:
-        if verbose:
-            print("[motion-cal] ✗ No pude sacar esquinas de la envolvente.")
-        return None
+    if corner_method == "hull":
+        # Casco convexo de pies (robusto). El balón vuela alto -> NO entra al
+        # quad del piso; queda solo como pista de densidad del método original.
+        corners = corners_from_points(points, frame_shape, trim_pct=trim_pct)
+        if corners is None:
+            if verbose:
+                print("[motion-cal] ✗ No pude sacar esquinas (casco convexo).")
+            return None
+    else:
+        mask = motion_envelope_mask(points, frame_shape, density_percentile,
+                                    extra_points=ball_pts)
+        if mask.sum() < MIN_AREA_FRAC * frame_shape[0] * frame_shape[1] * 255:
+            if verbose:
+                print("[motion-cal] ✗ Envolvente de movimiento demasiado chica.")
+            return None
+        corners = corners_from_mask(mask)
+        if corners is None:
+            if verbose:
+                print("[motion-cal] ✗ No pude sacar esquinas de la envolvente.")
+            return None
 
     if snap_lines and qc_frame is not None:
         corners = refine_corners_to_lines(qc_frame, corners, verbose=verbose)
@@ -538,6 +583,11 @@ if __name__ == "__main__":
                         "recortar calentamiento/run-off, baja si recorta cancha)")
     p.add_argument("--snap-lines", action="store_true",
                    help="ajusta el quad a líneas reales con Hough (experimental)")
+    p.add_argument("--corner-method", choices=["hull", "density"], default="hull",
+                   help="hull: casco convexo de pies, robusto (default). "
+                        "density: envolvente por densidad (método original).")
+    p.add_argument("--trim-pct", type=float, default=5.0,
+                   help="recorte de outliers extremos (percentil) para el casco")
     p.add_argument("--flip-vertical", action="store_true",
                    help="fuerza zona CERCANA arriba (default: auto)")
     p.add_argument("--device", default="auto",
