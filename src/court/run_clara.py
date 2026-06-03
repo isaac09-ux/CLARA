@@ -89,7 +89,7 @@ def main():
     ap.add_argument("--calib", help="ruta del JSON de calibración (guardar/cargar)")
     ap.add_argument("--court-model", help="ruta a court/weights/best.pt (modo auto)")
     ap.add_argument("--ball-model", help="ruta a ball/weights/best.pt")
-    ap.add_argument("--player-model", default="yolov8x.pt",
+    ap.add_argument("--player-model", default="yolo26m.pt",
                     help="modelo de jugadores (COCO person por defecto)")
     ap.add_argument("--six-points", action="store_true",
                     help="calibración manual con 6 puntos (4 esquinas + red)")

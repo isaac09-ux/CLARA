@@ -4,7 +4,7 @@ court_segmentation.py — Auto-calibración de CLARA SIN entrenar.
 
 Backend de auto-calibración alternativo a court_keypoints.py.
 
-En vez de un modelo YOLO11-pose de 6 puntos (que hay que ENTRENAR), usa un
+En vez de un modelo YOLO26-pose de 6 puntos (que hay que ENTRENAR), usa un
 modelo de SEGMENTACIÓN de cancha YA PRE-ENTRENADO y descargable hoy
 (court/weights/best.pt del repo volleyball_analytics), saca las 4 esquinas
 de la máscara, y construye la homografía.
