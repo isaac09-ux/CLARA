@@ -27,7 +27,7 @@ Cambios v0.5.1 → v0.6:
   - Mantiene compatibilidad con clara_balon_v1.pt (YOLO custom)
 
 Selectores de detector de balón:
-  --ball-detector yolo       (default — usa YOLO11 base, clase 32, o --ball-model)
+  --ball-detector yolo       (default — usa YOLO26 base, clase 32, o --ball-model)
   --ball-detector vballnet   (usa modelo VballNet ONNX, requiere --vballnet-model)
 
 Selectores de pose:
@@ -677,12 +677,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     print(f"│ Stride: {stride}")
     print(f"└──────────────────────────────────────────\n")
 
-    # Detector de personas: yolo11m (medium). CLARA es offline, no hay
+    # Detector de personas: yolo26m (medium). CLARA es offline, no hay
     # presion de tiempo real, asi que no se usa el modelo nano: detecta
     # peor a jugadoras chicas/lejanas/borrosas (footage de celular) y cada
     # deteccion perdida es un hueco por donde se fragmenta un track.
-    # 'm' es el punto medio para CPU; en GPU se puede subir a 'yolo11x'.
-    person_model = YOLO("yolo11m.pt")
+    # 'm' es el punto medio para CPU; en GPU se puede subir a 'yolo26x'.
+    # YOLO26 es end-to-end (sin NMS) y hasta ~43% mas rapido en CPU que YOLO11,
+    # lo que favorece el procesado offline de CLARA.
+    person_model = YOLO("yolo26m.pt")
 
     pose_estimator = None
     if pose_mode == "rtmlib":
@@ -821,7 +823,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Detección de balón ───
     if ball_detector == "yolo" and ball_model_path and Path(ball_model_path).exists():
-        print(f"\n[•] Detectando balón con modelo custom YOLO11...")
+        print(f"\n[•] Detectando balón con modelo custom YOLO26...")
         ball_model = YOLO(ball_model_path)
         cap = cv2.VideoCapture(video_path)
         for sample_idx in range(samples_processed):

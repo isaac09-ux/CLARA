@@ -2,13 +2,25 @@
 
 ## Unreleased
 
+- **Migración del detector a YOLO26** (`yolo11m.pt` → `yolo26m.pt`). El
+  detector de personas/jugadoras de `clara.py` (`person_model`), de
+  `court_motion_calibration.py` (auto-calibración por movimiento) y del
+  subsistema `court/` (`analyzer.py`, `run_clara.py`, antes `yolov8x.pt`) ahora
+  usan la generación YOLO26 de Ultralytics. YOLO26 es end-to-end (sin NMS) y
+  hasta ~43% más rápido en CPU que YOLO11, lo que favorece el procesado offline
+  de CLARA sin perder recall. El notebook de Colab (`clara_train_colab.ipynb`)
+  entrena ahora sobre base `yolo26m.pt`. Requiere `ultralytics>=8.4.0` (primera
+  versión con los pesos YOLO26; se descargan solos en el primer uso). Los
+  modelos custom entrenados con generaciones previas siguen cargando vía
+  `--ball-model` / `--player-model`.
+
 - **Auto-calibración por MOVIMIENTO** (`court_motion_calibration.py`, módulo
   nuevo; flag `--court-motion` en `clara.py`): tercer backend de calibración SIN
   entrenar, hermano de `court_segmentation.py`. Pensado para gimnasios multiuso /
   ángulo oblicuo donde la segmentación pre-entrenada falla (la cancha sale con
   ≤6.5% del frame y las líneas de basket confunden al modelo de apariencia). En
   vez de mirar cómo se VE la cancha, deduce DÓNDE está a partir de DÓNDE se mueven
-  las jugadoras: pasada ligera de YOLO11m sobre frames muestreados → punto de pie
+  las jugadoras: pasada ligera de YOLO26m sobre frames muestreados → punto de pie
   por jugadora → densidad 2D (umbral por percentil para tirar calentamiento/
   run-off) → huella binaria → esquinas → homografía. Reusa la geometría/QC de
   `court_segmentation` (`corners_from_mask`, `draw_qc_overlay`) y produce el MISMO
