@@ -27,6 +27,11 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 - **Player identification** (optional): reads jersey numbers via OCR and
   matches them to a known roster — turns anonymous track IDs into named players
 - **Court projection** via homography from 4 corner points
+- **Auto-calibration** (no manual corner marking): 4 training-free backends —
+  keypoints (`--court-model`), segmentation (`--court-seg-model`), motion
+  (`--court-motion`), and **SAM 3** (`--court-sam`) — the last being the most
+  robust on multi-use / oblique gyms, segmenting the floor and ignoring other
+  sports' painted lines (requires gated `sam3.pt`)
 - **Zone analytics** mapped to official volleyball zones 1-6 per side
 - **Foreground filtering** discards spectators between camera and court
 - **Quality scoring** 0-100 self-evaluation
@@ -38,8 +43,11 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 # 1. Install
 pip install -r requirements.txt
 
-# 2. Calibrate (one-time per camera position)
+# 2. Calibrate (one-time per camera position) — manual, 4 clicks:
 python src/setup_calibration.py video.mp4 --out cal.json
+#    …o sáltalo con auto-calibración: pásale a clara.py uno de
+#    --court-sam sam3.pt  /  --court-motion  /  --court-seg-model best.pt
+#    y genera cal_auto.json solo (SAM 3 es el más robusto en gimnasios multiuso).
 
 # 3. Process video (3 modes)
 

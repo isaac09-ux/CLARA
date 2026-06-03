@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Auto-calibración por SAM 3** (`src/sam_court_calibration.py`; flag
+  `--court-sam <sam3.pt>` en `clara.py`): cuarto backend de calibración SIN
+  entrenar y el MÁS ROBUSTO en gimnasios multiuso / ángulo oblicuo. SAM 3
+  segmenta el PISO de la cancha por prompt de texto → se fitea un cuadrilátero a
+  la máscara → homografía contra el rectángulo FIVB 9×18. La máscara descarta las
+  líneas de básquet que envenenan a los métodos por apariencia/líneas, atacando
+  el domain gap en la fuente. El wrapper `auto_calibrate_sam()` muestrea N frames,
+  se queda con el de mejor `interior` score (alineación de la línea central + las
+  de ataque proyectadas, que NO se usan para fitear → validación honesta) y
+  devuelve el MISMO `cal.json` que los demás backends (convención verificada: las
+  4 esquinas px proyectan a `[0,0][9,0][9,18][0,18]` m). HONESTIDAD: requiere los
+  pesos GATEADOS `sam3.pt` (3.3 GB, `facebook/sam3` en HuggingFace, login + acceso
+  aprobado); ultralytics NO los auto-descarga. En CPU es lento (~3–4 min/frame) y
+  hay que forzar FP32 (el NMS en FP16 no existe en CPU). La máscara por default
+  sale parcial → se completa con cierre morfológico + multi-prompt. Mediana
+  `interior` ~0.74 sobre 8 encuadres. SIEMPRE revisa el `cal_check.jpg`.
+
+- **Embeddings de apariencia con ViT** (`src/vit_processor.py`; flag `--vit` en
+  `clara.py`): embedding DINOv2 por jugadora para FORTALECER el cosido/re-ID (gate
+  de coseno en `stitch_tracks`) y asignar equipo A/B por apariencia (clustering,
+  con guard anti-degenerado que cae a geometría si los uniformes no separan).
+  Añade `team` + `appearance_embedding` a `scouting_data.json`. OFF por default
+  (sin `--vit`, salida idéntica). Requiere `transformers`.
+
+- **Calibración asistida sembrable** (`src/calibrate_assisted.py`): flag
+  `--init-cal <cal.json>` para sembrar las 4 esquinas iniciales desde un `cal.json`
+  existente (p.ej. la salida del motion-cal) en vez del modelo de segmentación →
+  hybrid auto-seed + ajuste manual con mucho menos arrastre.
+
 - **Migración del detector a YOLO26** (`yolo11m.pt` → `yolo26m.pt`). El
   detector de personas/jugadoras de `clara.py` (`person_model`), de
   `court_motion_calibration.py` (auto-calibración por movimiento) y del
