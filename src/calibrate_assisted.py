@@ -206,14 +206,28 @@ def main():
                     help="índice de frame a calibrar (default: mejor por seg)")
     ap.add_argument("--frames", type=int, default=20,
                     help="frames a muestrear para elegir el mejor")
+    ap.add_argument("--init-cal", default=None,
+                    help="cal.json con pixel_corners para SEMBRAR las esquinas "
+                         "iniciales (p.ej. la salida del motion-cal). Salta la seg.")
     ap.add_argument("--half", action="store_true",
                     help="media cancha 9x9 (default: cancha completa 9x18)")
     a = ap.parse_args()
 
     court_size = (9, 9) if a.half else (9, 18)
 
-    frame, corners = pick_frame_and_corners(
-        a.video, a.court_seg_model, a.conf, a.frame, a.frames)
+    if a.init_cal:                         # sembrar desde un cal.json (p.ej. motion-cal)
+        cal0 = json.loads(Path(a.init_cal).read_text())
+        corners = np.float32(cal0["pixel_corners"])
+        cap = cv2.VideoCapture(a.video)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, a.frame or 0)
+        ok, frame = cap.read()
+        cap.release()
+        if not ok:
+            raise SystemExit("No pude leer un frame del video.")
+        print(f"[asist] Esquinas sembradas desde {a.init_cal}. Arrástralas a las líneas.")
+    else:
+        frame, corners = pick_frame_and_corners(
+            a.video, a.court_seg_model, a.conf, a.frame, a.frames)
 
     if frame is None:                      # seg no detectó nada en ningún frame
         cap = cv2.VideoCapture(a.video)
