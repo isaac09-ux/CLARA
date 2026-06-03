@@ -17,3 +17,21 @@ scipy>=1.10.0
 
 # Optional: ViT appearance embeddings (--vit) — re-ID/cosido y equipo por apariencia
 transformers>=4.30.0
+
+# ── Aceleración por GPU integrada (--device auto) ──────────────────────────
+# CLARA reparte la inferencia entre la GPU integrada y la CPU (device_utils.py).
+# El acelerador se detecta solo, pero en un install pelado una iGPU Intel/AMD
+# NO se usa sin el runtime adecuado. Instala el que corresponda a tu hardware:
+#
+#   Intel (iGPU UHD/Iris) — ONNX (VballNet/RTMPose) vía OpenVINO HETERO:GPU,CPU:
+#       pip install onnxruntime-openvino
+#       # y para YOLO/ViT en la iGPU Intel:  pip install intel-extension-for-pytorch
+#   AMD / cualquier GPU DX12 en Windows — ONNX vía DirectML:
+#       pip install onnxruntime-directml
+#       # YOLO/ViT en la iGPU:  pip install torch-directml
+#   Apple Silicon (M1/M2/M3) — out-of-the-box (PyTorch mps / CoreML EP), sin extra.
+#   NVIDIA (discreta) — pip install onnxruntime-gpu  (+ torch con CUDA)
+#
+# NOTA: onnxruntime, onnxruntime-openvino, onnxruntime-directml y onnxruntime-gpu
+# son MUTUAMENTE EXCLUYENTES. Desinstala 'onnxruntime' antes de instalar otra
+# variante (pip uninstall onnxruntime).

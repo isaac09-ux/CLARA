@@ -43,6 +43,8 @@ from pathlib import Path
 from collections import defaultdict
 from ultralytics import YOLO
 
+import device_utils
+
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
 # vuelo, en espacio de imagen). Módulo propio, sólo depende de numpy.
 from ball_trajectory import reconstruct_trajectory
@@ -340,7 +342,7 @@ def _vballnet_cache_key(video_path, model_path, threshold, stride):
 
 
 def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
-                            use_cache=True, cache_path=None):
+                            use_cache=True, cache_path=None, device=None):
     """detect_balls envuelto en cache de disco. Devuelve la lista cruda de
     detecciones (frame, x, y, radius, confidence)."""
     from ball_vballnet import detect_balls
@@ -365,7 +367,8 @@ def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
             print(f"[VballNet] cache ilegible ({e}) — recomputando")
 
     raw = detect_balls(video_path, model_path,
-                       threshold=threshold, stride=stride, verbose=verbose)
+                       threshold=threshold, stride=stride, verbose=verbose,
+                       device=device)
 
     if use_cache:
         try:
@@ -387,7 +390,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
                           max_h_ratio=0.55, max_w_ratio=0.40,
                           rejected_counts=None,
                           threshold=0.5, stride=1, verbose=True,
-                          use_cache=True, cache_path=None):
+                          use_cache=True, cache_path=None, device=None):
     """VballNet adapter. Returns CLARA-compatible ball detection list.
 
     Applies the same foreground filter (bottom-edge guard) used for YOLO
@@ -399,7 +402,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
     """
     raw = _vballnet_detect_cached(video_path, model_path, threshold, stride,
                                   verbose, use_cache=use_cache,
-                                  cache_path=cache_path)
+                                  cache_path=cache_path, device=device)
     out = []
     for d in raw:
         # bbox sintético desde (x, y, radius) para reusar classify_detection.
@@ -602,7 +605,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_sam=None,
         vit=False,
         vit_model="facebook/dinov2-small",
-        vit_device="cpu",
+        vit_device=None,
+        device_pref="auto",
         roi_margin_m=2.0,
         use_roi=True,
         save_diagnostic=True):
@@ -649,7 +653,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             from sam_court_calibration import auto_calibrate_sam
             print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
             auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
-                                          device="cpu",
+                                          device=device_utils.pick_torch_device(device_pref),
                                           qc_path=str(out / "cal_check.jpg"))
 
         if auto_cal is not None:
@@ -704,6 +708,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     print(f"│ Stride: {stride}")
     print(f"└──────────────────────────────────────────\n")
 
+    # Reparto GPU integrada + CPU: detecta el acelerador (el que sea) y lo
+    # usa para la inferencia; la CPU corre el resto del pipeline y los ops
+    # que la iGPU no soporta. Ver device_utils.py.
+    print(device_utils.describe(device_pref) + "\n")
+    yolo_device = device_utils.pick_torch_device(device_pref)
+
     # Detector de personas: yolo26m (medium). CLARA es offline, no hay
     # presion de tiempo real, asi que no se usa el modelo nano: detecta
     # peor a jugadoras chicas/lejanas/borrosas (footage de celular) y cada
@@ -712,12 +722,22 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # YOLO26 es end-to-end (sin NMS) y hasta ~43% mas rapido en CPU que YOLO11,
     # lo que favorece el procesado offline de CLARA.
     person_model = YOLO("yolo26m.pt")
+    # Mueve la red a la GPU integrada/discreta si la hay. .to() valida el device
+    # ya (cuda/mps/xpu); si falla, caemos a CPU sin tumbar el pipeline.
+    if yolo_device != "cpu":
+        try:
+            person_model.to(yolo_device)
+        except Exception as e:
+            print(f"⚠ YOLO no pudo usar '{yolo_device}' ({e}); usando CPU.")
+            yolo_device = "cpu"
 
     pose_estimator = None
     if pose_mode == "rtmlib":
         try:
             from pose_rtmlib import PoseEstimator
-            pose_estimator = PoseEstimator(mode="balanced", device="cpu")
+            pose_dev, pose_backend = device_utils.rtmlib_device_backend(device_pref)
+            pose_estimator = PoseEstimator(mode="balanced",
+                                           device=pose_dev, backend=pose_backend)
         except ImportError:
             print("⚠ rtmlib no disponible. pip install rtmlib")
             pose_mode = "none"
@@ -728,7 +748,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit:
         try:
             from vit_processor import ViTEmbedder
-            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_device)
+            vit_dev = vit_device or device_utils.pick_torch_device(device_pref)
+            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev)
         except ImportError as e:
             print(f"⚠ ViT no disponible ({e}). pip install transformers")
             vit = False
@@ -762,6 +783,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         tracker=tracker_arg,
         classes=classes_to_track,
         conf=min(person_conf, ball_conf),
+        device=yolo_device,
         verbose=False,
         stream=True,
     )
@@ -931,6 +953,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    rejected_counts=rejected_counts,
                                    stride=vballnet_stride,
                                    use_cache=vballnet_cache,
+                                   device=device_pref,
                                    verbose=True)
         )
 
@@ -1575,7 +1598,18 @@ if __name__ == "__main__":
                         "'pip install transformers'.")
     p.add_argument("--vit-model", default="facebook/dinov2-small",
                    help="Modelo ViT de HuggingFace (default dinov2-small).")
-    p.add_argument("--vit-device", default="cpu", help="cpu|cuda para el ViT.")
+    p.add_argument("--vit-device", default=None,
+                   help="Fuerza el device del ViT (cpu|cuda|mps|xpu). "
+                        "Por defecto sigue a --device.")
+    p.add_argument("--device", default="auto",
+                   help="Reparto GPU integrada + CPU. 'auto' (default) detecta "
+                        "el acelerador que haya (Apple mps, Intel xpu/openvino, "
+                        "AMD/Windows dml, NVIDIA cuda) y deja la CPU para el "
+                        "resto y los ops no soportados. También: cpu|gpu|cuda|"
+                        "mps|xpu|openvino|dml. Override por env CLARA_DEVICE.")
+    p.add_argument("--no-gpu", action="store_true",
+                   help="Atajo de --device cpu: ignora cualquier GPU y corre "
+                        "todo en CPU.")
     p.add_argument("--out", default="out")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--person-conf", type=float, default=0.4)
@@ -1620,5 +1654,6 @@ if __name__ == "__main__":
         vit=a.vit,
         vit_model=a.vit_model,
         vit_device=a.vit_device,
+        device_pref=("cpu" if a.no_gpu else a.device),
         roi_margin_m=a.roi_margin,
         use_roi=not a.no_roi)

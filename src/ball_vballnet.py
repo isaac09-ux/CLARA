@@ -77,13 +77,15 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
 
 
 def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
-                 stride=1, verbose=True):
+                 stride=1, verbose=True, device=None):
     """
     Corre VballNet en un video y devuelve detecciones de balón frame por frame.
 
     Args:
         video_path: ruta al video .mp4
         model_path: ruta al modelo VballNet .onnx
+        device: prefer de dispositivo (auto|cpu|gpu|cuda|openvino|dml|...).
+            None/'auto' reparte el grafo entre la GPU integrada y la CPU.
         threshold: umbral del heatmap (0-1). Default 0.5.
         stride: 1 evalúa todos los frames; >1 alimenta el buffer de 9 frames
             sólo cada N frames del video. Reduce inferencias y RAM ~stride×
@@ -101,11 +103,20 @@ def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
             f"Descárgalo de https://github.com/asigatchov/fast-volleyball-tracking-inference"
         )
 
-    # Cargar modelo
-    providers = ["CPUExecutionProvider"]
-    if "CUDAExecutionProvider" in ort.get_available_providers():
-        providers.insert(0, "CUDAExecutionProvider")
-    session = ort.InferenceSession(str(model_path), providers=providers)
+    # Cargar modelo repartiendo el grafo entre la GPU integrada (la que haya)
+    # y la CPU. device_utils antepone el EP de la iGPU y deja CPU al final,
+    # así ORT manda a CPU los ops que la iGPU no soporta. Fallback al esquema
+    # CPU/CUDA de siempre si device_utils no está disponible.
+    try:
+        import device_utils
+        session = device_utils.make_ort_session(model_path, prefer=device)
+    except ImportError:
+        providers = ["CPUExecutionProvider"]
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            providers.insert(0, "CUDAExecutionProvider")
+        session = ort.InferenceSession(str(model_path), providers=providers)
+    if verbose:
+        print(f"[VballNet] Providers: {session.get_providers()}")
     input_name = session.get_inputs()[0].name
 
     cap = cv2.VideoCapture(str(video_path))
@@ -218,9 +229,13 @@ if __name__ == "__main__":
     p.add_argument("--stride", type=int, default=1,
                    help="Submuestreo del buffer (1=todos los frames). "
                         "Subir reduce inferencias y RAM a costa de recall.")
+    p.add_argument("--device", default="auto",
+                   help="auto|cpu|gpu|cuda|openvino|dml — reparto GPU "
+                        "integrada + CPU (ver device_utils.py).")
     a = p.parse_args()
 
-    dets = detect_balls(a.video, a.model, threshold=a.threshold, stride=a.stride)
+    dets = detect_balls(a.video, a.model, threshold=a.threshold,
+                        stride=a.stride, device=a.device)
 
     import csv
     with open(a.out, "w", newline="") as f:
