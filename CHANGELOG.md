@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Reparto GPU integrada + CPU, vendor-agnóstico** (`device_utils.py`, módulo
+  nuevo; flag `--device` / `--no-gpu` en `clara.py`). Antes CLARA solo conocía
+  CUDA (NVIDIA discreta) o CPU, y varios motores estaban clavados a `cpu`
+  (RTMPose, SAM3). Ahora detecta en runtime la GPU integrada **que sea** —Apple
+  `mps`, Intel `xpu`/OpenVINO, AMD/Windows DirectML, NVIDIA `cuda`— y reparte el
+  trabajo con la CPU sin que el usuario configure nada (`--device auto`, default).
+  Dos rutas: los modelos PyTorch (YOLO26, ViT, SAM3) corren en el acelerador y
+  el resto del pipeline (asociación de tracks, homografía, analítica, encoding)
+  en CPU; los modelos ONNX (VballNet, RTMPose con backend onnxruntime) reciben
+  una lista de execution providers con el EP de la iGPU PRIMERO y
+  `CPUExecutionProvider` SIEMPRE al final, de modo que ORT manda a CPU los ops
+  que la iGPU no soporta (reparto real del grafo). Para Intel, el OpenVINO EP se
+  pide con `device_type=HETERO:GPU,CPU`, que divide los subgrafos entre iGPU y
+  CPU. Degrada con elegancia: si no hay acelerador o falla al inicializar (driver/
+  dll), cae a CPU sin tumbar el run. Overrides por entorno `CLARA_DEVICE` y
+  `CLARA_OPENVINO_DEVICE`. La iGPU Intel/AMD requiere instalar el runtime
+  adecuado (`onnxruntime-openvino` / `onnxruntime-directml`, y opcionalmente
+  `intel-extension-for-pytorch` / `torch-directml`); ver `requirements.txt`.
+  Apple Silicon funciona out-of-the-box. `--vit-device` ahora sigue a `--device`
+  por defecto (sigue aceptando override explícito). Validado offline sin
+  GPU/torch/onnxruntime por `tests/test_device_utils.py` (prioridad de
+  acelerador, CPU siempre último, HETERO:GPU,CPU, fallback a CPU).
+
 - **Migración del detector a YOLO26** (`yolo11m.pt` → `yolo26m.pt`). El
   detector de personas/jugadoras de `clara.py` (`person_model`), de
   `court_motion_calibration.py` (auto-calibración por movimiento) y del

@@ -149,12 +149,37 @@ It adds `touches[]` (frame, position, attributed `track_id`) and `rallies[]`
 `ball_track` + `track_samples`, both emitted by default. See
 [docs/integrations.md](docs/integrations.md#touch_machine-touch--rally-detection).
 
+## GPU integrada + CPU (`--device`)
+
+CLARA **reparte la inferencia entre la GPU integrada y la CPU**, sea cual sea tu
+hardware. Por defecto (`--device auto`) detecta el acelerador en runtime y deja
+la CPU para el resto del pipeline y para los ops que la iGPU no soporte:
+
+| Hardware | Acelerador usado | Extra a instalar |
+|---|---|---|
+| Apple Silicon (M1/M2/M3) | PyTorch `mps` / CoreML | — (out-of-the-box) |
+| Intel iGPU (UHD/Iris) | OpenVINO `HETERO:GPU,CPU` + `xpu` | `onnxruntime-openvino` (+ `intel-extension-for-pytorch`) |
+| AMD / GPU DX12 (Windows) | DirectML | `onnxruntime-directml` (+ `torch-directml`) |
+| NVIDIA (discreta) | CUDA | `onnxruntime-gpu` + torch CUDA |
+| sin GPU | CPU | — |
+
+```bash
+python src/clara.py video.mp4 --calibration cal.json --device auto   # default
+python src/clara.py video.mp4 --calibration cal.json --no-gpu        # fuerza CPU
+CLARA_DEVICE=openvino python src/clara.py ...                        # fuerza Intel iGPU
+```
+
+Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
+**mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver
+las notas en `requirements.txt`.
+
 ## Project structure
 
 ```
 clara/
 ├── src/
 │   ├── clara.py              — main pipeline (v0.8.0)
+│   ├── device_utils.py       — selección de dispositivo (GPU integrada + CPU)
 │   ├── clara_report.py       — HTML report generator
 │   ├── touch_machine.py      — touch & rally detection (post-processor)
 │   ├── ball_vballnet.py      — VballNet adapter
