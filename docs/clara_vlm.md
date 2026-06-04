@@ -34,14 +34,17 @@ El SDK la detecta sola si se llama `GEMINI_API_KEY`.
 set GEMINI_API_KEY=AIza...tu_key
 ```
 
-**PowerShell:**
+**PowerShell (solo esta terminal):**
 ```
 $env:GEMINI_API_KEY="AIza...tu_key"
 ```
 
-> Ojo: así puesta, la variable **solo dura mientras la terminal esté abierta**.
-> Si cierras la ventana, la vuelves a poner. (Para dejarla permanente se hace
-> desde Variables de entorno de Windows, pero para trabajar día a día así sirve.)
+**PowerShell (PERMANENTE, recomendado — igual que OLLAMA_API_KEY):**
+```
+setx GEMINI_API_KEY "AIza...tu_key"
+```
+> Con `setx` queda a nivel Usuario y sobrevive reinicios; las terminales ya
+> abiertas no la ven (abre una nueva).
 
 ---
 
@@ -86,8 +89,11 @@ python clara_vlm.py clip_rival.mp4 --equipo "Aguilas Sub-14"
 |---|---|
 | `--equipo "Nombre"` | Etiqueta el rival en el reporte |
 | `--out ruta.json` | Dónde guardar el JSON (default: `<video>_scouting.json`) |
-| `--model nombre` | Cambia el modelo Gemini (úsalo para Flash) |
+| `--model nombre` | Cambia el modelo Gemini (úsalo para Flash; también vale la variable `GEMINI_MODEL`) |
 | `--conservar` | NO borra el clip del servidor al terminar |
+| `--fps N` | Frames/seg que Gemini MUESTREA (default de Google: 1). El vóley es rápido: `--fps 5` lee mejor saques/remates (~5x tokens) |
+| `--desde S` / `--hasta S` | Analizar solo un tramo (segundos) sin recortar el archivo |
+| `--media-res low\|medium\|high` | Resolución por frame; `high` lee mejor dorsales/balón (más tokens) |
 
 ---
 
@@ -136,13 +142,20 @@ que uses `--conservar`. No abuses de esa bandera.
 
 ---
 
-## 8. Ajustes para después (no urgente)
+## 8. Ajustes de muestreo (YA disponibles)
 
-- **Muestreo de fps:** Gemini muestrea a 1 fps por default. El vóley es rápido;
-  si se le escapan toques finos, subir el fps (vía `video_metadata`) es el
-  primer parámetro a tocar.
-- **Resolución de media:** se puede subir el detalle para leer mejor dorsales
-  y balón, a cambio de más tokens.
+- **Muestreo de fps:** Gemini muestrea a 1 fps por default; con `--fps 5` ve
+  la técnica de saques/remates (un contacto dura <1s). Implementado vía
+  `VideoMetadata`.
+- **Resolución de media:** `--media-res high` para leer mejor dorsales y
+  balón, a cambio de más tokens.
+- **Tramos:** `--desde 30 --hasta 90` analiza solo ese rango sin recortar el
+  archivo con ffmpeg.
+
+Receta sugerida para un clip corto de scouting serio:
+```
+python src/clara_vlm.py clip.mp4 --equipo "Rival" --fps 5 --media-res high
+```
 
 ---
 

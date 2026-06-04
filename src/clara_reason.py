@@ -354,6 +354,18 @@ def cargar_vlm_previo(path):
     }
 
 
+def _mismo_clip(a, b):
+    """Compara identificadores de clip ignorando la extensión.
+
+    clara_vlm escribe clip_id como el STEM del video ('clip_30s') mientras
+    clara.py guarda el NOMBRE con extensión ('clip_30s.mp4') — comparar crudo
+    disparaba el warning de clips distintos SIEMPRE con archivos reales.
+    """
+    if not a or not b:
+        return False
+    return Path(str(a)).stem == Path(str(b)).stem
+
+
 def validar_modelo_vision(model, keyframes, model_explicit):
     """Gate del modo híbrido: keyframes exigen un modelo de VISIÓN explícito.
 
@@ -481,7 +493,8 @@ def main():
     vlm = cargar_vlm_previo(args.vlm_json) if args.vlm_json else None
     if vlm is not None:
         clip_cv = data.get("video", src.stem)
-        if vlm.get("clip_id") and vlm["clip_id"] not in (clip_cv, src.stem):
+        if vlm.get("clip_id") and not _mismo_clip(vlm["clip_id"], clip_cv) \
+                and not _mismo_clip(vlm["clip_id"], src.stem):
             print(f"[clara_reason] ⚠ clip_id del análisis previo "
                   f"({vlm['clip_id']!r}) no coincide con el del scouting "
                   f"({clip_cv!r}) — ¿son el mismo clip?", file=sys.stderr)
