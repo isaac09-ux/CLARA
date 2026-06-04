@@ -43,21 +43,31 @@ LABELS = ["1 lejana-izq", "2 lejana-der", "3 cercana-der", "4 cercana-izq"]
 # ============================================================
 #  GEOMETRÍA
 # ============================================================
-def build_homography(corners, court_size, ppm):
-    """corners [TL,TR,BR,BL] -> H (imagen px -> topdown px = metros*ppm)."""
+def build_homography(corners, court_size, ppm, side_view=False):
+    """corners [TL,TR,BR,BL] -> H (imagen px -> topdown px = metros*ppm).
+
+    side_view: cámara al COSTADO de la cancha (la ves a lo ancho, 18m horizontal).
+    Sin esto, el editor mapea la línea lateral lejana (18m) como si fuera la de
+    fondo (9m) → cal TRANSPUESTA. Con side_view, el destino se rota 90° para que
+    el borde lejano (corner0→corner1) caiga sobre el eje de 18m. court_size sigue
+    siendo (9,18) → la lógica de zonas (que asume 9 ancho × 18 largo) no cambia.
+    """
     cw, ch = court_size
-    meters = np.float32([[0, 0], [cw, 0], [cw, ch], [0, ch]])
+    if side_view:
+        meters = np.float32([[0, 0], [0, ch], [cw, ch], [cw, 0]])   # dst rotado 90°
+    else:
+        meters = np.float32([[0, 0], [cw, 0], [cw, ch], [0, ch]])
     dst = (meters * ppm).astype(np.float32)
     src = np.asarray(corners, np.float32)
     return cv2.getPerspectiveTransform(src, dst)
 
 
-def draw_overlay(frame, corners, court_size, ppm, half, active=-1):
+def draw_overlay(frame, corners, court_size, ppm, half, active=-1, side_view=False):
     """Cancha proyectada + handles sobre copia del frame (resolución original)."""
     out = frame.copy()
     cw, ch = court_size
     try:                                   # la homografía puede fallar a mitad de arrastre
-        Hinv = np.linalg.inv(build_homography(corners, court_size, ppm))
+        Hinv = np.linalg.inv(build_homography(corners, court_size, ppm, side_view))
 
         def to_img(pts_m):
             p = (np.array(pts_m, np.float32) * ppm).reshape(-1, 1, 2)
@@ -93,7 +103,7 @@ def default_corners(w, h):
 #  EDITOR INTERACTIVO
 # ============================================================
 def edit_corners(frame, init_corners, court_size, ppm, half,
-                 window="Calibracion asistida CLARA"):
+                 window="Calibracion asistida CLARA", side_view=False):
     h, w = frame.shape[:2]
     corners = np.asarray(init_corners, np.float32).copy()
     scale = min(1.0, 1280.0 / w)           # escala de despliegue
@@ -114,7 +124,8 @@ def edit_corners(frame, init_corners, court_size, ppm, half,
     cv2.namedWindow(window)                # AUTOSIZE: display px == array px
     cv2.setMouseCallback(window, on_mouse)
     while True:
-        canvas = draw_overlay(frame, corners, court_size, ppm, half, state["active"])
+        canvas = draw_overlay(frame, corners, court_size, ppm, half,
+                              state["active"], side_view)
         cv2.putText(canvas, "Arrastra las esquinas a las lineas reales",
                     (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         cv2.putText(canvas, "s=guardar  r=reset auto  q=cancelar",
@@ -265,6 +276,10 @@ def main():
                          "iniciales (p.ej. la salida del motion-cal). Salta la seg.")
     ap.add_argument("--half", action="store_true",
                     help="media cancha 9x9 (default: cancha completa 9x18)")
+    ap.add_argument("--side-view", action="store_true",
+                    help="cámara al COSTADO (ves la cancha a lo ancho, 18m "
+                         "horizontal). Corrige la orientación: sin esto la cal "
+                         "sale transpuesta 90° en vistas laterales.")
     ap.add_argument("--no-learn", action="store_true",
                     help="NO guardar la corrección como ejemplo de entrenamiento")
     ap.add_argument("--labels-dir", default="data/court_labels",
@@ -307,12 +322,13 @@ def main():
     # para que el aprendizaje sepa dónde el modelo acertó y dónde falló.
     seed_corners = None if corners is None else np.asarray(corners, np.float32).copy()
 
-    final = edit_corners(frame, corners, court_size, a.ppm, a.half)
+    final = edit_corners(frame, corners, court_size, a.ppm, a.half,
+                         side_view=a.side_view)
     if final is None:
         print("Cancelado.")
         raise SystemExit(1)
 
-    H = build_homography(final, court_size, a.ppm)
+    H = build_homography(final, court_size, a.ppm, a.side_view)
     cal = {
         "_comment": "Generado por calibrate_assisted.py (auto-seg + ajuste manual)",
         "video_reference": Path(a.video).name,
@@ -336,7 +352,8 @@ def main():
         },
     }
     Path(a.out).write_text(json.dumps(cal, indent=2))
-    cv2.imwrite(a.qc, draw_overlay(frame, final, court_size, a.ppm, a.half))
+    cv2.imwrite(a.qc, draw_overlay(frame, final, court_size, a.ppm, a.half,
+                                   side_view=a.side_view))
     print(f"✓ Calibración guardada en {a.out}")
     print(f"✓ QC overlay en {a.qc} — confirma que el contorno pega.")
 
