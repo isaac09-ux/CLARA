@@ -268,6 +268,43 @@ class TestDetectAndPlan(unittest.TestCase):
     def test_detect_gpus_never_throws_and_is_list(self):
         self.assertIsInstance(device_utils.detect_gpus(), list)
 
+    def _windows_detect(self, names):
+        """detect_gpus() en un Windows simulado que reporta `names`."""
+        saved = device_utils._detect_gpus_cache
+        device_utils._detect_gpus_cache = None   # invalida el memo
+        try:
+            with mock.patch.object(device_utils.platform, "system",
+                                   lambda: "Windows"):
+                with mock.patch.object(device_utils, "_windows_gpu_names",
+                                       lambda: names):
+                    return device_utils.detect_gpus()
+        finally:
+            device_utils._detect_gpus_cache = saved
+
+    def test_detect_gpus_windows_amd_igpu(self):
+        # La máquina objetivo real: APU AMD en Windows. Antes detect_gpus no
+        # tenía rama Windows y decía "no se detectó GPU física".
+        gpus = self._windows_detect(["AMD Radeon (TM) Graphics"])
+        self.assertEqual(len(gpus), 1)
+        self.assertEqual(gpus[0]["vendor"], "amd")
+        self.assertEqual(gpus[0]["kind"], "igpu")
+
+    def test_detect_gpus_windows_nvidia_discreta(self):
+        gpus = self._windows_detect(["NVIDIA GeForce RTX 3060"])
+        self.assertEqual(gpus[0]["vendor"], "nvidia")
+        self.assertEqual(gpus[0]["kind"], "dgpu")
+
+    def test_detect_gpus_windows_sin_adaptadores_no_truena(self):
+        self.assertEqual(self._windows_detect([]), [])
+
+    def test_install_hint_amd_windows_es_directml_y_honesto(self):
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Windows"):
+            _, cmd = device_utils.install_hint("amd")
+        self.assertIn("onnxruntime-directml", cmd)
+        # Honesto: NO promete torch-directml (pick_torch_device no lo usa).
+        self.assertNotIn("torch-directml", cmd)
+
     def test_install_hint_intel_is_openvino(self):
         _, cmd = device_utils.install_hint("intel")
         self.assertIn("onnxruntime-openvino", cmd)

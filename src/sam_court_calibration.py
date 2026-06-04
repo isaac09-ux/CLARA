@@ -654,4 +654,6 @@ def _main() -> None:
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     _main()

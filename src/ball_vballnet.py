@@ -107,16 +107,12 @@ def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
 
     # Cargar modelo repartiendo el grafo entre la GPU integrada (la que haya)
     # y la CPU. device_utils antepone el EP de la iGPU y deja CPU al final,
-    # así ORT manda a CPU los ops que la iGPU no soporta. Fallback al esquema
-    # CPU/CUDA de siempre si device_utils no está disponible.
-    try:
-        import device_utils
-        session = device_utils.make_ort_session(model_path, prefer=device)
-    except ImportError:
-        providers = ["CPUExecutionProvider"]
-        if "CUDAExecutionProvider" in ort.get_available_providers():
-            providers.insert(0, "CUDAExecutionProvider")
-        session = ort.InferenceSession(str(model_path), providers=providers)
+    # así ORT manda a CPU los ops que la iGPU no soporta. (Antes había un
+    # fallback con CUDA+CPU hardcodeado "por si device_utils no estaba": es un
+    # módulo hermano que siempre existe, y ese fallback ignoraba DirectML/
+    # OpenVINO — violaba el reparto iGPU+CPU justo en las máquinas objetivo.)
+    import device_utils
+    session = device_utils.make_ort_session(model_path, prefer=device)
     if verbose:
         print(f"[VballNet] Providers: {session.get_providers()}")
     input_name = session.get_inputs()[0].name
@@ -221,6 +217,8 @@ def load_balls_from_csv(csv_path):
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     import argparse
     p = argparse.ArgumentParser(description="VballNet ball detector standalone")
     p.add_argument("video")
