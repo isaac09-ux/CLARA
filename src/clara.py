@@ -1847,7 +1847,8 @@ def save_pose_sample(video_path, filtered_tracks, path):
             if s["frame"] == best_frame_idx and "pose" in s:
                 draw_pose(frame, s["pose"]["kp"], s["pose"]["sc"])
 
-    cv2.putText(frame, f"CLARA pose sample · frame {best_frame_idx}",
+    # Solo ASCII: cv2.putText no sabe UTF-8 (un '·' sale como '??').
+    cv2.putText(frame, f"CLARA pose sample - frame {best_frame_idx}",
                 (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (232, 224, 208), 2)
     cv2.imwrite(str(path), frame)
 
