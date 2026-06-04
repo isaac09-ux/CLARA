@@ -52,14 +52,15 @@ scikit-learn>=1.3.0
 # Optional: CLARA-VLM (rama de percepción semántica con Gemini) — scouting de clip rival
 google-genai>=1.0.0
 
-# ── Aceleración por GPU integrada (--device auto) ──────────────────────────
-# CLARA reparte la inferencia entre la GPU integrada y la CPU (device_utils.py).
-# El acelerador se detecta solo, pero en un install pelado una iGPU Intel/AMD
-# NO se usa sin el runtime adecuado. Instala el que corresponda a tu hardware.
+# ── Aceleración por GPU integrada (OBLIGATORIA, sin elección) ───────────────
+# CLARA SIEMPRE reparte la inferencia entre la GPU integrada y la CPU
+# (device_utils.py). No hay flag de dispositivo: el reparto es fijo, y si
+# NINGÚN motor alcanza una GPU, CLARA aborta pidiendo el runtime (no corre
+# solo-CPU a escondidas). En un install pelado una iGPU Intel/AMD NO se usa
+# sin el runtime adecuado — instala el que corresponda a tu hardware.
 #
 # ¿No sabes qué te falta? Diagnostícalo (no procesa video):
 #     python src/clara.py --device-check      # o: python src/device_utils.py
-# Y para que CLARA FALLE en vez de caer a CPU si la iGPU no se usa: --device gpu
 #
 # Instala el que corresponda a tu hardware:
 #
@@ -68,7 +69,8 @@ google-genai>=1.0.0
 #       # y para YOLO/ViT en la iGPU Intel:  pip install intel-extension-for-pytorch
 #   AMD / cualquier GPU DX12 en Windows — ONNX vía DirectML:
 #       pip install onnxruntime-directml
-#       # YOLO/ViT en la iGPU:  pip install torch-directml
+#       # (acelera VballNet/RTMPose; YOLO/ViT siguen en CPU — torch-directml
+#       #  aún no es fiable con ultralytics, ver device_utils.install_hint)
 #   Apple Silicon (M1/M2/M3) — out-of-the-box (PyTorch mps / CoreML EP), sin extra.
 #   NVIDIA (discreta) — pip install onnxruntime-gpu  (+ torch con CUDA)
 #

@@ -539,6 +539,8 @@ if __name__ == "__main__":
     p.add_argument("json_path")
     p.add_argument("--topdown", default=None,
                    help="Ruta al topdown.png para embeber")
-    p.add_argument("--out", default=None)
+    p.add_argument("--out", default=None,
+                   help="Ruta del HTML de salida (default: scouting_report.html "
+                        "junto al JSON)")
     a = p.parse_args()
     generate_report(a.json_path, a.topdown, a.out)
