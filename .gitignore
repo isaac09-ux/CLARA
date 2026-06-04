@@ -56,3 +56,8 @@ roster.json
 
 # Scratch de analisis/recon (frames, dumps, sweeps offline)
 _recon/
+
+# Datos de aprendizaje de calibración (acumulados por el usuario)
+data/court_labels/
+data/court_kp_dataset/
+runs/

@@ -643,6 +643,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         device_pref="auto",
         roi_margin_m=2.0,
         use_roi=True,
+        track_court=False,
         save_diagnostic=True):
 
     out = Path(output_dir)
@@ -710,6 +711,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
         cal = json.loads(Path(calibration_path).read_text())
     H = np.array(cal["homography_matrix"])
+    # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
+    # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
+    # a frame (court_tracker.CourtTracker). Así la cal SIGUE a la cámara sin
+    # re-calibrar. _court_tracker se crea perezosamente con el 1er frame.
+    H_base = H.copy()
+    _court_tracker = None
     court_w, court_h = cal["court_size_m"]
     ppm = cal["pixels_per_meter"]
     half_court = cal.get("half_court", False)
@@ -859,6 +866,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     )
 
     for frame_idx, r in enumerate(results):
+        # Cal adaptable: actualizar H con flujo óptico en CADA frame (desplaz.
+        # chico = tracking estable), aunque la analítica solo muestree a stride.
+        if track_court:
+            _fimg = getattr(r, "orig_img", None)
+            if _fimg is not None:
+                if _court_tracker is None:
+                    from court_tracker import CourtTracker
+                    _court_tracker = CourtTracker(_fimg, H_base, court_w,
+                                                  court_h, ppm)
+                else:
+                    H = _court_tracker.update(_fimg)
         # ByteTrack ya proceso este frame y actualizo sus IDs internamente
         # (basta con consumir `r` del generador). Solo recolectamos un
         # sample para analitica cada `stride` frames: el tracking necesita
@@ -866,6 +884,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if frame_idx % stride != 0:
             continue
         actual_frame = frame_idx
+        # Con cal adaptable, el ROI (trapecio de cancha en imagen) se recalcula
+        # con la H actual del frame — sigue a la cámara.
+        if track_court and use_roi:
+            roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m)
 
         if r.boxes is not None:
             cls = r.boxes.cls.int().cpu().tolist()
@@ -1833,6 +1855,10 @@ if __name__ == "__main__":
     p.add_argument("--no-roi", action="store_true",
                    help="Desactiva el filtro ROI de imagen (vuelve al "
                         "comportamiento previo: solo is_in_court).")
+    p.add_argument("--track-court", action="store_true",
+                   help="Calibración ADAPTABLE: sigue la cancha por flujo óptico "
+                        "y actualiza la homografía frame a frame (para cámara en "
+                        "movimiento). Arranca de la cal dada y la mantiene al día.")
     a = p.parse_args()
     # Diagnóstico de dispositivo: no necesita video ni calibración. Imprime el
     # reparto iGPU+CPU (y qué instalar si la iGPU no se usa) y sale.
@@ -1868,7 +1894,8 @@ if __name__ == "__main__":
             id_engine=a.id_engine,
             device_pref=("cpu" if a.no_gpu else a.device),
             roi_margin_m=a.roi_margin,
-            use_roi=not a.no_roi)
+            use_roi=not a.no_roi,
+            track_court=a.track_court)
     except device_utils.NoAcceleratorError as e:
         # --device gpu/cuda/... pedido pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

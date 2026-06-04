@@ -36,6 +36,9 @@ scipy>=1.10.0
 # identificación por número de jersey. SigLIP (rama "color" de equipos, default
 # de --vit) también vive aquí (SiglipVisionModel).
 transformers>=5.1.0
+# El tokenizer de SigLIP (rama "color" de equipos) requiere SentencePiece; sin
+# él, `SiglipTokenizer` lanza y el ViT/equipos no carga (cae a side-only).
+sentencepiece>=0.1.99
 
 # Rama "color" de equipos: SigLIP → UMAP → KMeans (receta roboflow/sports).
 # Agrupa a las jugadoras en 2 equipos por apariencia. SigLIP (transformers,
