@@ -27,10 +27,20 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 - **Player identification** (optional): reads jersey numbers via OCR and
   matches them to a known roster — turns anonymous track IDs into named players
 - **Court projection** via homography from 4 corner points
+- **Auto-calibration** (no manual corner marking): 4 training-free backends —
+  keypoints (`--court-model`), segmentation (`--court-seg-model`), motion
+  (`--court-motion`), and **SAM 3** (`--court-sam`) — the last being the most
+  robust on multi-use / oblique gyms, segmenting the floor and ignoring other
+  sports' painted lines (requires gated `sam3.pt`)
 - **Zone analytics** mapped to official volleyball zones 1-6 per side
 - **Foreground filtering** discards spectators between camera and court
 - **Quality scoring** 0-100 self-evaluation
 - **Biomechanical analytics**: torso lean, stance width, knee flexion
+
+> **Rama hermana — CLARA-VLM** (`src/clara_vlm.py`, guía en `docs/clara_vlm.md`):
+> percepción *semántica* con Gemini — lee tendencias, patrones y debilidades de un
+> clip rival → scouting estructurado en JSON. Corre **independiente** de esta rama
+> CV (no usa YOLO/homografía/calibración); LUCÍA fusiona ambas por `clip_id`.
 
 ## Quick start
 
@@ -38,8 +48,11 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 # 1. Install
 pip install -r requirements.txt
 
-# 2. Calibrate (one-time per camera position)
+# 2. Calibrate (one-time per camera position) — manual, 4 clicks:
 python src/setup_calibration.py video.mp4 --out cal.json
+#    …o sáltalo con auto-calibración: pásale a clara.py uno de
+#    --court-sam sam3.pt  /  --court-motion  /  --court-seg-model best.pt
+#    y genera cal_auto.json solo (SAM 3 es el más robusto en gimnasios multiuso).
 
 # 3. Process video (3 modes)
 
@@ -308,13 +321,15 @@ clara/
 │   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
 │   ├── jersey_id.py          — jersey number identification (GLM-OCR, ejecutable)
 │   ├── setup_calibration.py  — interactive calibration
-│   └── extract_frames.py     — frame extraction for training
+│   ├── extract_frames.py     — frame extraction for training
+│   └── clara_vlm.py          — CLARA-VLM: semantic scouting via Gemini (independent branch)
 ├── roster.example.json       — roster template for --identify
 ├── calibration/              — example calibration JSONs
 ├── docs/
 │   ├── architecture.md
 │   ├── training.md           — custom YOLO training guide
-│   └── vballnet.md           — VballNet integration notes
+│   ├── vballnet.md           — VballNet integration notes
+│   └── clara_vlm.md          — CLARA-VLM (Gemini) setup & usage
 └── clara_train_colab.ipynb   — Colab notebook for YOLO training
 ```
 

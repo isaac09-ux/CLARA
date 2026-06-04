@@ -36,7 +36,7 @@ VballNet outputs ball positions as `(frame, x, y, radius)` in `ball.csv`, not bo
 python src/clara.py video.mp4 \
   --calibration cal.json \
   --ball-detector vballnet \
-  --vballnet-model VballNetV1_seq9_grayscale_330_h288_w512.onnx
+  --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx
 ```
 
 CLARA would then:

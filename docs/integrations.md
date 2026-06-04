@@ -11,7 +11,7 @@ VballNet is a TrackNetV4-based model that detects the ball using 9 consecutive g
 1. Download a pretrained ONNX model from the upstream repo:
    ```bash
    git clone https://github.com/asigatchov/fast-volleyball-tracking-inference
-   cp fast-volleyball-tracking-inference/models/VballNetV1_seq9_grayscale_330_h288_w512.onnx .
+   cp fast-volleyball-tracking-inference/models/VballNetV1_seq9_grayscale_148_h288_w512.onnx .
    ```
 
 2. Install ONNX runtime: `pip install onnxruntime`
@@ -20,8 +20,11 @@ VballNet is a TrackNetV4-based model that detects the ball using 9 consecutive g
    ```bash
    python src/clara.py video.mp4 --calibration cal.json \
        --ball-detector vballnet \
-       --vballnet-model VballNetV1_seq9_grayscale_330_h288_w512.onnx
+       --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx
    ```
+
+   > El checkpoint `_148` es el más preciso (Acc@5px 87.25%; `_2048` 85.95%,
+   > `_330` 82.35%) — misma arquitectura seq9 grayscale, solo cambia el epoch.
 
 ### Benchmark on Las Chispas footage
 

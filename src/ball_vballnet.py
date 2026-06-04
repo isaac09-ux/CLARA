@@ -8,7 +8,9 @@ Architecture: TrackNetV4-based, takes 9 consecutive grayscale frames as input,
 outputs heatmaps for ball positions. Motion-aware, ignores static objects
 (ceiling lights, banners) that confuse single-frame detectors.
 
-Pretrained model file: VballNetV1_seq9_grayscale_330_h288_w512.onnx
+Pretrained model file: VballNetV1_seq9_grayscale_148_h288_w512.onnx
+  (checkpoint _148 = mejor Acc@5px: 87.25%, vs _2048 85.95%, vs _330 82.35%;
+  misma arquitectura seq9 grayscale, solo cambia el epoch del checkpoint)
 Download from: https://github.com/asigatchov/fast-volleyball-tracking-inference
 
 Usage:

@@ -36,6 +36,9 @@ scipy>=1.10.0
 # identificación por número de jersey.
 transformers>=5.1.0
 
+# Optional: CLARA-VLM (rama de percepción semántica con Gemini) — scouting de clip rival
+google-genai>=1.0.0
+
 # ── Aceleración por GPU integrada (--device auto) ──────────────────────────
 # CLARA reparte la inferencia entre la GPU integrada y la CPU (device_utils.py).
 # El acelerador se detecta solo, pero en un install pelado una iGPU Intel/AMD

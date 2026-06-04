@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- **CLARA-VLM — rama de percepción semántica con Gemini** (`src/clara_vlm.py`;
+  guía en `docs/clara_vlm.md`): rama COMPLEMENTARIA a la rama CV de CLARA. En vez
+  de medir con precisión (metros, trayectoria del balón, heatmaps), usa **Gemini**
+  (Files API + `generate_content`) para LEER el juego de un clip de partido rival y
+  devolver **scouting estructurado en JSON**: saque, recepción, armado, ataque,
+  bloqueo, defensa de campo, rotaciones, jugadoras a neutralizar/atacar y
+  recomendaciones tácticas — con un campo `confianza` (alta/media/baja) por bloque
+  y un bloque `limitaciones` (un solo clip infiere, no certifica). Corre
+  INDEPENDIENTE: no necesita YOLO, homografía ni calibración. La salida lleva
+  `source`/`clip_id` para que LUCÍA la fusione con el JSON métrico de CLARA-CV.
+  Requiere `google-genai` y `GEMINI_API_KEY`. Modelo default `gemini-3-pro`
+  (requiere billing); para probar gratis pasa un modelo Flash con `--model`.
+
+- **Auto-calibración por SAM 3** (`src/sam_court_calibration.py`; flag
+  `--court-sam <sam3.pt>` en `clara.py`): cuarto backend de calibración SIN
+  entrenar y el MÁS ROBUSTO en gimnasios multiuso / ángulo oblicuo. SAM 3
+  segmenta el PISO de la cancha por prompt de texto → se fitea un cuadrilátero a
+  la máscara → homografía contra el rectángulo FIVB 9×18. La máscara descarta las
+  líneas de básquet que envenenan a los métodos por apariencia/líneas, atacando
+  el domain gap en la fuente. El wrapper `auto_calibrate_sam()` muestrea N frames,
+  se queda con el de mejor `interior` score (alineación de la línea central + las
+  de ataque proyectadas, que NO se usan para fitear → validación honesta) y
+  devuelve el MISMO `cal.json` que los demás backends (convención verificada: las
+  4 esquinas px proyectan a `[0,0][9,0][9,18][0,18]` m). HONESTIDAD: requiere los
+  pesos GATEADOS `sam3.pt` (3.3 GB, `facebook/sam3` en HuggingFace, login + acceso
+  aprobado); ultralytics NO los auto-descarga. En CPU es lento (~3–4 min/frame) y
+  hay que forzar FP32 (el NMS en FP16 no existe en CPU). La máscara por default
+  sale parcial → se completa con cierre morfológico + multi-prompt. Mediana
+  `interior` ~0.74 sobre 8 encuadres. SIEMPRE revisa el `cal_check.jpg`.
+
+- **Embeddings de apariencia con ViT** (`src/vit_processor.py`; flag `--vit` en
+  `clara.py`): embedding DINOv2 por jugadora para FORTALECER el cosido/re-ID (gate
+  de coseno en `stitch_tracks`) y asignar equipo A/B por apariencia (clustering,
+  con guard anti-degenerado que cae a geometría si los uniformes no separan).
+  Añade `team` + `appearance_embedding` a `scouting_data.json`. OFF por default
+  (sin `--vit`, salida idéntica). Requiere `transformers`.
+
+- **Calibración asistida sembrable** (`src/calibrate_assisted.py`): flag
+  `--init-cal <cal.json>` para sembrar las 4 esquinas iniciales desde un `cal.json`
+  existente (p.ej. la salida del motion-cal) en vez del modelo de segmentación →
+  hybrid auto-seed + ajuste manual con mucho menos arrastre.
+
 - **OCR de jersey en CASCADE: PARSeq-small + GLM-OCR trabajando juntos**
   (`src/jersey_id.py`) **y enchufado a `clara.py` (`--identify`)**. El motor de
   lectura deja de ser un solo OCR y pasa a un **cascade de dos** que se

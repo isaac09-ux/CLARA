@@ -46,6 +46,7 @@ volleyball_court_key_points_regression_dataset*/
 
 # External deps (clonar aparte — ver docs/integrations.md)
 fast-volleyball-tracking-inference/
+sam3/
 
 # Roster real de cada equipo (copiar de roster.example.json)
 roster.json
