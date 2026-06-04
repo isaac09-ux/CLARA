@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- **OCR de jersey en CASCADE: PARSeq-small + GLM-OCR trabajando juntos**
+  (`src/jersey_id.py`) **y enchufado a `clara.py` (`--identify`)**. El motor de
+  lectura deja de ser un solo OCR y pasa a un **cascade de dos** que se
+  complementan: **PARSeq-small** (PARSeq-S, `baudm/parseq` vía `torch.hub`) es el
+  **lector rápido** —corre en CADA recorte de torso cropeado por pose y, si lee
+  un número del roster con alta confianza, vota y termina (camino barato que
+  cubre la mayoría de frames nítidos)—; **GLM-OCR** (el VLM que ya teníamos) es
+  el **adjudicador**, que sólo se invoca cuando PARSeq DUDA (blur, bajo contraste
+  Kit Casa, espalda a medias), justo los frames difíciles donde gana un VLM
+  grande. Si ambos coinciden, el número recibe un **bono de acuerdo**. Ambos
+  votan en la MISMA urna por track (ponderada por confianza, normalizada a
+  [0,1]) y pasan el MISMO filtro de roster (conjunto cerrado). El cascade
+  **degrada con gracia**: si faltan las deps de PARSeq (`timm`,
+  `pytorch-lightning`) corre **sólo-GLM** (comportamiento previo, sin regresión);
+  si falta GLM, **sólo-PARSeq**. Selector `--id-engine cascade|parseq|glm`.
+  Refactor a motores enchufables (`ParseqEngine`, `GlmOcrEngine`) con interfaz
+  común `read(pil)->(texto,conf)`; toda la lógica de **votación por track**,
+  **crop por pose** (`torso_crop`) y **matching contra roster** se reutiliza tal
+  cual. Nuevas deps opcionales: `torchvision`, `timm`, `pytorch-lightning`.
+  Tests en `tests/test_jersey_id.py` (motores inyectados, sin descargar modelos).
+
+- **`--identify` realmente integrado en el pipeline de `clara.py`.** Antes
+  `jersey_id.py` sólo corría standalone (el README documentaba `--identify` pero
+  `clara.py` no lo tenía). Ahora `clara.py --identify [--roster roster.json]`
+  observa el número de cada jugadora EN EL LOOP principal —reusando el frame ya
+  decodificado por ByteTrack, el bbox y, con `--pose rtmlib`, el recorte cropeado
+  por pose— y escribe `identity = {number, name, confidence, votes, weight}` por
+  track en `scouting_data.json` (más `roster_detected` agregado). Flags:
+  `--identify`, `--roster`, `--id-engine`, `--id-stride`. Los **votos sobreviven
+  al cosido de tracks**: `stitch_tracks` ahora expone su mapa de fusiones
+  (parámetro opcional `aliases`, path-compressed para cadenas B→A→C) y
+  `JerseyIdentifier.resolve(aliases=…)` pliega los votos de los IDs fusionados al
+  superviviente, así una jugadora partida por ByteTrack no pierde evidencia de
+  OCR. `stitch_tracks` mantiene su valor de retorno (no rompe llamadas previas).
+
 - **`jump_index.py` — índice de salto relativo por jugadora** (post-procesador
   nuevo, `src/jump_index.py`). Lee el `raw_tracks.json` que CLARA ya vuelca y
   mide cuánto despega cada jugadora respecto a su PROPIA estatura en píxeles, a

@@ -9,10 +9,16 @@ onnxruntime>=1.16.0
 rtmlib>=0.0.13
 
 # Optional: jersey number identification (--identify)
-# OCR con GLM-OCR (zai-org/GLM-OCR) vía transformers — modelo VLM 100% local,
-# sin API key. Requiere transformers>=5.1.0 (ver más abajo) + pillow. torch ya
-# lo instala ultralytics para YOLO.
+# OCR en CASCADE: PARSeq-small (rápido) → GLM-OCR (adjudicador robusto). Ambos
+# 100% locales, sin API key, y degradan con gracia (si falta uno, corre el otro).
+#   - GLM-OCR (zai-org/GLM-OCR) vía transformers>=5.1.0 (ver más abajo) + pillow.
+#   - PARSeq-small (baudm/parseq vía torch.hub): torchvision + timm +
+#     pytorch-lightning (torch.hub baja el repo+pesos la 1a vez).
+# torch ya lo instala ultralytics para YOLO.
 pillow>=10.0.0
+torchvision>=0.15.0
+timm>=0.9.0
+pytorch-lightning>=2.0.0
 
 # Optional: cuantización dinámica INT8 en CPU para GLM-OCR (--identify sin GPU).
 # Reemplaza el torch.quantization.quantize_dynamic deprecado de PyTorch por
