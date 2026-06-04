@@ -19,6 +19,33 @@
   Sin dependencias nuevas (urllib + json; cv2 solo para keyframes). Verificado
   end-to-end contra Ollama Cloud (`gpt-oss:120b`): informe fundado en los números
   reales medidos.
+- **Rama "color" de equipos FORTALECIDA: SigLIP → UMAP → KMeans, repartida
+  iGPU+CPU** (`src/team_classifier.py`; default de `--vit` en `clara.py`). La
+  rama "color" del gate de equipos deja de ser un 2-means esférico sobre un ViT
+  ImageNet y pasa a la receta de **roboflow/sports**: **SigLIP**
+  (`google/siglip-base-patch16-224`) extrae features de cada recorte, **UMAP**
+  reduce a 3D y **KMeans** agrupa en 2 equipos — sobre los recortes de VARIOS
+  frames, no solo la mediana por track. SigLIP es ahora el embebedor de
+  apariencia por default (`--vit-model`), así fortalece TAMBIÉN el cosido/re-ID;
+  DINOv2 sigue disponible con `--vit-model facebook/dinov2-small`.
+  - **Reparto iGPU+CPU REAL (ambos trabajan a la vez)**: SigLIP es lo pesado y se
+    reparte de verdad — **dos workers en paralelo** (uno en la iGPU `xpu/mps/cuda`
+    y otro en la CPU, cada uno con su copia del modelo) jalando lotes de una
+    **cola compartida**: el device más rápido jala más lotes → auto-balanceo. Sin
+    iGPU, un solo worker CPU. UMAP+KMeans corren en CPU (no usan GPU) — esa es la
+    parte del reparto que le toca a la CPU. Coherente con la filosofía de
+    `device_utils.py` (iGPU = inferencia, CPU = lógica), llevada al nivel de
+    inferencia.
+  - **El GATE no cambia**: `team_sep ≥ 0.15` sigue decidiendo si confiar en el
+    color o caer a `side` (geometría). La separación se mide SIEMPRE en espacio
+    coseno (centroides de los dos grupos × balance), así el umbral sigue valiendo:
+    el **clip de un solo color (negro)** da separación ≈ 0 → el gate cae a `side`
+    aunque SigLIP haya corrido. *Ni con SigLIP se arruina el clip de negro.*
+  - **Degradación con gracia**: si faltan `umap-learn`/`scikit-learn`, la rama
+    color cae al 2-means esférico de `vit_processor` (comportamiento previo, sin
+    regresión); si falta `transformers`, DINOv2/ViT sigue siendo el embebedor.
+    OFF por default (sin `--vit`, salida idéntica). Tests en
+    `tests/test_team_classifier.py`.
 
 - **CLARA-VLM — rama de percepción semántica con Gemini** (`src/clara_vlm.py`;
   guía en `docs/clara_vlm.md`): rama COMPLEMENTARIA a la rama CV de CLARA. En vez
@@ -51,11 +78,14 @@
   `interior` ~0.74 sobre 8 encuadres. SIEMPRE revisa el `cal_check.jpg`.
 
 - **Embeddings de apariencia con ViT** (`src/vit_processor.py`; flag `--vit` en
-  `clara.py`): embedding DINOv2 por jugadora para FORTALECER el cosido/re-ID (gate
+  `clara.py`): embedding por jugadora para FORTALECER el cosido/re-ID (gate
   de coseno en `stitch_tracks`) y asignar equipo A/B por apariencia (clustering,
   con guard anti-degenerado que cae a geometría si los uniformes no separan).
   Añade `team` + `appearance_embedding` a `scouting_data.json`. OFF por default
-  (sin `--vit`, salida idéntica). Requiere `transformers`.
+  (sin `--vit`, salida idéntica). Requiere `transformers`. *(La rama "color" de
+  equipos y el embebedor por default se fortalecieron luego a SigLIP→UMAP→KMeans
+  repartido iGPU+CPU — ver el primer punto de esta sección; `vit_processor`
+  queda como la ruta DINOv2/ViT-CLS y el fallback esférico.)*
 
 - **Calibración asistida sembrable** (`src/calibrate_assisted.py`): flag
   `--init-cal <cal.json>` para sembrar las 4 esquinas iniciales desde un `cal.json`
