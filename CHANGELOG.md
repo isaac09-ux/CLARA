@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **CLARA-REASON — capa de razonamiento vía Ollama (local o cloud), sin Gemini**
+  (`src/clara_reason.py`). Complementa (no reemplaza) a CLARA-VLM: en vez de
+  "mirar el video" con Gemini, RAZONA sobre las MÉTRICAS que CLARA-CV ya midió
+  (`scouting_data.json`) con un LLM de **Ollama** → informe táctico accionable.
+  LOCAL (gratis, modelo de texto en CPU/iGPU) o CLOUD (clave de API, modelos
+  grandes tipo `gpt-oss:120b` sin cargar la máquina). No necesita el video, así
+  que es rápido aunque corra en CPU. `resumir_metricas()` comprime el JSON a las
+  señales que importan (zonas por lado, tempo/rallies, tracks con lado/equipo/
+  zona/dorsal, caveats de calidad) antes de mandarlo, y la salida usa el MISMO
+  esquema que CLARA-VLM (`source: "CLARA-REASON"`) para que LUCÍA fusione ambas
+  ramas igual. Salida JSON forzada (`format=json`), temperatura baja, respeta los
+  caveats de calidad para hedgear la confianza. Modo HÍBRIDO opcional
+  (`--keyframes N` + un modelo de visión) adjunta frames de los rallies. Config
+  por entorno: `OLLAMA_HOST` (default `https://ollama.com`), `OLLAMA_API_KEY`.
+  Sin dependencias nuevas (urllib + json; cv2 solo para keyframes). Verificado
+  end-to-end contra Ollama Cloud (`gpt-oss:120b`): informe fundado en los números
+  reales medidos.
 - **Rama "color" de equipos FORTALECIDA: SigLIP → UMAP → KMeans, repartida
   iGPU+CPU** (`src/team_classifier.py`; default de `--vit` en `clara.py`). La
   rama "color" del gate de equipos deja de ser un 2-means esférico sobre un ViT
