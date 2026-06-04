@@ -39,6 +39,7 @@ import numpy as np
 import json
 import argparse
 import sys
+import threading
 from pathlib import Path
 from collections import defaultdict, Counter
 from ultralytics import YOLO
@@ -641,6 +642,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         id_stride=1,
         id_engine="cascade",
         device_pref="auto",
+        num_threads=None,
+        imgsz=None,
+        igpu_fp16=False,
+        parallel_ball=True,
         roi_margin_m=2.0,
         use_roi=True,
         save_diagnostic=True):
@@ -757,6 +762,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     device_utils.require_acceleration(device_pref)
     yolo_device = device_utils.pick_torch_device(device_pref)
 
+    # Reparto fino en CPU: fija los hilos de torch (y OpenCV) UNA sola vez —es
+    # global al proceso— ANTES de cargar el primer modelo, así cubre YOLO + ViT
+    # + OCR. Metric-safe (sólo reparte el mismo cómputo entre cores). Clave en
+    # AMD: con DirectML el YOLO de personas corre en CPU, así que aquí está el
+    # mayor ahorro. Default = cores físicos si hay psutil (mejor con SMT), si no
+    # os.cpu_count(); --threads / $CLARA_THREADS lo afinan.
+    n_threads = device_utils.configure_cpu_threads(num_threads, device_pref)
+    if n_threads:
+        print(f"  Hilos de CPU: {n_threads} "
+              f"({'--threads' if num_threads else 'auto'})\n")
+
     # Detector de personas: yolo26m (medium). CLARA es offline, no hay
     # presion de tiempo real, asi que no se usa el modelo nano: detecta
     # peor a jugadoras chicas/lejanas/borrosas (footage de celular) y cada
@@ -792,7 +808,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         try:
             from vit_processor import ViTEmbedder
             vit_dev = vit_device or device_utils.pick_torch_device(device_pref)
-            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev)
+            # iGPU AMD/APU (Windows): torch no la ve como cuda/mps/xpu, pero el
+            # ViT SÍ puede correr en ella vía torch-directml (a diferencia de
+            # YOLO). Si no hay otro acelerador y el usuario no forzó device, usa
+            # la iGPU DirectML para el ViT.
+            if vit_dev == "cpu" and not vit_device:
+                dml = device_utils.torch_directml_device(device_pref)
+                if dml is not None:
+                    vit_dev = dml
+                    print("[ViT] iGPU vía DirectML.")
+            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev,
+                                       fp16=igpu_fp16)
         except ImportError as e:
             print(f"⚠ ViT no disponible ({e}). pip install transformers")
             vit = False
@@ -808,7 +834,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         try:
             from jersey_id import JerseyIdentifier
             identifier = JerseyIdentifier(
-                roster_path=roster_path, engine=id_engine, device=device_pref)
+                roster_path=roster_path, engine=id_engine, device=device_pref,
+                num_threads=(n_threads or num_threads))
             print(f"[•] Identificación de jersey: motores "
                   f"{'+'.join(identifier.engines)} · "
                   f"{'roster' if roster_path else 'open-set'}")
@@ -840,7 +867,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # frame, el IoU cae por debajo de match_thresh y ByteTrack crea un
     # ID nuevo -> tracks fragmentados. El submuestreo para analitica se
     # hace DESPUES, en el loop, no aqui.
-    results = person_model.track(
+    track_kwargs = dict(
         source=video_path,
         persist=True,
         tracker=tracker_arg,
@@ -850,6 +877,44 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         verbose=False,
         stream=True,
     )
+    # --imgsz (opt-in): baja la resolución de inferencia de YOLO para acelerar en
+    # CPU. RIESGO: resoluciones menores pierden recall en jugadoras chicas/lejanas
+    # (footage de celular) → puede tocar las métricas. Default None = 640 de
+    # ultralytics (sin cambio). Verifica el quality score si lo bajas.
+    if imgsz:
+        track_kwargs["imgsz"] = int(imgsz)
+    results = person_model.track(**track_kwargs)
+
+    # ─── Reparto CONCURRENTE CPU↔iGPU (Parte B) ───
+    # Si el balón es VballNet (ONNX) y el reparto es favorable —la sesión ONNX
+    # llega a la iGPU Y YOLO corre en CPU (caso típico AMD/DirectML)— lanzamos la
+    # pasada de VballNet (iGPU) EN PARALELO con el loop de YOLO (CPU), en vez de
+    # una tras otra. Así ambos chips trabajan a la vez. Metric-safe: el hilo usa
+    # su PROPIO rejected_counts y se fusiona tras el join (la suma es idéntica a
+    # la secuencial); las detecciones se devuelven y se concatenan tras el join.
+    ball_thread = None
+    ball_thread_state = {"detections": None, "rejected": None, "error": None}
+    if (ball_detector == "vballnet" and parallel_ball
+            and vballnet_model is not None and Path(vballnet_model).exists()):
+        _plan = device_utils.acceleration_plan(device_pref)
+        if _plan.get("onnx_on_gpu") and _plan.get("torch_device") == "cpu":
+            def _run_vballnet_pass(state):
+                local_rej = defaultdict(int)
+                try:
+                    state["detections"] = detect_balls_vballnet(
+                        video_path, vballnet_model, H, ppm, court_w, court_h,
+                        frame_h=Hf, frame_w=W, court_horizon_y=court_horizon_y,
+                        max_h_ratio=max_h_ratio, max_w_ratio=max_w_ratio,
+                        rejected_counts=local_rej, stride=vballnet_stride,
+                        use_cache=vballnet_cache, device=device_pref, verbose=True)
+                    state["rejected"] = local_rej
+                except Exception as e:           # noqa: BLE001 (fallback secuencial)
+                    state["error"] = e
+            print("[•] Reparto CPU↔iGPU: VballNet (iGPU) EN PARALELO con "
+                  "YOLO (CPU)...")
+            ball_thread = threading.Thread(
+                target=_run_vballnet_pass, args=(ball_thread_state,), daemon=True)
+            ball_thread.start()
 
     for frame_idx, r in enumerate(results):
         # ByteTrack ya proceso este frame y actualizo sus IDs internamente
@@ -1021,20 +1086,46 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             raise FileNotFoundError(
                 "Para --ball-detector vballnet necesitas --vballnet-model <ruta .onnx>"
             )
-        print(f"\n[•] Detectando balón con VballNet (stride={vballnet_stride})...")
-        ball_detections.extend(
-            detect_balls_vballnet(video_path, vballnet_model, H, ppm,
-                                   court_w, court_h,
-                                   frame_h=Hf, frame_w=W,
-                                   court_horizon_y=court_horizon_y,
-                                   max_h_ratio=max_h_ratio,
-                                   max_w_ratio=max_w_ratio,
-                                   rejected_counts=rejected_counts,
-                                   stride=vballnet_stride,
-                                   use_cache=vballnet_cache,
-                                   device=device_pref,
-                                   verbose=True)
-        )
+        if ball_thread is not None:
+            # Reparto concurrente: la pasada de VballNet corrió en paralelo con el
+            # loop de YOLO. Esperamos a que termine y plegamos sus resultados.
+            ball_thread.join()
+            if ball_thread_state["error"] is not None:
+                # Cualquier fallo en el hilo → reintento SECUENCIAL (idéntico al
+                # comportamiento de siempre, sin perder el balón).
+                print(f"⚠ VballNet en paralelo falló "
+                      f"({ball_thread_state['error']}); reintento secuencial...")
+                ball_detections.extend(
+                    detect_balls_vballnet(video_path, vballnet_model, H, ppm,
+                                          court_w, court_h, frame_h=Hf, frame_w=W,
+                                          court_horizon_y=court_horizon_y,
+                                          max_h_ratio=max_h_ratio,
+                                          max_w_ratio=max_w_ratio,
+                                          rejected_counts=rejected_counts,
+                                          stride=vballnet_stride,
+                                          use_cache=vballnet_cache,
+                                          device=device_pref, verbose=True))
+            else:
+                ball_detections.extend(ball_thread_state["detections"] or [])
+                # Fusiona el contador propio del hilo: la suma da EXACTAMENTE las
+                # mismas cuentas que la pasada secuencial (no se corrompe el score).
+                for k, v in (ball_thread_state["rejected"] or {}).items():
+                    rejected_counts[k] += v
+        else:
+            print(f"\n[•] Detectando balón con VballNet (stride={vballnet_stride})...")
+            ball_detections.extend(
+                detect_balls_vballnet(video_path, vballnet_model, H, ppm,
+                                       court_w, court_h,
+                                       frame_h=Hf, frame_w=W,
+                                       court_horizon_y=court_horizon_y,
+                                       max_h_ratio=max_h_ratio,
+                                       max_w_ratio=max_w_ratio,
+                                       rejected_counts=rejected_counts,
+                                       stride=vballnet_stride,
+                                       use_cache=vballnet_cache,
+                                       device=device_pref,
+                                       verbose=True)
+            )
 
     # ─── Track stitching: cose tracks fragmentados ───
     # ByteTrack parte una jugadora en varios IDs cuando hay oclusion.
@@ -1758,6 +1849,28 @@ if __name__ == "__main__":
                         "dispositivo usará cada motor y, si la iGPU no se usa, "
                         "qué instalar para tu hardware. Luego termina (no "
                         "procesa video).")
+    p.add_argument("--threads", type=int, default=None,
+                   help="Hilos de CPU para torch/ONNX (default: cores FÍSICOS si "
+                        "hay psutil —mejor con SMT de AMD Zen—, si no os.cpu_count"
+                        "()). Override de $CLARA_THREADS. Metric-safe (sólo "
+                        "reparte cómputo).")
+    p.add_argument("--no-parallel-ball", action="store_true",
+                   help="Desactiva el reparto CONCURRENTE CPU↔iGPU. Por defecto, "
+                        "con --ball-detector vballnet y una iGPU activa, la pasada "
+                        "de VballNet (iGPU) corre EN PARALELO con el loop de YOLO "
+                        "(CPU). Desactívalo si tu máquina tiene poca RAM (son dos "
+                        "decodificaciones de video a la vez). No afecta métricas.")
+    p.add_argument("--imgsz", type=int, default=None,
+                   help="(opt-in, RIESGO) resolución de inferencia de YOLO. "
+                        "Bajarla (p.ej. 512) acelera en CPU pero PIERDE recall en "
+                        "jugadoras chicas/lejanas → puede tocar el quality score. "
+                        "Default = 640 de ultralytics (sin cambio). Verifica el "
+                        "score si la bajas.")
+    p.add_argument("--igpu-fp16", action="store_true",
+                   help="(opt-in, riesgo bajo) corre el ViT (--vit) en FP16 en la "
+                        "iGPU (DirectML/GPU) para ir más rápido. Embeddings de "
+                        "apariencia toleran FP16 (coseno robusto). En CPU es "
+                        "no-op. Default OFF (FP32).")
     p.add_argument("--out", default="out")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--person-conf", type=float, default=0.4)
@@ -1834,6 +1947,10 @@ if __name__ == "__main__":
             id_stride=a.id_stride,
             id_engine=a.id_engine,
             device_pref=("cpu" if a.no_gpu else a.device),
+            num_threads=a.threads,
+            imgsz=a.imgsz,
+            igpu_fp16=a.igpu_fp16,
+            parallel_ball=not a.no_parallel_ball,
             roi_margin_m=a.roi_margin,
             use_roi=not a.no_roi)
     except device_utils.NoAcceleratorError as e:

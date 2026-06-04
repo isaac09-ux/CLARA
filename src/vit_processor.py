@@ -30,7 +30,7 @@ DEFAULT_MODEL = "facebook/dinov2-small"
 class ViTEmbedder:
     """Envuelve un ViT de HuggingFace para sacar embeddings de recortes BGR."""
 
-    def __init__(self, model_name=DEFAULT_MODEL, device="cpu"):
+    def __init__(self, model_name=DEFAULT_MODEL, device="cpu", fp16=False):
         try:
             from transformers import AutoImageProcessor, AutoModel
             import torch
@@ -42,6 +42,16 @@ class ViTEmbedder:
         self.processor = AutoImageProcessor.from_pretrained(model_name)
         self.model = AutoModel.from_pretrained(model_name).to(device).eval()
         self.device = device
+        # FP16 (opt-in, --igpu-fp16) en GPU/iGPU: ~2x throughput con riesgo bajo
+        # para embeddings de apariencia (el coseno tolera la pérdida de precisión).
+        # En CPU se ignora (FP16 en CPU es lento/inestable). 'cpu' es el único
+        # device-string que NO usa FP16; un device-objeto de DirectML sí.
+        self.fp16 = bool(fp16) and not (isinstance(device, str) and device == "cpu")
+        if self.fp16:
+            try:
+                self.model = self.model.half()
+            except Exception:
+                self.fp16 = False
         self.model_name = model_name
         self._torch = torch
         self.dim = int(getattr(self.model.config, "hidden_size", 768))
@@ -64,9 +74,13 @@ class ViTEmbedder:
         if not valid:
             return out
         inputs = self.processor(images=valid, return_tensors="pt").to(self.device)
+        if self.fp16:
+            inputs = {k: (v.half() if torch.is_floating_point(v) else v)
+                      for k, v in inputs.items()}
         with torch.no_grad():
             feats = self.model(**inputs).last_hidden_state[:, 0, :]   # CLS token
-        feats = torch.nn.functional.normalize(feats, dim=1).cpu().numpy()
+        # Normaliza en FP32 (estable) → numpy float32, alineado con self.dim.
+        feats = torch.nn.functional.normalize(feats.float(), dim=1).cpu().numpy()
         for j, i in enumerate(idx):
             out[i] = feats[j]
         return out

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Reparto CPU↔iGPU afinado para AMD (metric-safe)** (`src/device_utils.py`,
+  `src/clara.py`, `src/vit_processor.py`, `src/jersey_id.py`). Optimiza el
+  rendimiento en **CPU + iGPU de AMD (APU, Windows/DirectML)** SIN cambiar las
+  métricas finales (mismas detecciones, mismo OCR, mismo quality score). Tres
+  frentes:
+  - **Hilos de CPU centralizados** — `device_utils.configure_cpu_threads()` fija
+    `torch.set_num_threads` (y `cv2.setNumThreads`) UNA vez al arrancar, global al
+    proceso, así cubre YOLO + ViT + OCR. Default = cores **FÍSICOS** si hay
+    `psutil` (mejor con SMT de AMD Zen), si no `os.cpu_count()`. Flag `--threads`
+    y env `CLARA_THREADS`. Clave en AMD: con DirectML el YOLO de personas corre en
+    CPU, así que aquí está el mayor ahorro. Sólo reparte cómputo → no toca métricas.
+  - **`SessionOptions` por defecto en ONNX** — `device_utils.make_ort_session`
+    construye ahora `graph_optimization_level=ORT_ENABLE_ALL` + `intra_op_num_threads`
+    (transformaciones algebraicamente equivalentes → salida idéntica). VballNet se
+    acelera solo, tanto el subgrafo iGPU como la parte que cae a CPU.
+  - **Reparto CONCURRENTE** — con `--ball-detector vballnet` y una iGPU activa, la
+    pasada de VballNet (iGPU) corre **EN PARALELO** con el loop de YOLO (CPU) en vez
+    de secuencial, así ambos chips trabajan a la vez. El hilo usa su propio
+    `rejected_counts` y se fusiona tras el join (suma idéntica a la secuencial → el
+    score no se corrompe); fallback secuencial ante cualquier fallo. Opt-out con
+    `--no-parallel-ball` (poca RAM). También: ViT en la iGPU vía `torch-directml`
+    (`device_utils.torch_directml_device`), y perillas **opt-in** de velocidad con
+    riesgo controlado: `--imgsz` (baja resolución de YOLO; puede perder recall) y
+    `--igpu-fp16` (ViT en FP16 en la iGPU). Tests herméticos nuevos en
+    `tests/test_device_utils.py` (48 en total).
+
 - **CLARA-VLM — rama de percepción semántica con Gemini** (`src/clara_vlm.py`;
   guía en `docs/clara_vlm.md`): rama COMPLEMENTARIA a la rama CV de CLARA. En vez
   de medir con precisión (metros, trayectoria del balón, heatmaps), usa **Gemini**

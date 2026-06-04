@@ -26,6 +26,9 @@ Overrides por entorno:
   CLARA_DEVICE            fija el prefer global (auto|cpu|gpu|cuda|mps|xpu|openvino|dml)
   CLARA_OPENVINO_DEVICE   device_type del OpenVINO EP (default HETERO:GPU,CPU;
                           también GPU, CPU, AUTO:GPU,CPU, MULTI:GPU,CPU)
+  CLARA_THREADS           nº de hilos de CPU para torch/ONNX (default: cores
+                          FÍSICOS si se detectan —mejor con SMT de AMD Zen—, si
+                          no, os.cpu_count()). --threads en clara.py lo pisa.
 
 Forzar la GPU (no caer a CPU en silencio):
   prefer 'gpu' (y los explícitos cuda/mps/xpu/openvino/dml/...) EXIGEN GPU. Si
@@ -162,6 +165,108 @@ def pick_torch_device(prefer=None):
     return accel[0] if accel else "cpu"
 
 
+def torch_directml_device(prefer=None):
+    """Device de torch-directml (iGPU AMD/APU o cualquier GPU DX12 en Windows) o None.
+
+    torch NO expone la iGPU de una APU AMD como cuda/mps/xpu; hay que pedir su
+    device aparte vía torch-directml. Centraliza la lógica que vivía suelta en
+    jersey_id.py para que la familia torch (p.ej. el ViT) pueda usar la iGPU en
+    Windows. Devuelve un OBJETO device de torch (no un string), o None si no
+    aplica. NO altera pick_torch_device/torch_accelerators (que devuelven
+    strings y de los que dependen otros consumidores y los tests).
+
+    Sólo intenta si `prefer` permite GPU (auto/gpu/dml/directml); con 'cpu' o un
+    prefer de otro acelerador explícito, devuelve None.
+    """
+    prefer = normalize_prefer(prefer)
+    if prefer not in ("auto", "gpu", "dml", "directml"):
+        return None
+    try:
+        import torch_directml
+        if torch_directml.is_available():
+            return torch_directml.device()
+    except Exception:
+        pass
+    return None
+
+
+# ============================================================
+#  Hilos de CPU (reparto fino del cómputo entre cores)
+# ============================================================
+def _physical_cpu_count():
+    """Cores FÍSICOS si se pueden detectar, si no None.
+
+    En CPUs AMD Zen con SMT (2 hilos lógicos por core), fijar los hilos de
+    inferencia al nº de cores FÍSICOS suele rendir igual o mejor que usar los
+    lógicos (menos contención de caché/ALU). psutil lo da cross-platform y es
+    opcional: si no está, devolvemos None y el llamador cae a os.cpu_count().
+    """
+    try:
+        import psutil
+        n = psutil.cpu_count(logical=False)
+        return int(n) if n and n > 0 else None
+    except Exception:
+        return None
+
+
+def _resolve_thread_count(num_threads=None):
+    """Resuelve el nº de hilos: arg explícito > $CLARA_THREADS > físicos > lógicos.
+
+    Devuelve un int >= 1, o None si no se puede determinar (sin núcleos).
+    """
+    if num_threads is not None:
+        try:
+            n = int(num_threads)
+            return n if n > 0 else None
+        except (TypeError, ValueError):
+            return None
+    env = os.environ.get("CLARA_THREADS")
+    if env:
+        try:
+            n = int(env)
+            if n > 0:
+                return n
+        except ValueError:
+            pass
+    return _physical_cpu_count() or os.cpu_count() or 1
+
+
+def configure_cpu_threads(num_threads=None, prefer=None):
+    """Fija los hilos de CPU de torch (y OpenCV) UNA vez para todo el proceso.
+
+    `torch.set_num_threads` es GLOBAL al proceso, así que una sola llamada antes
+    de cargar el primer modelo cubre toda la familia torch que corra en CPU
+    (YOLO de personas en DirectML, ViT, GLM-OCR, PARSeq). NO cambia ningún
+    resultado numérico —sólo reparte los mismos cómputos entre más/menos cores—,
+    por eso es metric-safe. Best-effort: nunca lanza.
+
+    Precedencia del conteo: arg explícito > $CLARA_THREADS > cores físicos >
+    os.cpu_count(). `prefer` se acepta por simetría con el resto de la API (y por
+    si en el futuro se quiere no-op en GPU pura); hoy siempre configura, porque
+    aun con acelerador la CPU corre el resto del pipeline.
+
+    Devuelve el nº de hilos fijado, o None si no se pudo (torch ausente, etc.).
+    """
+    n = _resolve_thread_count(num_threads)
+    if not n:
+        return None
+    torch = _torch()
+    if torch is None:
+        return None
+    try:
+        torch.set_num_threads(int(n))
+    except Exception:
+        return None
+    # OpenCV comparte tiempo de CPU con la inferencia (decode/resize/cvtColor).
+    # Alinear su pool evita sobre-suscripción de hilos. Best-effort.
+    try:
+        import cv2
+        cv2.setNumThreads(int(n))
+    except Exception:
+        pass
+    return int(n)
+
+
 # ============================================================
 #  ONNX Runtime (VballNet, RTMPose)
 # ============================================================
@@ -203,15 +308,52 @@ def onnx_providers(prefer=None):
     return (providers, options)
 
 
-def make_ort_session(model_path, prefer=None, sess_options=None):
+def make_ort_session_options(num_threads=None, prefer=None):
+    """SessionOptions por defecto para CLARA: optimización de grafo + hilos.
+
+    - graph_optimization_level = ORT_ENABLE_ALL: fusión de operadores, constant
+      folding y eliminación de nodos redundantes. Son transformaciones
+      ALGEBRAICAMENTE EQUIVALENTES → la salida del modelo es idéntica, sólo se
+      evalúa más rápido. Metric-safe.
+    - intra_op_num_threads: cuántos hilos usa cada operador. Sólo afecta la parte
+      del grafo que corre en CPU (CPUExecutionProvider), no la que va a la iGPU,
+      y no cambia el resultado. En reparto iGPU+CPU (p.ej. VballNet en DirectML)
+      acelera los ops que caen a CPU.
+
+    Devuelve un ort.SessionOptions, o None si onnxruntime no está. Best-effort.
+    `prefer` se acepta por simetría de API (hoy no cambia las opciones).
+    """
+    ort = _ort()
+    if ort is None:
+        return None
+    try:
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        n = _resolve_thread_count(num_threads)
+        if n:
+            so.intra_op_num_threads = int(n)
+        return so
+    except Exception:
+        return None
+
+
+def make_ort_session(model_path, prefer=None, sess_options=None, num_threads=None):
     """Crea un InferenceSession repartido iGPU+CPU, con fallback a CPU.
 
     Si el EP de la iGPU está listado pero falla al inicializar (driver/dll que
     falta, modelo no soportado), reintenta en CPU en vez de reventar.
+
+    Si el caller no pasa `sess_options`, se construye el default de CLARA
+    (make_ort_session_options): optimización de grafo ORT_ENABLE_ALL + hilos
+    intra-op. Esto acelera VballNet sin que el caller tenga que saberlo, y es
+    metric-safe (no cambia la salida del modelo).
     """
     ort = _ort()
     if ort is None:
         raise ImportError("onnxruntime no instalado. pip install onnxruntime")
+    if sess_options is None:
+        sess_options = make_ort_session_options(num_threads=num_threads,
+                                                prefer=prefer)
     providers, options = onnx_providers(prefer)
     try:
         return ort.InferenceSession(

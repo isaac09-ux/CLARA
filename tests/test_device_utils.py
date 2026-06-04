@@ -22,20 +22,38 @@ import device_utils
 
 
 def _fake_torch(cuda=False, mps=False, xpu=None):
-    """Módulo torch falso. xpu=None simula un torch viejo sin atributo xpu."""
+    """Módulo torch falso. xpu=None simula un torch viejo sin atributo xpu.
+
+    Registra las llamadas a set_num_threads en m._num_threads para que los tests
+    de configure_cpu_threads verifiquen el conteo sin un torch real.
+    """
     m = types.ModuleType("torch")
     m.cuda = types.SimpleNamespace(is_available=lambda: cuda)
     m.backends = types.SimpleNamespace(
         mps=types.SimpleNamespace(is_available=lambda: mps))
     if xpu is not None:
         m.xpu = types.SimpleNamespace(is_available=lambda: xpu)
+    m._num_threads = []
+    m.set_num_threads = lambda n: m._num_threads.append(n)
     return m
+
+
+class _FakeSessionOptions:
+    """ort.SessionOptions falso: sólo guarda los atributos que CLARA fija."""
+    def __init__(self):
+        self.graph_optimization_level = None
+        self.intra_op_num_threads = 0
 
 
 def _fake_ort(providers):
     m = types.ModuleType("onnxruntime")
     m.get_available_providers = lambda: list(providers)
     m.__version__ = "0.0-fake"
+    # API que usa make_ort_session_options (additivo: no afecta tests previos).
+    m.GraphOptimizationLevel = types.SimpleNamespace(
+        ORT_DISABLE_ALL=0, ORT_ENABLE_BASIC=1,
+        ORT_ENABLE_EXTENDED=2, ORT_ENABLE_ALL=99)
+    m.SessionOptions = _FakeSessionOptions
     return m
 
 
@@ -60,6 +78,7 @@ def hardware(torch_mod="absent", ort_providers="absent", env=None):
     clean = dict(os.environ)
     clean.pop("CLARA_DEVICE", None)
     clean.pop("CLARA_OPENVINO_DEVICE", None)
+    clean.pop("CLARA_THREADS", None)
     clean.update(env)
     try:
         with mock.patch.dict(os.environ, clean, clear=True):
@@ -297,6 +316,120 @@ class TestNormalizeAndDescribe(unittest.TestCase):
             self.assertIn("PyTorch", text)
             self.assertIn("ONNX", text)
             self.assertIn("CPU", text)   # aviso de "todo en CPU"
+
+
+@contextmanager
+def _inject_module(name, mod):
+    """Inyecta (o ausenta con mod=None) un módulo en sys.modules y lo restaura."""
+    saved = sys.modules.get(name, "UNSET")
+    sys.modules[name] = mod      # None -> import lanza ModuleNotFoundError
+    try:
+        yield
+    finally:
+        if saved == "UNSET":
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = saved
+
+
+class TestConfigureCpuThreads(unittest.TestCase):
+    """Hilos de CPU: metric-safe (sólo reparten cómputo, no cambian salidas)."""
+
+    def test_explicit_arg_sets_threads(self):
+        t = _fake_torch()
+        with hardware(torch_mod=t):
+            n = device_utils.configure_cpu_threads(num_threads=5)
+        self.assertEqual(n, 5)
+        self.assertEqual(t._num_threads, [5])
+
+    def test_env_var_used_when_no_arg(self):
+        t = _fake_torch()
+        with hardware(torch_mod=t, env={"CLARA_THREADS": "7"}):
+            n = device_utils.configure_cpu_threads()
+        self.assertEqual(n, 7)
+        self.assertEqual(t._num_threads, [7])
+
+    def test_explicit_arg_beats_env(self):
+        t = _fake_torch()
+        with hardware(torch_mod=t, env={"CLARA_THREADS": "7"}):
+            n = device_utils.configure_cpu_threads(num_threads=3)
+        self.assertEqual(n, 3)
+        self.assertEqual(t._num_threads, [3])
+
+    def test_default_is_positive_and_applied(self):
+        t = _fake_torch()
+        with hardware(torch_mod=t):
+            n = device_utils.configure_cpu_threads()
+        self.assertIsInstance(n, int)
+        self.assertGreaterEqual(n, 1)
+        self.assertEqual(t._num_threads, [n])   # se aplicó el conteo resuelto
+
+    def test_no_torch_returns_none_and_no_throw(self):
+        with hardware(torch_mod="absent"):
+            self.assertIsNone(device_utils.configure_cpu_threads(4))
+
+    def test_invalid_count_returns_none(self):
+        t = _fake_torch()
+        with hardware(torch_mod=t):
+            self.assertIsNone(device_utils.configure_cpu_threads(0))
+            self.assertIsNone(device_utils.configure_cpu_threads(-2))
+            self.assertIsNone(device_utils.configure_cpu_threads("abc"))
+        self.assertEqual(t._num_threads, [])    # nunca tocó set_num_threads
+
+
+class TestOrtSessionOptions(unittest.TestCase):
+    """SessionOptions por defecto: ORT_ENABLE_ALL + intra_op (metric-safe)."""
+
+    def test_enables_all_graph_opt_and_threads(self):
+        with hardware(ort_providers=["CPUExecutionProvider"]):
+            import onnxruntime as fort
+            so = device_utils.make_ort_session_options(num_threads=4)
+            self.assertIsNotNone(so)
+            self.assertEqual(so.graph_optimization_level,
+                             fort.GraphOptimizationLevel.ORT_ENABLE_ALL)
+            self.assertEqual(so.intra_op_num_threads, 4)
+
+    def test_threads_from_env(self):
+        with hardware(ort_providers=["CPUExecutionProvider"],
+                      env={"CLARA_THREADS": "9"}):
+            so = device_utils.make_ort_session_options()
+        self.assertEqual(so.intra_op_num_threads, 9)
+
+    def test_none_without_onnxruntime(self):
+        with hardware(ort_providers="absent"):
+            self.assertIsNone(device_utils.make_ort_session_options(4))
+
+
+class TestTorchDirectmlDevice(unittest.TestCase):
+    """iGPU AMD/APU vía torch-directml para la familia torch (ViT)."""
+
+    @staticmethod
+    def _fake_dml(available=True, dev="DML0"):
+        m = types.ModuleType("torch_directml")
+        m.is_available = lambda: available
+        m.device = lambda: dev
+        return m
+
+    def test_returns_device_when_available(self):
+        with _inject_module("torch_directml", self._fake_dml(True, "DML0")):
+            self.assertEqual(device_utils.torch_directml_device("auto"), "DML0")
+            self.assertEqual(device_utils.torch_directml_device("gpu"), "DML0")
+            self.assertEqual(device_utils.torch_directml_device("dml"), "DML0")
+
+    def test_none_when_unavailable(self):
+        with _inject_module("torch_directml", self._fake_dml(available=False)):
+            self.assertIsNone(device_utils.torch_directml_device("auto"))
+
+    def test_none_when_module_absent(self):
+        with _inject_module("torch_directml", None):
+            self.assertIsNone(device_utils.torch_directml_device("auto"))
+
+    def test_cpu_or_other_prefer_returns_none(self):
+        # Aun con DML disponible, prefer cpu/cuda/mps NO debe usarlo.
+        with _inject_module("torch_directml", self._fake_dml(True, "DML0")):
+            self.assertIsNone(device_utils.torch_directml_device("cpu"))
+            self.assertIsNone(device_utils.torch_directml_device("cuda"))
+            self.assertIsNone(device_utils.torch_directml_device("mps"))
 
 
 if __name__ == "__main__":

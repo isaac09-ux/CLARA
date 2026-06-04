@@ -31,6 +31,13 @@ torchao>=0.9.0
 # en la y de cadera, índice de salto relativo).
 scipy>=1.10.0
 
+# Optional: detección de cores FÍSICOS para el default de hilos de CPU
+# (device_utils.configure_cpu_threads). Con SMT de AMD Zen, fijar los hilos de
+# inferencia a los cores físicos suele rendir igual o mejor que a los lógicos. Si
+# no está, CLARA cae a os.cpu_count() (lógicos) sin romperse. Override: --threads
+# / $CLARA_THREADS.
+psutil>=5.9.0
+
 # ViT appearance embeddings (--vit) y GLM-OCR (--identify).
 # GLM-OCR se añadió en transformers 5.1.0, así que ese es el piso para usar
 # identificación por número de jersey.

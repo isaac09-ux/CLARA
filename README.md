@@ -307,6 +307,37 @@ Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
 **mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver
 las notas en `requirements.txt`.
 
+### Reparto fino CPU↔iGPU (AMD y cía.)
+
+Más allá de poner cada motor en su chip, CLARA exprime el reparto **sin tocar las
+métricas** (mismas detecciones, mismo OCR, mismo score):
+
+- **Hilos de CPU** — al arrancar fija `torch.set_num_threads`/`cv2.setNumThreads`
+  una vez (global al proceso → cubre YOLO + ViT + OCR). Default = cores **físicos**
+  si tienes `psutil` (suele rendir más con SMT de AMD Zen), si no todos los
+  lógicos. Afínalo con `--threads N` o `CLARA_THREADS=N`. **Importante en AMD por
+  DirectML:** el YOLO de personas corre en CPU (ultralytics no toma el device DML),
+  así que el balón/OCR usan la iGPU y el threading de CPU es lo que más mueve la
+  aguja.
+- **ONNX optimizado** — VballNet corre con `ORT_ENABLE_ALL` + hilos intra-op
+  (optimización de grafo equivalente: misma salida, más rápido).
+- **Reparto CONCURRENTE** — con `--ball-detector vballnet` y una iGPU activa, la
+  pasada de VballNet (iGPU) corre **en paralelo** con el loop de YOLO (CPU): ambos
+  chips trabajan a la vez en vez de uno tras otro. Auto-ON cuando conviene;
+  desactívalo con `--no-parallel-ball` si vas corto de RAM (son dos decodificaciones
+  de video simultáneas). El resultado es **idéntico** al secuencial.
+
+```bash
+python src/clara.py video.mp4 --calibration cal.json \
+    --ball-detector vballnet --vballnet-model VballNetV1.onnx \
+    --threads 8            # 8 = tus cores FÍSICOS (Ryzen 8C/16T → prueba 8)
+```
+
+**Perillas opt-in con un poco de riesgo** (OFF por defecto, tú decides):
+`--imgsz 512` baja la resolución de YOLO (más rápido en CPU, pero **pierde recall**
+en jugadoras chicas/lejanas → revisa el score) y `--igpu-fp16` corre el ViT
+(`--vit`) en FP16 en la iGPU.
+
 ## Project structure
 
 ```

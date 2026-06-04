@@ -909,8 +909,11 @@ def main(argv=None):
 
     # Banner de reparto de dispositivo (mismo que el resto de CLARA).
     try:
-        from device_utils import describe
+        from device_utils import describe, configure_cpu_threads
         print(describe(args.device))
+        # Fija los hilos de CPU UNA vez (global al proceso): cubre el detector
+        # YOLO + PARSeq + GLM en CPU. Metric-safe (sólo reparte cómputo).
+        configure_cpu_threads(args.threads, args.device)
     except Exception:
         pass
 
