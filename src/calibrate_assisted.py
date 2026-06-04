@@ -81,8 +81,12 @@ def draw_overlay(frame, corners, court_size, ppm, half, active=-1, side_view=Fal
             for ay in (ch / 2 - 3, ch / 2 + 3):
                 al = to_img([[0, ay], [cw, ay]])
                 cv2.line(out, tuple(al[0]), tuple(al[1]), (0, 180, 0), 1)
-    except Exception:
-        pass
+    except (np.linalg.LinAlgError, cv2.error):
+        # Esquinas degeneradas a mitad de arrastre (colineales/repetidas): se
+        # avisa en el canvas en vez de tragar el error en silencio — sin esto
+        # el contorno desaparecía y parecía que el editor "funcionaba" igual.
+        cv2.putText(out, "homografia no invertible - separa las esquinas",
+                    (15, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
 
     for i, (x, y) in enumerate(corners.astype(int)):
         col = (0, 0, 255) if i == active else (0, 255, 255)
@@ -205,7 +209,7 @@ def pick_frame_and_corners(video, seg_model_path, conf, frame_idx, n_sample):
 # ============================================================
 def save_training_example(frame, final_corners, seed_corners, court_size,
                           video, frame_idx, half, side_view=False,
-                          labels_dir="data/court_labels"):
+                          labels_dir="data/court_labels", seed_method=None):
     """Guarda una corrección como EJEMPLO ETIQUETADO para el aprendizaje.
 
     Cada vez que el usuario revisa/arrastra las esquinas de SAM, capturamos:
@@ -251,11 +255,14 @@ def save_training_example(frame, final_corners, seed_corners, court_size,
         "frame_idx": int(frame_idx or 0),
         # VERDAD: 4 esquinas en orden TL,TR,BR,BL (px imagen)
         "corners_true": final.round(1).tolist(),
-        # SEMILLA del auto (SAM/seg) y error por esquina
+        # SEMILLA del auto y error por esquina. seed_method dice de DÓNDE salió
+        # la semilla ("seg" | "init_cal"); None = sin semilla automática (las
+        # esquinas default NO cuentan como intento del modelo — grabarlas como
+        # semilla envenenaba la señal de error del aprendizaje).
         "corners_seed": (seed.round(1).tolist() if seed is not None else None),
         "correction_px": corr,
         "max_correction_px": (round(float(max(corr)), 1) if corr else None),
-        "seed_method": "sam_or_seg",
+        "seed_method": seed_method,
     }
     label_path = d / f"{stem}.json"
     label_path.write_text(json.dumps(label, indent=2))
@@ -281,6 +288,10 @@ def main():
                          "iniciales (p.ej. la salida del motion-cal). Salta la seg.")
     ap.add_argument("--half", action="store_true",
                     help="media cancha 9x9 (default: cancha completa 9x18)")
+    ap.add_argument("--net-side", choices=["far", "near"], default="far",
+                    help="MEDIA cancha: extremo donde está la RED. far=lejana "
+                         "(default), near=cercana a cámara. En cancha completa "
+                         "se ignora (red al medio).")
     ap.add_argument("--side-view", action="store_true",
                     help="cámara al COSTADO (ves la cancha a lo ancho, 18m "
                          "horizontal). Corrige la orientación: sin esto la cal "
@@ -295,7 +306,14 @@ def main():
 
     if a.init_cal:                         # sembrar desde un cal.json (p.ej. motion-cal)
         cal0 = json.loads(Path(a.init_cal).read_text())
+        if not cal0.get("pixel_corners"):
+            raise SystemExit(
+                f"--init-cal {a.init_cal}: el cal.json no trae 'pixel_corners' "
+                "(probablemente lo generó una versión vieja de court_keypoints/"
+                "court_segmentation). Regenera el cal con la versión actual o "
+                "usa --court-seg-model para sembrar desde la segmentación.")
         corners = np.float32(cal0["pixel_corners"])
+        seed_method = "init_cal"
         cap = cv2.VideoCapture(a.video)
         cap.set(cv2.CAP_PROP_POS_FRAMES, a.frame or 0)
         ok, frame = cap.read()
@@ -306,6 +324,7 @@ def main():
     else:
         frame, corners = pick_frame_and_corners(
             a.video, a.court_seg_model, a.conf, a.frame, a.frames)
+        seed_method = "seg" if corners is not None else None
 
     if frame is None:                      # seg no detectó nada en ningún frame
         cap = cv2.VideoCapture(a.video)
@@ -319,13 +338,16 @@ def main():
     h, w = frame.shape[:2]
     if corners is None:
         corners = default_corners(w, h)
+        seed_method = None
         print("[asist] Sin esquinas auto: arrastra las 4 a las esquinas reales.")
     else:
         print("[asist] Esquinas iniciales de la segmentación. Ajusta las que estén mal.")
 
-    # Semilla = lo que el auto (SAM/seg) propuso ANTES de tu ajuste. La guardamos
-    # para que el aprendizaje sepa dónde el modelo acertó y dónde falló.
-    seed_corners = None if corners is None else np.asarray(corners, np.float32).copy()
+    # Semilla = lo que el AUTO (seg/init-cal) propuso ANTES de tu ajuste; el
+    # aprendizaje la usa para saber dónde el modelo acertó y dónde falló. Las
+    # esquinas default NO son una semilla (no las propuso ningún modelo).
+    seed_corners = (np.asarray(corners, np.float32).copy()
+                    if seed_method is not None else None)
 
     final = edit_corners(frame, corners, court_size, a.ppm, a.half,
                          side_view=a.side_view)
@@ -348,6 +370,12 @@ def main():
         # editor; el bbox del balón usa min/max, así que el orden no afecta.
         "pixel_corners": np.asarray(final).astype(int).tolist(),
         "half_court": bool(a.half),
+        # Borde donde está la red (metros). Cancha completa: al medio. Media
+        # cancha: lo fija --net-side (far = lejana = y=0 en la convención
+        # canónica). Sin esta clave clara.py asumía y=0 siempre, que en media
+        # cancha podía dejar las zonas 2/3/4 en el fondo.
+        "net_y": (court_size[1] / 2.0 if not a.half
+                  else (0.0 if a.net_side == "far" else float(court_size[1]))),
         "court_horizon_y": None,
         "max_person_height_ratio": 0.55,
         "max_person_width_ratio": 0.40,
@@ -366,7 +394,8 @@ def main():
     if not a.no_learn:
         lp = save_training_example(frame, final, seed_corners, court_size,
                                    a.video, a.frame, a.half,
-                                   side_view=a.side_view, labels_dir=a.labels_dir)
+                                   side_view=a.side_view, labels_dir=a.labels_dir,
+                                   seed_method=seed_method)
         if lp is not None:
             mc = json.loads(Path(lp).read_text()).get("max_correction_px")
             tag = (f"corrección máx {mc}px" if mc is not None
@@ -379,4 +408,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     main()

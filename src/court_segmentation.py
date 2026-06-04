@@ -259,6 +259,11 @@ def auto_calibrate_seg(video_path, model_path, conf=DEFAULT_CONF, ppm=40,
         "court_size_m": list(court_size_m),
         "pixels_per_meter": ppm,
         "homography_matrix": H,
+        # pixel_corners a nivel raíz (orden TL,TR,BR,BL): activa el filtro del
+        # balón EN PÍXELES de clara.py (ball_valid_region → pixel_polygon).
+        # Sin esta clave clara cae al filtro por proyección y pierde la mayoría
+        # de las detecciones aéreas del balón.
+        "pixel_corners": corners.astype(int).tolist(),
         "half_court": False,
         "court_horizon_y": None,
         "max_person_height_ratio": 0.55,
@@ -274,6 +279,8 @@ def auto_calibrate_seg(video_path, model_path, conf=DEFAULT_CONF, ppm=40,
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     p = argparse.ArgumentParser(
         description="Auto-calibración de cancha por SEGMENTACIÓN (sin entrenar)")
     p.add_argument("video")

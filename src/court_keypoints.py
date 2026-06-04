@@ -213,6 +213,17 @@ def auto_calibrate(video_path, model_path, kp_conf=DEFAULT_KP_CONF,
         print(f"[auto-cal]   Puntos usados: {homo['points_used']}")
         print(f"[auto-cal]   Confianza media: {homo['avg_confidence']}")
 
+    # pixel_corners a nivel raíz (orden TL,TR,BR,BL = P3,P2,P1,P0): activa el
+    # filtro del balón EN PÍXELES de clara.py (ball_valid_region). Solo se
+    # emite si las 4 esquinas se detectaron; con esquinas parciales se omite y
+    # clara cae al filtro por proyección (igual que antes).
+    corner_names = ("P3", "P2", "P1", "P0")
+    pixel_corners = None
+    if all(n in best_points for n in corner_names):
+        pixel_corners = [[int(round(best_points[n][0])),
+                          int(round(best_points[n][1]))]
+                         for n in corner_names]
+
     # Armar cal.json compatible con CLARA
     cal = {
         "_comment": "Generado por court_keypoints.py (auto-calibracion CLARA)",
@@ -232,10 +243,14 @@ def auto_calibrate(video_path, model_path, kp_conf=DEFAULT_KP_CONF,
             "avg_confidence": homo["avg_confidence"],
         },
     }
+    if pixel_corners is not None:
+        cal["pixel_corners"] = pixel_corners
     return cal
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     import argparse
     import json
 
