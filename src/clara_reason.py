@@ -14,7 +14,7 @@ LLM de **Ollama**:
 
   - LOCAL  (gratis): un modelo de texto en tu CPU/iGPU (llama3.1, qwen2.5...).
   - CLOUD  (clave de API): un modelo grande sin cargar tu máquina
-           (gpt-oss:120b, qwen3:235b...), misma API.
+           (glm-4.6:cloud, gpt-oss:120b...), misma API.
 
 NO usa Gemini. NO necesita el video: razona sobre el JSON métrico. Por eso es
 rápido aunque corra en CPU (un LLM de texto vuela comparado con un VLM-video).
@@ -42,7 +42,7 @@ Uso:
   # local (servidor en localhost, sin clave):
   python src/clara_reason.py out/full_run/scouting_data.json --local --model qwen2.5
   # cloud (export OLLAMA_API_KEY=...):
-  python src/clara_reason.py out/full_run/scouting_data.json --model gpt-oss:120b
+  python src/clara_reason.py out/full_run/scouting_data.json --model glm-4.6:cloud
 """
 import argparse
 import json
@@ -55,7 +55,7 @@ from pathlib import Path
 
 DEFAULT_CLOUD_HOST = "https://ollama.com"
 DEFAULT_LOCAL_HOST = "http://localhost:11434"
-DEFAULT_MODEL = "gpt-oss:120b"
+DEFAULT_MODEL = "glm-4.6:cloud"
 
 SYSTEM = (
     "Eres un scout profesional de voleibol con ojo tactico de alto nivel. "
@@ -193,7 +193,7 @@ def main():
     ap.add_argument("scouting_json", help="scouting_data.json de CLARA-CV")
     ap.add_argument("--model", default=DEFAULT_MODEL,
                     help=f"modelo Ollama (default {DEFAULT_MODEL}). Cloud: "
-                         "gpt-oss:120b, qwen3:235b; local: qwen2.5, llama3.1")
+                         "glm-4.6:cloud, gpt-oss:120b; local: qwen2.5, llama3.1")
     ap.add_argument("--local", action="store_true",
                     help="usa el server local (localhost:11434) sin API key")
     ap.add_argument("--host", default=None,
