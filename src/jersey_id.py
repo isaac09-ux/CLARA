@@ -256,7 +256,7 @@ class GlmOcrEngine:
     name = "glm"
 
     def __init__(self, model_id=GLM_OCR_MODEL, max_new_tokens=32, device=None,
-                 cpu_quantize=True, num_threads=None):
+                 cpu_quantize=False, num_threads=None):
         try:
             import torch
             from transformers import (AutoProcessor,
@@ -312,18 +312,33 @@ class GlmOcrEngine:
         self._model.to(self._device)
         self._model.eval()
 
-        # Cuantización dinámica INT8 (solo CPU): acelera las capas Linear del
-        # decoder sin reentrenar. Vía torchao (`quantize_` +
-        # Int8DynamicActivationInt8WeightConfig), reemplazo del deprecado
-        # torch.quantization.quantize_dynamic. `quantize_` MUTA in-place y
-        # devuelve None — NO reasignar self._model. Degrada con gracia si la
-        # arquitectura no la soporta.
+        # Cuantización INT8 del DECODER de lenguaje (opt-in, solo CPU).
+        #
+        # CLAVE: NO se cuantiza el encoder de visión (model.visual, CogViT).
+        # Cuantizar sus Linear CORROMPE la lectura del número — verificado sobre
+        # recortes nítidos: '21'->'IH'/'1', '4'->'X'/'B'. El filter_fn restringe
+        # quantize_ a las Linear bajo model.language_model (+ lm_head) y deja la
+        # visión en float32.
+        #
+        # OFF por default (cpu_quantize=False) porque, además, cuantizar SOLO el
+        # decoder salió MÁS LENTO que float32 en el CPU de prueba (overhead de
+        # quant/dequant sin kernels INT8 optimizados): el "speedup" del path que
+        # cuantizaba todo venía de la visión, justo lo que rompe el OCR. Se deja
+        # como opt-in por si en otro CPU el perfil difiere. Vía torchao
+        # `quantize_` (reemplazo del deprecado torch.quantization.quantize_dynamic);
+        # MUTA in-place y devuelve None — NO reasignar self._model. Degrada con
+        # gracia si torchao no está.
         if is_cpu and cpu_quantize:
             try:
                 from torchao.quantization import (
                     quantize_, Int8DynamicActivationInt8WeightConfig)
-                quantize_(self._model, Int8DynamicActivationInt8WeightConfig())
-                print("[jersey_id] CPU: cuantización dinámica INT8 activa.")
+                nn = torch.nn
+                quantize_(
+                    self._model, Int8DynamicActivationInt8WeightConfig(),
+                    filter_fn=lambda mod, fqn: (
+                        isinstance(mod, nn.Linear)
+                        and ("language_model" in fqn or fqn == "lm_head")))
+                print("[jersey_id] CPU: INT8 en el decoder (visión en fp32).")
             except Exception as e:
                 print(f"[jersey_id] CPU: cuantización no disponible ({e}); "
                       f"sigo en float32.")
@@ -467,7 +482,7 @@ class JerseyIdentifier:
                  fast_weight=1.0, strong_weight=1.0, agreement_bonus=0.5,
                  device=None,
                  glm_model_id=GLM_OCR_MODEL, max_new_tokens=32,
-                 ocr_max_side=448, cpu_quantize=True, num_threads=None,
+                 ocr_max_side=448, cpu_quantize=False, num_threads=None,
                  parseq_model=PARSEQ_DEFAULT,
                  fast_engine=None, strong_engine=None):
         """
@@ -495,8 +510,9 @@ class JerseyIdentifier:
         max_new_tokens    tope de tokens a generar por GLM (un dorsal es corto)
         ocr_max_side      lado máx. del recorte que se manda al OCR (menos
                           tokens de visión = menos cómputo; clave en CPU)
-        cpu_quantize      en CPU, cuantiza GLM a INT8 dinámico (acelera el
-                          decoder). Degrada con gracia si falla.
+        cpu_quantize      en CPU, cuantiza SOLO el decoder de GLM a INT8 (nunca
+                          el encoder de visión, lo corrompe). OFF por default:
+                          en pruebas no aceleró vs float32. Opt-in.
         num_threads       hilos de torch en CPU (None = todos los cores)
         parseq_model      entrypoint de torch.hub para PARSeq ('parseq' = small)
         fast_engine/strong_engine  inyección de motores (tests); si se dan, no
@@ -877,8 +893,11 @@ def main(argv=None):
     ap.add_argument("--ocr-max-side", type=int, default=448,
                     help="lado máx. del recorte que ve el OCR; bajarlo acelera "
                          "mucho en CPU (menos tokens de visión)")
-    ap.add_argument("--no-quantize", action="store_true",
-                    help="desactiva la cuantización INT8 dinámica en CPU (GLM)")
+    ap.add_argument("--quantize", action="store_true",
+                    help="(experimental) cuantiza el DECODER de GLM a INT8 en "
+                         "CPU. OFF por default: en las pruebas NO aceleró vs "
+                         "float32 y la visión NUNCA se cuantiza (la corrompe). "
+                         "Requiere torchao")
     ap.add_argument("--threads", type=int, default=None,
                     help="hilos de torch en CPU (default: todos los cores)")
     ap.add_argument("--max-new-tokens", type=int, default=32,
@@ -898,7 +917,7 @@ def main(argv=None):
     identifier = JerseyIdentifier(
         roster_path=args.roster, engine=args.engine,
         parseq_model=args.parseq_model, device=args.device,
-        ocr_max_side=args.ocr_max_side, cpu_quantize=not args.no_quantize,
+        ocr_max_side=args.ocr_max_side, cpu_quantize=args.quantize,
         num_threads=args.threads, max_new_tokens=args.max_new_tokens)
     mode = "cerrado (roster)" if args.roster else "abierto (descubrir)"
     print(f"[jersey_id] modo {mode} · motores: "

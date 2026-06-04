@@ -144,13 +144,15 @@ iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
 
 **CPU optimizations:** on CPU the cascade itself is the biggest win — PARSeq-small
 is tiny and fast, so it clears most frames and the heavy VLM only fires on the
-hard ones. GLM-OCR additionally runs with dynamic INT8 quantization (via
-`torchao`, install it for the speedup; otherwise it falls back to float32), a
-capped image resolution (`--ocr-max-side`, default 448 — fewer vision tokens),
-all cores (`--threads`), and `inference_mode`. Tune for speed: lower
-`--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), raise `--stride` /
-`--id-stride`, or force `--id-engine parseq` to skip the VLM entirely. Disable
-quantization with `--no-quantize`. Force device with `--device cpu`.
+hard ones. GLM-OCR runs in float32 with a capped image resolution
+(`--ocr-max-side`, default 448 — fewer vision tokens), all cores (`--threads`),
+and `inference_mode`. INT8 quantization is **off by default**: quantizing the
+vision encoder corrupts the read (it turned `21`→`IH` on clean crops) and
+decoder-only INT8 gave no CPU speedup over float32 — enable the safe
+decoder-only variant with `--quantize` if your CPU benefits. Tune for speed:
+lower `--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), raise `--stride`
+/ `--id-stride`, or force `--id-engine parseq` to skip the VLM entirely. Force
+device with `--device cpu`.
 
 ### Standalone: descubrir el roster (`jersey_id.py`)
 
