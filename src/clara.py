@@ -642,6 +642,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         roi_margin_m=2.0,
         use_roi=True,
         track_court=False,
+        person_imgsz=None,
         save_diagnostic=True):
 
     out = Path(output_dir)
@@ -851,6 +852,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # frame, el IoU cae por debajo de match_thresh y ByteTrack crea un
     # ID nuevo -> tracks fragmentados. El submuestreo para analitica se
     # hace DESPUES, en el loop, no aqui.
+    # Resolución de detección. El default de YOLO (640) downscalea frames anchos
+    # y PIERDE a las jugadoras chicas del fondo (vista frontal/lejana): a 640 se
+    # detectan ~la mitad de las lejanas que a tamaño nativo. Auto = lado mayor
+    # del frame, cap 1280 (sweet spot recall/velocidad en CPU). --imgsz lo fija.
+    eff_imgsz = person_imgsz if person_imgsz else min(max(int(W), int(Hf)), 1280)
     results = person_model.track(
         source=video_path,
         persist=True,
@@ -858,6 +864,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         classes=classes_to_track,
         conf=min(person_conf, ball_conf),
         device=yolo_device,
+        imgsz=eff_imgsz,
         verbose=False,
         stream=True,
     )
@@ -1849,6 +1856,11 @@ if __name__ == "__main__":
                    help="Calibración ADAPTABLE: sigue la cancha por flujo óptico "
                         "y actualiza la homografía frame a frame (para cámara en "
                         "movimiento). Arranca de la cal dada y la mantiene al día.")
+    p.add_argument("--imgsz", type=int, default=None,
+                   help="Resolución de detección de personas (YOLO). Default: "
+                        "lado mayor del frame, cap 1280. Subirlo mejora el recall "
+                        "de jugadoras LEJANAS/chicas (vista frontal); bajarlo "
+                        "acelera en CPU a costa de recall lejano.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -1891,7 +1903,8 @@ if __name__ == "__main__":
             id_engine=a.id_engine,
             roi_margin_m=a.roi_margin,
             use_roi=not a.no_roi,
-            track_court=a.track_court)
+            track_court=a.track_court,
+            person_imgsz=a.imgsz)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.
