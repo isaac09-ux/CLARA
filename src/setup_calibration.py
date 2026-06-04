@@ -54,7 +54,7 @@ def build_cal(points, video_path, frame_shape, half_court=False,
 
 
 def calibrate(video_path, out_path, half_court=False, frame_idx=None,
-              net_side="far"):
+              net_side="far", ppm=40):
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx or total // 2)
@@ -94,7 +94,7 @@ def calibrate(video_path, out_path, half_court=False, frame_idx=None,
         if k == ord('r'): points.clear(); print("[reiniciado]")
     cv2.destroyAllWindows()
 
-    cal = build_cal(points, video_path, frame.shape, half_court, net_side)
+    cal = build_cal(points, video_path, frame.shape, half_court, net_side, ppm)
     Path(out_path).write_text(json.dumps(cal, indent=2))
     print(f"\n[✓] Calibración guardada en {out_path}")
 
@@ -109,5 +109,8 @@ if __name__ == "__main__":
                    help="MEDIA cancha: extremo donde está la RED. far=lejana "
                         "(default), near=cercana a cámara.")
     p.add_argument("--frame", type=int, default=None)
+    p.add_argument("--ppm", type=int, default=40,
+                   help="pixels_per_meter del topdown (default 40). build_cal "
+                        "ya lo soportaba; ahora el CLI lo expone.")
     a = p.parse_args()
-    calibrate(a.video, a.out, a.half_court, a.frame, a.net_side)
+    calibrate(a.video, a.out, a.half_court, a.frame, a.net_side, ppm=a.ppm)

@@ -57,6 +57,16 @@ class TestValidateCalibration(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             clara.validate_calibration(cal)
 
+    def test_homografia_con_nan_da_error(self):
+        # NaN/Inf pasan el chequeo de forma pero envenenan TODAS las
+        # proyecciones en silencio (la corrida sale "vacía" sin explicación).
+        for malo in (float("nan"), float("inf")):
+            cal = _cal_ok()
+            cal["homography_matrix"][1][1] = malo
+            with self.assertRaises(RuntimeError) as cm:
+                clara.validate_calibration(cal)
+            self.assertIn("finito", str(cm.exception))
+
     def test_ppm_invalido_da_error(self):
         cal = _cal_ok()
         cal["pixels_per_meter"] = 0

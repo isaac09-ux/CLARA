@@ -112,6 +112,14 @@ def validate_calibration(cal, source="cal.json"):
             and all(isinstance(r, (list, tuple)) and len(r) == 3 for r in hm)):
         raise RuntimeError(
             f"Calibración inválida ({source}): homography_matrix debe ser 3x3.")
+    if not all(isinstance(v, (int, float)) and np.isfinite(v)
+               for r in hm for v in r):
+        # NaN/Inf pasan el chequeo de forma pero envenenan TODAS las
+        # proyecciones aguas abajo en silencio (is_in_court los filtra sin
+        # avisar y la corrida sale "vacía" sin explicación).
+        raise RuntimeError(
+            f"Calibración inválida ({source}): homography_matrix contiene "
+            "valores no finitos (NaN/Inf). Regenera el cal.json.")
     cs = cal["court_size_m"]
     if not (isinstance(cs, (list, tuple)) and len(cs) == 2):
         raise RuntimeError(
@@ -748,6 +756,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             cal_src = "auto-calibración"
             (out / "cal_auto.json").write_text(json.dumps(cal, indent=2))
             print(f"[•] Auto-calibracion OK — guardada en {out/'cal_auto.json'}")
+            if not auto_cal.get("pixel_corners"):
+                # court_keypoints puede omitir pixel_corners con esquinas
+                # parciales → el filtro del balón degradará a proyección y
+                # perderá la mayoría de las detecciones aéreas. Avisar AQUÍ,
+                # fuerte, no solo con el print chico de más abajo.
+                print("⚠⚠ La auto-calibración NO trae pixel_corners: el filtro "
+                      "del balón correrá DEGRADADO (modo proyección). Para el "
+                      "filtro completo recalibra con otro backend "
+                      "(--court-sam / --court-motion) o calibrate_assisted.")
         elif calibration_path is not None:
             print("[•] Auto-calibracion fallo — usando cal.json manual.")
             cal = json.loads(Path(calibration_path).read_text())

@@ -40,9 +40,10 @@ except ImportError:
 # Configuracion
 # --------------------------------------------------------------------------
 
-# Modelo. Si cambia el nombre, verificalo en AI Studio y editalo aqui.
+# Modelo. Si cambia el nombre, verificalo en AI Studio. Override sin tocar
+# código: variable de entorno GEMINI_MODEL (o el flag --model, que gana).
 # Para razonamiento tactico conviene el Pro sobre el Flash.
-MODEL = "gemini-3-pro"
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3-pro")
 
 # Temperatura baja = lecturas mas consistentes y aterrizadas, menos invento.
 TEMPERATURE = 0.2
@@ -157,14 +158,28 @@ def subir_y_esperar(client, ruta_video):
 def analizar(client, archivo):
     """Manda el clip + prompt y devuelve el dict de scouting."""
     print(f"[2/3] Analizando con {MODEL} ...")
-    respuesta = client.models.generate_content(
-        model=MODEL,
-        contents=[archivo, PROMPT],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=TEMPERATURE,
-        ),
-    )
+    try:
+        respuesta = client.models.generate_content(
+            model=MODEL,
+            contents=[archivo, PROMPT],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=TEMPERATURE,
+            ),
+        )
+    except Exception as e:
+        msg = str(e)
+        if any(s in msg.lower() for s in ("not found", "404", "permission",
+                                          "model", "invalid")):
+            # El modelo configurado no existe / no está habilitado para esta
+            # API key (los nombres cambian; el Pro suele requerir billing).
+            raise SystemExit(
+                f"[clara_vlm] ✗ Gemini rechazó el modelo '{MODEL}': {msg[:300]}\n"
+                "  Revisa el nombre vigente en AI Studio "
+                "(https://aistudio.google.com) y pásalo con --model o la "
+                "variable GEMINI_MODEL. Para probar gratis suele servir un "
+                "modelo Flash; los Pro requieren billing.")
+        raise
 
     texto = (respuesta.text or "").strip()
     # Cinturon de seguridad por si el modelo envuelve en ```json
