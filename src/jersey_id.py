@@ -91,6 +91,9 @@ import numpy as np
 # Índices de keypoints COCO usados para recortar la zona del número.
 L_SHOULDER, R_SHOULDER = 5, 6
 L_HIP, R_HIP = 11, 12
+# Confianza mínima por keypoint de pose para fiarse del recorte por torso
+# (antes era un 0.3 hardcodeado dentro de torso_crop — ahora es tuneable).
+TORSO_POSE_CONF = 0.3
 
 # ID del modelo en Hugging Face Hub.
 GLM_OCR_MODEL = "zai-org/GLM-OCR"
@@ -185,9 +188,10 @@ def torso_crop(frame, bbox, pose=None, pad=0.18):
     if pose is not None:
         kp = pose.get("kp")
         sc = pose.get("sc")
-        if kp is not None and sc is not None and len(kp) > R_HIP:
+        if (kp is not None and sc is not None
+                and len(kp) > R_HIP and len(sc) > R_HIP):
             idx = [L_SHOULDER, R_SHOULDER, L_HIP, R_HIP]
-            if all(sc[i] >= 0.3 for i in idx):
+            if all(sc[i] >= TORSO_POSE_CONF for i in idx):
                 xs = [kp[i][0] for i in idx]
                 ys = [kp[i][1] for i in idx]
                 cx1, cx2 = min(xs), max(xs)
@@ -952,4 +956,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     main()

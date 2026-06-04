@@ -224,17 +224,33 @@ def main():
 
     print(f"[clara_reason] Razonando con {args.model} en {host} "
           f"({'hibrido +imgs' if images else 'solo metricas'})...")
-    raw = ollama_chat(host, api_key, args.model,
-                      [{"role": "system", "content": SYSTEM},
-                       {"role": "user", "content": prompt}],
-                      images=images or None)
+    try:
+        raw = ollama_chat(host, api_key, args.model,
+                          [{"role": "system", "content": SYSTEM},
+                           {"role": "user", "content": prompt}],
+                          images=images or None)
+    finally:
+        # Los keyframes son temporales (se escriben junto al video); sin esto
+        # se acumulaban _kf_*.jpg en cada corrida con --keyframes.
+        for p in images:
+            try:
+                Path(p).unlink()
+            except OSError:
+                pass
 
     try:
         scouting = json.loads(raw)
     except json.JSONDecodeError:
         # cinturon: el modelo a veces envuelve en ```json
         t = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        scouting = json.loads(t)
+        try:
+            scouting = json.loads(t)
+        except json.JSONDecodeError as e:
+            # El modelo no devolvió JSON ni con el cinturón: mostrar QUÉ
+            # devolvió en vez de morir con un traceback críptico.
+            raise SystemExit(
+                f"[clara_reason] ✗ El modelo no devolvió JSON válido ({e}).\n"
+                f"Respuesta cruda (primeros 500 chars):\n{raw[:500]}")
 
     out = {
         "source": "CLARA-REASON",
@@ -279,4 +295,6 @@ def extraer_keyframes(video, n, data):
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     main()

@@ -115,7 +115,7 @@ class TestAttribution(unittest.TestCase):
                 {"frame": 60, "court_x": 8.0, "court_y": 8.0}],
         }
         ball_by_frame = {50: {"frame": 50, "court_x": 1.2, "court_y": 1.0}}
-        out = tm.attribute_touches(touches, tracks, ball_by_frame, ppm=40)
+        out = tm.attribute_touches(touches, tracks, ball_by_frame)
         self.assertEqual(out[0]["track_id"], 1)
         self.assertLessEqual(out[0]["player_distance_m"], tm.MAX_ATTRIBUTION_DIST_M)
 
@@ -124,7 +124,7 @@ class TestAttribution(unittest.TestCase):
         tracks = {2: [{"frame": 40, "court_x": 8.0, "court_y": 8.0},
                       {"frame": 60, "court_x": 8.0, "court_y": 8.0}]}
         ball_by_frame = {50: {"frame": 50, "court_x": 50.0, "court_y": 50.0}}
-        out = tm.attribute_touches(touches, tracks, ball_by_frame, ppm=40)
+        out = tm.attribute_touches(touches, tracks, ball_by_frame)
         self.assertIsNone(out[0]["track_id"])
 
 
@@ -176,9 +176,62 @@ class TestRunEndToEnd(unittest.TestCase):
                 enriched = json.load(f)
             self.assertEqual(enriched["touch_machine_version"], tm.VERSION)
             self.assertGreaterEqual(len(enriched["touches"]), 2)
-            self.assertGreaterEqual(len(enriched["rallies"]), 1)
-            # rallies serializadas no arrastran la lista anidada de touches.
-            self.assertNotIn("touches", enriched["rallies"][0])
+            self.assertGreaterEqual(len(enriched["touch_rallies"]), 1)
+            # touch_rallies serializadas no arrastran la lista anidada de touches.
+            self.assertNotIn("touches", enriched["touch_rallies"][0])
+
+    def test_preserva_rallies_de_clara_y_usa_fps_del_json(self):
+        """El JSON de CLARA trae `rallies` (segment_rallies) y `fps`; antes
+        touch_machine PISABA rallies con su propio esquema e INFERÍA el fps."""
+        clara_rallies = [{"start_frame": 0, "end_frame": 100,
+                          "duration_s": 1.7, "serve_side": "A"}]
+        scouting = {
+            "duration_s": 2.0,
+            "fps": 60.0,
+            "rallies": clara_rallies,
+            "ball_track": mk_ball_track(),
+            "track_samples": [
+                {"id": 1, "samples": [{"frame": f, "court_x": 14.0,
+                                       "court_y": 5.0}
+                                      for f in range(0, 120, 5)]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            inp = os.path.join(d, "scouting_data.json")
+            outp = os.path.join(d, "enriched.json")
+            with open(inp, "w") as f:
+                json.dump(scouting, f)
+            tm.run(inp, out_path=outp, plot=False)
+            with open(outp) as f:
+                enriched = json.load(f)
+            # rallies de CLARA intactos (serve_side incluido); los de toques
+            # viven aparte en touch_rallies.
+            self.assertEqual(enriched["rallies"], clara_rallies)
+            self.assertIn("touch_rallies", enriched)
+
+
+class TestSpacingEscalaConFps(unittest.TestCase):
+    def test_detect_touches_usa_fps_para_el_spacing(self):
+        """MIN_TOUCH_SPACING_S se convierte a frames con el fps real: dos
+        quiebres a 8 frames se separan a 30fps (dist=6) pero se funden en un
+        pico a 60fps (dist=12)."""
+        # Trayectoria con quiebres de 90° en frames 30 y 38 (a 8 frames).
+        segs = [(12.0, 0.0), (0.0, 12.0), (-12.0, 0.0)]
+        out, x, y = [], 200.0, 200.0
+        for f in range(0, 70):
+            seg = 0 if f < 30 else (1 if f < 38 else 2)
+            vx, vy = segs[seg]
+            out.append({"frame": f, "img_x": x, "img_y": y,
+                        "court_x": x / 40.0, "court_y": y / 40.0, "conf": 0.9})
+            x, y = x + vx, y + vy
+        ball = tm.reconstruct_ball(out, tm.MAX_GAP_INTERP_FRAMES,
+                                   tm.SMOOTH_WINDOW)
+        t30, _, _ = tm.detect_touches(ball, fps=30)
+        t60, _, _ = tm.detect_touches(ball, fps=60)
+        self.assertGreaterEqual(len(t30), len(t60),
+                                "a menor fps el spacing en frames debe bajar")
+        self.assertGreaterEqual(len(t30), 2,
+                                "a 30fps ambos quiebres deben separarse")
 
 
 if __name__ == "__main__":

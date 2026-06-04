@@ -92,6 +92,37 @@ BALL_MAX_JUMP_PX_PER_FRAME = 0.09  # salto máximo del balón entre frames,
 # ============================================================
 #  GEOMETRÍA
 # ============================================================
+def validate_calibration(cal, source="cal.json"):
+    """Valida que el dict de calibración traiga lo que clara necesita.
+
+    Lo escriben 6 generadores distintos (setup_calibration, calibrate_assisted,
+    court_segmentation, court_keypoints, court_motion_calibration, SAM); un
+    cal.json editado a mano con un typo moría más abajo con un KeyError
+    críptico. Aquí falla con un RuntimeError accionable ANTES de tocar el video.
+    """
+    required = ("homography_matrix", "court_size_m", "pixels_per_meter")
+    missing = [k for k in required if k not in cal]
+    if missing:
+        raise RuntimeError(
+            f"Calibración inválida ({source}): faltan las claves {missing}. "
+            "Regenera el cal.json (setup_calibration.py / calibrate_assisted.py "
+            "/ auto-cal) o corrige el typo.")
+    hm = cal["homography_matrix"]
+    if not (isinstance(hm, (list, tuple)) and len(hm) == 3
+            and all(isinstance(r, (list, tuple)) and len(r) == 3 for r in hm)):
+        raise RuntimeError(
+            f"Calibración inválida ({source}): homography_matrix debe ser 3x3.")
+    cs = cal["court_size_m"]
+    if not (isinstance(cs, (list, tuple)) and len(cs) == 2):
+        raise RuntimeError(
+            f"Calibración inválida ({source}): court_size_m debe ser "
+            "[ancho, largo] en metros (p.ej. [9, 18]).")
+    if not isinstance(cal["pixels_per_meter"], (int, float)) or \
+            cal["pixels_per_meter"] <= 0:
+        raise RuntimeError(
+            f"Calibración inválida ({source}): pixels_per_meter debe ser > 0.")
+
+
 def project(H, x, y):
     pt = np.array([[[x, y]]], dtype=np.float32)
     return cv2.perspectiveTransform(pt, np.array(H))[0][0]
@@ -415,7 +446,15 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
                                   verbose, use_cache=use_cache,
                                   cache_path=cache_path, device=device)
     out = []
+    n_malformed = 0
     for d in raw:
+        # Defensa contra entradas malformadas: `raw` puede venir del cache de
+        # disco (.vballnet_cache.json), que pudo quedar truncado/corrupto o
+        # generado por una versión vieja. Saltarlas en vez de KeyError.
+        if not isinstance(d, dict) or any(
+                k not in d for k in ("frame", "x", "y", "confidence")):
+            n_malformed += 1
+            continue
         # bbox sintético desde (x, y, radius) para reusar classify_detection.
         # Sólo importa el borde inferior (y2) para el filtro de balón —
         # is_ball=True salta los checks de altura/ancho relativos al frame.
@@ -440,13 +479,16 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
             "court_y": float(cy_m) / ppm,
             "conf": d["confidence"],
         })
+    if n_malformed:
+        print(f"⚠ VballNet: {n_malformed} detecciones malformadas ignoradas "
+              "(cache viejo/corrupto — borra el .vballnet_cache.json si persiste).")
     return out
 
 
 # ============================================================
 #  TRACK STITCHING
 # ============================================================
-def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
+def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                   track_embeddings=None, min_sim=0.55, aliases=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
@@ -462,7 +504,6 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
         raw_tracks: dict {tid: [samples]} — cada sample tiene 'frame',
                     'court_x', 'court_y'
         fps: frames por segundo del video
-        stride: cada cuantos frames se muestreo
         max_gap_s: hueco temporal maximo para considerar union
         max_jump_m: salto espacial maximo permitido
         aliases: dict OPCIONAL que se RELLENA in-place con el mapa
@@ -692,11 +733,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
         if auto_cal is not None:
             cal = auto_cal
+            cal_src = "auto-calibración"
             (out / "cal_auto.json").write_text(json.dumps(cal, indent=2))
             print(f"[•] Auto-calibracion OK — guardada en {out/'cal_auto.json'}")
         elif calibration_path is not None:
             print("[•] Auto-calibracion fallo — usando cal.json manual.")
             cal = json.loads(Path(calibration_path).read_text())
+            cal_src = str(calibration_path)
         else:
             raise RuntimeError(
                 "Auto-calibracion fallo y no se dio --calibration manual. "
@@ -709,6 +752,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 "--court-model modelo.pt"
             )
         cal = json.loads(Path(calibration_path).read_text())
+        cal_src = str(calibration_path)
+    # Falla claro y temprano si al cal le falta una clave requerida (typo,
+    # cal viejo, JSON editado a mano) — antes esto era un KeyError críptico.
+    validate_calibration(cal, source=cal_src)
     H = np.array(cal["homography_matrix"])
     # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
     # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
@@ -742,6 +789,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     Hf = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
+    if not fps or fps <= 0:
+        # Algunos codecs/containers reportan FPS 0 — sin este guard, todo lo
+        # que divide por fps (duración, stitching, rallies) muere con
+        # ZeroDivisionError. 30 es el fallback menos malo para video de celular.
+        print(f"⚠ El video reporta FPS inválido ({fps}); asumiendo 30. "
+              "Las duraciones pueden quedar desfasadas.")
+        fps = 30.0
 
     print(f"\n┌─ CLARA v0.8 ─────────────────────────────")
     print(f"│ Video: {Path(video_path).name}")
@@ -835,6 +889,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     rejected_counts = defaultdict(int)
     ball_detections = []
     samples_processed = 0
+
+    # Validar los modelos de balón ANTES del tracking (la parte cara): un
+    # --ball-model con typo se saltaba EN SILENCIO (y classes_to_track ya
+    # había excluido la clase 32) → corrida entera sin un solo balón.
+    if ball_detector == "yolo" and ball_model_path \
+            and not Path(ball_model_path).exists():
+        raise FileNotFoundError(
+            f"--ball-model no encontrado: {ball_model_path}. "
+            "Revisa la ruta o quita el flag para usar el YOLO base (clase 32).")
+    if ball_detector == "vballnet" and (
+            vballnet_model is None or not Path(vballnet_model).exists()):
+        raise FileNotFoundError(
+            "Para --ball-detector vballnet necesitas --vballnet-model <ruta .onnx>"
+        )
 
     classes_to_track = [0] if (ball_detector != "yolo" or ball_model_path) else [0, 32]
 
@@ -1015,7 +1083,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
 
     # ─── Detección de balón ───
-    if ball_detector == "yolo" and ball_model_path and Path(ball_model_path).exists():
+    if track_court and (ball_detector == "vballnet" or ball_model_path):
+        # Limitación conocida: la pasada de balón corre DESPUÉS del loop, así
+        # que sus court_x/court_y se proyectan con la H del ÚLTIMO frame. Con
+        # cámara en movimiento eso desfasa las coords de cancha del balón
+        # (img_x/img_y no se afectan). TODO: retener {frame: H} del tracker.
+        print("⚠ --track-court + balón: court_x/court_y del balón usan la "
+              "homografía FINAL del clip; con cámara en movimiento tómalas "
+              "como aproximadas (img_x/img_y sí son exactas).")
+    if ball_detector == "yolo" and ball_model_path:
         print(f"\n[•] Detectando balón con modelo custom YOLO26...")
         ball_model = YOLO(ball_model_path)
         cap = cv2.VideoCapture(video_path)
@@ -1050,10 +1126,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         cap.release()
 
     elif ball_detector == "vballnet":
-        if vballnet_model is None or not Path(vballnet_model).exists():
-            raise FileNotFoundError(
-                "Para --ball-detector vballnet necesitas --vballnet-model <ruta .onnx>"
-            )
         print(f"\n[•] Detectando balón con VballNet (stride={vballnet_stride})...")
         ball_detections.extend(
             detect_balls_vballnet(video_path, vballnet_model, H, ppm,
@@ -1091,7 +1163,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit_embedder:
         from vit_processor import aggregate_track_embeddings
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
-    raw_tracks = stitch_tracks(raw_tracks, fps, stride,
+    raw_tracks = stitch_tracks(raw_tracks, fps,
                                max_gap_s=5.0, max_jump_m=6.0,
                                track_embeddings=track_emb_pre or None,
                                aliases=stitch_aliases)
@@ -1176,7 +1248,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                      court_w, court_h, margin=2)]
         ball_filter_mode = "court_projection_fallback"
     ball_before_tracking = len(ball_clean)
-    ball_clean = filter_ball_tracks(ball_clean, stride=stride, frame_w=W)
+    # max_gap escala con el stride del DETECTOR DE BALÓN activo: vballnet corre
+    # a vballnet_stride (típicamente 1), no al stride de personas — usar el de
+    # personas inflaba la tolerancia de hueco y podía pegar tracks ajenos.
+    ball_stride = vballnet_stride if ball_detector == "vballnet" else stride
+    ball_clean = filter_ball_tracks(ball_clean, stride=ball_stride, frame_w=W)
     ball_isolated_dropped = ball_before_tracking - len(ball_clean)
     if ball_isolated_dropped > 0:
         rejected_counts["ball_isolated"] = ball_isolated_dropped
@@ -1242,9 +1318,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     ]
                     if kf_sides:
                         knee_vals.append(float(np.mean(kf_sides)))
+                n_pose = sum(1 for s in samples if s.get("pose"))
                 if lean_vals or stance_vals or knee_vals:
                     pose_stats[tid] = {
-                        "samples_with_pose": len(lean_vals),
+                        # Muestras con pose VÁLIDA (cualquier métrica) — antes
+                        # contaba solo los éxitos de torso_lean, subestimando.
+                        "samples_with_pose": n_pose,
                         "torso_lean_deg_avg": (round(float(np.mean(lean_vals)), 1)
                                                 if lean_vals else None),
                         "torso_lean_deg_max": (round(float(np.max(lean_vals)), 1)
@@ -1273,6 +1352,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "video": Path(video_path).name,
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
+        # fps y ppm explícitos: los post-procesadores (touch_machine) los
+        # necesitan — antes touch_machine INFERÍA el fps del último frame con
+        # balón (mal si el balón no llega al final del clip).
+        "fps": round(float(fps), 3),
+        "pixels_per_meter": ppm,
         "stride": stride,
         "samples_processed": samples_processed,
         "court_size_m": [court_w, court_h],
@@ -1346,7 +1430,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # lado de cancha. En un set el equipo ES el lado de la red, así que `side`
         # es una señal de equipo confiable cuando la apariencia no alcanza —
         # mejor eso que dejar `team` vacío (es lo que documenta assign_teams).
-        team = teams.get(tid) if team_sep >= 0.15 else side
+        # `or side`: si el clustering pasó el gate pero este track quedó fuera
+        # del dict (falla parcial), cae a la geometría en vez de team=None.
+        team = (teams.get(tid) or side) if team_sep >= 0.15 else side
         emb = track_emb.get(tid)
         # Fiabilidad del track: distingue una jugadora bien seguida de un
         # fragmento corto, para que el coach sepa de cuales datos fiarse.
@@ -1810,13 +1896,24 @@ if __name__ == "__main__":
                         "imprime qué dispositivo usará cada motor y, si la iGPU "
                         "no se usa, qué instalar para tu hardware. Luego termina "
                         "(no procesa video).")
-    p.add_argument("--out", default="out")
-    p.add_argument("--stride", type=int, default=5)
-    p.add_argument("--person-conf", type=float, default=0.4)
-    p.add_argument("--ball-conf", type=float, default=0.10)
-    p.add_argument("--ball-detector", choices=["yolo", "vballnet"], default="yolo")
-    p.add_argument("--ball-model", default=None)
-    p.add_argument("--vballnet-model", default=None)
+    p.add_argument("--out", default="out",
+                   help="Directorio de salida (default: out/)")
+    p.add_argument("--stride", type=int, default=5,
+                   help="Muestrear la analítica 1 de cada N frames (default 5; "
+                        "el tracking SIEMPRE procesa todos los frames)")
+    p.add_argument("--person-conf", type=float, default=0.4,
+                   help="Confianza mínima de detección de jugadoras (default 0.4)")
+    p.add_argument("--ball-conf", type=float, default=0.10,
+                   help="Confianza mínima de detección de balón (default 0.10)")
+    p.add_argument("--ball-detector", choices=["yolo", "vballnet"], default="yolo",
+                   help="Detector de balón: yolo (clase 32 del base, o "
+                        "--ball-model) o vballnet (motion-based, requiere "
+                        "--vballnet-model)")
+    p.add_argument("--ball-model", default=None,
+                   help="Modelo YOLO custom de balón (.pt). Si no existe la "
+                        "ruta, CLARA aborta (antes lo saltaba en silencio).")
+    p.add_argument("--vballnet-model", default=None,
+                   help="Modelo VballNet (.onnx) para --ball-detector vballnet")
     p.add_argument("--vballnet-stride", type=int, default=1,
                    help="Submuestreo del buffer de VballNet (1=todos los frames). "
                         "Subir a 2-3 reduce RAM e inferencias en clips largos a "
@@ -1824,7 +1921,9 @@ if __name__ == "__main__":
     p.add_argument("--no-vballnet-cache", action="store_true",
                    help="No cachear ni leer la pasada de VballNet "
                         "(siempre recomputa). Por defecto cachea junto al video.")
-    p.add_argument("--pose", choices=["none", "rtmlib"], default="none")
+    p.add_argument("--pose", choices=["none", "rtmlib"], default="none",
+                   help="Keypoints por jugadora: rtmlib (RTMPose, 17 pts COCO) "
+                        "o none (default, solo bounding boxes)")
     p.add_argument("--identify", action="store_true",
                    help="Identifica a cada jugadora por su número de jersey: "
                         "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "

@@ -45,7 +45,9 @@ SMOOTH_WINDOW = 3           # ventana de suavizado (impar; 3 = casi nada)
 
 # Detección de toques (los dos más importantes)
 ACCEL_PCT_THRESHOLD = 92    # percentil de magnitud de aceleración para ser pico
-MIN_TOUCH_SPACING_FRAMES = 12  # min entre toques (12 @ 60fps = 0.2s)
+MIN_TOUCH_SPACING_S = 0.2   # mínimo entre toques, en SEGUNDOS (se convierte a
+                            # frames con el fps real — el viejo valor fijo de
+                            # 12 frames asumía 60fps y a 30fps imponía 0.4s)
 MIN_PEAK_PROMINENCE = 3.0   # px/frame² — destaque sobre baseline local
 
 # Atribución a jugador
@@ -212,7 +214,7 @@ def detect_touches(ball, fps):
     peaks, props = find_peaks(
         np.where(valid, accel, 0.0),
         height=thresh,
-        distance=MIN_TOUCH_SPACING_FRAMES,
+        distance=max(1, int(round(MIN_TOUCH_SPACING_S * fps))),
         prominence=MIN_PEAK_PROMINENCE,
     )
 
@@ -231,7 +233,7 @@ def detect_touches(ball, fps):
 
 # ─── 4. Atribución al jugador más cercano ──────────────────────────────
 
-def attribute_touches(touches, tracks, ball_track_by_frame, ppm):
+def attribute_touches(touches, tracks, ball_track_by_frame):
     """Para cada toque, encuentra la jugadora más cercana en court coords.
 
     Usa el court_x/court_y del balón en ese frame (es fiable cerca del piso/jugadora;
@@ -409,12 +411,17 @@ def run(scouting_path, out_path=None, plot=False):
     scouting_path = Path(scouting_path)
     data, ball_track, tracks = load_scouting(scouting_path)
 
-    duration_s = data.get("duration_s", 0)
-    n_frames = max((b["frame"] for b in ball_track), default=0) + 1
-    fps = n_frames / duration_s if duration_s > 0 else 60.0
-    ppm = (data.get("pixels_per_meter")
-           or (data.get("cal", {}) if isinstance(data.get("cal"), dict) else {}).get("pixels_per_meter")
-           or 40)
+    # fps: preferir el que emite clara.py (v0.8.2+). El fallback viejo lo
+    # INFERÍA de (último frame con balón / duración) — subestimado cuando el
+    # balón no se detecta cerca del final del clip.
+    fps = data.get("fps")
+    if not fps:
+        duration_s = data.get("duration_s", 0)
+        n_frames = max((b["frame"] for b in ball_track), default=0) + 1
+        fps = n_frames / duration_s if duration_s > 0 else 60.0
+        print("⚠ scouting_data.json sin 'fps' (CLARA vieja) — inferido "
+              f"≈{fps:.1f} del último balón visto; re-corre CLARA para "
+              "el valor exacto.")
 
     print(f"▸ ball_track:  {len(ball_track)} detecciones")
     print(f"▸ tracks:      {len(tracks)} jugadoras")
@@ -429,7 +436,14 @@ def run(scouting_path, out_path=None, plot=False):
     print(f"▸ toques candidatos:  {len(touches)}")
 
     ball_by_frame = {d["frame"]: d for d in ball_track}
-    touches = attribute_touches(touches, tracks, ball_by_frame, ppm)
+    # Cobertura extra para atribuir: la trayectoria reconstruida (real +
+    # interpolada por vuelo, de ball_trajectory.py) rellena los frames sin
+    # detección real — un toque que caía en un hueco >±3 frames perdía su
+    # court_x/court_y y quedaba sin jugadora.
+    for d in data.get("ball_track_reconstructed") or []:
+        if d.get("frame") not in ball_by_frame and "court_x" in d:
+            ball_by_frame[d["frame"]] = d
+    touches = attribute_touches(touches, tracks, ball_by_frame)
     attributed = sum(1 for t in touches if t["track_id"] is not None)
     print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
 
@@ -438,7 +452,11 @@ def run(scouting_path, out_path=None, plot=False):
 
     data["touch_machine_version"] = VERSION
     data["touches"] = touches
-    data["rallies"] = [{k: v for k, v in r.items() if k != "touches"} for r in rallies]
+    # touch_rallies, NO rallies: el JSON de CLARA ya trae `rallies` (de
+    # segment_rallies, con serve_side/serve_pos_m) y antes lo PISÁBAMOS con
+    # este esquema distinto. Ahora conviven los dos.
+    data["touch_rallies"] = [{k: v for k, v in r.items() if k != "touches"}
+                             for r in rallies]
 
     if out_path is None:
         out_path = scouting_path.with_name(scouting_path.stem + "_enriched.json")
@@ -475,4 +493,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     main()
