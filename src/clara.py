@@ -635,7 +635,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_motion=False,
         court_sam=None,
         vit=False,
-        vit_model="facebook/dinov2-small",
+        vit_model="google/siglip-base-patch16-224",
         vit_device=None,
         identify=False,
         roster_path=None,
@@ -803,22 +803,31 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Embeddings de apariencia (ViT) para re-ID/cosido y equipo. Pesado en CPU:
     # se acota a VIT_MAX_OBS muestras por track (suficiente para la mediana).
+    # El embebedor se elige por el nombre del modelo: SigLIP (rama "color" de
+    # roboflow/sports, repartida iGPU+CPU en team_classifier.py) o DINOv2/otro
+    # ViT (vit_processor.ViTEmbedder, token CLS). Ambos exponen embed_batch().
     vit_embedder = None
     if vit:
         try:
-            from vit_processor import ViTEmbedder
             vit_dev = vit_device or device_utils.pick_torch_device(device_pref)
-            # iGPU AMD/APU (Windows): torch no la ve como cuda/mps/xpu, pero el
-            # ViT SÍ puede correr en ella vía torch-directml (a diferencia de
-            # YOLO). Si no hay otro acelerador y el usuario no forzó device, usa
-            # la iGPU DirectML para el ViT.
-            if vit_dev == "cpu" and not vit_device:
-                dml = device_utils.torch_directml_device(device_pref)
-                if dml is not None:
-                    vit_dev = dml
-                    print("[ViT] iGPU vía DirectML.")
-            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev,
-                                       fp16=igpu_fp16)
+            if "siglip" in vit_model.lower():
+                from team_classifier import SiglipEmbedder
+                # SigLIP hace su PROPIO reparto iGPU+CPU (2 workers, cola
+                # compartida); recibe el device como string tal cual.
+                vit_embedder = SiglipEmbedder(model_name=vit_model, device=vit_dev)
+            else:
+                from vit_processor import ViTEmbedder
+                # DINOv2/ViT: en una APU AMD (Windows) torch NO ve la iGPU como
+                # cuda/mps/xpu; enrútalo a la iGPU vía torch-directml (a diferencia
+                # de YOLO, el ViT sí la usa). ViTEmbedder acepta el device-objeto
+                # de DirectML y el FP16 opt-in (--igpu-fp16).
+                if vit_dev == "cpu" and not vit_device:
+                    dml = device_utils.torch_directml_device(device_pref)
+                    if dml is not None:
+                        vit_dev = dml
+                        print("[ViT] iGPU vía DirectML.")
+                vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev,
+                                           fp16=igpu_fp16)
         except ImportError as e:
             print(f"⚠ ViT no disponible ({e}). pip install transformers")
             vit = False
@@ -1161,13 +1170,27 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # superviviente vía stitch_aliases, así una jugadora no pierde evidencia.
     identities = identifier.resolve(aliases=stitch_aliases) if identifier else {}
 
-    # Equipo por apariencia: clustering de los embeddings ya cosidos en 2 grupos.
+    # Equipo por apariencia (rama "color" del gate): SigLIP → UMAP → KMeans
+    # (receta roboflow/sports) sobre los recortes ya cosidos, repartido iGPU+CPU
+    # en team_classifier.py. Cae al 2-means esférico si faltan umap/sklearn. El
+    # GATE no cambia: team_sep decide más abajo si confiar en el color o usar
+    # `side` (geometría) — el clip de un solo color da separación baja → side.
     track_emb, teams, team_sep = {}, {}, 0.0
     if vit_embedder:
-        from vit_processor import aggregate_track_embeddings, assign_teams
+        from vit_processor import aggregate_track_embeddings
+        from team_classifier import cluster_teams
         track_emb = aggregate_track_embeddings(raw_tracks)
         if len(track_emb) >= 2:
-            teams, team_sep = assign_teams(track_emb)
+            # Puntos para UMAP: una fila por recorte (no solo la mediana/track).
+            samples_by_track = {
+                tid: [s["vit_emb"] for s in samples
+                      if s.get("vit_emb") is not None and np.any(s["vit_emb"])]
+                for tid, samples in raw_tracks.items()}
+            teams, team_sep, team_method = cluster_teams(track_emb,
+                                                         samples_by_track)
+            gate = "color" if team_sep >= 0.15 else "→ side (geometría)"
+            print(f"[•] Equipos por apariencia: {team_method} · "
+                  f"separación={team_sep:.2f} · gate={gate}")
 
     # ─── Filtrado de tracks ───
     min_samples = 15
@@ -1385,8 +1408,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         if ztot else {})
         side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
         # Equipo por APARIENCIA (ViT) si el clustering separó bien (team_sep);
-        # si no, None y el coach se guía por `side` (geometría).
-        team = teams.get(tid) if team_sep >= 0.15 else None
+        # si los uniformes NO separan (team_sep bajo: práctica/scrimmage con un
+        # solo kit, o ambos equipos de color parecido) cae a la GEOMETRÍA del
+        # lado de cancha. En un set el equipo ES el lado de la red, así que `side`
+        # es una señal de equipo confiable cuando la apariencia no alcanza —
+        # mejor eso que dejar `team` vacío (es lo que documenta assign_teams).
+        team = teams.get(tid) if team_sep >= 0.15 else side
         emb = track_emb.get(tid)
         # Fiabilidad del track: distingue una jugadora bien seguida de un
         # fragmento corto, para que el coach sepa de cuales datos fiarse.
@@ -1825,10 +1852,18 @@ if __name__ == "__main__":
     p.add_argument("--vit", action="store_true",
                    help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
                         "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
-                        "apariencia. Pesado en CPU (usa GPU si puedes). Requiere "
-                        "'pip install transformers'.")
-    p.add_argument("--vit-model", default="facebook/dinov2-small",
-                   help="Modelo ViT de HuggingFace (default dinov2-small).")
+                        "apariencia. La rama 'color' de equipos usa SigLIP→UMAP→"
+                        "KMeans (receta roboflow/sports) repartida iGPU+CPU; el "
+                        "gate decide si confiar en el color o caer a 'side'. "
+                        "Usa GPU si puedes. Requiere 'pip install transformers' "
+                        "(+ umap-learn scikit-learn para el clustering fuerte).")
+    p.add_argument("--vit-model", default="google/siglip-base-patch16-224",
+                   help="Modelo de apariencia (HuggingFace). Default "
+                        "google/siglip-base-patch16-224 (SigLIP, receta "
+                        "roboflow/sports, reparto iGPU+CPU en 2 workers). Un "
+                        "modelo con 'siglip' en el nombre usa esa ruta; "
+                        "cualquier otro (p.ej. facebook/dinov2-small) usa el ViT "
+                        "de token CLS de vit_processor.")
     p.add_argument("--vit-device", default=None,
                    help="Fuerza el device del ViT (cpu|cuda|mps|xpu). "
                         "Por defecto sigue a --device.")

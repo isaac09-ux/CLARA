@@ -40,8 +40,18 @@ psutil>=5.9.0
 
 # ViT appearance embeddings (--vit) y GLM-OCR (--identify).
 # GLM-OCR se añadió en transformers 5.1.0, así que ese es el piso para usar
-# identificación por número de jersey.
+# identificación por número de jersey. SigLIP (rama "color" de equipos, default
+# de --vit) también vive aquí (SiglipVisionModel).
 transformers>=5.1.0
+
+# Rama "color" de equipos: SigLIP → UMAP → KMeans (receta roboflow/sports).
+# Agrupa a las jugadoras en 2 equipos por apariencia. SigLIP (transformers,
+# arriba) extrae las features de los recortes REPARTIDO iGPU+CPU en 2 workers
+# (team_classifier.py); UMAP reduce a 3D y KMeans agrupa en 2 — ambos en CPU.
+# OPCIONALES y con degradación: si faltan, la rama color cae al 2-means esférico
+# de vit_processor (sin UMAP) y CLARA sigue corriendo igual.
+umap-learn>=0.5.4
+scikit-learn>=1.3.0
 
 # Optional: CLARA-VLM (rama de percepción semántica con Gemini) — scouting de clip rival
 google-genai>=1.0.0
