@@ -447,7 +447,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
 #  TRACK STITCHING
 # ============================================================
 def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
-                  track_embeddings=None, min_sim=0.55):
+                  track_embeddings=None, min_sim=0.55, aliases=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos.
@@ -465,6 +465,11 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
         stride: cada cuantos frames se muestreo
         max_gap_s: hueco temporal maximo para considerar union
         max_jump_m: salto espacial maximo permitido
+        aliases: dict OPCIONAL que se RELLENA in-place con el mapa
+                 {tid_fusionado: tid_superviviente} (ya path-compressed para
+                 cadenas B->A->C). Lo usa la identificacion por jersey para
+                 sumar los votos de OCR de un track partido por ByteTrack al
+                 superviviente tras coserlo. No cambia el valor de retorno.
 
     Returns:
         dict {tid: [samples]} con los tracks cosidos.
@@ -533,7 +538,21 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
                 # coser B dentro de A
                 tracks[tid_a] = a + tracks[best_match]
                 del tracks[best_match]
+                if aliases is not None:
+                    aliases[best_match] = tid_a
                 merged_any = True
+
+    # Path-compression: una cadena B->A->C debe dejar B->C y A->C, para que el
+    # consumidor mapee cualquier tid fusionado directo a su superviviente final.
+    if aliases:
+        def _final(t):
+            seen = set()
+            while t in aliases and t not in seen:
+                seen.add(t)
+                t = aliases[t]
+            return t
+        for k in list(aliases):
+            aliases[k] = _final(k)
 
     return tracks
 
@@ -617,6 +636,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vit=False,
         vit_model="facebook/dinov2-small",
         vit_device=None,
+        identify=False,
+        roster_path=None,
+        id_stride=1,
+        id_engine="cascade",
         device_pref="auto",
         roi_margin_m=2.0,
         use_roi=True,
@@ -776,6 +799,26 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     vit_obs = defaultdict(int)
     VIT_MAX_OBS = 20
 
+    # Identificación por número de jersey (cascade PARSeq-small → GLM-OCR).
+    # Reusa los IDs de track de ByteTrack y, si hay --pose, el recorte cropeado
+    # por pose. Vota por track contra el roster (conjunto cerrado). Pesado en
+    # CPU: las observaciones se espacian con id_stride y se topan por track.
+    identifier = None
+    if identify:
+        try:
+            from jersey_id import JerseyIdentifier
+            identifier = JerseyIdentifier(
+                roster_path=roster_path, engine=id_engine, device=device_pref)
+            print(f"[•] Identificación de jersey: motores "
+                  f"{'+'.join(identifier.engines)} · "
+                  f"{'roster' if roster_path else 'open-set'}")
+        except Exception as e:
+            print(f"⚠ Identificación no disponible ({e}). Continúo sin nombres.")
+            identifier = None
+    # Mapa de cosido {tid_fusionado: superviviente} para plegar los votos de
+    # OCR de tracks partidos por ByteTrack tras stitch_tracks (ver resolve()).
+    stitch_aliases = {}
+
     raw_tracks = defaultdict(list)
     rejected_counts = defaultdict(int)
     ball_detections = []
@@ -917,6 +960,22 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             if samples_processed % 50 == 0:
                                 print(f"⚠ ViT error frame {actual_frame}: {e}")
 
+            # ─── Identificación por jersey (cascade PARSeq-small → GLM-OCR) ───
+            # Reusa el frame ya decodificado, el bbox y —si hay --pose— el
+            # recorte cropeado por pose para leer el número. id_stride espacia el
+            # OCR (caro); el cascade y los topes por track acotan el resto.
+            if (identifier and valid_persons
+                    and samples_processed % id_stride == 0):
+                frame_img = getattr(r, "orig_img", None)
+                if frame_img is not None:
+                    for tid, sample, bb in valid_persons:
+                        try:
+                            identifier.observe(tid, frame_img, bb,
+                                               pose=sample.get("pose"))
+                        except Exception as e:
+                            if samples_processed % 50 == 0:
+                                print(f"⚠ ID error frame {actual_frame}: {e}")
+
         samples_processed += 1
         if samples_processed % 200 == 0:
             pct = actual_frame / total_frames * 100
@@ -1001,8 +1060,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
     raw_tracks = stitch_tracks(raw_tracks, fps, stride,
                                max_gap_s=5.0, max_jump_m=6.0,
-                               track_embeddings=track_emb_pre or None)
+                               track_embeddings=track_emb_pre or None,
+                               aliases=stitch_aliases)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
+
+    # ─── Identidades por jersey ───
+    # Cierra la votación por track DESPUÉS del cosido: los votos de OCR de los
+    # tracks que ByteTrack partió (y stitch_tracks unió) se pliegan al
+    # superviviente vía stitch_aliases, así una jugadora no pierde evidencia.
+    identities = identifier.resolve(aliases=stitch_aliases) if identifier else {}
 
     # Equipo por apariencia: clustering de los embeddings ya cosidos en 2 grupos.
     track_emb, teams, team_sep = {}, {}, 0.0
@@ -1166,6 +1232,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "half_court": half_court,
         "ball_detector": ball_detector,
         "pose_mode": pose_mode,
+        "identify": bool(identifier),
+        "id_engine": (id_engine if identifier else None),
+        "id_engines_active": (identifier.engines if identifier else None),
         "raw_tracks": n_tracks_before_stitch,
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
@@ -1243,11 +1312,24 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "avg_court_pos_m": [round(float(xs.mean()), 2),
                                 round(float(ys.mean()), 2)],
             "pose_stats": pose_stats.get(tid),
+            # Identidad por número de jersey (cascade OCR + votación + roster).
+            # None sin --identify; {number,name,confidence,votes,weight} con él.
+            # number=None => 'desconocida' (rival o lectura insuficiente).
+            "identity": identities.get(tid),
             # Embedding de apariencia (re-ID / acción downstream). None sin --vit.
             "appearance_embedding": ([round(float(v), 4) for v in emb]
                                      if emb is not None else None),
         })
     metrics["tracks"].sort(key=lambda t: -t["samples"])
+
+    # Roster detectado: colapsa las identidades por-track en una fila por número
+    # (agrega los tracks que resolvieron al mismo dorsal). Sólo cuenta tracks
+    # que SOBREVIVIERON el filtrado, para no listar números de fragmentos.
+    if identifier:
+        from jersey_id import build_roster
+        metrics["roster_detected"] = build_roster(
+            {t["id"]: t["identity"] for t in metrics["tracks"]
+             if t.get("identity")})
 
     # Muestras frame a frame de cada track (court coords). touch_machine.py las
     # usa para atribuir cada toque del balón a la jugadora más cercana; sólo
@@ -1321,6 +1403,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print(f"│ Pose: {len(pose_stats)} tracks con keypoints")
     else:
         print(f"│ Pose: deshabilitado")
+    if identifier:
+        named = [t for t in metrics["tracks"] if (t.get("identity") or {}).get("number")]
+        print(f"│ Jersey: {len(named)}/{len(metrics['tracks'])} tracks "
+              f"identificados ({'+'.join(identifier.engines)})")
+        for t in named:
+            idy = t["identity"]
+            print(f"│   #{idy['number']:<3} {idy['name']:<18} "
+                  f"track {t['id']} · conf {idy['confidence']} · "
+                  f"peso {idy['weight']}")
     print(f"│ Rechazos: {sum(rejected_counts.values())}")
     print(f"│")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
@@ -1668,6 +1759,25 @@ if __name__ == "__main__":
                    help="No cachear ni leer la pasada de VballNet "
                         "(siempre recomputa). Por defecto cachea junto al video.")
     p.add_argument("--pose", choices=["none", "rtmlib"], default="none")
+    p.add_argument("--identify", action="store_true",
+                   help="Identifica a cada jugadora por su número de jersey: "
+                        "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "
+                        "votación por track contra el roster. Reusa los IDs de "
+                        "ByteTrack y, con --pose rtmlib, el recorte cropeado por "
+                        "pose. Pesado en CPU: sube --id-stride / --stride.")
+    p.add_argument("--roster", default=None,
+                   help="roster.json {num: nombre} para --identify (conjunto "
+                        "cerrado: sólo se nombran y cuentan esos números; las "
+                        "rivales quedan anónimas). Sin esto: open-set (descubre "
+                        "todos los dorsales 1-99 y los nombra #N).")
+    p.add_argument("--id-engine", choices=["cascade", "parseq", "glm"],
+                   default="cascade",
+                   help="motor OCR de --identify: cascade (PARSeq-small + "
+                        "GLM-OCR, default), parseq (sólo PARSeq) o glm (sólo "
+                        "GLM-OCR). El cascade degrada con gracia si falta uno.")
+    p.add_argument("--id-stride", type=int, default=1,
+                   help="corre el OCR de jersey 1 de cada N muestras procesadas "
+                        "(además de --stride). Súbelo para abaratar en CPU.")
     p.add_argument("--roi-margin", type=float, default=2.0,
                    help="Margen en metros alrededor de la cancha para el ROI "
                         "de imagen (filtra público/banca/equipo lejano). "
@@ -1705,6 +1815,10 @@ if __name__ == "__main__":
             vit=a.vit,
             vit_model=a.vit_model,
             vit_device=a.vit_device,
+            identify=a.identify,
+            roster_path=a.roster,
+            id_stride=a.id_stride,
+            id_engine=a.id_engine,
             device_pref=("cpu" if a.no_gpu else a.device),
             roi_margin_m=a.roi_margin,
             use_roi=not a.no_roi)

@@ -293,7 +293,7 @@ class TestVballNetCache(unittest.TestCase):
         fake = types.ModuleType("ball_vballnet")
 
         def detect_balls(video_path, model_path, threshold=0.5, stride=1,
-                         verbose=True):
+                         verbose=True, device=None):
             self.calls["n"] += 1
             return [{"frame": 0, "x": 1.0, "y": 2.0, "radius": 3.0,
                      "confidence": 0.9}]

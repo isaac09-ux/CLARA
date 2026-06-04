@@ -127,6 +127,94 @@ For exploration runs, leave `--pose none`. Enable only when analyzing specific p
 
 ---
 
+## jersey_id (player identification — cascade OCR)
+
+Source: [`baudm/parseq`](https://github.com/baudm/parseq) (PARSeq) + [`zai-org/GLM-OCR`](https://huggingface.co/zai-org/GLM-OCR)
+
+`src/jersey_id.py` turns anonymous ByteTrack IDs into named players by reading
+the jersey number and matching it to a roster. It runs inside CLARA
+(`--identify`) and standalone (`python src/jersey_id.py …`). It **reuses what
+CLARA already builds**: ByteTrack track IDs (votes accumulate per track),
+RTMPose keypoints (`--pose rtmlib` crops the number region precisely), and the
+roster closed-set filter.
+
+### The cascade: PARSeq-small + GLM-OCR working together
+
+Two complementary OCR engines, not one:
+
+| Stage | Engine | Role | When it runs |
+|---|---|---|---|
+| 1 | **PARSeq-small** (PARSeq-S via `torch.hub`) | fast scene-text reader | every pose-cropped torso |
+| 2 | **GLM-OCR** (Z.ai VLM via `transformers`) | heavy adjudicator, robust to low contrast/blur | only when PARSeq is unsure |
+
+Flow per observation (`JerseyIdentifier.observe`):
+
+1. PARSeq reads the crop. If it returns a **roster number above
+   `fast_accept_conf`**, it casts a confidence-weighted vote and stops — the
+   cheap path that covers most clean frames (GLM is never invoked).
+2. If PARSeq is unsure (blur, low contrast, no valid number), the read
+   **escalates to GLM-OCR**, which casts its own vote. GLM escalations are
+   capped per track (`max_strong_per_track`) to bound the expensive VLM.
+3. If both engines **agree** on the same number, it gets an **agreement bonus**
+   (`agreement_bonus`) — independent concurrence is strong evidence.
+4. If GLM can't help, a weak-but-valid PARSeq read is still salvaged at half
+   weight; per-track voting buries it if it was wrong.
+
+Both engines feed the **same per-track ballot** (weighted by each engine's
+confidence, normalized to [0,1]) and pass the **same roster filter**.
+`resolve()` then names a track only if the dominant number clears
+`vote_threshold` and `min_dominance`.
+
+### Graceful degradation
+
+The cascade loads each engine lazily and independently. If PARSeq's deps
+(`timm`, `pytorch-lightning`) are missing, the cascade runs **GLM-only** (the
+prior behaviour — zero regression). If GLM is missing, it runs **PARSeq-only**.
+`--id-engine {cascade,parseq,glm}` forces a specific configuration.
+
+### Track stitching
+
+Votes survive `stitch_tracks`: when ByteTrack fragments a player into several
+IDs that CLARA later sews together, `stitch_tracks` now exposes the merge map
+(`aliases`), and `resolve(aliases=…)` folds each merged track's votes into its
+survivor — so a stitched player keeps all her OCR evidence.
+
+### Setup
+
+```bash
+pip install -r requirements.txt        # transformers, torchvision, timm, pytorch-lightning, pillow
+```
+
+First run downloads PARSeq (`~/.cache/torch/hub/`) and GLM-OCR
+(`~/.cache/huggingface/`). Both honour CLARA's device split (`device_utils`):
+the GPU runs the nets, the CPU runs the rest.
+
+### Usage
+
+```bash
+# Inside CLARA — names tracks in scouting_data.json (identity per track)
+python src/clara.py video.mp4 --calibration cal.json \
+    --identify --roster roster.json --pose rtmlib --out results/
+
+# Force a single engine, or space out the (expensive) OCR on CPU
+python src/clara.py video.mp4 --calibration cal.json \
+    --identify --roster roster.json --id-engine glm --id-stride 3
+
+# Standalone — discover the roster (open-set) or match a known one
+python src/jersey_id.py partido.mp4 --engine cascade --out roster.json
+```
+
+### Tuning knobs (`JerseyIdentifier.__init__`)
+
+- `fast_accept_conf` (0.75) — PARSeq confidence above which GLM is skipped.
+- `max_strong_per_track` (12) — cap on GLM escalations per track (cost guard).
+- `agreement_bonus` (0.5) — extra weight when PARSeq and GLM agree.
+- `fast_weight` / `strong_weight` (1.0) — relative engine vote weights.
+- `vote_threshold` (1.5) / `min_dominance` (0.5) — naming thresholds.
+- `ocr_max_side` (448) — caps crop resolution sent to the OCR (CPU speed).
+
+---
+
 ## touch_machine (touch & rally detection)
 
 `src/touch_machine.py` is a **standalone post-processor**: it reads a

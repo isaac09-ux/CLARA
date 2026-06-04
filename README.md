@@ -88,21 +88,46 @@ precisely), but falls back to a bbox-ratio crop without pose.
 
 **How it stays robust:** the number is only legible in a fraction of frames,
 so CLARA votes across the whole track instead of trusting any single frame —
-each OCR read is a confidence-weighted vote, the dominant number wins. Only
-numbers present in the roster count, so OCR misreads are discarded and rival
-players (not in the roster) stay anonymous on purpose. Output per track:
-`identity = {number, name, confidence, votes, weight}`.
+each OCR read is a confidence-weighted vote, the dominant number wins. Votes
+survive track stitching: if ByteTrack split a player into several IDs that
+CLARA later sews back together, her OCR evidence is folded into the surviving
+track. Only numbers present in the roster count, so OCR misreads are discarded
+and rival players (not in the roster) stay anonymous on purpose. Output per
+track: `identity = {number, name, confidence, votes, weight}`.
 
-**OCR engine:** jersey numbers are read with [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
-(`zai-org/GLM-OCR`, a Z.ai multimodal OCR model) loaded via `transformers` —
-fully local, no API key. Needs `transformers>=5.1.0`, `torch` and `pillow`
-(`pip install -r requirements.txt`). It uses CUDA/MPS automatically if present;
+**OCR engine — a two-stage cascade (`--id-engine`, default `cascade`):** two
+complementary readers working *together*, not one or the other:
+
+1. **PARSeq-small** ([`baudm/parseq`](https://github.com/baudm/parseq), PARSeq-S
+   loaded via `torch.hub`) — a compact, fast scene-text-recognition model. It's
+   the **fast reader**: it runs on *every* pose-cropped torso and, when it reads
+   a roster number with high confidence, votes and moves on. This is the cheap
+   path that handles the bulk of clean frames.
+2. **GLM-OCR** ([`zai-org/GLM-OCR`](https://huggingface.co/zai-org/GLM-OCR), a
+   Z.ai multimodal VLM via `transformers`) — heavier but far more robust to low
+   contrast and blur. It's the **adjudicator**: invoked *only* when PARSeq is
+   unsure (blurry crop, low-contrast Kit Casa, half-turned back) — exactly the
+   hard frames where a big VLM wins. Its read votes too.
+3. When **both engines agree** on the same number, that number gets an
+   **agreement bonus** — two independent models concurring is strong evidence.
+
+Both feed the **same per-track ballot** and pass the **same roster filter**, so
+the cascade just splits the cost: PARSeq does the easy work fast and reserves
+the expensive VLM for the hard cases. It **degrades gracefully** — if PARSeq's
+deps are missing the cascade runs GLM-only (the prior behaviour); if GLM is
+missing it runs PARSeq-only. Use `--id-engine parseq` or `--id-engine glm` to
+force a single engine.
+
+Both are fully local (no API key). Needs `transformers>=5.1.0`, `torch`,
+`torchvision`, `timm`, `pytorch-lightning` and `pillow`
+(`pip install -r requirements.txt`). They use CUDA/MPS automatically if present;
 on CPU it's slower, so raise `--id-stride` / `--stride`.
 
-**Device dispatch (GPU + CPU):** GLM-OCR is a PyTorch model, so it follows
-CLARA's vendor-agnostic device split (`device_utils`): the GPU runs the net, the
-CPU runs the rest. `--device` (prefer `auto|gpu|cpu|cuda|mps|xpu|dml`, honors
-`$CLARA_DEVICE`) drives both YOLO and GLM-OCR. By hardware:
+**Device dispatch (GPU + CPU):** both OCR engines (PARSeq-small and GLM-OCR) are
+PyTorch models, so they follow CLARA's vendor-agnostic device split
+(`device_utils`): the GPU runs the nets, the CPU runs the rest. `--device`
+(prefer `auto|gpu|cpu|cuda|mps|xpu|dml`, honors `$CLARA_DEVICE`) drives YOLO and
+both OCR engines. By hardware:
 
 | Hardware | `--device` | How |
 |----------|-----------|-----|
@@ -117,12 +142,15 @@ Install the right runtime for your hardware (see `requirements.txt`). On AMD
 iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
 (ultralytics doesn't take the DML device) — still a real GPU+CPU split.
 
-**CPU optimizations:** on CPU, GLM-OCR runs with dynamic INT8 quantization (via
+**CPU optimizations:** on CPU the cascade itself is the biggest win — PARSeq-small
+is tiny and fast, so it clears most frames and the heavy VLM only fires on the
+hard ones. GLM-OCR additionally runs with dynamic INT8 quantization (via
 `torchao`, install it for the speedup; otherwise it falls back to float32), a
 capped image resolution (`--ocr-max-side`, default 448 — fewer vision tokens),
 all cores (`--threads`), and `inference_mode`. Tune for speed: lower
-`--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), and raise `--stride`.
-Disable quantization with `--no-quantize`. Force device with `--device cpu`.
+`--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), raise `--stride` /
+`--id-stride`, or force `--id-engine parseq` to skip the VLM entirely. Disable
+quantization with `--no-quantize`. Force device with `--device cpu`.
 
 ### Standalone: descubrir el roster (`jersey_id.py`)
 
@@ -141,10 +169,11 @@ python src/jersey_id.py fotos_equipo/
 ```
 
 It detects people with YOLO (`--detector`, default `yolo26m.pt`), tracks them
-across the video so reads accumulate per player, runs GLM-OCR on each torso
+across the video so reads accumulate per player, runs the **cascade OCR**
+(PARSeq-small → GLM-OCR, pick with `--engine cascade|parseq|glm`) on each torso
 crop, and prints a roster table (`#número  nombre  tracks  conf  peso`). Without
 `--roster` names default to `#<número>`; with `--roster` they map to your
-players. Use `--out` to also dump JSON (`{roster, tracks}`).
+players. Use `--out` to also dump JSON (`{engine, roster, tracks}`).
 
 ## Ball detector comparison
 
