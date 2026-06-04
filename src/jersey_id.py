@@ -91,6 +91,9 @@ import numpy as np
 # Índices de keypoints COCO usados para recortar la zona del número.
 L_SHOULDER, R_SHOULDER = 5, 6
 L_HIP, R_HIP = 11, 12
+# Confianza mínima por keypoint de pose para fiarse del recorte por torso
+# (antes era un 0.3 hardcodeado dentro de torso_crop — ahora es tuneable).
+TORSO_POSE_CONF = 0.3
 
 # ID del modelo en Hugging Face Hub.
 GLM_OCR_MODEL = "zai-org/GLM-OCR"
@@ -185,9 +188,10 @@ def torso_crop(frame, bbox, pose=None, pad=0.18):
     if pose is not None:
         kp = pose.get("kp")
         sc = pose.get("sc")
-        if kp is not None and sc is not None and len(kp) > R_HIP:
+        if (kp is not None and sc is not None
+                and len(kp) > R_HIP and len(sc) > R_HIP):
             idx = [L_SHOULDER, R_SHOULDER, L_HIP, R_HIP]
-            if all(sc[i] >= 0.3 for i in idx):
+            if all(sc[i] >= TORSO_POSE_CONF for i in idx):
                 xs = [kp[i][0] for i in idx]
                 ys = [kp[i][1] for i in idx]
                 cx1, cx2 = min(xs), max(xs)
@@ -626,6 +630,10 @@ class JerseyIdentifier:
         self._obs[tid] += 1
 
         proc = preprocess_for_ocr(crop, max_side=self.ocr_max_side)
+        if min(proc.shape[:2]) < 8:
+            # Aspect ratio extremo: tras el tope de max_side el lado corto quedó
+            # ilegible — ni PARSeq ni GLM leen nada útil de una tira de píxeles.
+            return
         # Los OCR esperan RGB; cv2 entrega BGR.
         try:
             from PIL import Image
@@ -652,16 +660,22 @@ class JerseyIdentifier:
         strong_cap = (self.max_strong_per_track if self._fast is not None
                       else self.max_obs_per_track)
         if self._strong is not None and self._strong_obs[tid] < strong_cap:
-            self._strong_obs[tid] += 1
             try:
                 text_s, conf_s = self._strong.read(pil_img)
                 num_strong = self._best_number(text_s)
+                # La cuota de GLM se consume solo si la lectura CORRIÓ: un fallo
+                # transitorio (OOM/driver) no debe quemar el cupo del track.
+                self._strong_obs[tid] += 1
             except Exception:
                 num_strong, conf_s = None, 0.0
             if num_strong is not None and conf_s >= self.ocr_conf_min:
                 w = conf_s * self.strong_weight
-                # bono de acuerdo: PARSeq (aunque dudó) coincide con GLM
-                if num_fast is not None and num_fast == num_strong:
+                # Bono de acuerdo: PARSeq coincide con GLM — pero solo si la
+                # lectura de PARSeq fue al menos CREÍBLE (>= ocr_conf_min). Una
+                # lectura basura (conf ~0.05) que coincide por azar no es
+                # confirmación, es ruido.
+                if (num_fast is not None and num_fast == num_strong
+                        and conf_fast >= self.ocr_conf_min):
                     w += conf_fast * self.fast_weight * self.agreement_bonus
                 self._votes[tid][num_strong] += w
                 return
@@ -952,4 +966,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     main()

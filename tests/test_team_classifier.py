@@ -247,6 +247,39 @@ class TestSiglipSplit(unittest.TestCase):
         self.assertEqual(out.shape, (3, 3))
         self.assertFalse(out.any())
 
+    def test_lote_que_falla_en_ambos_workers_se_refillea_sincrono(self):
+        """Un fallo parcial NO deja filas en cero en silencio: tras agotar los
+        reintentos de la cola, el lote se reintenta SÍNCRONO en la CPU."""
+        emb = _make_embedder(coexec=True)
+        calls = {"n": 0}
+
+        def flaky_embed_on(model, device, processor, pil):
+            calls["n"] += 1
+            # Los DOS primeros intentos de cualquier lote fallan (iGPU y el
+            # reintento encolado); el refill síncrono posterior SÍ funciona.
+            if calls["n"] <= 2:
+                raise RuntimeError("hipo transitorio del EP")
+            val = 1.0 if device == "cpu" else 2.0
+            return np.full((len(pil), emb.dim), val, dtype=np.float32)
+
+        emb._embed_on = flaky_embed_on
+        crops = [np.ones((10, 10, 3), dtype=np.uint8)]   # 1 solo lote
+        out = emb.embed_batch(crops)
+        self.assertEqual(out.shape, (1, 3))
+        self.assertTrue(out[0].any(),
+                        "el refill síncrono debió llenar la fila, no dejarla 0")
+
+    def test_fallo_total_levanta_error(self):
+        emb = _make_embedder(coexec=True)
+
+        def always_fail(model, device, processor, pil):
+            raise RuntimeError("modelo roto en ambos devices")
+
+        emb._embed_on = always_fail
+        crops = [np.ones((10, 10, 3), dtype=np.uint8)]
+        with self.assertRaises(RuntimeError):
+            emb.embed_batch(crops)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,6 +196,8 @@ def draw_pose(frame, keypoints, scores, min_score=0.5,
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     import argparse
     p = argparse.ArgumentParser(description="Test RTMPose on a single image")
     p.add_argument("image")

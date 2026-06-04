@@ -397,7 +397,14 @@ def generate_report(json_path, topdown_path=None, output_path=None):
     max_zone = max(zone_total.values()) if zone_total else 1
 
     zones_a_html = render_zone_bars(zone_total, side_filter="A", max_val=max_zone)
-    zones_b_html = render_zone_bars(zone_total, side_filter="B", max_val=max_zone)
+    if data.get("half_court"):
+        # Media cancha: no existe el lado B — explicarlo en vez del mudo
+        # "Sin datos" que parecía un fallo de tracking.
+        zones_b_html = ('<div style="color: var(--bone-faint); font-size: '
+                        '11px;">Media cancha: solo se ve el lado A</div>')
+    else:
+        zones_b_html = render_zone_bars(zone_total, side_filter="B",
+                                        max_val=max_zone)
 
     # Mitades
     first_zones = data.get("zone_visits_first_half", {})
@@ -539,6 +546,8 @@ if __name__ == "__main__":
     p.add_argument("json_path")
     p.add_argument("--topdown", default=None,
                    help="Ruta al topdown.png para embeber")
-    p.add_argument("--out", default=None)
+    p.add_argument("--out", default=None,
+                   help="Ruta del HTML de salida (default: scouting_report.html "
+                        "junto al JSON)")
     a = p.parse_args()
     generate_report(a.json_path, a.topdown, a.out)

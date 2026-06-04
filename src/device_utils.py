@@ -37,6 +37,23 @@ POLÍTICA FIJA — sin elección de dispositivo:
 """
 import os
 import platform
+import sys
+
+
+def enable_utf8_stdout():
+    """Fuerza utf-8 en stdout/stderr (best-effort, nunca lanza).
+
+    En consolas Windows cp1252 los caracteres ✓/⚠/✗/┌─ de los banners revientan
+    con UnicodeEncodeError — incluso este mismo módulo como CLI moría al
+    diagnosticar. Todos los entry points de CLARA deben llamar esto antes de
+    imprimir (clara.py ya lo hacía inline; esto lo centraliza).
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
 
 # EPs de ONNX Runtime que tocan una GPU (integrada o discreta), en orden de
 # preferencia. CPUExecutionProvider se añade SIEMPRE aparte, al final.
@@ -193,16 +210,17 @@ def torch_accelerators():
 def pick_torch_device(prefer=None):
     """Device string de PyTorch: 'cuda' | 'mps' | 'xpu' | 'cpu'.
 
-    auto/gpu -> primer acelerador disponible (iGPU incluida), si no 'cpu'.
-    Un prefer explícito (cuda/mps/xpu) se respeta si existe; si no, cae a 'cpu'.
+    El reparto es fijo (normalize_prefer siempre devuelve 'gpu'), así que esto
+    es simplemente: el mejor acelerador torch disponible, o 'cpu'. El argumento
+    `prefer` se acepta por compatibilidad pero se ignora.
+
+    NOTA torch-directml: no se detecta aquí a propósito — expone un device
+    'privateuseone' que ultralytics/YOLO no maneja de forma fiable. En AMD/
+    Windows la aceleración real viene por ONNX Runtime (DirectML); ver
+    install_hint(). TODO: revisar cuando ultralytics soporte DML estable.
     """
-    prefer = normalize_prefer(prefer)
-    if prefer == "cpu":
-        return "cpu"
+    normalize_prefer(prefer)
     accel = torch_accelerators()
-    if prefer in ("cuda", "mps", "xpu"):
-        return prefer if prefer in accel else "cpu"
-    # Prefer de ONNX (openvino/dml/...) o auto/gpu: usa el mejor torch que haya.
     return accel[0] if accel else "cpu"
 
 
@@ -216,17 +234,15 @@ def onnx_providers(prefer=None):
     al final, de modo que ORT reparta los nodos del grafo entre iGPU y CPU.
     provider_options es una lista alineada con providers, o None si todas vacías.
     """
-    prefer = normalize_prefer(prefer)
+    normalize_prefer(prefer)
     ort = _ort()
-    if ort is None or prefer == "cpu":
+    if ort is None:
         return ([_CPU_EP], None)
 
     available = set(ort.get_available_providers())
-
-    if prefer in _PREFER_TO_EP and _PREFER_TO_EP[prefer] in available:
-        order = [_PREFER_TO_EP[prefer]]
-    else:  # auto / gpu / prefer no disponible -> el mejor EP de GPU que haya
-        order = [ep for ep in _GPU_EP_PRIORITY if ep in available]
+    # Reparto fijo: el mejor EP de GPU disponible primero (el prefer del
+    # llamador se ignora; ver normalize_prefer).
+    order = [ep for ep in _GPU_EP_PRIORITY if ep in available]
 
     providers, options = [], []
     for ep in order:
@@ -264,7 +280,18 @@ def make_ort_session(model_path, prefer=None, sess_options=None):
     except Exception as e:
         if providers == [_CPU_EP]:
             raise
-        print(f"⚠ ONNX: EP acelerado falló ({e}); cayendo a CPU.")
+        # ÚNICA degradación a CPU sancionada tras pasar require_acceleration():
+        # el EP de la iGPU existía pero falló al inicializar (DLL/driver que
+        # falta, modelo no soportado). Abortar a mitad de pipeline sería peor;
+        # se degrada PERO con un banner imposible de no ver.
+        failed = [p for p in providers if p != _CPU_EP]
+        print("\n" + "=" * 62)
+        print("⚠⚠ ONNX: el EP acelerado FALLÓ al inicializar — este modelo")
+        print(f"   correrá SOLO EN CPU. EP que falló: {', '.join(failed)}")
+        print(f"   Motivo: {e}")
+        print("   Reinstala el runtime de tu GPU (python src/clara.py "
+              "--device-check te dice cuál) y reintenta.")
+        print("=" * 62 + "\n")
         return ort.InferenceSession(
             str(model_path), sess_options=sess_options,
             providers=[_CPU_EP])
@@ -277,41 +304,77 @@ def rtmlib_device_backend(prefer=None):
     'cpu' | 'cuda' | 'mps'. Mapea la iGPU al backend que la sabe usar:
     Intel -> openvino, Apple -> onnxruntime+mps, NVIDIA -> onnxruntime+cuda.
     """
-    prefer = normalize_prefer(prefer)
-    if prefer == "cpu":
-        return ("cpu", "onnxruntime")
+    normalize_prefer(prefer)
     accel = torch_accelerators()
     ort = _ort()
     eps = set(ort.get_available_providers()) if ort is not None else set()
 
-    if prefer == "openvino" or (prefer in ("auto", "gpu") and
-                                "OpenVINOExecutionProvider" in eps and
-                                "cuda" not in accel and "mps" not in accel):
-        return ("cpu", "openvino")  # OpenVINO elige iGPU+CPU internamente
+    # Intel sin cuda/mps: OpenVINO reparte iGPU+CPU internamente.
+    if ("OpenVINOExecutionProvider" in eps and
+            "cuda" not in accel and "mps" not in accel):
+        return ("cpu", "openvino")
     if "cuda" in accel or "CUDAExecutionProvider" in eps:
         return ("cuda", "onnxruntime")
     if "mps" in accel:
         return ("mps", "onnxruntime")
-    if "OpenVINOExecutionProvider" in eps:
-        return ("cpu", "openvino")
     return ("cpu", "onnxruntime")
 
 
 # ============================================================
 #  Detección de GPU física y "forzar GPU"
 # ============================================================
+def _windows_gpu_names():
+    """Nombres de adaptadores de video en Windows, best-effort, nunca lanza.
+
+    Primero CIM vía PowerShell (Win32_VideoController); wmic solo como
+    fallback (Microsoft lo quitó de los Windows 11 nuevos).
+    """
+    import subprocess
+    cmds = [
+        ["powershell", "-NoProfile", "-Command",
+         "(Get-CimInstance Win32_VideoController).Name"],
+        ["wmic", "path", "win32_VideoController", "get", "name"],
+    ]
+    for cmd in cmds:
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=15)
+            names = [ln.strip() for ln in (out.stdout or "").splitlines()
+                     if ln.strip() and ln.strip().lower() != "name"]
+            if names:
+                return names
+        except Exception:
+            continue
+    return []
+
+
+# Substrings de nombre de adaptador -> vendor (Windows, case-insensitive).
+_WIN_NAME_TO_VENDOR = [
+    ("nvidia", "nvidia"), ("geforce", "nvidia"), ("quadro", "nvidia"),
+    ("radeon", "amd"), ("amd", "amd"), ("ati ", "amd"),
+    ("intel", "intel"), ("iris", "intel"), ("uhd graphics", "intel"),
+]
+
+_detect_gpus_cache = None
+
+
 def detect_gpus():
     """GPUs FÍSICAS presentes, SIN depender de torch/onnxruntime.
 
-    Mira el sistema directamente (sysfs en Linux, plataforma en macOS) para saber
-    si HAY una iGPU/GPU aunque su runtime de cómputo no esté instalado — justo el
-    caso en que CLARA cae a CPU sin que el usuario sepa por qué. Así el banner
-    puede decir "tienes una iGPU Intel, instala onnxruntime-openvino" en vez de
-    un mudo "todo en CPU". Best-effort y NUNCA lanza: si no puede mirar, [].
+    Mira el sistema directamente (sysfs en Linux, Win32_VideoController en
+    Windows, plataforma en macOS) para saber si HAY una iGPU/GPU aunque su
+    runtime de cómputo no esté instalado — justo el caso en que CLARA cae a CPU
+    sin que el usuario sepa por qué. Así el banner puede decir "tienes una iGPU
+    AMD, instala onnxruntime-directml" en vez de un mudo "todo en CPU".
+    Best-effort y NUNCA lanza: si no puede mirar, []. Memoizado (el plan se
+    consulta 2+ veces por corrida y la consulta CIM en Windows tarda ~1 s).
 
     Devuelve lista de dicts {"vendor","name","kind"}, un elemento por fabricante
     (vendor en intel|nvidia|amd|apple; kind en igpu|dgpu|gpu).
     """
+    global _detect_gpus_cache
+    if _detect_gpus_cache is not None:
+        return list(_detect_gpus_cache)
     sysname = platform.system()
     found = {}   # vendor -> dict (dedup por fabricante)
     try:
@@ -334,10 +397,24 @@ def detect_gpus():
                     found[vendor] = {"vendor": vendor,
                                      "name": _VENDOR_GPU_NAME[vendor],
                                      "kind": kind}
-        # Windows: sin sysfs portable; nos apoyamos en los EPs/torch del runtime.
+        elif sysname == "Windows":
+            for name in _windows_gpu_names():
+                low = name.lower()
+                vendor = next((v for sub, v in _WIN_NAME_TO_VENDOR
+                               if sub in low), None)
+                if vendor and vendor not in found:
+                    # iGPU heurístico: las integradas Intel/AMD se anuncian como
+                    # "Intel(R) UHD/Iris" / "AMD Radeon(TM) Graphics".
+                    kind = ("igpu" if any(s in low for s in
+                                          ("uhd", "iris", "radeon(tm) graphics",
+                                           "radeon (tm) graphics", "vega"))
+                            else {"nvidia": "dgpu"}.get(vendor, "gpu"))
+                    found[vendor] = {"vendor": vendor, "name": name,
+                                     "kind": kind}
     except Exception:
         pass
-    return list(found.values())
+    _detect_gpus_cache = list(found.values())
+    return list(_detect_gpus_cache)
 
 
 def install_hint(vendor):
@@ -354,9 +431,13 @@ def install_hint(vendor):
         return ("NVIDIA", "pip install onnxruntime-gpu   (+ torch con CUDA)")
     if vendor == "amd":
         if sysname == "Windows":
+            # Honesto: con DirectML se acelera la ruta ONNX (VballNet/RTMPose);
+            # YOLO/ViT (torch) quedan en CPU — torch-directml expone un device
+            # 'privateuseone' que ultralytics no maneja fiable, así que
+            # pick_torch_device no lo usa. TODO: revisar soporte DML de torch.
             return ("AMD (Windows/DirectML)",
-                    "pip install onnxruntime-directml"
-                    "   (+ pip install torch-directml)")
+                    "pip install onnxruntime-directml   "
+                    "(acelera VballNet/RTMPose; YOLO/ViT siguen en CPU)")
         return ("AMD (Linux/ROCm)",
                 "pip install onnxruntime-rocm"
                 "   (+ torch ROCm: https://pytorch.org)")
@@ -491,4 +572,5 @@ def run_doctor(prefer=None):
 
 if __name__ == "__main__":
     # Sin argumento de dispositivo: el reparto iGPU+CPU es fijo. Solo diagnostica.
+    enable_utf8_stdout()   # los ✓/⚠ del banner reventaban en consolas cp1252
     raise SystemExit(run_doctor())

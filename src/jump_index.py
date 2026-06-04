@@ -54,7 +54,9 @@ TOPN = 3                          # promedio de los N mejores saltos
 
 def _pt_y(kp, sc, i):
     """y del keypoint i si su confianza alcanza el umbral; si no, None."""
-    if i >= len(sc) or sc[i] < MIN_KP_CONF:
+    # Validar AMBOS arrays: un JSON externo puede traer kp/sc de largos
+    # distintos y solo chequear sc dejaba un IndexError latente en kp[i].
+    if i >= len(sc) or i >= len(kp) or sc[i] < MIN_KP_CONF:
         return None
     return float(kp[i][1])
 
@@ -195,4 +197,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     main()

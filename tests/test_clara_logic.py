@@ -77,7 +77,7 @@ class TestStitch(unittest.TestCase):
             1: [{"frame": f, "court_x": 1.0, "court_y": 1.0} for f in (0, 5, 10)],
             2: [{"frame": f, "court_x": 1.2, "court_y": 1.1} for f in (20, 25, 30)],
         }
-        out = clara.stitch_tracks(raw, fps=30, stride=5, max_gap_s=5.0, max_jump_m=6.0)
+        out = clara.stitch_tracks(raw, fps=30, max_gap_s=5.0, max_jump_m=6.0)
         self.assertEqual(len(out), 1, "fragmentos contiguos y cercanos deben unirse")
 
     def test_no_une_si_el_hueco_temporal_es_grande(self):
@@ -85,7 +85,7 @@ class TestStitch(unittest.TestCase):
             1: [{"frame": f, "court_x": 1.0, "court_y": 1.0} for f in (0, 5)],
             2: [{"frame": f, "court_x": 1.0, "court_y": 1.0} for f in (500, 505)],
         }
-        out = clara.stitch_tracks(raw, fps=30, stride=5, max_gap_s=5.0, max_jump_m=6.0)
+        out = clara.stitch_tracks(raw, fps=30, max_gap_s=5.0, max_jump_m=6.0)
         self.assertEqual(len(out), 2, "hueco > max_gap no debe unir")
 
     def test_no_une_si_el_salto_espacial_es_grande(self):
@@ -93,7 +93,7 @@ class TestStitch(unittest.TestCase):
             1: [{"frame": f, "court_x": 1.0, "court_y": 1.0} for f in (0, 5)],
             2: [{"frame": f, "court_x": 50.0, "court_y": 50.0} for f in (10, 15)],
         }
-        out = clara.stitch_tracks(raw, fps=30, stride=5, max_gap_s=5.0, max_jump_m=6.0)
+        out = clara.stitch_tracks(raw, fps=30, max_gap_s=5.0, max_jump_m=6.0)
         self.assertEqual(len(out), 2, "salto > max_jump no debe unir")
 
 

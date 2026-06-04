@@ -76,6 +76,13 @@ class TestHelpers(unittest.TestCase):
         self.assertIsNone(ji._pt_y(kp, [0.1, 0.9], 0))   # bajo el umbral
         self.assertIsNone(ji._pt_y(kp, [0.9], 1))        # indice fuera de rango
 
+    def test_pt_y_kp_mas_corto_que_sc_no_truena(self):
+        # JSON externo malformado: sc trae 2 scores pero kp solo 1 punto.
+        # Antes solo se validaba len(sc) y kp[i] moría con IndexError.
+        kp = [[1.0, 2.0]]
+        sc = [0.9, 0.9]
+        self.assertIsNone(ji._pt_y(kp, sc, 1))
+
     def test_hip_center_is_mean_of_hips(self):
         kp = [[0.0, 0.0] for _ in range(N_KP)]
         sc = [0.0] * N_KP

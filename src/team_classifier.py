@@ -182,7 +182,7 @@ class SiglipEmbedder:
                     if attempts == 0:
                         q.put((start, pil, 1))          # reintenta en el otro worker
                     else:
-                        errors.append(e)
+                        errors.append((start, pil, e))
                 finally:
                     q.task_done()
 
@@ -198,9 +198,24 @@ class SiglipEmbedder:
             t.start()
         for t in threads:
             t.join()
-        # Solo es fatal si NINGÚN lote salió (p.ej. modelo roto en ambos).
-        if errors and not feats.any():
-            raise errors[0]
+        # Lotes que agotaron sus intentos: ÚLTIMO intento síncrono en la CPU
+        # (el worker estable). Antes un fallo parcial dejaba esas filas en
+        # CERO en silencio y el clustering de equipos se envenenaba sin aviso.
+        still_failed = []
+        for start, pil, e in errors:
+            try:
+                feats[start:start + len(pil)] = self._embed_on(
+                    self.cpu_model, "cpu", self.cpu_processor, pil)
+            except Exception:                           # noqa: BLE001
+                still_failed.append((start, e))
+        if still_failed:
+            if not feats.any():
+                # Nada salió (p.ej. modelo roto en ambos devices): fatal.
+                raise still_failed[0][1]
+            print(f"⚠ [Team] {len(still_failed)} lote(s) de embeddings "
+                  "fallaron definitivamente (filas en cero) — la separación "
+                  f"de equipos puede degradarse. Último error: "
+                  f"{still_failed[0][1]}")
 
 
 # ============================================================

@@ -50,6 +50,11 @@ pip install -r requirements.txt
 
 # 2. Calibrate (one-time per camera position) — manual, 4 clicks:
 python src/setup_calibration.py video.mp4 --out cal.json
+#    …o ASISTIDA (recomendada): la segmentación propone las 4 esquinas y tú
+#    solo arrastras las que salieron mal (con --side-view si la cámara está
+#    al costado de la cancha):
+python src/calibrate_assisted.py video.mp4 --court-seg-model court_best.pt \
+    --out cal.json
 #    …o sáltalo con auto-calibración: pásale a clara.py uno de
 #    --court-sam sam3.pt  /  --court-motion  /  --court-seg-model best.pt
 #    y genera cal_auto.json solo (SAM 3 es el más robusto en gimnasios multiuso).
@@ -79,6 +84,12 @@ python src/clara.py video.mp4 --calibration cal.json \
 #     (copia roster.example.json -> roster.json y pon tus jugadoras primero)
 python src/clara.py video.mp4 --calibration cal.json \
     --identify --roster roster.json \
+    --out results/
+
+# E2 — Identificación SIN roster (open-set): descubre todos los dorsales
+#      1-99 que logre leer y los nombra #N (útil para scoutear rivales)
+python src/clara.py video.mp4 --calibration cal.json \
+    --identify \
     --out results/
 
 # 4. Generate HTML report

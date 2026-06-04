@@ -108,6 +108,36 @@ class TestCascadeRouting(unittest.TestCase):
         ident.observe(1, frame, bbox)
         self.assertAlmostEqual(ident._votes[1][7], 0.8, places=5)
 
+    def test_bono_exige_lectura_creible_de_parseq(self):
+        """Una lectura BASURA de PARSeq (conf < ocr_conf_min) que coincide con
+        GLM por azar NO es confirmación: el peso queda sin bono."""
+        fast = FakeEngine("parseq", [("7", 0.1)])    # 0.1 < ocr_conf_min 0.3
+        strong = FakeEngine("glm", [("7", 0.8)])
+        ident = _ident(fast, strong)
+        frame, bbox = _frame_and_bbox()
+        ident.observe(1, frame, bbox)
+        self.assertAlmostEqual(ident._votes[1][7], 0.8, places=5,
+                               msg="coincidencia con conf basura no debe sumar bono")
+
+    def test_fallo_de_glm_no_quema_su_cuota(self):
+        """Una excepción de GLM (OOM/driver) no debe consumir el cupo de
+        escaladas del track: el siguiente intento puede volver a escalar."""
+        class FlakyEngine(FakeEngine):
+            def read(self, pil_img):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("hipo transitorio")
+                return ("7", 0.9)
+
+        fast = FakeEngine("parseq", [("", 0.0)])     # siempre escala
+        strong = FlakyEngine("glm", [])
+        ident = _ident(fast, strong, max_strong_per_track=1)
+        frame, bbox = _frame_and_bbox()
+        ident.observe(1, frame, bbox)    # GLM revienta -> cuota intacta
+        ident.observe(1, frame, bbox)    # GLM reintenta y lee
+        self.assertEqual(ident._votes[1][7], 0.9 * 1.0)
+        self.assertEqual(ident._strong_obs[1], 1, "solo la lectura exitosa cuenta")
+
     def test_rescate_parseq_debil_a_media_confianza(self):
         """PARSeq dudoso pero válido y GLM no lee nada -> voto a media (0.5x)."""
         fast = FakeEngine("parseq", [("7", 0.5)])    # válido, < accept

@@ -17,11 +17,18 @@ def extract(video_path: str, every_seconds: float = 1.5,
     out.mkdir(exist_ok=True)
 
     cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise SystemExit(f"No pude abrir el video: {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if not fps or fps <= 0:
+        # FPS 0 de un container raro/corrupto: sin guard, duration y el módulo
+        # del paso mueren con ZeroDivisionError.
+        raise SystemExit(
+            f"El video reporta FPS inválido ({fps}). ¿Archivo corrupto?")
     duration = total / fps
 
-    step = int(fps * every_seconds)
+    step = max(1, int(fps * every_seconds))
     print(f"[•] Video: {duration:.1f}s · {total} frames · {fps:.1f}fps")
     print(f"[•] Extrayendo cada {every_seconds}s (paso de {step} frames)")
 
@@ -43,6 +50,8 @@ def extract(video_path: str, every_seconds: float = 1.5,
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     p = argparse.ArgumentParser()
     p.add_argument("video")
     p.add_argument("--every", type=float, default=1.5,

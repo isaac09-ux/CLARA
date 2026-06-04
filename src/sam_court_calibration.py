@@ -157,7 +157,11 @@ def quad_from_mask(
 def homography_for_k(img_corners: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
     """Homographies for canonical-corner assignment rotated by k*90 deg.
 
-    img_corners: ordered (4,2) image points (TL,TR,BR,BL from `order_quad`).
+    img_corners: ordered (4,2) image points from `order_quad` — TL-most point
+    first, then a CONSISTENT winding around the quad (NOT necessarily
+    [TL,TR,BR,BL]; empirically it can come out [TL,BL,BR,TR]). That rotational
+    ambiguity is exactly what the k-search in `calibrate_frame` absorbs:
+    line_alignment picks the k whose assignment matches reality.
     Returns (H_img2court, H_court2img).
     """
     target = np.roll(CANONICAL_CORNERS, -k % 4, axis=0)
@@ -354,12 +358,18 @@ class CourtSegmenter:
             overrides["device"] = device
         self.predictor = SAM3SemanticPredictor(overrides=overrides)
 
-    def court_mask(self, image_path: str, prompts: Sequence[str]) -> np.ndarray:
+    def court_mask(self, image_path: str, prompts: Sequence[str],
+                   image: Optional[np.ndarray] = None) -> np.ndarray:
         """Return a uint8 0/255 mask = union of all instances for the prompts,
-        keeping only the largest connected component (the court floor)."""
+        keeping only the largest connected component (the court floor).
+
+        image: el frame YA decodificado (opcional). Evita el cv2.imread
+        redundante — el llamador (auto_calibrate_sam) ya tiene el frame en
+        memoria y solo necesitamos h,w para el lienzo de la unión.
+        """
         self.predictor.set_image(image_path)
         results = self.predictor(text=list(prompts))
-        img = cv2.imread(image_path)
+        img = image if image is not None else cv2.imread(image_path)
         h, w = img.shape[:2]
         union = np.zeros((h, w), np.uint8)
 
@@ -523,7 +533,8 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
                        prompts=("volleyball court", "court floor",
                                 "wooden indoor sports floor", "playing court"),
                        device="cpu", ppm=40, n_sample_frames=3,
-                       conf=0.25, qc_path=None, verbose=True):
+                       conf=0.25, qc_path=None, verbose=True,
+                       min_score=0.45):
     """Auto-calibración por SAM3 para CLARA (puente sobre calibrate_frame).
 
     Segmenta el PISO con SAM3, fitea un cuadrilátero y arma la homografía
@@ -551,49 +562,75 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
     canon_px = (CANONICAL_CORNERS * ppm).astype(np.float32)
     tmp = os.path.join(tempfile.gettempdir(), "clara_sam_frame.jpg")
     best = None   # (score, ordered, H_clara, frame, H_c2i)
-    for fi in idxs:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
-        ok, frame = cap.read()
-        if not ok:
-            continue
-        cv2.imwrite(tmp, frame)
-        try:
-            mask = seg.court_mask(tmp, prompts)
-        except Exception as e:
-            if verbose:
-                print(f"[sam-cal]   frame {fi}: SAM falló ({type(e).__name__})")
-            continue
-        corners, _ = quad_from_mask(mask)
-        if corners is None:
-            continue
-        # Re-ordenar a [lejana-izq, lejana-der, cercana-der, cercana-izq] por
-        # POSICIÓN en imagen (arriba=lejana, abajo=cercana) -> convención clara,
-        # sin depender de la simetría/rotación k del módulo SAM.
-        c = np.asarray(corners, np.float32).reshape(4, 2)
-        s = c.sum(1)
-        d = c[:, 0] - c[:, 1]
-        ordered = np.array([c[np.argmin(s)], c[np.argmax(d)],
-                            c[np.argmax(s)], c[np.argmin(d)]], np.float32)
-        H_m = cv2.getPerspectiveTransform(ordered, canon)
-        try:
-            H_c2i = np.linalg.inv(H_m)
-        except np.linalg.LinAlgError:
-            continue
-        score = float(line_alignment(frame, H_c2i).get("interior", 0.0))
-        if best is None or score > best[0]:
-            H_clara = cv2.getPerspectiveTransform(ordered, canon_px)
-            best = (score, ordered, H_clara, frame.copy(), H_c2i)
-    cap.release()
     try:
-        os.remove(tmp)
-    except OSError:
-        pass
+        for fi in idxs:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            cv2.imwrite(tmp, frame)
+            try:
+                mask = seg.court_mask(tmp, prompts, image=frame)
+            except Exception as e:
+                if verbose:
+                    print(f"[sam-cal]   frame {fi}: SAM falló ({type(e).__name__})")
+                continue
+            corners, _ = quad_from_mask(mask)
+            if corners is None:
+                continue
+            # Re-ordenar a [lejana-izq, lejana-der, cercana-der, cercana-izq] por
+            # POSICIÓN en imagen (arriba=lejana, abajo=cercana) -> convención clara,
+            # sin depender de la simetría/rotación k del módulo SAM.
+            c = np.asarray(corners, np.float32).reshape(4, 2)
+            s = c.sum(1)
+            d = c[:, 0] - c[:, 1]
+            ordered = np.array([c[np.argmin(s)], c[np.argmax(d)],
+                                c[np.argmax(s)], c[np.argmin(d)]], np.float32)
+            # Esquinas degeneradas (máscara colapsada en línea/punto): la
+            # homografía sale singular o con valores absurdos — descartar el
+            # frame en vez de emitir una cal inválida que pasa el validate.
+            try:
+                H_m = cv2.getPerspectiveTransform(ordered, canon)
+            except cv2.error:
+                continue
+            if (H_m is None or not np.all(np.isfinite(H_m))
+                    or abs(np.linalg.det(H_m)) < 1e-9):
+                continue
+            try:
+                H_c2i = np.linalg.inv(H_m)
+            except np.linalg.LinAlgError:
+                continue
+            score = float(line_alignment(frame, H_c2i).get("interior", 0.0))
+            if best is None or score > best[0]:
+                H_clara = cv2.getPerspectiveTransform(ordered, canon_px)
+                best = (score, ordered, H_clara, frame.copy(), H_c2i)
+    finally:
+        cap.release()
+        try:
+            os.remove(tmp)   # siempre, aunque la última iteración fallara
+        except OSError:
+            pass
 
     if best is None:
         if verbose:
             print("[sam-cal] ✗ SAM no produjo una cancha utilizable. Usa manual.")
         return None
     score, ordered, H_clara, frame, H_c2i = best
+    if score < min_score:
+        # Las líneas interiores proyectadas NO caen sobre líneas reales: SAM
+        # agarró el piso entero (o algo que no es la cancha). Emitir esa cal
+        # daría zonas/coords basura EN SILENCIO — medido: corridas buenas dan
+        # interior 0.65-0.77; un piso-entero da ~0.32. Mejor fallar claro.
+        if qc_path is not None:
+            cv2.imwrite(str(qc_path), draw_overlay(
+                frame, H_c2i, ordered,
+                {"interior": round(score, 3), "boundary": "-", "k": 0}))
+        if verbose:
+            print(f"[sam-cal] ✗ Score interior {score:.3f} < {min_score} — la "
+                  "máscara no parece la cancha (¿piso entero?). Revisa "
+                  f"{qc_path or 'el QC'} y calibra asistido "
+                  "(calibrate_assisted.py).")
+        return None
     if verbose:
         print(f"[sam-cal] ✓ Calibrado por SAM3 (interior={score:.3f})")
     if qc_path is not None:
@@ -610,6 +647,8 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
         "pixels_per_meter": ppm,
         "homography_matrix": H_clara.tolist(),
         "half_court": False,
+        # Red al medio (cancha completa) — consistencia con los demás backends.
+        "net_y": float(COURT_L) / 2.0,
         "court_horizon_y": None,
         "pixel_corners": ordered.astype(int).tolist(),
         "max_person_height_ratio": 0.55,
@@ -649,9 +688,16 @@ def _main() -> None:
         paths = sorted(glob.glob(args.frames))
         if not paths:
             raise SystemExit(f"no frames matched: {args.frames}")
+        # Reparto fijo iGPU+CPU (no hay flag --device desde d439e25; la
+        # referencia vieja a args.device reventaba este subcomando con
+        # AttributeError).
+        import device_utils
         run_experiment(paths, args.out, weights=args.weights, prompts=args.prompts,
-                       conf=args.conf, device=args.device, save_masks=args.save_masks)
+                       conf=args.conf, device=device_utils.pick_torch_device(),
+                       save_masks=args.save_masks)
 
 
 if __name__ == "__main__":
+    import device_utils
+    device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
     _main()
