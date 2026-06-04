@@ -200,13 +200,12 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Test RTMPose on a single image")
     p.add_argument("image")
     p.add_argument("--out", default="pose_test.jpg")
-    p.add_argument("--device", default="auto",
-                   help="auto|cpu|cuda|mps|openvino — reparto GPU integrada + CPU.")
     a = p.parse_args()
 
+    # Reparto iGPU+CPU FIJO (device_utils): no se elige el dispositivo.
     try:
         import device_utils
-        dev, backend = device_utils.rtmlib_device_backend(a.device)
+        dev, backend = device_utils.rtmlib_device_backend()
     except ImportError:
         dev, backend = "cpu", "onnxruntime"
     pose = PoseEstimator(mode="balanced", device=dev, backend=backend)

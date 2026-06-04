@@ -635,12 +635,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_sam=None,
         vit=False,
         vit_model="google/siglip-base-patch16-224",
-        vit_device=None,
         identify=False,
         roster_path=None,
         id_stride=1,
         id_engine="cascade",
-        device_pref="auto",
         roi_margin_m=2.0,
         use_roi=True,
         track_court=False,
@@ -688,7 +686,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             from sam_court_calibration import auto_calibrate_sam
             print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
             auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
-                                          device=device_utils.pick_torch_device(device_pref),
+                                          device=device_utils.pick_torch_device(),
                                           qc_path=str(out / "cal_check.jpg"))
 
         if auto_cal is not None:
@@ -756,13 +754,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Reparto GPU integrada + CPU: detecta el acelerador (el que sea) y lo
     # usa para la inferencia; la CPU corre el resto del pipeline y los ops
     # que la iGPU no soporta. Ver device_utils.py.
-    print(device_utils.describe(device_pref) + "\n")
-    # 'forzar GPU' (--device gpu/cuda/openvino/...): si NINGÚN motor alcanza una
-    # GPU, no seguimos en CPU a escondidas — abortamos con qué instalar. 'auto'
-    # y 'cpu' degradan a CPU a propósito y no entran aquí. Falla rápido, antes
-    # de cargar modelos o abrir el video.
-    device_utils.require_acceleration(device_pref)
-    yolo_device = device_utils.pick_torch_device(device_pref)
+    print(device_utils.describe() + "\n")
+    # El reparto iGPU+CPU es OBLIGATORIO: si NINGÚN motor alcanza una GPU, no
+    # seguimos en CPU a escondidas — abortamos con qué instalar para tu hardware.
+    # Falla rápido, antes de cargar modelos o abrir el video.
+    device_utils.require_acceleration()
+    yolo_device = device_utils.pick_torch_device()
 
     # Detector de personas: yolo26m (medium). CLARA es offline, no hay
     # presion de tiempo real, asi que no se usa el modelo nano: detecta
@@ -785,7 +782,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if pose_mode == "rtmlib":
         try:
             from pose_rtmlib import PoseEstimator
-            pose_dev, pose_backend = device_utils.rtmlib_device_backend(device_pref)
+            pose_dev, pose_backend = device_utils.rtmlib_device_backend()
             pose_estimator = PoseEstimator(mode="balanced",
                                            device=pose_dev, backend=pose_backend)
         except ImportError:
@@ -800,7 +797,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     vit_embedder = None
     if vit:
         try:
-            vit_dev = vit_device or device_utils.pick_torch_device(device_pref)
+            vit_dev = device_utils.pick_torch_device()
             if "siglip" in vit_model.lower():
                 from team_classifier import SiglipEmbedder
                 vit_embedder = SiglipEmbedder(model_name=vit_model, device=vit_dev)
@@ -822,7 +819,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         try:
             from jersey_id import JerseyIdentifier
             identifier = JerseyIdentifier(
-                roster_path=roster_path, engine=id_engine, device=device_pref)
+                roster_path=roster_path, engine=id_engine, device=None)
             print(f"[•] Identificación de jersey: motores "
                   f"{'+'.join(identifier.engines)} · "
                   f"{'roster' if roster_path else 'open-set'}")
@@ -1061,7 +1058,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    rejected_counts=rejected_counts,
                                    stride=vballnet_stride,
                                    use_cache=vballnet_cache,
-                                   device=device_pref,
+                                   device=None,
                                    verbose=True)
         )
 
@@ -1793,26 +1790,19 @@ if __name__ == "__main__":
                         "modelo con 'siglip' en el nombre usa esa ruta; "
                         "cualquier otro (p.ej. facebook/dinov2-small) usa el ViT "
                         "de token CLS de vit_processor.")
-    p.add_argument("--vit-device", default=None,
-                   help="Fuerza el device del ViT (cpu|cuda|mps|xpu). "
-                        "Por defecto sigue a --device.")
     p.add_argument("--device", default="auto",
-                   help="Reparto GPU integrada + CPU. 'auto' (default) detecta "
-                        "el acelerador que haya (Apple mps, Intel xpu/openvino, "
-                        "AMD/Windows dml, NVIDIA cuda) y deja la CPU para el "
-                        "resto y los ops no soportados. También: cpu|gpu|cuda|"
-                        "mps|xpu|openvino|dml. 'gpu' (y cuda/openvino/dml/...) "
-                        "FUERZAN la GPU: si ningún motor la alcanza, error con "
-                        "qué instalar en vez de caer a CPU. Override por env "
-                        "CLARA_DEVICE.")
+                   help="El reparto GPU integrada + CPU es OBLIGATORIO y NO se "
+                        "elige: la iGPU corre la inferencia y la CPU el resto. "
+                        "Pedir SOLO CPU (--device cpu, o --no-gpu) ABORTA con "
+                        "error. Cualquier otro valor = el mismo reparto iGPU+CPU.")
     p.add_argument("--no-gpu", action="store_true",
-                   help="Atajo de --device cpu: ignora cualquier GPU y corre "
-                        "todo en CPU.")
+                   help="(NO permitido) Intento de correr solo en CPU. CLARA "
+                        "aborta con error: el reparto iGPU+CPU es obligatorio.")
     p.add_argument("--device-check", action="store_true",
-                   help="Diagnostica el reparto iGPU+CPU: imprime qué "
-                        "dispositivo usará cada motor y, si la iGPU no se usa, "
-                        "qué instalar para tu hardware. Luego termina (no "
-                        "procesa video).")
+                   help="Diagnostica el reparto iGPU+CPU (FIJO, no se elige): "
+                        "imprime qué dispositivo usará cada motor y, si la iGPU "
+                        "no se usa, qué instalar para tu hardware. Luego termina "
+                        "(no procesa video).")
     p.add_argument("--out", default="out")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--person-conf", type=float, default=0.4)
@@ -1860,10 +1850,18 @@ if __name__ == "__main__":
                         "y actualiza la homografía frame a frame (para cámara en "
                         "movimiento). Arranca de la cal dada y la mantiene al día.")
     a = p.parse_args()
+    # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
+    # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
+    # ANTES de cargar nada: CLARA no arranca en solo-CPU.
+    try:
+        device_utils.reject_cpu_only("cpu" if a.no_gpu else a.device)
+    except device_utils.CpuOnlyForbiddenError as e:
+        print(f"\n{e}")
+        raise SystemExit(2)
     # Diagnóstico de dispositivo: no necesita video ni calibración. Imprime el
-    # reparto iGPU+CPU (y qué instalar si la iGPU no se usa) y sale.
+    # reparto iGPU+CPU FIJO (y qué instalar si la iGPU no se usa) y sale.
     if a.device_check:
-        raise SystemExit(device_utils.run_doctor("cpu" if a.no_gpu else a.device))
+        raise SystemExit(device_utils.run_doctor())
     if a.video is None:
         p.error("se requiere el argumento 'video' (u omítelo solo con "
                 "--device-check)")
@@ -1887,17 +1885,15 @@ if __name__ == "__main__":
             court_sam=a.court_sam,
             vit=a.vit,
             vit_model=a.vit_model,
-            vit_device=a.vit_device,
             identify=a.identify,
             roster_path=a.roster,
             id_stride=a.id_stride,
             id_engine=a.id_engine,
-            device_pref=("cpu" if a.no_gpu else a.device),
             roi_margin_m=a.roi_margin,
             use_roi=not a.no_roi,
             track_court=a.track_court)
     except device_utils.NoAcceleratorError as e:
-        # --device gpu/cuda/... pedido pero sin GPU utilizable: mensaje accionable
+        # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.
         print(f"\n{e}")
         raise SystemExit(2)

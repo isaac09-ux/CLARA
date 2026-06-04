@@ -3,8 +3,9 @@ Selección de dispositivo vendor-agnóstica para CLARA.
 
 Objetivo: REPARTIR el trabajo entre la GPU integrada (la que sea: Apple MPS,
 Intel iGPU vía OpenVINO/XPU, AMD/Windows vía DirectML, o NVIDIA CUDA) y la CPU,
-sin que el usuario tenga que saber qué hardware tiene. "Auto" detecta en runtime
-lo que haya instalado y cae a CPU si no hay nada — nunca rompe un install pelado.
+sin que el usuario tenga que saber qué hardware tiene NI pueda elegir: el reparto
+iGPU+CPU es la ÚNICA política. Se detecta el acelerador en runtime; si no hay
+ninguno utilizable, CLARA NO corre en solo-CPU a escondidas — exige el runtime.
 
 Dos familias de modelos en CLARA, dos rutas:
 
@@ -22,17 +23,17 @@ Dos familias de modelos en CLARA, dos rutas:
     reparte de verdad entre iGPU y CPU. Para Intel (OpenVINO EP) además se pide
     device_type HETERO:GPU,CPU, que divide los subgrafos entre iGPU y CPU.
 
-Overrides por entorno:
-  CLARA_DEVICE            fija el prefer global (auto|cpu|gpu|cuda|mps|xpu|openvino|dml)
-  CLARA_OPENVINO_DEVICE   device_type del OpenVINO EP (default HETERO:GPU,CPU;
-                          también GPU, CPU, AUTO:GPU,CPU, MULTI:GPU,CPU)
+POLÍTICA FIJA — sin elección de dispositivo:
+  CLARA SIEMPRE reparte entre la GPU integrada y la CPU. No hay forma de elegir:
+  `normalize_prefer` ignora cualquier argumento y cualquier variable de entorno
+  (CLARA_DEVICE / CLARA_OPENVINO_DEVICE) y devuelve siempre el modo de reparto
+  forzado. La GPU integrada corre la inferencia y la CPU el resto + los ops que
+  la iGPU no soporte. El OpenVINO EP pide siempre HETERO:GPU,CPU.
 
-Forzar la GPU (no caer a CPU en silencio):
-  prefer 'gpu' (y los explícitos cuda/mps/xpu/openvino/dml/...) EXIGEN GPU. Si
-  ningún motor alcanza una, `require_acceleration` lanza NoAcceleratorError con
-  qué instalar para el hardware detectado, en vez de correr todo en CPU sin que
-  el usuario se entere. 'auto' y 'cpu' degradan a CPU a propósito y nunca fuerzan.
-  Diagnóstico: `python src/device_utils.py [prefer]` (o `clara.py --device-check`).
+  Como el reparto es OBLIGATORIO (no opcional), si NINGÚN motor alcanza una GPU
+  `require_acceleration` lanza NoAcceleratorError con qué instalar para tu
+  hardware, en vez de correr todo en CPU a escondidas. Diagnóstico sin procesar
+  video: `python src/device_utils.py` (o `clara.py --device-check`).
 """
 import os
 import platform
@@ -83,7 +84,42 @@ _FORCE_PREFERS = {"gpu", "cuda", "rocm", "mps", "xpu",
 
 
 class NoAcceleratorError(RuntimeError):
-    """Se forzó la GPU (p.ej. --device gpu) pero ningún motor logra usarla."""
+    """El reparto iGPU+CPU es obligatorio pero ningún motor logra usar una GPU."""
+
+
+class CpuOnlyForbiddenError(RuntimeError):
+    """Se pidió correr SOLO en CPU, pero el reparto iGPU+CPU es obligatorio."""
+
+
+# Peticiones que significan "solo CPU" — PROHIBIDAS: el reparto iGPU+CPU es
+# obligatorio, CLARA no arranca en solo-CPU.
+_CPU_ONLY_REQUESTS = {"cpu", "no-gpu", "nogpu", "no_gpu", "none"}
+
+
+def reject_cpu_only(prefer=None):
+    """Aborta si se pidió correr SOLO en CPU (--device cpu / --no-gpu / env).
+
+    CLARA EXIGE repartir entre la GPU integrada y la CPU a la par: no existe el
+    modo solo-CPU. Esto valida la PETICIÓN CRUDA del usuario (antes de
+    normalizarla, que la ignora) para fallar con un mensaje claro en vez de
+    arrancar degradado. Mira el argumento dado y también CLARA_DEVICE.
+    """
+    candidates = []
+    if prefer is not None:
+        candidates.append(str(prefer))
+    env = os.environ.get("CLARA_DEVICE")
+    if env:
+        candidates.append(env)
+    for c in candidates:
+        if c.strip().lower() in _CPU_ONLY_REQUESTS:
+            raise CpuOnlyForbiddenError(
+                "✖ Pediste correr SOLO en CPU (--no-gpu / --device cpu / "
+                "CLARA_DEVICE=cpu), pero CLARA EXIGE repartir entre la GPU "
+                "integrada y la CPU a la par.\n"
+                "  El modo solo-CPU está deshabilitado: quita --no-gpu / "
+                "--device cpu (y CLARA_DEVICE) y reintenta. CLARA usará la iGPU "
+                "para la inferencia y la CPU para el resto del pipeline.\n"
+                "  Diagnóstico del reparto:  python src/clara.py --device-check")
 
 
 def _torch():
@@ -104,13 +140,21 @@ def _ort():
         return None
 
 
+# Política fija: CLARA SIEMPRE reparte iGPU+CPU. 'gpu' es el modo que EXIGE la
+# GPU (no cae a CPU en silencio) y deja el resto del pipeline en la CPU. NO es
+# configurable: este es el único valor que produce normalize_prefer().
+FORCED_PREFER = "gpu"
+
+
 def normalize_prefer(prefer=None):
-    """Normaliza el prefer: arg explícito > $CLARA_DEVICE > 'auto'."""
-    if prefer is None:
-        prefer = os.environ.get("CLARA_DEVICE", "auto")
-    prefer = str(prefer).strip().lower()
-    # 'gpu' es alias de 'auto' pero sin caer a CPU salvo que no haya nada.
-    return prefer or "auto"
+    """Devuelve SIEMPRE el modo de reparto forzado iGPU+CPU.
+
+    No hay elección de dispositivo en CLARA: se ignoran el argumento `prefer` y
+    cualquier override de entorno (CLARA_DEVICE). Todo lo demás en device_utils
+    pasa por aquí, así que esto fija la política para TODOS los motores: la GPU
+    integrada corre la inferencia y la CPU el resto + los ops no soportados.
+    """
+    return FORCED_PREFER
 
 
 # ============================================================
@@ -189,8 +233,8 @@ def onnx_providers(prefer=None):
         providers.append(ep)
         if ep == "OpenVINOExecutionProvider":
             # HETERO:GPU,CPU divide los subgrafos entre la iGPU Intel y la CPU.
-            dev = os.environ.get("CLARA_OPENVINO_DEVICE", "HETERO:GPU,CPU")
-            options.append({"device_type": dev})
+            # Fijo (sin override de entorno): el reparto iGPU+CPU es obligatorio.
+            options.append({"device_type": "HETERO:GPU,CPU"})
         else:
             options.append({})
 
@@ -393,15 +437,13 @@ def require_acceleration(prefer=None):
     if not plan["force"] or plan["any_gpu"]:
         return plan
     lines = [
-        f"✖ Pediste --device {plan['prefer']} (forzar GPU) pero NINGÚN motor "
-        "encontró una GPU utilizable: todo correría en CPU.",
+        "✖ CLARA reparte SIEMPRE entre la GPU integrada y la CPU, pero NINGÚN "
+        "motor encontró una GPU utilizable: falta el runtime de tu hardware.",
     ]
     lines += _gpu_hint_lines(plan)
     lines += [
-        "Soluciones:",
-        "  • Instala el runtime de tu hardware (arriba) y reintenta.",
-        "  • O usa --device auto: reparte lo que se pueda y cae a CPU sin error.",
-        "  • O usa --no-gpu / --device cpu para correr en CPU a propósito.",
+        "Instala el runtime de tu GPU (arriba) y reintenta. El reparto iGPU+CPU "
+        "es obligatorio: no hay modo solo-CPU.",
     ]
     raise NoAcceleratorError("\n".join(lines))
 
@@ -414,9 +456,8 @@ def describe(prefer=None):
     plan = acceleration_plan(prefer)
     torch_note = "" if plan["torch_installed"] else "   [torch no instalado]"
     ort_note = "" if plan["onnx_installed"] else "   [onnxruntime no instalado]"
-    forced = "  (FORZADO: error si no hay GPU)" if plan["force"] else ""
     lines = [
-        f"Dispositivo (prefer={plan['prefer']}):{forced}",
+        "Reparto iGPU+CPU (fijo, sin elección de dispositivo):",
         f"  PyTorch (YOLO/ViT/SAM): {plan['torch_device']}{torch_note}",
         f"  ONNX (VballNet):        {' + '.join(plan['onnx_providers'])}{ort_note}",
         f"  RTMPose:                device={plan['rtmlib_device']}, "
@@ -449,5 +490,5 @@ def run_doctor(prefer=None):
 
 
 if __name__ == "__main__":
-    import sys
-    raise SystemExit(run_doctor(sys.argv[1] if len(sys.argv) > 1 else None))
+    # Sin argumento de dispositivo: el reparto iGPU+CPU es fijo. Solo diagnostica.
+    raise SystemExit(run_doctor())

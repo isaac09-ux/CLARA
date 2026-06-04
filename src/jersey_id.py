@@ -107,13 +107,12 @@ def _pick_device(prefer=None):
     Los OCR de CLARA son modelos PyTorch, así que se reparten igual que el
     resto de la familia torch (YOLO/ViT/SAM): la GPU —integrada o discreta:
     NVIDIA 'cuda', Apple 'mps', Intel iGPU 'xpu'— corre la red y la CPU el
-    resto del pipeline. Reusa `device_utils.pick_torch_device` (que respeta
-    $CLARA_DEVICE) cuando está disponible; si no, autodetecta localmente. Cae a
-    'cpu' si no hay acelerador o el prefer pedido no existe.
+    resto del pipeline. Reusa `device_utils.pick_torch_device`, que impone el
+    reparto iGPU+CPU FIJO (ignora `prefer`); si device_utils no está, autodetecta
+    localmente con el mismo orden de preferencia y cae a 'cpu' si no hay GPU.
 
-    `prefer`: None/'auto'/'gpu' | 'cpu' | 'cuda' | 'mps' | 'xpu' | 'openvino' |
-    'dml' (los dos últimos, propios de ONNX, se resuelven al mejor torch que
-    haya).
+    `prefer` se conserva solo para el fallback sin device_utils; con device_utils
+    presente (el caso normal) se ignora — no hay elección de dispositivo.
     """
     try:
         from device_utils import pick_torch_device
@@ -885,11 +884,6 @@ def main(argv=None):
                     help="tope de frames procesados (0 = sin tope)")
     ap.add_argument("--conf", type=float, default=0.35,
                     help="umbral de confianza del detector de personas")
-    ap.add_argument("--device", default=None,
-                    help="prefer de dispositivo: auto|gpu|cpu|cuda|mps|xpu|"
-                         "dml. cuda cubre NVIDIA y AMD-ROCm; xpu = iGPU Intel; "
-                         "dml = iGPU AMD/Intel en Windows (DirectML). Auto si "
-                         "se omite (respeta $CLARA_DEVICE).")
     ap.add_argument("--ocr-max-side", type=int, default=448,
                     help="lado máx. del recorte que ve el OCR; bajarlo acelera "
                          "mucho en CPU (menos tokens de visión)")
@@ -908,15 +902,16 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     # Banner de reparto de dispositivo (mismo que el resto de CLARA).
+    # Reparto iGPU+CPU FIJO: no se elige el dispositivo.
     try:
         from device_utils import describe
-        print(describe(args.device))
+        print(describe())
     except Exception:
         pass
 
     identifier = JerseyIdentifier(
         roster_path=args.roster, engine=args.engine,
-        parseq_model=args.parseq_model, device=args.device,
+        parseq_model=args.parseq_model, device=None,
         ocr_max_side=args.ocr_max_side, cpu_quantize=args.quantize,
         num_threads=args.threads, max_new_tokens=args.max_new_tokens)
     mode = "cerrado (roster)" if args.roster else "abierto (descubrir)"
