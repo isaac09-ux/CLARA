@@ -204,7 +204,8 @@ def pick_frame_and_corners(video, seg_model_path, conf, frame_idx, n_sample):
 #  MAIN
 # ============================================================
 def save_training_example(frame, final_corners, seed_corners, court_size,
-                          video, frame_idx, half, labels_dir="data/court_labels"):
+                          video, frame_idx, half, side_view=False,
+                          labels_dir="data/court_labels"):
     """Guarda una corrección como EJEMPLO ETIQUETADO para el aprendizaje.
 
     Cada vez que el usuario revisa/arrastra las esquinas de SAM, capturamos:
@@ -242,6 +243,10 @@ def save_training_example(frame, final_corners, seed_corners, court_size,
         "frame_shape": list(frame.shape[:2]),       # [h, w]
         "court_size_m": list(court_size),
         "half_court": bool(half),
+        # Orientación: cámara al costado (cancha a lo ancho). Lo necesita el
+        # entrenamiento para derivar los keypoints SIN transponer (ver
+        # train_court_model.keypoints_from_corners).
+        "side_view": bool(side_view),
         "video": Path(video).name,
         "frame_idx": int(frame_idx or 0),
         # VERDAD: 4 esquinas en orden TL,TR,BR,BL (px imagen)
@@ -360,7 +365,8 @@ def main():
     # APRENDIZAJE: guardar esta corrección como ejemplo etiquetado.
     if not a.no_learn:
         lp = save_training_example(frame, final, seed_corners, court_size,
-                                   a.video, a.frame, a.half, a.labels_dir)
+                                   a.video, a.frame, a.half,
+                                   side_view=a.side_view, labels_dir=a.labels_dir)
         if lp is not None:
             mc = json.loads(Path(lp).read_text()).get("max_correction_px")
             tag = (f"corrección máx {mc}px" if mc is not None
