@@ -212,6 +212,22 @@ VballNet uses 9-frame temporal context — ignores static lamps/banners, catches
 
 Get the pretrained model: https://github.com/asigatchov/fast-volleyball-tracking-inference (models/ folder)
 
+### Tuning ball recall (it gates everything downstream)
+
+Ball recall feeds `segment_rallies` *and* `touch_machine`, so raising it is the
+single best lever. From cheapest to most involved:
+
+- **`--vballnet-threshold`** (default 0.5): lower it (e.g. `0.35`) to trade
+  precision for recall. The trajectory fit and `touch_machine` tolerate isolated
+  false balls, so lowering usually wins. It's part of the cache key, so changing
+  it recomputes.
+- **`src/ball_threshold_sweep.py`**: runs VballNet once and sweeps the threshold
+  by confidence (no re-inference). With a labeled `ball.csv`
+  (`Frame,Visibility,X,Y`) it reports **real** recall/precision/F1 per threshold
+  and marks the best F1.
+- **Fine-tune VballNet** on your gym (same `seq9` architecture, just better
+  weights) — see [docs/training_vballnet.md](docs/training_vballnet.md).
+
 ## Pose estimation (rtmlib)
 
 When `--pose rtmlib`, CLARA extracts 17 COCO keypoints per detected player and computes:
@@ -275,6 +291,42 @@ can't honestly recover cm once a player leaves the ground. `--out jump.json`
 saves the ranking. See
 [docs/integrations.md](docs/integrations.md#jump_index-relative-jump-height).
 
+## Play gate — PLAY/NO-PLAY sin depender del balón (post-processor)
+
+`src/play_gate.py` segments play from the **players**, not the ball:
+`segment_rallies` cuts rallies on *ball-detection gaps*, so VballNet's 34-68%
+recall partes los rallies de más. `play_gate` reads `track_samples` (player court
+positions CLARA already emits) and gates play on **motion energy + court
+occupancy** — signals that survive ball dropouts:
+
+```bash
+pip install scipy   # numpy ya viene; scipy lo comparte con los otros post-proc
+python src/play_gate.py results/scouting_data.json   # -> *_enriched.json
+```
+
+It writes `play_segments[]` and, if the JSON has the ball-based `rallies`,
+a cross-check (`gate_only_play_s` = play the ball recall lost). Training-free
+version of the PLAY/NO-PLAY gate in `masouduut94/volleyball_analytics`; the
+learned upgrade plugs into the same output contract. See
+[docs/play_gate.md](docs/play_gate.md).
+
+## Event labels — bootstrap para Precise Event Spotting (post-processor)
+
+`src/event_labels.py` turns `touch_machine`'s `touches[]` into **training labels**
+for a learned event spotter (E2E-Spot / T-DEED), so you can fine-tune a real
+action-spotting model instead of labeling from scratch:
+
+```bash
+python src/touch_machine.py results/scouting_data.json          # -> *_enriched.json
+python src/event_labels.py results/scouting_data_enriched.json --format both
+#   -> *_e2espot.json  +  *_soccernet_labels.json
+```
+
+These are **weak labels** (serve = first touch of the rally, rest contact) to
+correct in a labeler and train. The trained spotter then beats the heuristic and
+is ball-recall-independent. Full plan in
+[docs/event_spotting.md](docs/event_spotting.md).
+
 ## GPU integrada + CPU (reparto OBLIGATORIO, sin elección)
 
 CLARA **siempre reparte la inferencia entre la GPU integrada y la CPU** — no es
@@ -325,6 +377,9 @@ clara/
 │   ├── clara_report.py       — HTML report generator
 │   ├── touch_machine.py      — touch & rally detection (post-processor)
 │   ├── jump_index.py         — relative jump-height index (post-processor)
+│   ├── ball_threshold_sweep.py — VballNet threshold sweep (recall/precision/F1)
+│   ├── play_gate.py          — PLAY/NO-PLAY gate, ball-recall-independent (post-proc)
+│   ├── event_labels.py       — event-spotting label bootstrap (post-processor)
 │   ├── ball_vballnet.py      — VballNet adapter
 │   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
 │   ├── jersey_id.py          — jersey number identification (GLM-OCR, ejecutable)
@@ -337,6 +392,9 @@ clara/
 │   ├── architecture.md
 │   ├── training.md           — custom YOLO training guide
 │   ├── vballnet.md           — VballNet integration notes
+│   ├── training_vballnet.md  — VballNet threshold + fine-tune guide
+│   ├── play_gate.md          — PLAY/NO-PLAY gate design + learned upgrade
+│   ├── event_spotting.md     — E2E-Spot / T-DEED roadmap + label bootstrap
 │   └── clara_vlm.md          — CLARA-VLM (Gemini) setup & usage
 └── clara_train_colab.ipynb   — Colab notebook for YOLO training
 ```

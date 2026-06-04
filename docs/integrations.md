@@ -362,3 +362,51 @@ All near the top of `jump_index.py`:
 - `JUMP_MIN_SPACING_FRAMES` (10) — minimum frames between takeoffs.
 - `BASELINE_WIN` (20) — window for the local "feet planted" floor estimate.
 - `TOPN` (3) — how many best jumps to average into `topN_mean_index`.
+
+---
+
+## ball_threshold_sweep (VballNet recall tuning)
+
+`src/ball_threshold_sweep.py` runs VballNet **once** at the lowest threshold and
+sweeps it by confidence (no re-inference), so you can pick `--vballnet-threshold`
+with data. With a labeled `ball.csv` (`Frame,Visibility,X,Y`) it reports real
+recall/precision/F1 per threshold and marks the best F1. Ball recall gates
+`segment_rallies` and `touch_machine`, so this is the cheapest high-leverage
+knob. Full guide (and the fine-tune path): [training_vballnet.md](training_vballnet.md).
+
+```bash
+python src/ball_threshold_sweep.py video.mp4 --model VballNet.onnx \
+    --ground-truth ball.csv --plot
+```
+
+---
+
+## play_gate (PLAY/NO-PLAY, ball-recall-independent)
+
+`src/play_gate.py` is a **standalone post-processor** that segments play from
+`track_samples` (player court positions), not the ball — so it survives VballNet
+dropouts that fragment `segment_rallies`. It gates on player motion energy +
+court occupancy (adaptive threshold), bridges short gaps, and cross-checks the
+ball-based `rallies` already in the JSON (`gate_only_play_s` = play the ball
+recall lost). Training-free version of `masouduut94/volleyball_analytics`'s game
+-state gate; the learned upgrade plugs into the same `play_segments[]` contract.
+Full design + openvolley interop note: [play_gate.md](play_gate.md).
+
+```bash
+python src/play_gate.py results/scouting_data.json   # -> *_enriched.json (play_segments[])
+```
+
+---
+
+## event_labels (event-spotting label bootstrap)
+
+`src/event_labels.py` converts `touch_machine`'s `touches[]` into training labels
+for a learned spotter — E2E-Spot (`*_e2espot.json`) and SoccerNet/T-DEED
+(`*_soccernet_labels.json`). Weak labels (serve = first touch of the rally, rest
+contact) to correct in a labeler and train; the trained spotter then beats the
+heuristic and is ball-recall-independent. Full roadmap: [event_spotting.md](event_spotting.md).
+
+```bash
+python src/touch_machine.py results/scouting_data.json          # -> *_enriched.json
+python src/event_labels.py results/scouting_data_enriched.json --format both
+```
