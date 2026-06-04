@@ -1315,8 +1315,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         if ztot else {})
         side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
         # Equipo por APARIENCIA (ViT) si el clustering separó bien (team_sep);
-        # si no, None y el coach se guía por `side` (geometría).
-        team = teams.get(tid) if team_sep >= 0.15 else None
+        # si los uniformes NO separan (team_sep bajo: práctica/scrimmage con un
+        # solo kit, o ambos equipos de color parecido) cae a la GEOMETRÍA del
+        # lado de cancha. En un set el equipo ES el lado de la red, así que `side`
+        # es una señal de equipo confiable cuando la apariencia no alcanza —
+        # mejor eso que dejar `team` vacío (es lo que documenta assign_teams).
+        team = teams.get(tid) if team_sep >= 0.15 else side
         emb = track_emb.get(tid)
         # Fiabilidad del track: distingue una jugadora bien seguida de un
         # fragmento corto, para que el coach sepa de cuales datos fiarse.
