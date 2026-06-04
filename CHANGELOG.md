@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Reparto iGPU+CPU OBLIGATORIO — se elimina la elección de dispositivo**
+  (`device_utils.py`, `clara.py`). Antes el reparto GPU integrada + CPU era el
+  default pero se podía evitar (`--device cpu`, `--no-gpu`, `CLARA_DEVICE=cpu`,
+  `--device auto` degradaba a CPU en silencio). Ahora el reparto es la **única**
+  política y no se elige:
+  - **`normalize_prefer()` es el único punto de control**: ignora el argumento y
+    cualquier variable de entorno (`CLARA_DEVICE`, `CLARA_OPENVINO_DEVICE`) y
+    devuelve siempre el modo forzado. La iGPU corre la inferencia; la CPU el
+    resto. Todos los motores (YOLO, ViT/SigLIP, SAM3, VballNet, RTMPose, OCR de
+    jersey, calibración por movimiento) heredan la política por este chokepoint.
+  - **Solo-CPU PROHIBIDO**: pedir correr solo en CPU (`--no-gpu`, `--device cpu`,
+    `CLARA_DEVICE=cpu`) **aborta con error** (`reject_cpu_only` →
+    `CpuOnlyForbiddenError`, código 2) y obliga al reparto iGPU+CPU, en vez de
+    arrancar degradado. `--device`/`--no-gpu` siguen existiendo solo para emitir
+    ese error; cualquier otro valor de `--device` produce el mismo reparto.
+  - **Sin GPU = no arranca**: si NINGÚN motor alcanza una GPU (falta el runtime),
+    `require_acceleration()` aborta con el `pip install` exacto en vez de caer a
+    CPU en silencio (ya no hay excepción para `auto`).
+  - `--device-check` (diagnóstico) y el fallback de `make_ort_session` ante un EP
+    que falla al inicializar se conservan. La calibración por movimiento
+    (`court_motion_calibration.py`) ahora también pasa por `device_utils` (antes
+    solo miraba `torch.cuda`, ignorando iGPUs Apple/Intel).
+  - Se quitan los flags `--device`/`--vit-device` redundantes de los runners
+    standalone (`ball_vballnet`, `pose_rtmlib`, `jersey_id`, `sam_court_calibration`,
+    `court_motion_calibration`): heredan el reparto fijo. Tests actualizados.
+
 - **CLARA-REASON — capa de razonamiento vía Ollama (local o cloud), sin Gemini**
   (`src/clara_reason.py`). Complementa (no reemplaza) a CLARA-VLM: en vez de
   "mirar el video" con Gemini, RAZONA sobre las MÉTRICAS que CLARA-CV ya midió

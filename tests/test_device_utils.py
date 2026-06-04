@@ -1,11 +1,15 @@
 """Tests de la selección de dispositivo vendor-agnóstica (device_utils.py).
 
+POLÍTICA FIJA: no hay elección de dispositivo. El reparto iGPU+CPU es
+obligatorio (`normalize_prefer` ignora argumento y entorno), pedir solo-CPU
+ABORTA (`reject_cpu_only`) y, si no hay GPU, `require_acceleration` lanza.
+
 Sin GPU ni torch/onnxruntime reales: inyectamos módulos falsos en sys.modules
 para simular cada hardware (Apple/Intel/AMD/NVIDIA/nada) y verificar que:
-  - el acelerador correcto gana,
+  - el acelerador correcto gana (y la petición del usuario se ignora),
   - CPU SIEMPRE queda como último provider de ONNX (reparto iGPU+CPU),
-  - el OpenVINO EP pide HETERO:GPU,CPU,
-  - un install pelado (sin torch/ort) cae a CPU sin reventar.
+  - el OpenVINO EP pide HETERO:GPU,CPU fijo (sin override de entorno),
+  - solo-CPU (--device cpu / --no-gpu / CLARA_DEVICE=cpu) se rechaza.
 
 Corre con:  pytest tests/test_device_utils.py   (o python -m unittest)
 """
@@ -93,14 +97,15 @@ class TestPickTorchDevice(unittest.TestCase):
         with hardware(torch_mod="absent"):
             self.assertEqual(device_utils.pick_torch_device("auto"), "cpu")
 
-    def test_prefer_cpu_overrides_gpu(self):
+    def test_cpu_request_is_ignored_uses_gpu(self):
+        # No hay elección de dispositivo: pedir 'cpu' se IGNORA, gana la GPU.
         with hardware(torch_mod=_fake_torch(cuda=True)):
-            self.assertEqual(device_utils.pick_torch_device("cpu"), "cpu")
+            self.assertEqual(device_utils.pick_torch_device("cpu"), "cuda")
 
-    def test_prefer_explicit_unavailable_falls_to_cpu(self):
+    def test_explicit_request_ignored_uses_available_accel(self):
         with hardware(torch_mod=_fake_torch(cuda=False, mps=True)):
-            # pedí cuda pero no hay -> cpu, no mps
-            self.assertEqual(device_utils.pick_torch_device("cuda"), "cpu")
+            # 'cuda' pedido se ignora (no se elige); usa el acelerador presente.
+            self.assertEqual(device_utils.pick_torch_device("cuda"), "mps")
 
     def test_old_torch_without_xpu_attr(self):
         with hardware(torch_mod=_fake_torch(xpu=None)):
@@ -114,11 +119,13 @@ class TestOnnxProviders(unittest.TestCase):
             self.assertEqual(providers, ["CPUExecutionProvider"])
             self.assertIsNone(opts)
 
-    def test_prefer_cpu(self):
+    def test_cpu_request_ignored_still_splits(self):
+        # Pedir 'cpu' se ignora: el reparto iGPU+CPU es obligatorio.
         with hardware(ort_providers=["CUDAExecutionProvider",
                                      "CPUExecutionProvider"]):
-            providers, opts = device_utils.onnx_providers("cpu")
-            self.assertEqual(providers, ["CPUExecutionProvider"])
+            providers, _ = device_utils.onnx_providers("cpu")
+            self.assertEqual(providers,
+                             ["CUDAExecutionProvider", "CPUExecutionProvider"])
 
     def test_cpu_is_always_last(self):
         with hardware(ort_providers=["CUDAExecutionProvider",
@@ -146,12 +153,13 @@ class TestOnnxProviders(unittest.TestCase):
             self.assertEqual(opts[0]["device_type"], "HETERO:GPU,CPU")
             self.assertEqual(opts[1], {})   # CPU sin opciones
 
-    def test_openvino_env_override(self):
+    def test_openvino_device_type_is_fixed_hetero(self):
+        # CLARA_OPENVINO_DEVICE ya NO se respeta: el reparto Intel es fijo.
         with hardware(ort_providers=["OpenVINOExecutionProvider",
                                      "CPUExecutionProvider"],
                       env={"CLARA_OPENVINO_DEVICE": "MULTI:GPU,CPU"}):
             _, opts = device_utils.onnx_providers("auto")
-            self.assertEqual(opts[0]["device_type"], "MULTI:GPU,CPU")
+            self.assertEqual(opts[0]["device_type"], "HETERO:GPU,CPU")
 
     def test_explicit_dml(self):
         with hardware(ort_providers=["DmlExecutionProvider",
@@ -204,11 +212,12 @@ _INTEL_GPU = {"vendor": "intel", "name": "Intel iGPU", "kind": "igpu"}
 class TestForceGPU(unittest.TestCase):
     """`gpu` (y cuda/openvino/dml/...) EXIGEN GPU: error si todo cae a CPU."""
 
-    def test_is_force_only_for_gpu_intents(self):
-        for p in ("gpu", "cuda", "mps", "xpu", "openvino", "dml"):
+    def test_everything_forces_now(self):
+        # Sin elección: TODO se normaliza al modo forzado iGPU+CPU, así que
+        # is_force es siempre True (incluidos 'auto', 'cpu' y None).
+        for p in ("gpu", "cuda", "mps", "xpu", "openvino", "dml",
+                  "auto", "cpu", None):
             self.assertTrue(device_utils.is_force(p), p)
-        for p in ("auto", "cpu", None):
-            self.assertFalse(device_utils.is_force(p), p)
 
     def test_force_raises_when_everything_is_cpu(self):
         # iGPU Intel presente pero sin runtime (ni torch ni ort) -> todo CPU.
@@ -238,17 +247,21 @@ class TestForceGPU(unittest.TestCase):
             plan = device_utils.require_acceleration("gpu")   # no raise
             self.assertTrue(plan["onnx_on_gpu"])
 
-    def test_auto_never_raises(self):
+    def test_auto_now_forces_split_and_raises(self):
+        # 'auto' ya NO degrada en silencio: el reparto es obligatorio, así que
+        # si no hay GPU utilizable aborta como cualquier otra petición.
         with hardware(torch_mod=_fake_torch(), ort_providers="absent"):
             with mock.patch.object(device_utils, "detect_gpus",
                                    lambda: [_INTEL_GPU]):
-                # auto degrada a CPU a propósito: jamás lanza (devuelve el plan).
-                plan = device_utils.require_acceleration("auto")
-                self.assertFalse(plan["any_gpu"])
+                with self.assertRaises(device_utils.NoAcceleratorError):
+                    device_utils.require_acceleration("auto")
 
-    def test_cpu_never_raises(self):
-        with hardware(torch_mod=_fake_torch(cuda=True)):
-            device_utils.require_acceleration("cpu")   # no raise
+    def test_cpu_request_also_forces_split(self):
+        # 'cpu' se ignora como elección: si no hay GPU, igual exige y aborta.
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent"):
+            with mock.patch.object(device_utils, "detect_gpus", lambda: []):
+                with self.assertRaises(device_utils.NoAcceleratorError):
+                    device_utils.require_acceleration("cpu")
 
 
 class TestDetectAndPlan(unittest.TestCase):
@@ -283,13 +296,16 @@ class TestDetectAndPlan(unittest.TestCase):
 
 
 class TestNormalizeAndDescribe(unittest.TestCase):
-    def test_env_sets_prefer(self):
+    def test_env_is_ignored(self):
+        # CLARA_DEVICE ya no elige: normalize_prefer siempre fuerza el reparto.
         with hardware(env={"CLARA_DEVICE": "cpu"}):
-            self.assertEqual(device_utils.normalize_prefer(None), "cpu")
+            self.assertEqual(device_utils.normalize_prefer(None),
+                             device_utils.FORCED_PREFER)
 
-    def test_explicit_arg_beats_env(self):
+    def test_arg_is_ignored(self):
         with hardware(env={"CLARA_DEVICE": "cpu"}):
-            self.assertEqual(device_utils.normalize_prefer("cuda"), "cuda")
+            self.assertEqual(device_utils.normalize_prefer("cuda"),
+                             device_utils.FORCED_PREFER)
 
     def test_describe_mentions_engines_and_warns_on_cpu(self):
         with hardware(torch_mod="absent", ort_providers="absent"):
@@ -297,6 +313,34 @@ class TestNormalizeAndDescribe(unittest.TestCase):
             self.assertIn("PyTorch", text)
             self.assertIn("ONNX", text)
             self.assertIn("CPU", text)   # aviso de "todo en CPU"
+
+
+class TestRejectCpuOnly(unittest.TestCase):
+    """CPU-only PROHIBIDO: CLARA exige el reparto iGPU+CPU y aborta si no."""
+
+    def test_cpu_requests_raise(self):
+        with hardware():
+            for req in ("cpu", "CPU", " cpu ", "no-gpu", "nogpu", "none"):
+                with self.assertRaises(device_utils.CpuOnlyForbiddenError,
+                                       msg=req):
+                    device_utils.reject_cpu_only(req)
+
+    def test_non_cpu_requests_pass(self):
+        with hardware():
+            for req in ("auto", "gpu", "cuda", "mps", "xpu", "openvino",
+                        "dml", None):
+                device_utils.reject_cpu_only(req)   # no raise
+
+    def test_env_cpu_is_rejected_even_with_ok_arg(self):
+        with hardware(env={"CLARA_DEVICE": "cpu"}):
+            with self.assertRaises(device_utils.CpuOnlyForbiddenError):
+                device_utils.reject_cpu_only("auto")
+
+    def test_message_is_actionable(self):
+        with hardware():
+            with self.assertRaises(device_utils.CpuOnlyForbiddenError) as cm:
+                device_utils.reject_cpu_only("cpu")
+            self.assertIn("iGPU", str(cm.exception))
 
 
 if __name__ == "__main__":

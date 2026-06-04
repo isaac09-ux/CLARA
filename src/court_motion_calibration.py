@@ -22,9 +22,9 @@ Convención de coordenadas (idéntica a court_segmentation.py):
     lejana  (arriba en imagen) -> y = 0
     x: 0 lateral izquierda -> court_w lateral derecha
 
-CPU y GPU: la pasada de YOLO26m auto-selecciona device (cuda si hay, si no cpu),
-configurable con --device. Toda la geometría (densidad, esquinas, homografía,
-Hough) es OpenCV/CPU e independiente del device.
+CPU y GPU: la pasada de YOLO26m usa el reparto iGPU+CPU FIJO de device_utils (la
+GPU integrada corre la red; no se elige). Toda la geometría (densidad, esquinas,
+homografía, Hough) es OpenCV/CPU e independiente del device.
 
 Tamaño de cancha AUTO: detecta media (9×9) vs completa (9×18) por el ASPECTO
 métrico del quad (rectificación desde un rectángulo con dos puntos de fuga). El
@@ -106,15 +106,22 @@ def build_homography(corners, court_w, court_h, ppm=40, flip_vertical=False):
 # ============================================================
 #  1) PUNTOS DE ACTIVIDAD (espacio imagen)
 # ============================================================
-def _resolve_device(device):
-    """'auto' -> 'cuda' si hay GPU, si no 'cpu'. Otro valor se respeta tal cual."""
-    if device != "auto":
-        return device
+def _resolve_device(device=None):
+    """Device de la pasada de YOLO: reparto iGPU+CPU FIJO (device_utils).
+
+    No se elige: el argumento se ignora. Usa device_utils.pick_torch_device()
+    (mps/xpu/cuda/cpu) para que la inferencia caiga en la GPU integrada cuando la
+    haya. Fallback a solo-torch (cuda/cpu) si device_utils no está disponible.
+    """
     try:
-        import torch
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        import device_utils
+        return device_utils.pick_torch_device()
     except Exception:
-        return "cpu"
+        try:
+            import torch
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            return "cpu"
 
 
 def collect_foot_points(video_path, person_model="yolo26m.pt",
@@ -657,8 +664,6 @@ if __name__ == "__main__":
                         "por la línea de ataque (default); far=lejana a cámara "
                         "(y=0); near=cercana a cámara (y=court_h). Si el QC no "
                         "cae sobre la red real, fuérzalo.")
-    p.add_argument("--device", default="auto",
-                   help="auto|cpu|cuda|0 para la pasada de YOLO")
     a = p.parse_args()
 
     cal = auto_calibrate_motion(
@@ -666,7 +671,7 @@ if __name__ == "__main__":
         n_sample_frames=a.frames, conf=a.conf, ppm=a.ppm, court_size=a.court_size,
         density_percentile=a.density_percentile, snap_lines=a.snap_lines,
         flip_vertical=True if a.flip_vertical else None, net_side=a.net_side,
-        device=a.device, qc_path=a.qc)
+        qc_path=a.qc)
     if cal is None:
         print("\n✗ Auto-calibración por movimiento falló. Usa calibración manual.")
         raise SystemExit(1)

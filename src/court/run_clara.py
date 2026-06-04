@@ -101,8 +101,25 @@ def main():
     ap.add_argument("--topdown", default="clara_topdown.mp4")
     ap.add_argument("--csv", default="clara_scouting.csv")
     ap.add_argument("--json", default="clara_scouting.json")
-    ap.add_argument("--device", default=None, help="cuda:0 / cpu / mps")
+    ap.add_argument("--device", default="auto",
+                    help="Reparto iGPU+CPU OBLIGATORIO (no se elige). "
+                         "--device cpu aborta: no hay modo solo-CPU.")
     args = ap.parse_args()
+
+    # Reparto iGPU+CPU obligatorio (mismo criterio que src/clara.py): aborta si
+    # se pidió solo-CPU y deja que device_utils fije el dispositivo (no se elige).
+    forced_device = None if args.device in ("auto", None) else args.device
+    try:
+        import device_utils
+    except ImportError:
+        device_utils = None
+    if device_utils is not None:
+        try:
+            device_utils.reject_cpu_only(args.device)
+        except device_utils.CpuOnlyForbiddenError as e:
+            print(f"\n{e}")
+            raise SystemExit(2)
+        forced_device = device_utils.pick_torch_device()
 
     cal = build_calibrator(args)
 
@@ -111,7 +128,7 @@ def main():
         player_model_path=args.player_model,
         ball_model_path=args.ball_model,
         flip_lr=args.flip_lr,
-        device=args.device,
+        device=forced_device,
     )
 
     print("[run] Procesando video...")

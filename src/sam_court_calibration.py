@@ -640,7 +640,6 @@ def _main() -> None:
                    default=["volleyball court", "court floor"],
                    help="SAM 3 text prompts for the court floor")
     r.add_argument("--conf", type=float, default=0.25)
-    r.add_argument("--device", default=None, help="e.g. 'cuda:0' or 'cpu'")
     r.add_argument("--save-masks", action="store_true")
 
     args = ap.parse_args()

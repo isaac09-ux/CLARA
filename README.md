@@ -136,20 +136,19 @@ Both are fully local (no API key). Needs `transformers>=5.1.0`, `torch`,
 (`pip install -r requirements.txt`). They use CUDA/MPS automatically if present;
 on CPU it's slower, so raise `--id-stride` / `--stride`.
 
-**Device dispatch (GPU + CPU):** both OCR engines (PARSeq-small and GLM-OCR) are
-PyTorch models, so they follow CLARA's vendor-agnostic device split
-(`device_utils`): the GPU runs the nets, the CPU runs the rest. `--device`
-(prefer `auto|gpu|cpu|cuda|mps|xpu|dml`, honors `$CLARA_DEVICE`) drives YOLO and
-both OCR engines. By hardware:
+**Device dispatch (iGPU + CPU, mandatory):** both OCR engines (PARSeq-small and
+GLM-OCR) are PyTorch models, so they follow CLARA's vendor-agnostic device split
+(`device_utils`): the integrated GPU runs the nets, the CPU runs the rest. The
+split is **not selectable and there is no CPU-only mode** — see the *GPU
+integrada + CPU* section below. By hardware:
 
-| Hardware | `--device` | How |
+| Hardware | Accelerator | How |
 |----------|-----------|-----|
-| NVIDIA (discrete/Jetson) | `cuda` / auto | torch CUDA |
-| **AMD discrete (Linux)** | `cuda` / auto | torch-ROCm (HIP shows as cuda) |
-| Apple Silicon | `mps` / auto | torch MPS |
-| **Intel iGPU** | `xpu` / auto | intel-extension-for-pytorch |
-| **AMD iGPU (APU) / any DX12 GPU on Windows** | `dml` / auto | `torch-directml` |
-| AMD/Intel CPU | `cpu` | CPU path (INT8 + all cores) |
+| NVIDIA (discrete/Jetson) | cuda | torch CUDA |
+| **AMD discrete (Linux)** | cuda (ROCm/HIP) | torch-ROCm |
+| Apple Silicon | mps | torch MPS |
+| **Intel iGPU** | xpu | intel-extension-for-pytorch |
+| **AMD iGPU (APU) / any DX12 GPU on Windows** | dml | `torch-directml` |
 
 Install the right runtime for your hardware (see `requirements.txt`). On AMD
 iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
@@ -164,8 +163,8 @@ vision encoder corrupts the read (it turned `21`→`IH` on clean crops) and
 decoder-only INT8 gave no CPU speedup over float32 — enable the safe
 decoder-only variant with `--quantize` if your CPU benefits. Tune for speed:
 lower `--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), raise `--stride`
-/ `--id-stride`, or force `--id-engine parseq` to skip the VLM entirely. Force
-device with `--device cpu`.
+/ `--id-stride`, or force `--id-engine parseq` to skip the VLM entirely. (These
+tune the CPU half of the split — there is no CPU-only mode to force.)
 
 ### Standalone: descubrir el roster (`jersey_id.py`)
 
@@ -265,11 +264,15 @@ can't honestly recover cm once a player leaves the ground. `--out jump.json`
 saves the ranking. See
 [docs/integrations.md](docs/integrations.md#jump_index-relative-jump-height).
 
-## GPU integrada + CPU (`--device`)
+## GPU integrada + CPU (reparto OBLIGATORIO, sin elección)
 
-CLARA **reparte la inferencia entre la GPU integrada y la CPU**, sea cual sea tu
-hardware. Por defecto (`--device auto`) detecta el acelerador en runtime y deja
-la CPU para el resto del pipeline y para los ops que la iGPU no soporte:
+CLARA **siempre reparte la inferencia entre la GPU integrada y la CPU** — no es
+opcional ni se elige. La iGPU corre las redes; la CPU corre el resto del pipeline
+y los ops que la iGPU no soporte. **No hay modo solo-CPU:** si pides correr solo
+en CPU (`--no-gpu` o `--device cpu`, o `CLARA_DEVICE=cpu`), CLARA **aborta con
+error** y te obliga al reparto iGPU+CPU. Y si **ningún** motor alcanza una GPU
+(falta el runtime de tu hardware), también aborta —con código 2 y el `pip
+install` exacto— en vez de degradar a CPU en silencio.
 
 | Hardware | Acelerador usado | Extra a instalar |
 |---|---|---|
@@ -277,18 +280,18 @@ la CPU para el resto del pipeline y para los ops que la iGPU no soporte:
 | Intel iGPU (UHD/Iris) | OpenVINO `HETERO:GPU,CPU` + `xpu` | `onnxruntime-openvino` (+ `intel-extension-for-pytorch`) |
 | AMD / GPU DX12 (Windows) | DirectML | `onnxruntime-directml` (+ `torch-directml`) |
 | NVIDIA (discreta) | CUDA | `onnxruntime-gpu` + torch CUDA |
-| sin GPU | CPU | — |
 
 ```bash
-python src/clara.py video.mp4 --calibration cal.json --device auto   # default
-python src/clara.py video.mp4 --calibration cal.json --no-gpu        # fuerza CPU
-python src/clara.py video.mp4 --calibration cal.json --device gpu    # FUERZA iGPU
-CLARA_DEVICE=openvino python src/clara.py ...                        # fuerza Intel iGPU
+python src/clara.py video.mp4 --calibration cal.json                # reparto iGPU+CPU (siempre)
+python src/clara.py video.mp4 --calibration cal.json --no-gpu       # ✖ ABORTA: solo-CPU no permitido
+python src/clara.py video.mp4 --calibration cal.json --device cpu   # ✖ ABORTA: solo-CPU no permitido
 ```
 
-**¿Solo usa la CPU?** Casi siempre es que falta el runtime de tu iGPU (en un
-install pelado, una iGPU Intel/AMD **no** se usa sin él). Diagnostícalo sin
-procesar video:
+El dispositivo **no se elige.** `--device` solo sirve para rechazar
+explícitamente el solo-CPU; cualquier otro valor (`auto`/`gpu`/`cuda`/…) produce
+el mismo reparto iGPU+CPU.
+
+**Diagnóstico (sin procesar video):**
 
 ```bash
 python src/clara.py --device-check     # o:  python src/device_utils.py
@@ -296,12 +299,6 @@ python src/clara.py --device-check     # o:  python src/device_utils.py
 
 imprime a qué dispositivo va cada motor y, si la iGPU está presente pero **sin
 runtime**, el `pip install` exacto para tu hardware.
-
-**Forzar la iGPU (no caer a CPU en silencio).** `--device auto` reparte lo que
-pueda y degrada a CPU sin avisar. Si quieres que CLARA **falle** cuando la GPU no
-se usa —en vez de correr lento en CPU sin enterarte— usa `--device gpu` (o un
-acelerador explícito: `cuda|mps|xpu|openvino|dml`). Si ningún motor alcanza una
-GPU, aborta con código 2 y te dice qué instalar.
 
 Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
 **mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver

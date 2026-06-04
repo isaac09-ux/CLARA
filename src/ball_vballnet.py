@@ -231,13 +231,11 @@ if __name__ == "__main__":
     p.add_argument("--stride", type=int, default=1,
                    help="Submuestreo del buffer (1=todos los frames). "
                         "Subir reduce inferencias y RAM a costa de recall.")
-    p.add_argument("--device", default="auto",
-                   help="auto|cpu|gpu|cuda|openvino|dml — reparto GPU "
-                        "integrada + CPU (ver device_utils.py).")
     a = p.parse_args()
 
+    # Reparto iGPU+CPU FIJO (device_utils): no se elige el dispositivo.
     dets = detect_balls(a.video, a.model, threshold=a.threshold,
-                        stride=a.stride, device=a.device)
+                        stride=a.stride, device=None)
 
     import csv
     with open(a.out, "w", newline="") as f:
