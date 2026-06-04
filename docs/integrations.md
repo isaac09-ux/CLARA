@@ -130,6 +130,94 @@ For exploration runs, leave `--pose none`. Enable only when analyzing specific p
 
 ---
 
+## jersey_id (player identification — cascade OCR)
+
+Source: [`baudm/parseq`](https://github.com/baudm/parseq) (PARSeq) + [`zai-org/GLM-OCR`](https://huggingface.co/zai-org/GLM-OCR)
+
+`src/jersey_id.py` turns anonymous ByteTrack IDs into named players by reading
+the jersey number and matching it to a roster. It runs inside CLARA
+(`--identify`) and standalone (`python src/jersey_id.py …`). It **reuses what
+CLARA already builds**: ByteTrack track IDs (votes accumulate per track),
+RTMPose keypoints (`--pose rtmlib` crops the number region precisely), and the
+roster closed-set filter.
+
+### The cascade: PARSeq-small + GLM-OCR working together
+
+Two complementary OCR engines, not one:
+
+| Stage | Engine | Role | When it runs |
+|---|---|---|---|
+| 1 | **PARSeq-small** (PARSeq-S via `torch.hub`) | fast scene-text reader | every pose-cropped torso |
+| 2 | **GLM-OCR** (Z.ai VLM via `transformers`) | heavy adjudicator, robust to low contrast/blur | only when PARSeq is unsure |
+
+Flow per observation (`JerseyIdentifier.observe`):
+
+1. PARSeq reads the crop. If it returns a **roster number above
+   `fast_accept_conf`**, it casts a confidence-weighted vote and stops — the
+   cheap path that covers most clean frames (GLM is never invoked).
+2. If PARSeq is unsure (blur, low contrast, no valid number), the read
+   **escalates to GLM-OCR**, which casts its own vote. GLM escalations are
+   capped per track (`max_strong_per_track`) to bound the expensive VLM.
+3. If both engines **agree** on the same number, it gets an **agreement bonus**
+   (`agreement_bonus`) — independent concurrence is strong evidence.
+4. If GLM can't help, a weak-but-valid PARSeq read is still salvaged at half
+   weight; per-track voting buries it if it was wrong.
+
+Both engines feed the **same per-track ballot** (weighted by each engine's
+confidence, normalized to [0,1]) and pass the **same roster filter**.
+`resolve()` then names a track only if the dominant number clears
+`vote_threshold` and `min_dominance`.
+
+### Graceful degradation
+
+The cascade loads each engine lazily and independently. If PARSeq's deps
+(`timm`, `pytorch-lightning`) are missing, the cascade runs **GLM-only** (the
+prior behaviour — zero regression). If GLM is missing, it runs **PARSeq-only**.
+`--id-engine {cascade,parseq,glm}` forces a specific configuration.
+
+### Track stitching
+
+Votes survive `stitch_tracks`: when ByteTrack fragments a player into several
+IDs that CLARA later sews together, `stitch_tracks` now exposes the merge map
+(`aliases`), and `resolve(aliases=…)` folds each merged track's votes into its
+survivor — so a stitched player keeps all her OCR evidence.
+
+### Setup
+
+```bash
+pip install -r requirements.txt        # transformers, torchvision, timm, pytorch-lightning, pillow
+```
+
+First run downloads PARSeq (`~/.cache/torch/hub/`) and GLM-OCR
+(`~/.cache/huggingface/`). Both honour CLARA's device split (`device_utils`):
+the GPU runs the nets, the CPU runs the rest.
+
+### Usage
+
+```bash
+# Inside CLARA — names tracks in scouting_data.json (identity per track)
+python src/clara.py video.mp4 --calibration cal.json \
+    --identify --roster roster.json --pose rtmlib --out results/
+
+# Force a single engine, or space out the (expensive) OCR on CPU
+python src/clara.py video.mp4 --calibration cal.json \
+    --identify --roster roster.json --id-engine glm --id-stride 3
+
+# Standalone — discover the roster (open-set) or match a known one
+python src/jersey_id.py partido.mp4 --engine cascade --out roster.json
+```
+
+### Tuning knobs (`JerseyIdentifier.__init__`)
+
+- `fast_accept_conf` (0.75) — PARSeq confidence above which GLM is skipped.
+- `max_strong_per_track` (12) — cap on GLM escalations per track (cost guard).
+- `agreement_bonus` (0.5) — extra weight when PARSeq and GLM agree.
+- `fast_weight` / `strong_weight` (1.0) — relative engine vote weights.
+- `vote_threshold` (1.5) / `min_dominance` (0.5) — naming thresholds.
+- `ocr_max_side` (448) — caps crop resolution sent to the OCR (CPU speed).
+
+---
+
 ## touch_machine (touch & rally detection)
 
 `src/touch_machine.py` is a **standalone post-processor**: it reads a
@@ -200,3 +288,77 @@ All near the top of `touch_machine.py`:
 > Note: CLARA already emits its own ball-heuristic `rallies`/`play_summary`
 > (segmented from ball motion). `touch_machine`'s `rallies[]` are a separate,
 > touch-based view of play — keep the two distinct when reading the JSON.
+
+---
+
+## jump_index (relative jump height)
+
+`src/jump_index.py` is a **standalone post-processor**, like `touch_machine`: it
+reads the `raw_tracks.json` CLARA dumps and ranks players by vertical spring. It
+never re-reads the video, so you can re-tune thresholds and re-run it in seconds.
+
+### What it measures (and what it does not)
+
+- **Yes** — a **relative** jump index: what fraction of her own pixel height a
+  player's body rises on each takeoff. Good for **comparing** players/prospects
+  and tracking whether a player's spring improves match to match.
+- **No** — height in centimeters. With a single camera calibrated to the floor,
+  a jumping player leaves that plane and perspective distorts her; honest cm
+  needs more geometry. The relative index sidesteps this by normalizing by the
+  player's own on-screen size (which scales with distance just like the jump).
+
+### How it works
+
+1. **Signal** — hip-center `y` (keypoints 11/12, the most reliable). In image
+   space `y` grows downward, so a jump makes `y` **drop**.
+2. **Scale** — the track's median bbox height (≈ standing height in px). It
+   scales with distance just like the jump, so the ratio is ~distance-invariant.
+   Falls back to `~5 ×` torso length when a frame has no bbox.
+3. **Local baseline** — the lowest body position in a window around each peak
+   (feet planted), computed **locally** so walking toward/away from the camera
+   (which also moves `y`) isn't mistaken for a jump.
+4. **Peaks** — `scipy.signal.find_peaks` on the inverted signal; each peak is a
+   takeoff, kept only if it rises past a fraction of standing height.
+
+### Prerequisites (auto-satisfied by CLARA with `--pose rtmlib`)
+
+`raw_tracks.json` is a dict `{track_id: [samples]}`; each sample carries the
+fields `jump_index` reads:
+
+| Field | Provides |
+|---|---|
+| `frame` | the sampled frame number |
+| `bbox` | `[x1, y1, x2, y2]` — `y2 - y1` is the standing-height scale |
+| `pose` | `{"kp": [[x, y], …], "sc": […], "avg": …}` — 17 COCO keypoints |
+
+`clara.py` writes `raw_tracks.json` to the `--out` dir on every run; the `pose`
+block is only present when CLARA ran with `--pose rtmlib`. Run with a low
+`--stride` so takeoffs aren't sampled away.
+
+### Install & run
+
+```bash
+pip install scipy        # only required extra (numpy comes with CLARA)
+
+python src/jump_index.py results/raw_tracks.json
+# prints a ranked table: dorsal · nombre · salto máx · top3 · #saltos · muestras
+
+python src/jump_index.py results/raw_tracks.json --roster roster.json --out jump.json
+# --roster names known jerseys (opponents stay anonymous); --out saves the JSON
+```
+
+Each player entry holds `max_index`, `topN_mean_index` (average of the best
+jumps), `n_jumps`, `scale_px`, `pose_samples`, and a `jumps[]` list of the top
+takeoffs (`frame`, `rise_px`, `index`). Players with too few reliable pose
+frames are dropped; players who never leave the ground stay with `n_jumps: 0`.
+
+### Tuning knobs
+
+All near the top of `jump_index.py`:
+
+- `MIN_KP_CONF` (0.30) — minimum per-keypoint confidence to trust a hip/shoulder.
+- `MIN_POSE_SAMPLES` (20) — pose frames a track needs before it's evaluated.
+- `JUMP_MIN_PROMINENCE_FRAC` (0.08) — a peak counts if it rises ≥ 8% of height.
+- `JUMP_MIN_SPACING_FRAMES` (10) — minimum frames between takeoffs.
+- `BASELINE_WIN` (20) — window for the local "feet planted" floor estimate.
+- `TOPN` (3) — how many best jumps to average into `topN_mean_index`.

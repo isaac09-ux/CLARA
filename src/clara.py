@@ -43,6 +43,8 @@ from pathlib import Path
 from collections import defaultdict, Counter
 from ultralytics import YOLO
 
+import device_utils
+
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
 # vuelo, en espacio de imagen). Módulo propio, sólo depende de numpy.
 from ball_trajectory import reconstruct_trajectory
@@ -95,7 +97,8 @@ def project(H, x, y):
     return cv2.perspectiveTransform(pt, np.array(H))[0][0]
 
 
-def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0):
+def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
+                       net_y=0.0):
     if (x_m < -margin or x_m > court_w + margin or
         y_m < -margin or y_m > court_h + margin):
         return None
@@ -103,6 +106,14 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0)
     y_m = max(0, min(court_h, y_m))
 
     if half_court:
+        # net_y indica en qué borde está la red (0 o court_h); lo fija la
+        # calibración porque no siempre se graba desde el mismo lado. El caso
+        # canónico es red en y=0 (jugadora mira hacia -y). Si la red está en
+        # y=court_h, rotamos 180° (x e y) para reusar EXACTAMENTE el mismo
+        # mapeo: la rotación también espeja izq/der, que es justo lo que cambia
+        # cuando se invierte la dirección de ataque.
+        if net_y > court_h / 2:
+            x_m, y_m = court_w - x_m, court_h - y_m
         front = y_m < court_h / 3
         col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -113,7 +124,9 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0)
         side, local_y = "A", y_m
     else:
         side, local_y = "B", court_h - y_m
-    front = local_y > court_h / 4
+    # local_y mide desde el fondo (0) hasta la red (court_h/2). La línea de
+    # ataque FIVB está a 3 m de la red = 6 m del fondo = court_h/3 (cancha 18 m).
+    front = local_y > court_h / 3
     col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
     if side == "A":
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -340,7 +353,7 @@ def _vballnet_cache_key(video_path, model_path, threshold, stride):
 
 
 def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
-                            use_cache=True, cache_path=None):
+                            use_cache=True, cache_path=None, device=None):
     """detect_balls envuelto en cache de disco. Devuelve la lista cruda de
     detecciones (frame, x, y, radius, confidence)."""
     from ball_vballnet import detect_balls
@@ -365,7 +378,8 @@ def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
             print(f"[VballNet] cache ilegible ({e}) — recomputando")
 
     raw = detect_balls(video_path, model_path,
-                       threshold=threshold, stride=stride, verbose=verbose)
+                       threshold=threshold, stride=stride, verbose=verbose,
+                       device=device)
 
     if use_cache:
         try:
@@ -387,7 +401,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
                           max_h_ratio=0.55, max_w_ratio=0.40,
                           rejected_counts=None,
                           threshold=0.5, stride=1, verbose=True,
-                          use_cache=True, cache_path=None):
+                          use_cache=True, cache_path=None, device=None):
     """VballNet adapter. Returns CLARA-compatible ball detection list.
 
     Applies the same foreground filter (bottom-edge guard) used for YOLO
@@ -399,7 +413,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
     """
     raw = _vballnet_detect_cached(video_path, model_path, threshold, stride,
                                   verbose, use_cache=use_cache,
-                                  cache_path=cache_path)
+                                  cache_path=cache_path, device=device)
     out = []
     for d in raw:
         # bbox sintético desde (x, y, radius) para reusar classify_detection.
@@ -433,7 +447,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
 #  TRACK STITCHING
 # ============================================================
 def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
-                  track_embeddings=None, min_sim=0.55):
+                  track_embeddings=None, min_sim=0.55, aliases=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos.
@@ -451,6 +465,11 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
         stride: cada cuantos frames se muestreo
         max_gap_s: hueco temporal maximo para considerar union
         max_jump_m: salto espacial maximo permitido
+        aliases: dict OPCIONAL que se RELLENA in-place con el mapa
+                 {tid_fusionado: tid_superviviente} (ya path-compressed para
+                 cadenas B->A->C). Lo usa la identificacion por jersey para
+                 sumar los votos de OCR de un track partido por ByteTrack al
+                 superviviente tras coserlo. No cambia el valor de retorno.
 
     Returns:
         dict {tid: [samples]} con los tracks cosidos.
@@ -519,7 +538,21 @@ def stitch_tracks(raw_tracks, fps, stride, max_gap_s=1.5, max_jump_m=2.5,
                 # coser B dentro de A
                 tracks[tid_a] = a + tracks[best_match]
                 del tracks[best_match]
+                if aliases is not None:
+                    aliases[best_match] = tid_a
                 merged_any = True
+
+    # Path-compression: una cadena B->A->C debe dejar B->C y A->C, para que el
+    # consumidor mapee cualquier tid fusionado directo a su superviviente final.
+    if aliases:
+        def _final(t):
+            seen = set()
+            while t in aliases and t not in seen:
+                seen.add(t)
+                t = aliases[t]
+            return t
+        for k in list(aliases):
+            aliases[k] = _final(k)
 
     return tracks
 
@@ -602,7 +635,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_sam=None,
         vit=False,
         vit_model="facebook/dinov2-small",
-        vit_device="cpu",
+        vit_device=None,
+        identify=False,
+        roster_path=None,
+        id_stride=1,
+        id_engine="cascade",
+        device_pref="auto",
         roi_margin_m=2.0,
         use_roi=True,
         save_diagnostic=True):
@@ -649,7 +687,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             from sam_court_calibration import auto_calibrate_sam
             print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
             auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
-                                          device="cpu",
+                                          device=device_utils.pick_torch_device(device_pref),
                                           qc_path=str(out / "cal_check.jpg"))
 
         if auto_cal is not None:
@@ -676,6 +714,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     ppm = cal["pixels_per_meter"]
     half_court = cal.get("half_court", False)
     court_horizon_y = cal.get("court_horizon_y", None)
+    # Borde donde está la red (metros). En media cancha define qué extremo es
+    # frente vs zaga; lo fija la calibración (ver detect_net_side). Default 0.0
+    # = red en y=0 (compatibilidad con cal.json viejos).
+    net_y = cal.get("net_y", 0.0)
 
     # ROI de zona de juego en píxeles de imagen. Descarta público/banca/equipo
     # lejano que se proyecta dentro del rango de cancha pero está fuera de la
@@ -704,6 +746,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     print(f"│ Stride: {stride}")
     print(f"└──────────────────────────────────────────\n")
 
+    # Reparto GPU integrada + CPU: detecta el acelerador (el que sea) y lo
+    # usa para la inferencia; la CPU corre el resto del pipeline y los ops
+    # que la iGPU no soporta. Ver device_utils.py.
+    print(device_utils.describe(device_pref) + "\n")
+    # 'forzar GPU' (--device gpu/cuda/openvino/...): si NINGÚN motor alcanza una
+    # GPU, no seguimos en CPU a escondidas — abortamos con qué instalar. 'auto'
+    # y 'cpu' degradan a CPU a propósito y no entran aquí. Falla rápido, antes
+    # de cargar modelos o abrir el video.
+    device_utils.require_acceleration(device_pref)
+    yolo_device = device_utils.pick_torch_device(device_pref)
+
     # Detector de personas: yolo26m (medium). CLARA es offline, no hay
     # presion de tiempo real, asi que no se usa el modelo nano: detecta
     # peor a jugadoras chicas/lejanas/borrosas (footage de celular) y cada
@@ -712,12 +765,22 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # YOLO26 es end-to-end (sin NMS) y hasta ~43% mas rapido en CPU que YOLO11,
     # lo que favorece el procesado offline de CLARA.
     person_model = YOLO("yolo26m.pt")
+    # Mueve la red a la GPU integrada/discreta si la hay. .to() valida el device
+    # ya (cuda/mps/xpu); si falla, caemos a CPU sin tumbar el pipeline.
+    if yolo_device != "cpu":
+        try:
+            person_model.to(yolo_device)
+        except Exception as e:
+            print(f"⚠ YOLO no pudo usar '{yolo_device}' ({e}); usando CPU.")
+            yolo_device = "cpu"
 
     pose_estimator = None
     if pose_mode == "rtmlib":
         try:
             from pose_rtmlib import PoseEstimator
-            pose_estimator = PoseEstimator(mode="balanced", device="cpu")
+            pose_dev, pose_backend = device_utils.rtmlib_device_backend(device_pref)
+            pose_estimator = PoseEstimator(mode="balanced",
+                                           device=pose_dev, backend=pose_backend)
         except ImportError:
             print("⚠ rtmlib no disponible. pip install rtmlib")
             pose_mode = "none"
@@ -728,12 +791,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit:
         try:
             from vit_processor import ViTEmbedder
-            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_device)
+            vit_dev = vit_device or device_utils.pick_torch_device(device_pref)
+            vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev)
         except ImportError as e:
             print(f"⚠ ViT no disponible ({e}). pip install transformers")
             vit = False
     vit_obs = defaultdict(int)
     VIT_MAX_OBS = 20
+
+    # Identificación por número de jersey (cascade PARSeq-small → GLM-OCR).
+    # Reusa los IDs de track de ByteTrack y, si hay --pose, el recorte cropeado
+    # por pose. Vota por track contra el roster (conjunto cerrado). Pesado en
+    # CPU: las observaciones se espacian con id_stride y se topan por track.
+    identifier = None
+    if identify:
+        try:
+            from jersey_id import JerseyIdentifier
+            identifier = JerseyIdentifier(
+                roster_path=roster_path, engine=id_engine, device=device_pref)
+            print(f"[•] Identificación de jersey: motores "
+                  f"{'+'.join(identifier.engines)} · "
+                  f"{'roster' if roster_path else 'open-set'}")
+        except Exception as e:
+            print(f"⚠ Identificación no disponible ({e}). Continúo sin nombres.")
+            identifier = None
+    # Mapa de cosido {tid_fusionado: superviviente} para plegar los votos de
+    # OCR de tracks partidos por ByteTrack tras stitch_tracks (ver resolve()).
+    stitch_aliases = {}
 
     raw_tracks = defaultdict(list)
     rejected_counts = defaultdict(int)
@@ -762,6 +846,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         tracker=tracker_arg,
         classes=classes_to_track,
         conf=min(person_conf, ball_conf),
+        device=yolo_device,
         verbose=False,
         stream=True,
     )
@@ -875,6 +960,22 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             if samples_processed % 50 == 0:
                                 print(f"⚠ ViT error frame {actual_frame}: {e}")
 
+            # ─── Identificación por jersey (cascade PARSeq-small → GLM-OCR) ───
+            # Reusa el frame ya decodificado, el bbox y —si hay --pose— el
+            # recorte cropeado por pose para leer el número. id_stride espacia el
+            # OCR (caro); el cascade y los topes por track acotan el resto.
+            if (identifier and valid_persons
+                    and samples_processed % id_stride == 0):
+                frame_img = getattr(r, "orig_img", None)
+                if frame_img is not None:
+                    for tid, sample, bb in valid_persons:
+                        try:
+                            identifier.observe(tid, frame_img, bb,
+                                               pose=sample.get("pose"))
+                        except Exception as e:
+                            if samples_processed % 50 == 0:
+                                print(f"⚠ ID error frame {actual_frame}: {e}")
+
         samples_processed += 1
         if samples_processed % 200 == 0:
             pct = actual_frame / total_frames * 100
@@ -931,6 +1032,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    rejected_counts=rejected_counts,
                                    stride=vballnet_stride,
                                    use_cache=vballnet_cache,
+                                   device=device_pref,
                                    verbose=True)
         )
 
@@ -958,8 +1060,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
     raw_tracks = stitch_tracks(raw_tracks, fps, stride,
                                max_gap_s=5.0, max_jump_m=6.0,
-                               track_embeddings=track_emb_pre or None)
+                               track_embeddings=track_emb_pre or None,
+                               aliases=stitch_aliases)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
+
+    # ─── Identidades por jersey ───
+    # Cierra la votación por track DESPUÉS del cosido: los votos de OCR de los
+    # tracks que ByteTrack partió (y stitch_tracks unió) se pliegan al
+    # superviviente vía stitch_aliases, así una jugadora no pierde evidencia.
+    identities = identifier.resolve(aliases=stitch_aliases) if identifier else {}
 
     # Equipo por apariencia: clustering de los embeddings ya cosidos en 2 grupos.
     track_emb, teams, team_sep = {}, {}, 0.0
@@ -990,7 +1099,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         filtered[tid] = in_court
         for s in in_court:
             z = zone_for_court_pos(s["court_x"], s["court_y"],
-                                    court_w, court_h, half_court, margin=0.5)
+                                    court_w, court_h, half_court, margin=0.5,
+                                    net_y=net_y)
             if z:
                 zone_visits[z] += 1
                 if s["frame"] < half_frame:
@@ -1122,6 +1232,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "half_court": half_court,
         "ball_detector": ball_detector,
         "pose_mode": pose_mode,
+        "identify": bool(identifier),
+        "id_engine": (id_engine if identifier else None),
+        "id_engines_active": (identifier.engines if identifier else None),
         "raw_tracks": n_tracks_before_stitch,
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
@@ -1168,7 +1281,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         zones = defaultdict(int)
         for s in samples:
             z = zone_for_court_pos(s["court_x"], s["court_y"],
-                                    court_w, court_h, half_court, margin=0.5)
+                                    court_w, court_h, half_court, margin=0.5,
+                                    net_y=net_y)
             if z:
                 zones[z] += 1
         dom = max(zones.items(), key=lambda x: x[1])[0] if zones else None
@@ -1198,11 +1312,24 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "avg_court_pos_m": [round(float(xs.mean()), 2),
                                 round(float(ys.mean()), 2)],
             "pose_stats": pose_stats.get(tid),
+            # Identidad por número de jersey (cascade OCR + votación + roster).
+            # None sin --identify; {number,name,confidence,votes,weight} con él.
+            # number=None => 'desconocida' (rival o lectura insuficiente).
+            "identity": identities.get(tid),
             # Embedding de apariencia (re-ID / acción downstream). None sin --vit.
             "appearance_embedding": ([round(float(v), 4) for v in emb]
                                      if emb is not None else None),
         })
     metrics["tracks"].sort(key=lambda t: -t["samples"])
+
+    # Roster detectado: colapsa las identidades por-track en una fila por número
+    # (agrega los tracks que resolvieron al mismo dorsal). Sólo cuenta tracks
+    # que SOBREVIVIERON el filtrado, para no listar números de fragmentos.
+    if identifier:
+        from jersey_id import build_roster
+        metrics["roster_detected"] = build_roster(
+            {t["id"]: t["identity"] for t in metrics["tracks"]
+             if t.get("identity")})
 
     # Muestras frame a frame de cada track (court coords). touch_machine.py las
     # usa para atribuir cada toque del balón a la jugadora más cercana; sólo
@@ -1224,21 +1351,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                  court_w, court_h, margin=1.0)]
     save_topdown(filtered, ball_floor, court_w, court_h, ppm,
                  out / "topdown.png", title="Total",
-                 metrics=metrics, half_court=half_court)
+                 metrics=metrics, half_court=half_court, net_y=net_y)
     first = {tid: [s for s in ss if s["frame"] < half_frame]
              for tid, ss in filtered.items()}
     first = {k: v for k, v in first.items() if len(v) >= 5}
     save_topdown(first, [b for b in ball_floor if b["frame"] < half_frame],
                  court_w, court_h, ppm,
                  out / "topdown_first_half.png", title="Primera mitad",
-                 half_court=half_court)
+                 half_court=half_court, net_y=net_y)
     second = {tid: [s for s in ss if s["frame"] >= half_frame]
               for tid, ss in filtered.items()}
     second = {k: v for k, v in second.items() if len(v) >= 5}
     save_topdown(second, [b for b in ball_floor if b["frame"] >= half_frame],
                  court_w, court_h, ppm,
                  out / "topdown_second_half.png", title="Segunda mitad",
-                 half_court=half_court)
+                 half_court=half_court, net_y=net_y)
 
     if save_diagnostic:
         save_diagnostic_frame(video_path, cal, rejected_counts,
@@ -1276,6 +1403,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print(f"│ Pose: {len(pose_stats)} tracks con keypoints")
     else:
         print(f"│ Pose: deshabilitado")
+    if identifier:
+        named = [t for t in metrics["tracks"] if (t.get("identity") or {}).get("number")]
+        print(f"│ Jersey: {len(named)}/{len(metrics['tracks'])} tracks "
+              f"identificados ({'+'.join(identifier.engines)})")
+        for t in named:
+            idy = t["identity"]
+            print(f"│   #{idy['number']:<3} {idy['name']:<18} "
+                  f"track {t['id']} · conf {idy['confidence']} · "
+                  f"peso {idy['weight']}")
     print(f"│ Rechazos: {sum(rejected_counts.values())}")
     print(f"│")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
@@ -1369,7 +1505,7 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
 
 
 def save_topdown(tracks, ball, court_w, court_h, ppm, path,
-                 title="", metrics=None, half_court=False):
+                 title="", metrics=None, half_court=False, net_y=0.0):
     court_W = int(court_w * ppm)
     court_H = int(court_h * ppm)
     pad = 50
@@ -1398,6 +1534,18 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             "A5": (1.5, 1.5), "A6": (4.5, 1.5), "A1": (7.5, 1.5),
             "B4": (7.5, 10.5), "B3": (4.5, 10.5), "B2": (1.5, 10.5),
             "B5": (7.5, 16.5), "B6": (4.5, 16.5), "B1": (1.5, 16.5),
+        }
+    elif net_y is not None and net_y > court_h / 2:
+        # Red en el borde de ABAJO (y=court_h): línea de ataque hacia arriba y
+        # zonas rotadas 180° respecto al canónico, igual que zone_for_court_pos.
+        att = int(3 * ppm)
+        cv2.line(img, (cx0, cy0 + court_H), (cx0 + court_W, cy0 + court_H),
+                 PAL_OXBLOOD, 3)
+        cv2.line(img, (cx0, cy0 + court_H - att),
+                 (cx0 + court_W, cy0 + court_H - att), PAL_DARK, 1)
+        zones_pos = {
+            "A4": (7.5, 7.5), "A3": (4.5, 7.5), "A2": (1.5, 7.5),
+            "A5": (7.5, 1.5), "A6": (4.5, 1.5), "A1": (1.5, 1.5),
         }
     else:
         cv2.line(img, (cx0, cy0), (cx0 + court_W, cy0), PAL_OXBLOOD, 3)
@@ -1557,7 +1705,8 @@ def save_pose_sample(video_path, filtered_tracks, path):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="CLARA v0.8 — multimodal scouting")
-    p.add_argument("video")
+    p.add_argument("video", nargs="?",
+                   help="Video de entrada (.mp4). Omitible solo con --device-check.")
     p.add_argument("--calibration", default=None,
                    help="cal.json manual (de MIRA). Opcional si se usa "
                         "--court-model.")
@@ -1589,7 +1738,26 @@ if __name__ == "__main__":
                         "'pip install transformers'.")
     p.add_argument("--vit-model", default="facebook/dinov2-small",
                    help="Modelo ViT de HuggingFace (default dinov2-small).")
-    p.add_argument("--vit-device", default="cpu", help="cpu|cuda para el ViT.")
+    p.add_argument("--vit-device", default=None,
+                   help="Fuerza el device del ViT (cpu|cuda|mps|xpu). "
+                        "Por defecto sigue a --device.")
+    p.add_argument("--device", default="auto",
+                   help="Reparto GPU integrada + CPU. 'auto' (default) detecta "
+                        "el acelerador que haya (Apple mps, Intel xpu/openvino, "
+                        "AMD/Windows dml, NVIDIA cuda) y deja la CPU para el "
+                        "resto y los ops no soportados. También: cpu|gpu|cuda|"
+                        "mps|xpu|openvino|dml. 'gpu' (y cuda/openvino/dml/...) "
+                        "FUERZAN la GPU: si ningún motor la alcanza, error con "
+                        "qué instalar en vez de caer a CPU. Override por env "
+                        "CLARA_DEVICE.")
+    p.add_argument("--no-gpu", action="store_true",
+                   help="Atajo de --device cpu: ignora cualquier GPU y corre "
+                        "todo en CPU.")
+    p.add_argument("--device-check", action="store_true",
+                   help="Diagnostica el reparto iGPU+CPU: imprime qué "
+                        "dispositivo usará cada motor y, si la iGPU no se usa, "
+                        "qué instalar para tu hardware. Luego termina (no "
+                        "procesa video).")
     p.add_argument("--out", default="out")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--person-conf", type=float, default=0.4)
@@ -1605,6 +1773,25 @@ if __name__ == "__main__":
                    help="No cachear ni leer la pasada de VballNet "
                         "(siempre recomputa). Por defecto cachea junto al video.")
     p.add_argument("--pose", choices=["none", "rtmlib"], default="none")
+    p.add_argument("--identify", action="store_true",
+                   help="Identifica a cada jugadora por su número de jersey: "
+                        "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "
+                        "votación por track contra el roster. Reusa los IDs de "
+                        "ByteTrack y, con --pose rtmlib, el recorte cropeado por "
+                        "pose. Pesado en CPU: sube --id-stride / --stride.")
+    p.add_argument("--roster", default=None,
+                   help="roster.json {num: nombre} para --identify (conjunto "
+                        "cerrado: sólo se nombran y cuentan esos números; las "
+                        "rivales quedan anónimas). Sin esto: open-set (descubre "
+                        "todos los dorsales 1-99 y los nombra #N).")
+    p.add_argument("--id-engine", choices=["cascade", "parseq", "glm"],
+                   default="cascade",
+                   help="motor OCR de --identify: cascade (PARSeq-small + "
+                        "GLM-OCR, default), parseq (sólo PARSeq) o glm (sólo "
+                        "GLM-OCR). El cascade degrada con gracia si falta uno.")
+    p.add_argument("--id-stride", type=int, default=1,
+                   help="corre el OCR de jersey 1 de cada N muestras procesadas "
+                        "(además de --stride). Súbelo para abaratar en CPU.")
     p.add_argument("--roi-margin", type=float, default=2.0,
                    help="Margen en metros alrededor de la cancha para el ROI "
                         "de imagen (filtra público/banca/equipo lejano). "
@@ -1614,25 +1801,43 @@ if __name__ == "__main__":
                    help="Desactiva el filtro ROI de imagen (vuelve al "
                         "comportamiento previo: solo is_in_court).")
     a = p.parse_args()
+    # Diagnóstico de dispositivo: no necesita video ni calibración. Imprime el
+    # reparto iGPU+CPU (y qué instalar si la iGPU no se usa) y sale.
+    if a.device_check:
+        raise SystemExit(device_utils.run_doctor("cpu" if a.no_gpu else a.device))
+    if a.video is None:
+        p.error("se requiere el argumento 'video' (u omítelo solo con "
+                "--device-check)")
     if (a.calibration is None and a.court_model is None and
             a.court_seg_model is None and not a.court_motion
             and a.court_sam is None):
         p.error("Se requiere --calibration cal.json, --court-model, "
                 "--court-seg-model, --court-motion o --court-sam")
-    run(a.video, a.calibration, a.out, a.stride,
-        a.person_conf, a.ball_conf,
-        ball_detector=a.ball_detector,
-        ball_model_path=a.ball_model,
-        vballnet_model=a.vballnet_model,
-        vballnet_stride=a.vballnet_stride,
-        vballnet_cache=not a.no_vballnet_cache,
-        pose_mode=a.pose,
-        court_model=a.court_model,
-        court_seg_model=a.court_seg_model,
-        court_motion=a.court_motion,
-        court_sam=a.court_sam,
-        vit=a.vit,
-        vit_model=a.vit_model,
-        vit_device=a.vit_device,
-        roi_margin_m=a.roi_margin,
-        use_roi=not a.no_roi)
+    try:
+        run(a.video, a.calibration, a.out, a.stride,
+            a.person_conf, a.ball_conf,
+            ball_detector=a.ball_detector,
+            ball_model_path=a.ball_model,
+            vballnet_model=a.vballnet_model,
+            vballnet_stride=a.vballnet_stride,
+            vballnet_cache=not a.no_vballnet_cache,
+            pose_mode=a.pose,
+            court_model=a.court_model,
+            court_seg_model=a.court_seg_model,
+            court_motion=a.court_motion,
+            court_sam=a.court_sam,
+            vit=a.vit,
+            vit_model=a.vit_model,
+            vit_device=a.vit_device,
+            identify=a.identify,
+            roster_path=a.roster,
+            id_stride=a.id_stride,
+            id_engine=a.id_engine,
+            device_pref=("cpu" if a.no_gpu else a.device),
+            roi_margin_m=a.roi_margin,
+            use_roi=not a.no_roi)
+    except device_utils.NoAcceleratorError as e:
+        # --device gpu/cuda/... pedido pero sin GPU utilizable: mensaje accionable
+        # (qué instalar) y salida no-cero, en vez de un traceback.
+        print(f"\n{e}")
+        raise SystemExit(2)

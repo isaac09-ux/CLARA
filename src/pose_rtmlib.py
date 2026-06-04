@@ -200,9 +200,16 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Test RTMPose on a single image")
     p.add_argument("image")
     p.add_argument("--out", default="pose_test.jpg")
+    p.add_argument("--device", default="auto",
+                   help="auto|cpu|cuda|mps|openvino — reparto GPU integrada + CPU.")
     a = p.parse_args()
 
-    pose = PoseEstimator(mode="balanced", device="cpu")
+    try:
+        import device_utils
+        dev, backend = device_utils.rtmlib_device_backend(a.device)
+    except ImportError:
+        dev, backend = "cpu", "onnxruntime"
+    pose = PoseEstimator(mode="balanced", device=dev, backend=backend)
     frame = cv2.imread(a.image)
     h, w = frame.shape[:2]
     # bbox = whole image

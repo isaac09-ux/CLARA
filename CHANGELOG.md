@@ -44,6 +44,156 @@
   existente (p.ej. la salida del motion-cal) en vez del modelo de segmentación →
   hybrid auto-seed + ajuste manual con mucho menos arrastre.
 
+- **OCR de jersey en CASCADE: PARSeq-small + GLM-OCR trabajando juntos**
+  (`src/jersey_id.py`) **y enchufado a `clara.py` (`--identify`)**. El motor de
+  lectura deja de ser un solo OCR y pasa a un **cascade de dos** que se
+  complementan: **PARSeq-small** (PARSeq-S, `baudm/parseq` vía `torch.hub`) es el
+  **lector rápido** —corre en CADA recorte de torso cropeado por pose y, si lee
+  un número del roster con alta confianza, vota y termina (camino barato que
+  cubre la mayoría de frames nítidos)—; **GLM-OCR** (el VLM que ya teníamos) es
+  el **adjudicador**, que sólo se invoca cuando PARSeq DUDA (blur, bajo contraste
+  Kit Casa, espalda a medias), justo los frames difíciles donde gana un VLM
+  grande. Si ambos coinciden, el número recibe un **bono de acuerdo**. Ambos
+  votan en la MISMA urna por track (ponderada por confianza, normalizada a
+  [0,1]) y pasan el MISMO filtro de roster (conjunto cerrado). El cascade
+  **degrada con gracia**: si faltan las deps de PARSeq (`timm`,
+  `pytorch-lightning`) corre **sólo-GLM** (comportamiento previo, sin regresión);
+  si falta GLM, **sólo-PARSeq**. Selector `--id-engine cascade|parseq|glm`.
+  Refactor a motores enchufables (`ParseqEngine`, `GlmOcrEngine`) con interfaz
+  común `read(pil)->(texto,conf)`; toda la lógica de **votación por track**,
+  **crop por pose** (`torso_crop`) y **matching contra roster** se reutiliza tal
+  cual. Nuevas deps opcionales: `torchvision`, `timm`, `pytorch-lightning`.
+  Tests en `tests/test_jersey_id.py` (motores inyectados, sin descargar modelos).
+
+- **`--identify` realmente integrado en el pipeline de `clara.py`.** Antes
+  `jersey_id.py` sólo corría standalone (el README documentaba `--identify` pero
+  `clara.py` no lo tenía). Ahora `clara.py --identify [--roster roster.json]`
+  observa el número de cada jugadora EN EL LOOP principal —reusando el frame ya
+  decodificado por ByteTrack, el bbox y, con `--pose rtmlib`, el recorte cropeado
+  por pose— y escribe `identity = {number, name, confidence, votes, weight}` por
+  track en `scouting_data.json` (más `roster_detected` agregado). Flags:
+  `--identify`, `--roster`, `--id-engine`, `--id-stride`. Los **votos sobreviven
+  al cosido de tracks**: `stitch_tracks` ahora expone su mapa de fusiones
+  (parámetro opcional `aliases`, path-compressed para cadenas B→A→C) y
+  `JerseyIdentifier.resolve(aliases=…)` pliega los votos de los IDs fusionados al
+  superviviente, así una jugadora partida por ByteTrack no pierde evidencia de
+  OCR. `stitch_tracks` mantiene su valor de retorno (no rompe llamadas previas).
+
+- **Forzar la iGPU: el reparto GPU+CPU deja de caer a CPU en silencio**
+  (`device_utils.py`, `clara.py`). El reparto iGPU+CPU ya existía, pero en un
+  install pelado —sin el runtime de la iGPU (`onnxruntime-openvino` /
+  `intel-extension-for-pytorch` / `onnxruntime-directml`...)— `auto` degradaba a
+  CPU **sin avisar**, así que parecía que "solo se usa la CPU". Tres cambios:
+  (1) **`--device gpu` (y los explícitos `cuda|mps|xpu|openvino|dml`) ahora
+  FUERZAN**: si NINGÚN motor (PyTorch/ONNX/rtmlib) alcanza una GPU, CLARA aborta
+  con código 2 y un mensaje accionable —qué `pip install` para tu hardware— en
+  vez de correr todo en CPU. `auto` y `cpu` siguen degradando a propósito.
+  (2) **Detección de GPU física vendor-agnóstica sin depender de torch/ort**
+  (`detect_gpus`, vía sysfs `/sys/class/drm` en Linux y `platform` en macOS):
+  detecta que TIENES una iGPU Intel/AMD/NVIDIA aunque su runtime de cómputo no
+  esté instalado —justo el caso que dejaba todo en CPU— para poder decir "tienes
+  una iGPU Intel, instala onnxruntime-openvino". (3) **`--device-check`** (y
+  `python src/device_utils.py [prefer]`): diagnostica el reparto sin procesar
+  video —imprime a qué dispositivo va cada motor, si la iGPU se usa, y el
+  `pip install` exacto si falta el runtime—. El banner `describe()` ahora también
+  muestra el hint de instalación cuando hay GPU física pero sin runtime, en vez
+  de un mudo "todo en CPU". API nueva en `device_utils`: `detect_gpus`,
+  `install_hint`, `is_force`, `acceleration_plan`, `require_acceleration`,
+  `run_doctor`, `NoAcceleratorError`. Las funciones previas (`pick_torch_device`,
+  `onnx_providers`, `rtmlib_device_backend`, `describe`) conservan su firma y
+  semántica. Tests nuevos en `tests/test_device_utils.py` (forzado lanza/no lanza,
+  detección, hints, plan), validados offline sin GPU/torch/onnxruntime.
+
+- **`jump_index.py` — índice de salto relativo por jugadora** (post-procesador
+  nuevo, `src/jump_index.py`). Lee el `raw_tracks.json` que CLARA ya vuelca y
+  mide cuánto despega cada jugadora respecto a su PROPIA estatura en píxeles, a
+  partir de los keypoints de pose (caderas 11/12) que se guardan con
+  `--pose rtmlib`. No toca CLARA: igual que `touch_machine.py`, es un
+  post-procesador que se re-tunea y re-corre en segundos sin reprocesar el video.
+  Señal = y del centro de cadera (saltar = la y baja); escala = alto mediano del
+  bbox (≈ estatura de pie, así el cociente es ~invariante a la distancia); línea
+  base LOCAL por salto para no confundir el despegue con caminar hacia/desde la
+  cámara; picos con `scipy.signal.find_peaks`. Devuelve un índice RELATIVO
+  (fracción de estatura), NO centímetros —una sola cámara calibrada al piso no
+  recupera cm honestos cuando la jugadora despega del plano—, útil para COMPARAR
+  jugadoras y ver si el resorte mejora partido a partido. CLI:
+  `python src/jump_index.py raw_tracks.json [--roster roster.json] [--out jump.json]`
+  imprime una tabla rankeada y nombra los dorsales del roster (las rivales quedan
+  anónimas). Tests en `tests/test_jump_index.py` (solo numpy + scipy, sin el
+  stack pesado).
+
+- **OCR de jersey migrado a GLM-OCR** (`src/jersey_id.py`). El motor de lectura
+  de números pasa de `easyocr` a **`zai-org/GLM-OCR`** (VLM multimodal de Z.ai)
+  cargado vía `transformers` (`GlmOcrForConditionalGeneration` + `AutoProcessor`).
+  Sigue siendo 100% local y sin API key, pero lee mejor en bajo contraste/blur
+  por ser un modelo de visión grande. Como GLM es generativo y no entrega una
+  "confianza" por lectura como easyocr, la derivamos de la probabilidad media
+  de los tokens generados (`output_scores`), de modo que la votación ponderada
+  por confianza por track (y los umbrales `vote_threshold`/`ocr_conf_min`)
+  sigue funcionando igual. Usa GPU (CUDA/MPS) si hay; en CPU es más lento, así
+  que conviene subir `--id-stride`. La interfaz pública (`observe`/`resolve`) no
+  cambia. Nuevas dependencias: `transformers>=5.1.0` (GLM-OCR se añadió en
+  5.1.0) y `pillow`; se elimina `easyocr`.
+
+- **`jersey_id.py` ahora es ejecutable** (CLI) y escupe un roster de números.
+  `python src/jersey_id.py <video|imagen|carpeta>` detecta personas con YOLO,
+  las trackea, corre GLM-OCR sobre cada torso y imprime una tabla de roster
+  (`#número  nombre  tracks  conf  peso`), con `--out` para volcar JSON. Nuevo
+  modo **open-set**: sin `--roster` descubre TODOS los dorsales (1-99) y los
+  nombra `#N`; con `--roster` filtra al conjunto cerrado y pone nombres reales.
+  `JerseyIdentifier(roster_path=None)` activa el modo abierto programáticamente.
+  Funciones nuevas: `run_on_source()` y `build_roster()`.
+
+- **GLM-OCR enchufado al reparto de dispositivo de CLARA** (`device_utils`).
+  GLM-OCR es un modelo PyTorch, así que se dirige igual que YOLO/ViT/SAM: la GPU
+  corre la red y la CPU el resto. `--device` (prefer `auto|gpu|cpu|cuda|mps|xpu|
+  dml`, respeta `$CLARA_DEVICE`) ahora gobierna **YOLO y GLM-OCR** vía
+  `pick_torch_device`. Cobertura por hardware: NVIDIA discreta/Jetson y **AMD
+  discreta (ROCm/Linux)** → `cuda` (HIP se expone como cuda); Apple Silicon →
+  `mps`; **iGPU Intel** → `xpu` (intel-extension-for-pytorch); **iGPU AMD (APU)
+  o cualquier GPU DX12 en Windows** → DirectML vía `torch-directml` (cableado
+  explícito porque torch no la expone como cuda/mps/xpu). CPU AMD/Intel usa la
+  ruta CPU normal. Si el OCR queda en DirectML, la detección YOLO corre en CPU
+  (ultralytics no soporta el device DML) — sigue siendo reparto GPU+CPU. El CLI
+  imprime el banner `device_utils.describe()`.
+
+- **GLM-OCR optimizado para CPU.** Sin GPU el VLM es el cuello de botella, así
+  que: (1) **cuantización dinámica INT8** de las capas Linear del decoder
+  (vía `torchao` — `quantize_` + `Int8DynamicActivationInt8WeightConfig`, el
+  reemplazo del `torch.quantization.quantize_dynamic` deprecado; degrada con
+  gracia a float32 si torchao no está instalado o la arquitectura no la soporta);
+  (2) tope de
+  resolución del recorte `ocr_max_side=448` — el costo del encoder de visión
+  escala con el área, recortar el lado mayor baja mucho el cómputo sin perder
+  el dorsal; (3) `torch.set_num_threads(todos los cores)`; (4)
+  `torch.inference_mode()` + `low_cpu_mem_usage=True`. Nuevos knobs en
+  `JerseyIdentifier` y en el CLI: `--device`, `--ocr-max-side`, `--no-quantize`,
+  `--threads`, `--max-new-tokens`. `--device` ahora también dirige a GLM-OCR
+  (antes solo a YOLO).
+
+- **Reparto GPU integrada + CPU, vendor-agnóstico** (`device_utils.py`, módulo
+  nuevo; flag `--device` / `--no-gpu` en `clara.py`). Antes CLARA solo conocía
+  CUDA (NVIDIA discreta) o CPU, y varios motores estaban clavados a `cpu`
+  (RTMPose, SAM3). Ahora detecta en runtime la GPU integrada **que sea** —Apple
+  `mps`, Intel `xpu`/OpenVINO, AMD/Windows DirectML, NVIDIA `cuda`— y reparte el
+  trabajo con la CPU sin que el usuario configure nada (`--device auto`, default).
+  Dos rutas: los modelos PyTorch (YOLO26, ViT, SAM3) corren en el acelerador y
+  el resto del pipeline (asociación de tracks, homografía, analítica, encoding)
+  en CPU; los modelos ONNX (VballNet, RTMPose con backend onnxruntime) reciben
+  una lista de execution providers con el EP de la iGPU PRIMERO y
+  `CPUExecutionProvider` SIEMPRE al final, de modo que ORT manda a CPU los ops
+  que la iGPU no soporta (reparto real del grafo). Para Intel, el OpenVINO EP se
+  pide con `device_type=HETERO:GPU,CPU`, que divide los subgrafos entre iGPU y
+  CPU. Degrada con elegancia: si no hay acelerador o falla al inicializar (driver/
+  dll), cae a CPU sin tumbar el run. Overrides por entorno `CLARA_DEVICE` y
+  `CLARA_OPENVINO_DEVICE`. La iGPU Intel/AMD requiere instalar el runtime
+  adecuado (`onnxruntime-openvino` / `onnxruntime-directml`, y opcionalmente
+  `intel-extension-for-pytorch` / `torch-directml`); ver `requirements.txt`.
+  Apple Silicon funciona out-of-the-box. `--vit-device` ahora sigue a `--device`
+  por defecto (sigue aceptando override explícito). Validado offline sin
+  GPU/torch/onnxruntime por `tests/test_device_utils.py` (prioridad de
+  acelerador, CPU siempre último, HETERO:GPU,CPU, fallback a CPU).
+
 - **Migración del detector a YOLO26** (`yolo11m.pt` → `yolo26m.pt`). El
   detector de personas/jugadoras de `clara.py` (`person_model`), de
   `court_motion_calibration.py` (auto-calibración por movimiento) y del
