@@ -125,9 +125,19 @@
   escala con el área, recortar el lado mayor baja mucho el cómputo sin perder
   el dorsal; (3) `torch.set_num_threads(todos los cores)`; (4)
   `torch.inference_mode()` + `low_cpu_mem_usage=True`. Nuevos knobs en
-  `JerseyIdentifier` y en el CLI: `--device`, `--ocr-max-side`, `--no-quantize`,
+  `JerseyIdentifier` y en el CLI: `--device`, `--ocr-max-side`, `--quantize`,
   `--threads`, `--max-new-tokens`. `--device` ahora también dirige a GLM-OCR
   (antes solo a YOLO).
+
+- **Fix cuantización GLM-OCR (corrompía el OCR):** la cuantización INT8 estaba
+  ON por default y cuantizaba el MODELO ENTERO, incluido el encoder de visión
+  (CogViT, `model.visual`) — eso destrozaba la lectura del dorsal (verificado
+  sobre recortes nítidos: `'21'`→`'IH'`/`'1'`, `'4'`→`'X'`/`'B'`). Ahora está
+  **OFF por default** y, cuando se activa (`--quantize`), un `filter_fn`
+  cuantiza SOLO el decoder de lenguaje (`model.language_model` + `lm_head`) y
+  deja la visión en float32. Además, cuantizar solo el decoder salió más lento
+  que float32 en el CPU de prueba, por eso queda opt-in. CLI: `--no-quantize`
+  → `--quantize`. Aplica a `GlmOcrEngine` y `JerseyIdentifier`.
 
 - **Reparto GPU integrada + CPU, vendor-agnóstico** (`device_utils.py`, módulo
   nuevo; flag `--device` / `--no-gpu` en `clara.py`). Antes CLARA solo conocía
