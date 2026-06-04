@@ -20,11 +20,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import touch_machine as tm  # noqa: E402
 
 
-def mk_ball_track(start=(200.0, 200.0), ppm=40.0):
+def mk_ball_track(start=(200.0, 200.0), ppm=60.0):
     """Trayectoria sintetica: 4 tramos rectos con quiebres en frames 30/60/90.
 
     Velocidad constante por tramo y giro de 90 entre tramos -> un pico de
     aceleracion limpio en cada frontera. court_x/court_y = img / ppm.
+    ppm=60 deja las court coords dentro de la cancha 9x18 (+margen): la
+    atribucion DESCARTA coords implausibles (balon aereo cerca del horizonte),
+    asi que el fixture debe ser fisicamente plausible.
     """
     segs = [(12.0, 0.0), (0.0, 12.0), (-12.0, 0.0), (0.0, -12.0)]
 
@@ -158,7 +161,10 @@ class TestRunEndToEnd(unittest.TestCase):
             "duration_s": 2.0,
             "ball_track": mk_ball_track(),
             "track_samples": [
-                {"id": 1, "samples": [{"frame": f, "court_x": 14.0, "court_y": 5.0}
+                # Jugadora parada cerca del 1er quiebre (frame 30: balon en
+                # px (560,200) -> court (9.33, 3.33)). Dentro del radio de
+                # atribucion para que el camino feliz quede ejercitado.
+                {"id": 1, "samples": [{"frame": f, "court_x": 8.5, "court_y": 3.3}
                                       for f in range(0, 120, 5)]},
             ],
         }
@@ -179,6 +185,11 @@ class TestRunEndToEnd(unittest.TestCase):
             self.assertGreaterEqual(len(enriched["touch_rallies"]), 1)
             # touch_rallies serializadas no arrastran la lista anidada de touches.
             self.assertNotIn("touches", enriched["touch_rallies"][0])
+            # La atribucion funciona con coords plausibles (no se sobre-filtra).
+            attributed = [t for t in enriched["touches"]
+                          if t.get("track_id") is not None]
+            self.assertGreaterEqual(len(attributed), 1,
+                                    "ningun toque atribuido en el fixture")
 
     def test_preserva_rallies_de_clara_y_usa_fps_del_json(self):
         """El JSON de CLARA trae `rallies` (segment_rallies) y `fps`; antes

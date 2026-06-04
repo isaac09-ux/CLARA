@@ -632,24 +632,36 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
         dur = (g[-1]["frame"] - g[0]["frame"]) / fps
         if len(g) < min_points or dur < min_rally_s:
             continue
-        sx, sy = g[0]["court_x"], g[0]["court_y"]
-        # El saque nace detras de una linea de fondo. En cancha completa la y de
-        # inicio dice quien saco; en media cancha solo vemos un lado.
-        side = ("A" if half_court else
-                "A" if sy <= court_h / 2 else "B")
+        # Posición de saque: el PRIMER punto del rally con coords de cancha
+        # PLAUSIBLES. Un balón aéreo cerca del horizonte proyecta a coords
+        # absurdas (se midió serve_pos_m=[25, 115] en una cancha de 18 m);
+        # antes se tomaba g[0] a ciegas y el JSON coach-facing traía basura.
+        first_ok = next((p for p in g
+                         if is_in_court(p["court_x"], p["court_y"],
+                                        9.0, court_h, margin=2.0)), None)
+        if first_ok is not None:
+            sx, sy = first_ok["court_x"], first_ok["court_y"]
+            # El saque nace detras de una linea de fondo. En cancha completa la
+            # y de inicio dice quien saco; en media cancha solo vemos un lado.
+            side = ("A" if half_court else
+                    "A" if sy <= court_h / 2 else "B")
+            serve_pos = [round(sx, 2), round(sy, 2)]
+        else:
+            side, serve_pos = None, None
         rallies.append({
             "start_frame": g[0]["frame"],
             "end_frame": g[-1]["frame"],
             "duration_s": round(dur, 1),
             "n_points": len(g),
             "serve_side": side,
-            "serve_pos_m": [round(sx, 2), round(sy, 2)],
+            "serve_pos_m": serve_pos,
         })
 
     durs = [r["duration_s"] for r in rallies]
     by_side = {}
     for r in rallies:
-        by_side[r["serve_side"]] = by_side.get(r["serve_side"], 0) + 1
+        if r["serve_side"] is not None:
+            by_side[r["serve_side"]] = by_side.get(r["serve_side"], 0) + 1
     summary = {
         "n_rallies": len(rallies),
         "n_serves": len(rallies),          # ~1 saque por rally

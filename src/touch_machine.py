@@ -51,8 +51,17 @@ MIN_TOUCH_SPACING_S = 0.2   # mínimo entre toques, en SEGUNDOS (se convierte a
 MIN_PEAK_PROMINENCE = 3.0   # px/frame² — destaque sobre baseline local
 
 # Atribución a jugador
-MAX_ATTRIBUTION_DIST_M = 1.5  # >1.5m del balón = no es tu toque
+MAX_ATTRIBUTION_DIST_M = 3.0  # >3m del balón = no es tu toque. NO bajar a la
+                              # distancia "física" (~1m): en el contacto el
+                              # balón está a 2-3m de ALTURA y la homografía
+                              # (plano del piso) proyecta ese punto metros más
+                              # allá de los pies de la jugadora — medido en
+                              # video real lateral (val_test_10s), los toques
+                              # buenos proyectan a 2.5-3m de los pies.
 PLAYER_INTERP_MAX_GAP = 30    # frames máx de interp para posición de jugadora
+BALL_COURT_MARGIN_M = 2.0     # coords de cancha del balón fuera de
+                              # [−m, court+m] = proyección basura (balón
+                              # aéreo cerca del horizonte) — se ignoran
 
 # Rallies
 RALLY_GAP_SECONDS = 3.5
@@ -233,12 +242,17 @@ def detect_touches(ball, fps):
 
 # ─── 4. Atribución al jugador más cercano ──────────────────────────────
 
-def attribute_touches(touches, tracks, ball_track_by_frame):
+def attribute_touches(touches, tracks, ball_track_by_frame,
+                      court_size=(9.0, 18.0)):
     """Para cada toque, encuentra la jugadora más cercana en court coords.
 
-    Usa el court_x/court_y del balón en ese frame (es fiable cerca del piso/jugadora;
-    en el momento del contacto el balón está pegado a la jugadora, así que la
-    proyección sí ubica bien dónde fue el toque).
+    Usa el court_x/court_y del balón en ese frame (es fiable cerca del piso/
+    jugadora; en el contacto el balón está pegado a la jugadora). Las coords
+    de cancha IMPLAUSIBLES (balón aéreo cerca del horizonte → proyecciones de
+    cientos de metros) se descartan al buscar la posición — antes producían
+    "distancias" de 700 m que jamás atribuían y ensuciaban el JSON.
+
+    court_size: (court_w, court_h) en metros para el filtro de plausibilidad.
     """
     # Index de samples por jugadora ordenado por frame
     track_idx = {tid: sorted(ss, key=lambda s: s["frame"]) for tid, ss in tracks.items()}
@@ -246,7 +260,7 @@ def attribute_touches(touches, tracks, ball_track_by_frame):
     out = []
     for t in touches:
         frame = t["frame"]
-        ball_pos = _ball_court_at_frame(frame, ball_track_by_frame)
+        ball_pos = _ball_court_at_frame(frame, ball_track_by_frame, court_size)
         if ball_pos is None:
             t["track_id"] = None
             t["player_distance_m"] = None
@@ -278,16 +292,30 @@ def attribute_touches(touches, tracks, ball_track_by_frame):
     return out
 
 
-def _ball_court_at_frame(frame, ball_by_frame):
-    """Devuelve (court_x, court_y) del balón en el frame, o None."""
+def _ball_court_at_frame(frame, ball_by_frame, court_size=(9.0, 18.0)):
+    """(court_x, court_y) PLAUSIBLE del balón en el frame (o vecino), o None.
+
+    Plausible = dentro de la cancha ± BALL_COURT_MARGIN_M. Un balón aéreo
+    cerca del horizonte proyecta a coords absurdas (cientos de metros);
+    usarlas daba distancias basura y toques jamás atribuidos.
+    """
+    cw, ch = court_size
+
+    def plausible(d):
+        if not d or "court_x" not in d:
+            return False
+        x, y = float(d["court_x"]), float(d["court_y"])
+        m = BALL_COURT_MARGIN_M
+        return -m <= x <= cw + m and -m <= y <= ch + m
+
     d = ball_by_frame.get(frame)
-    if d and "court_x" in d:
+    if plausible(d):
         return float(d["court_x"]), float(d["court_y"])
-    # buscar el más cercano dentro de ±3 frames
+    # buscar el plausible más cercano dentro de ±3 frames
     for delta in range(1, 4):
         for f in (frame - delta, frame + delta):
             d = ball_by_frame.get(f)
-            if d and "court_x" in d:
+            if plausible(d):
                 return float(d["court_x"]), float(d["court_y"])
     return None
 
@@ -408,6 +436,10 @@ def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path):
 # ─── 7. Orquestación ────────────────────────────────────────────────────
 
 def run(scouting_path, out_path=None, plot=False):
+    # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
+    # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
+    import device_utils
+    device_utils.enable_utf8_stdout()
     scouting_path = Path(scouting_path)
     data, ball_track, tracks = load_scouting(scouting_path)
 
@@ -415,17 +447,19 @@ def run(scouting_path, out_path=None, plot=False):
     # INFERÍA de (último frame con balón / duración) — subestimado cuando el
     # balón no se detecta cerca del final del clip.
     fps = data.get("fps")
+    fps_origen = "del JSON"
     if not fps:
         duration_s = data.get("duration_s", 0)
         n_frames = max((b["frame"] for b in ball_track), default=0) + 1
         fps = n_frames / duration_s if duration_s > 0 else 60.0
+        fps_origen = "inferido"
         print("⚠ scouting_data.json sin 'fps' (CLARA vieja) — inferido "
               f"≈{fps:.1f} del último balón visto; re-corre CLARA para "
               "el valor exacto.")
 
     print(f"▸ ball_track:  {len(ball_track)} detecciones")
     print(f"▸ tracks:      {len(tracks)} jugadoras")
-    print(f"▸ fps inferido: {fps:.1f}")
+    print(f"▸ fps ({fps_origen}): {fps:.1f}")
 
     ball = reconstruct_ball(ball_track, MAX_GAP_INTERP_FRAMES, SMOOTH_WINDOW)
     if ball is None:
@@ -443,7 +477,9 @@ def run(scouting_path, out_path=None, plot=False):
     for d in data.get("ball_track_reconstructed") or []:
         if d.get("frame") not in ball_by_frame and "court_x" in d:
             ball_by_frame[d["frame"]] = d
-    touches = attribute_touches(touches, tracks, ball_by_frame)
+    court_size = tuple(data.get("court_size_m") or (9.0, 18.0))
+    touches = attribute_touches(touches, tracks, ball_by_frame,
+                                court_size=court_size)
     attributed = sum(1 for t in touches if t["track_id"] is not None)
     print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
 
