@@ -192,6 +192,60 @@ def pick_frame_and_corners(video, seg_model_path, conf, frame_idx, n_sample):
 # ============================================================
 #  MAIN
 # ============================================================
+def save_training_example(frame, final_corners, seed_corners, court_size,
+                          video, frame_idx, half, labels_dir="data/court_labels"):
+    """Guarda una corrección como EJEMPLO ETIQUETADO para el aprendizaje.
+
+    Cada vez que el usuario revisa/arrastra las esquinas de SAM, capturamos:
+      - el frame (la imagen),
+      - las 4 esquinas CORRECTAS confirmadas por el usuario (la VERDAD),
+      - las esquinas que SAM/seg propuso (la SEMILLA = el intento del modelo),
+      - cuánto tuvo que MOVER cada esquina (la señal de error: dónde SAM falló).
+    Estos ejemplos entrenan el modelo de keypoints de cancha (train_court_model.py)
+    → la auto-cal aprende de lo bueno (semilla≈verdad) y de lo malo (semilla
+    lejos → caso difícil que el modelo más necesita). Human-in-the-loop.
+
+    Devuelve la ruta del label, o None si no se pudo guardar.
+    """
+    import time
+    d = Path(labels_dir)
+    try:
+        (d / "images").mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[learn] no pude crear {labels_dir} ({e}) — sigo sin guardar ejemplo")
+        return None
+    stem = f"{int(time.time())}_{Path(video).stem}_f{frame_idx or 0}"
+    img_path = d / "images" / f"{stem}.jpg"
+    cv2.imwrite(str(img_path), frame)
+
+    final = np.asarray(final_corners, np.float32).reshape(4, 2)
+    seed = (np.asarray(seed_corners, np.float32).reshape(4, 2)
+            if seed_corners is not None else None)
+    # magnitud de corrección por esquina (px) — 0 = SAM acertó esa esquina
+    if seed is not None:
+        corr = np.linalg.norm(final - seed, axis=1).round(1).tolist()
+    else:
+        corr = None
+    label = {
+        "image": f"images/{stem}.jpg",
+        "frame_shape": list(frame.shape[:2]),       # [h, w]
+        "court_size_m": list(court_size),
+        "half_court": bool(half),
+        "video": Path(video).name,
+        "frame_idx": int(frame_idx or 0),
+        # VERDAD: 4 esquinas en orden TL,TR,BR,BL (px imagen)
+        "corners_true": final.round(1).tolist(),
+        # SEMILLA del auto (SAM/seg) y error por esquina
+        "corners_seed": (seed.round(1).tolist() if seed is not None else None),
+        "correction_px": corr,
+        "max_correction_px": (round(float(max(corr)), 1) if corr else None),
+        "seed_method": "sam_or_seg",
+    }
+    label_path = d / f"{stem}.json"
+    label_path.write_text(json.dumps(label, indent=2))
+    return label_path
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Calibración asistida CLARA (auto-segmentación + ajuste manual)")
@@ -211,6 +265,10 @@ def main():
                          "iniciales (p.ej. la salida del motion-cal). Salta la seg.")
     ap.add_argument("--half", action="store_true",
                     help="media cancha 9x9 (default: cancha completa 9x18)")
+    ap.add_argument("--no-learn", action="store_true",
+                    help="NO guardar la corrección como ejemplo de entrenamiento")
+    ap.add_argument("--labels-dir", default="data/court_labels",
+                    help="carpeta donde se acumulan los ejemplos etiquetados")
     a = ap.parse_args()
 
     court_size = (9, 9) if a.half else (9, 18)
@@ -245,6 +303,10 @@ def main():
     else:
         print("[asist] Esquinas iniciales de la segmentación. Ajusta las que estén mal.")
 
+    # Semilla = lo que el auto (SAM/seg) propuso ANTES de tu ajuste. La guardamos
+    # para que el aprendizaje sepa dónde el modelo acertó y dónde falló.
+    seed_corners = None if corners is None else np.asarray(corners, np.float32).copy()
+
     final = edit_corners(frame, corners, court_size, a.ppm, a.half)
     if final is None:
         print("Cancelado.")
@@ -277,6 +339,19 @@ def main():
     cv2.imwrite(a.qc, draw_overlay(frame, final, court_size, a.ppm, a.half))
     print(f"✓ Calibración guardada en {a.out}")
     print(f"✓ QC overlay en {a.qc} — confirma que el contorno pega.")
+
+    # APRENDIZAJE: guardar esta corrección como ejemplo etiquetado.
+    if not a.no_learn:
+        lp = save_training_example(frame, final, seed_corners, court_size,
+                                   a.video, a.frame, a.half, a.labels_dir)
+        if lp is not None:
+            mc = json.loads(Path(lp).read_text()).get("max_correction_px")
+            tag = (f"corrección máx {mc}px" if mc is not None
+                   else "sin semilla (etiqueta desde cero)")
+            print(f"✓ Ejemplo de entrenamiento guardado en {lp} ({tag}).")
+            n = len(list(Path(a.labels_dir).glob('*.json')))
+            print(f"  Llevas {n} ejemplo(s). Con varios, entrena: "
+                  f"python src/train_court_model.py --labels {a.labels_dir}")
     print(f"  Uso: python clara.py {Path(a.video).name} --calibration {a.out} --ball-model ...")
 
 
