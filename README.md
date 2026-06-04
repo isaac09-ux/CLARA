@@ -267,8 +267,26 @@ la CPU para el resto del pipeline y para los ops que la iGPU no soporte:
 ```bash
 python src/clara.py video.mp4 --calibration cal.json --device auto   # default
 python src/clara.py video.mp4 --calibration cal.json --no-gpu        # fuerza CPU
+python src/clara.py video.mp4 --calibration cal.json --device gpu    # FUERZA iGPU
 CLARA_DEVICE=openvino python src/clara.py ...                        # fuerza Intel iGPU
 ```
+
+**¿Solo usa la CPU?** Casi siempre es que falta el runtime de tu iGPU (en un
+install pelado, una iGPU Intel/AMD **no** se usa sin él). Diagnostícalo sin
+procesar video:
+
+```bash
+python src/clara.py --device-check     # o:  python src/device_utils.py
+```
+
+imprime a qué dispositivo va cada motor y, si la iGPU está presente pero **sin
+runtime**, el `pip install` exacto para tu hardware.
+
+**Forzar la iGPU (no caer a CPU en silencio).** `--device auto` reparte lo que
+pueda y degrada a CPU sin avisar. Si quieres que CLARA **falle** cuando la GPU no
+se usa —en vez de correr lento en CPU sin enterarte— usa `--device gpu` (o un
+acelerador explícito: `cuda|mps|xpu|openvino|dml`). Si ningún motor alcanza una
+GPU, aborta con código 2 y te dice qué instalar.
 
 Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
 **mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver

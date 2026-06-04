@@ -750,6 +750,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # usa para la inferencia; la CPU corre el resto del pipeline y los ops
     # que la iGPU no soporta. Ver device_utils.py.
     print(device_utils.describe(device_pref) + "\n")
+    # 'forzar GPU' (--device gpu/cuda/openvino/...): si NINGÚN motor alcanza una
+    # GPU, no seguimos en CPU a escondidas — abortamos con qué instalar. 'auto'
+    # y 'cpu' degradan a CPU a propósito y no entran aquí. Falla rápido, antes
+    # de cargar modelos o abrir el video.
+    device_utils.require_acceleration(device_pref)
     yolo_device = device_utils.pick_torch_device(device_pref)
 
     # Detector de personas: yolo26m (medium). CLARA es offline, no hay
@@ -1686,7 +1691,8 @@ def save_pose_sample(video_path, filtered_tracks, path):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="CLARA v0.8 — multimodal scouting")
-    p.add_argument("video")
+    p.add_argument("video", nargs="?",
+                   help="Video de entrada (.mp4). Omitible solo con --device-check.")
     p.add_argument("--calibration", default=None,
                    help="cal.json manual (de MIRA). Opcional si se usa "
                         "--court-model.")
@@ -1726,10 +1732,18 @@ if __name__ == "__main__":
                         "el acelerador que haya (Apple mps, Intel xpu/openvino, "
                         "AMD/Windows dml, NVIDIA cuda) y deja la CPU para el "
                         "resto y los ops no soportados. También: cpu|gpu|cuda|"
-                        "mps|xpu|openvino|dml. Override por env CLARA_DEVICE.")
+                        "mps|xpu|openvino|dml. 'gpu' (y cuda/openvino/dml/...) "
+                        "FUERZAN la GPU: si ningún motor la alcanza, error con "
+                        "qué instalar en vez de caer a CPU. Override por env "
+                        "CLARA_DEVICE.")
     p.add_argument("--no-gpu", action="store_true",
                    help="Atajo de --device cpu: ignora cualquier GPU y corre "
                         "todo en CPU.")
+    p.add_argument("--device-check", action="store_true",
+                   help="Diagnostica el reparto iGPU+CPU: imprime qué "
+                        "dispositivo usará cada motor y, si la iGPU no se usa, "
+                        "qué instalar para tu hardware. Luego termina (no "
+                        "procesa video).")
     p.add_argument("--out", default="out")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--person-conf", type=float, default=0.4)
@@ -1773,30 +1787,43 @@ if __name__ == "__main__":
                    help="Desactiva el filtro ROI de imagen (vuelve al "
                         "comportamiento previo: solo is_in_court).")
     a = p.parse_args()
+    # Diagnóstico de dispositivo: no necesita video ni calibración. Imprime el
+    # reparto iGPU+CPU (y qué instalar si la iGPU no se usa) y sale.
+    if a.device_check:
+        raise SystemExit(device_utils.run_doctor("cpu" if a.no_gpu else a.device))
+    if a.video is None:
+        p.error("se requiere el argumento 'video' (u omítelo solo con "
+                "--device-check)")
     if (a.calibration is None and a.court_model is None and
             a.court_seg_model is None and not a.court_motion
             and a.court_sam is None):
         p.error("Se requiere --calibration cal.json, --court-model, "
                 "--court-seg-model, --court-motion o --court-sam")
-    run(a.video, a.calibration, a.out, a.stride,
-        a.person_conf, a.ball_conf,
-        ball_detector=a.ball_detector,
-        ball_model_path=a.ball_model,
-        vballnet_model=a.vballnet_model,
-        vballnet_stride=a.vballnet_stride,
-        vballnet_cache=not a.no_vballnet_cache,
-        pose_mode=a.pose,
-        court_model=a.court_model,
-        court_seg_model=a.court_seg_model,
-        court_motion=a.court_motion,
-        court_sam=a.court_sam,
-        vit=a.vit,
-        vit_model=a.vit_model,
-        vit_device=a.vit_device,
-        identify=a.identify,
-        roster_path=a.roster,
-        id_stride=a.id_stride,
-        id_engine=a.id_engine,
-        device_pref=("cpu" if a.no_gpu else a.device),
-        roi_margin_m=a.roi_margin,
-        use_roi=not a.no_roi)
+    try:
+        run(a.video, a.calibration, a.out, a.stride,
+            a.person_conf, a.ball_conf,
+            ball_detector=a.ball_detector,
+            ball_model_path=a.ball_model,
+            vballnet_model=a.vballnet_model,
+            vballnet_stride=a.vballnet_stride,
+            vballnet_cache=not a.no_vballnet_cache,
+            pose_mode=a.pose,
+            court_model=a.court_model,
+            court_seg_model=a.court_seg_model,
+            court_motion=a.court_motion,
+            court_sam=a.court_sam,
+            vit=a.vit,
+            vit_model=a.vit_model,
+            vit_device=a.vit_device,
+            identify=a.identify,
+            roster_path=a.roster,
+            id_stride=a.id_stride,
+            id_engine=a.id_engine,
+            device_pref=("cpu" if a.no_gpu else a.device),
+            roi_margin_m=a.roi_margin,
+            use_roi=not a.no_roi)
+    except device_utils.NoAcceleratorError as e:
+        # --device gpu/cuda/... pedido pero sin GPU utilizable: mensaje accionable
+        # (qué instalar) y salida no-cero, en vez de un traceback.
+        print(f"\n{e}")
+        raise SystemExit(2)
