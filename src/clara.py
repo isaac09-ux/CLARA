@@ -688,6 +688,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         person_conf=0.4, ball_conf=0.10,
         ball_detector="yolo", ball_model_path=None, vballnet_model=None,
         vballnet_stride=1,
+        vballnet_threshold=0.5,
         vballnet_cache=True,
         pose_mode="none",
         court_model=None,
@@ -1155,7 +1156,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         cap.release()
 
     elif ball_detector == "vballnet":
-        print(f"\n[•] Detectando balón con VballNet (stride={vballnet_stride})...")
+        print(f"\n[•] Detectando balón con VballNet "
+              f"(stride={vballnet_stride}, threshold={vballnet_threshold})...")
         ball_detections.extend(
             detect_balls_vballnet(video_path, vballnet_model, H, ppm,
                                    court_w, court_h,
@@ -1164,6 +1166,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    max_h_ratio=max_h_ratio,
                                    max_w_ratio=max_w_ratio,
                                    rejected_counts=rejected_counts,
+                                   threshold=vballnet_threshold,
                                    stride=vballnet_stride,
                                    use_cache=vballnet_cache,
                                    device=None,
@@ -1948,6 +1951,13 @@ if __name__ == "__main__":
                    help="Submuestreo del buffer de VballNet (1=todos los frames). "
                         "Subir a 2-3 reduce RAM e inferencias en clips largos a "
                         "costa de recall.")
+    p.add_argument("--vballnet-threshold", type=float, default=0.5,
+                   help="Umbral del heatmap de VballNet (0-1, default 0.5). "
+                        "BAJARLO (p.ej. 0.3) sube recall a costa de precisión — "
+                        "el experimento de recall más barato (la trayectoria y "
+                        "touch_machine toleran falsos balones aislados). Usa "
+                        "ball_threshold_sweep.py para elegirlo con datos. Cambia "
+                        "la clave del cache, así que recomputa al variarlo.")
     p.add_argument("--no-vballnet-cache", action="store_true",
                    help="No cachear ni leer la pasada de VballNet "
                         "(siempre recomputa). Por defecto cachea junto al video.")
@@ -2018,6 +2028,7 @@ if __name__ == "__main__":
             ball_model_path=a.ball_model,
             vballnet_model=a.vballnet_model,
             vballnet_stride=a.vballnet_stride,
+            vballnet_threshold=a.vballnet_threshold,
             vballnet_cache=not a.no_vballnet_cache,
             pose_mode=a.pose,
             court_model=a.court_model,
