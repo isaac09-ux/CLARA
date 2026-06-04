@@ -225,6 +225,18 @@ class TestGateVision(unittest.TestCase):
         cr.validar_modelo_vision(cr.DEFAULT_MODEL, 0, model_explicit=False)
 
 
+class TestMismoClip(unittest.TestCase):
+    def test_stem_vs_nombre_con_extension(self):
+        # clara_vlm escribe el STEM; clara.py guarda el nombre con extensión.
+        self.assertTrue(cr._mismo_clip("clip_30s_1080p", "clip_30s_1080p.mp4"))
+        self.assertTrue(cr._mismo_clip("clip.mp4", "clip.mp4"))
+
+    def test_clips_distintos(self):
+        self.assertFalse(cr._mismo_clip("clip_a", "clip_b.mp4"))
+        self.assertFalse(cr._mismo_clip(None, "clip.mp4"))
+        self.assertFalse(cr._mismo_clip("clip.mp4", ""))
+
+
 class TestCargarRoster(unittest.TestCase):
     def test_formato_players_y_plano(self):
         with tempfile.TemporaryDirectory() as td:

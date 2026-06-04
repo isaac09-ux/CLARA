@@ -137,16 +137,40 @@ markdown, con esta estructura exacta:
 # Logica
 # --------------------------------------------------------------------------
 
+# Files API: límite duro por archivo. Pre-chequear evita subir gigas para
+# fallar al final (un partido completo en 4K se pasa fácil).
+MAX_FILE_GB = 2.0
+# Tope de espera del procesamiento del lado de Google (un loop infinito si
+# Files API se atora en PROCESSING era el modo de fallo anterior).
+MAX_WAIT_S = 15 * 60
+
+
 def subir_y_esperar(client, ruta_video):
     """Sube el clip a Files API y espera a que quede ACTIVE."""
-    print(f"[1/3] Subiendo {ruta_video.name} ...")
+    gb = ruta_video.stat().st_size / 1e9
+    if gb > MAX_FILE_GB:
+        raise SystemExit(
+            f"[clara_vlm] ✗ {ruta_video.name} pesa {gb:.1f} GB y Files API "
+            f"acepta máx {MAX_FILE_GB:.0f} GB por archivo. Recorta el clip "
+            "(ffmpeg -ss ... -t ...) o usa --desde/--hasta sobre un archivo "
+            "más chico.")
+    print(f"[1/3] Subiendo {ruta_video.name} ({gb*1000:.0f} MB)...")
     archivo = client.files.upload(file=str(ruta_video))
 
     # El video entra en PROCESSING; hay que esperar antes de usarlo.
+    t0 = time.monotonic()
     while archivo.state.name == STATE_PROCESSING:
+        if time.monotonic() - t0 > MAX_WAIT_S:
+            raise SystemExit(
+                f"[clara_vlm] ✗ Files API lleva >{MAX_WAIT_S//60} min en "
+                "PROCESSING — reintenta más tarde o convierte el video a "
+                "mp4 H.264.")
         print("      procesando en el servidor...")
         time.sleep(2)
-        archivo = client.files.get(name=archivo.name)
+        try:
+            archivo = client.files.get(name=archivo.name)
+        except Exception as e:   # transitorio de red: reintentar el poll
+            print(f"      (poll falló: {e}; reintento)")
 
     if archivo.state.name == STATE_FAILED:
         raise RuntimeError("Gemini no pudo procesar el video (estado FAILED).")
@@ -155,17 +179,53 @@ def subir_y_esperar(client, ruta_video):
     return archivo
 
 
-def analizar(client, archivo):
-    """Manda el clip + prompt y devuelve el dict de scouting."""
-    print(f"[2/3] Analizando con {MODEL} ...")
+def construir_contents(archivo, prompt, fps=None, desde=None, hasta=None):
+    """Arma el `contents` para generate_content.
+
+    Sin opciones de video devuelve [archivo, prompt] (el File directo: el SDK
+    lo convierte en file_data). Con fps/desde/hasta construye el Part explícito
+    con VideoMetadata — ÚNICA forma de controlar el muestreo:
+      - fps: Gemini muestrea a 1 fps por default; el vóley es rápido (un
+        saque/remate dura <1s) y a 1 fps la técnica se pierde. 5 fps es un
+        buen punto para clips cortos (sube tokens ~5x).
+      - desde/hasta: offsets en SEGUNDOS para analizar solo un tramo sin
+        recortar con ffmpeg.
+    El video va ANTES del texto (recomendación de Google para video único).
+    """
+    if fps is None and desde is None and hasta is None:
+        return [archivo, prompt]
+    vm = types.VideoMetadata(
+        fps=fps,
+        start_offset=(f"{desde}s" if desde is not None else None),
+        end_offset=(f"{hasta}s" if hasta is not None else None),
+    )
+    parte_video = types.Part(
+        file_data=types.FileData(file_uri=archivo.uri,
+                                 mime_type=archivo.mime_type),
+        video_metadata=vm,
+    )
+    return [parte_video, prompt]
+
+
+def analizar(client, archivo, fps=None, desde=None, hasta=None, media_res=None):
+    """Manda el clip + prompt y devuelve el dict de scouting.
+
+    media_res: 'low'|'medium'|'high' — resolución con que Gemini mira cada
+    frame. 'high' lee mejor dorsales y el balón a cambio de más tokens.
+    """
+    print(f"[2/3] Analizando con {MODEL}"
+          + (f" (fps={fps})" if fps else "")
+          + (f" [{desde or 0}s-{hasta or 'fin'}s]" if (desde or hasta) else "")
+          + (f" (media={media_res})" if media_res else "") + " ...")
+    cfg = dict(response_mime_type="application/json", temperature=TEMPERATURE)
+    if media_res:
+        cfg["media_resolution"] = getattr(
+            types.MediaResolution, f"MEDIA_RESOLUTION_{media_res.upper()}")
     try:
         respuesta = client.models.generate_content(
             model=MODEL,
-            contents=[archivo, PROMPT],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=TEMPERATURE,
-            ),
+            contents=construir_contents(archivo, PROMPT, fps, desde, hasta),
+            config=types.GenerateContentConfig(**cfg),
         )
     except Exception as e:
         msg = str(e)
@@ -182,6 +242,19 @@ def analizar(client, archivo):
         raise
 
     texto = (respuesta.text or "").strip()
+    if not texto:
+        # Respuesta vacía: casi siempre safety/finish_reason — decir POR QUÉ
+        # en vez de guardar un _raw vacío sin pista.
+        detalle = {}
+        try:
+            cand = (respuesta.candidates or [None])[0]
+            if cand is not None:
+                detalle["finish_reason"] = str(getattr(cand, "finish_reason", None))
+            detalle["prompt_feedback"] = str(getattr(respuesta, "prompt_feedback", None))
+        except Exception:
+            pass
+        print(f"      [aviso] respuesta vacía de Gemini — {detalle}")
+        return {"_raw": "", "_error": "respuesta vacia", **detalle}
     # Cinturon de seguridad por si el modelo envuelve en ```json
     if texto.startswith("```"):
         texto = texto.strip("`")
@@ -207,6 +280,19 @@ def main():
                     help="Sobrescribe el modelo Gemini a usar.")
     ap.add_argument("--conservar", action="store_true",
                     help="No borra el archivo del servidor al terminar.")
+    ap.add_argument("--fps", type=float, default=None,
+                    help="Frames por segundo que Gemini MUESTREA del video "
+                         "(default de Google: 1). El vóley es rápido: 5 lee "
+                         "mejor saques/remates a cambio de ~5x tokens.")
+    ap.add_argument("--desde", type=float, default=None, metavar="SEG",
+                    help="Analizar solo desde este segundo (sin recortar "
+                         "el archivo)")
+    ap.add_argument("--hasta", type=float, default=None, metavar="SEG",
+                    help="Analizar solo hasta este segundo")
+    ap.add_argument("--media-res", choices=["low", "medium", "high"],
+                    default=None,
+                    help="Resolución con la que Gemini mira cada frame. "
+                         "'high' lee mejor dorsales/balón (más tokens).")
     args = ap.parse_args()
 
     global MODEL
@@ -228,7 +314,9 @@ def main():
 
     archivo = subir_y_esperar(client, ruta_video)
     try:
-        scouting = analizar(client, archivo)
+        scouting = analizar(client, archivo, fps=args.fps,
+                            desde=args.desde, hasta=args.hasta,
+                            media_res=args.media_res)
     finally:
         # El archivo se autoborra en 48h, pero limpiarlo mantiene libre
         # la cuota de 20 GB por proyecto.
