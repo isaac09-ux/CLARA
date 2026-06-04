@@ -40,7 +40,7 @@ import json
 import argparse
 import sys
 from pathlib import Path
-from collections import defaultdict
+from collections import defaultdict, Counter
 from ultralytics import YOLO
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
@@ -1330,17 +1330,31 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
     #   - persistencia: de las N tracks principales (las expected_tracks mas
     #     largas, ignorando la cola de fragmentos espurios), que fraccion del
     #     video duran. 50%+ = credito lleno.
-    #   - consolidacion: que tan cerca quedo el #tracks del esperado. Penaliza
-    #     tanto sobre-segmentar (IDs partidos) como sub-detectar.
-    # El viejo `mean(duracion)/video` mezclaba ambos males y peleaba contra la
-    # sub-metrica `tracks`: mas fragmentos subian `tracks` y hundian este.
+    #   - consolidacion: que fraccion de los IDs totales esta justificada por la
+    #     presencia simultanea = peak_occupancy / n_tracks. 12 IDs para 12
+    #     simultaneos = 1.0; 23 IDs para un pico de 12 = 0.52 (la mitad sobran,
+    #     por rotacion de jugadoras o fragmentacion). Es sin parametros y NO
+    #     hardcodea 6v6. La version vieja (1 - |n-esperado|/esperado) explotaba
+    #     con n>>esperado (23 vs 12 -> 0.08), mezclando rotacion LEGITIMA con
+    #     sobre-segmentacion. OJO: peak/n no separa rotacion de fragmentacion
+    #     (ambas inflan n); el desempate real es el re-ID por apariencia (--vit).
+    #     La sub-deteccion la cubren la submetrica `tracks` y `zonas`, no esta.
     if tracks and total_samples > 0:
         lengths = sorted((len(s) for s in tracks.values()), reverse=True)
         top = lengths[:expected_tracks]
         persist_ratio = (sum(top) / len(top)) / total_samples
         persist_score = min(1.0, persist_ratio / 0.50)
-        consol_score = max(0.0, 1.0 - abs(len(tracks) - expected_tracks)
-                                       / expected_tracks)
+        # peak_occupancy = pico robusto de identidades simultaneas = percentil 95
+        # de cuantas tracks coexisten por frame (robusto a picos de 1 frame por
+        # doble deteccion). Anclar contra el #IDs totales mide que fraccion esta
+        # justificada por presencia real, sin hardcodear 6v6.
+        per_frame = Counter()
+        for samples in tracks.values():
+            for s in samples:
+                per_frame[s["frame"]] += 1
+        occ = sorted(per_frame.values())
+        peak_occupancy = occ[min(len(occ) - 1, int(round(0.95 * (len(occ) - 1))))]
+        consol_score = min(1.0, peak_occupancy / max(len(tracks), 1))
         stability_pts = int(round(10 * (0.5 * persist_score
                                         + 0.5 * consol_score)))
     else:
