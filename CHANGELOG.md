@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Refuerzo del balón + dos rutas nuevas (caminos 1/2/3).** El recall del balón
+  (VballNet 34-68%) gatea `segment_rallies` y `touch_machine`, así que se ataca
+  primero y se abren dos caminos que ya no dependen de él. Todo en módulos
+  standalone, opt-in y reversibles (mismo idiom que touch_machine/jump_index);
+  el core del pipeline no cambia de comportamiento.
+  - **Camino 1 — recall del balón.** `clara.py` expone `--vballnet-threshold`
+    (default 0.5, sin cambio; entra en la clave del cache). `ball_threshold_sweep.py`
+    corre VballNet una vez y barre el umbral por confianza sin re-inferir; con un
+    `ball.csv` (Frame,Visibility,X,Y) da recall/precision/F1 reales y marca el
+    mejor F1. `docs/training_vballnet.md`: barrido + fine-tune (misma arquitectura
+    seq9, Colab→ONNX/OpenVINO, validación). +11 tests.
+  - **Camino 2 — gate PLAY/NO-PLAY independiente del balón.** `play_gate.py`
+    segmenta el juego desde las JUGADORAS (`track_samples`): energía de
+    movimiento + ocupación con umbral adaptativo; cruza contra los `rallies` del
+    balón y reporta `gate_only_play_s` (PLAY que el balón perdió). Versión
+    training-free del gating de masouduut94/volleyball_analytics; el upgrade
+    aprendido enchufa en el mismo contrato. `docs/play_gate.md` (+ nota de interop
+    openvolley). +10 tests.
+  - **Camino 3 — bootstrap de Precise Event Spotting.** `event_labels.py`
+    convierte los `touches[]` de touch_machine en labels de E2E-Spot y
+    SoccerNet/T-DEED (labels débiles serve/contact para corregir y entrenar).
+    `docs/event_spotting.md`: roadmap E2E-Spot→T-DEED, vocabulario de clases de
+    VolleyVision, eval mAP@tolerancia, y cómo el spotter aprendido reemplaza
+    touch_machine emitiendo el mismo `touches[]`. +8 tests.
+
 - **CLARA-REASON: destilación Gemini→Ollama + métricas ricas al LLM**
   (`src/clara_reason.py`). Decisión de arquitectura: Gemini (API Files) se
   queda para videos NUEVOS; para videos YA analizados por Gemini, Ollama
