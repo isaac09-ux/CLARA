@@ -42,15 +42,21 @@ KP_METERS = {"P0": (0.0, 18.0), "P1": (9.0, 18.0), "P2": (9.0, 0.0),
 FLIP_IDX = [1, 0, 3, 2, 5, 4]
 
 
-def keypoints_from_corners(corners_true, court_size):
+def keypoints_from_corners(corners_true, court_size, side_view=False):
     """4 esquinas TL,TR,BR,BL (px) → 6 keypoints (px) en orden KP_ORDER.
 
-    corners_true mapean a [[0,0],[cw,0],[cw,ch],[0,ch]] (convención del editor).
-    Proyectamos los 6 puntos métricos por la homografía inversa a imagen.
+    corners_true mapean a [[0,0],[cw,0],[cw,ch],[0,ch]] (convención del editor),
+    o a la versión rotada 90° si side_view (cámara al costado) — IGUAL que
+    calibrate_assisted.build_homography, para que los keypoints NO salgan
+    transpuestos en los ejemplos laterales. Proyectamos los 6 puntos métricos
+    por la homografía inversa a imagen.
     """
     cw, ch = court_size
     src = np.asarray(corners_true, np.float32).reshape(4, 2)
-    dst = np.float32([[0, 0], [cw, 0], [cw, ch], [0, ch]])
+    if side_view:
+        dst = np.float32([[0, 0], [0, ch], [cw, ch], [cw, 0]])   # rotado 90°
+    else:
+        dst = np.float32([[0, 0], [cw, 0], [cw, ch], [0, ch]])
     H = cv2.getPerspectiveTransform(src, dst)            # imagen → cancha(m)
     Hinv = np.linalg.inv(H)
     pts_m = np.float32([KP_METERS[n] for n in KP_ORDER]).reshape(-1, 1, 2)
@@ -92,12 +98,14 @@ def build_dataset(labels_dir, out_dir, val_frac=0.2, max_oversample=5):
         reps = 1 if maxc < 30 else min(max_oversample, 1 + int(maxc // 150))
         rows.append((d, img_src, reps))
 
-    # split: los ejemplos van casi todos a train (pocos datos); val = ~20%
-    n_val = max(1, int(len(rows) * val_frac)) if len(rows) > 4 else 0
+    # split: los ejemplos van casi todos a train (pocos datos); val = ~20%.
+    # YOLO necesita un set de val, así que con >=2 ejemplos reservamos al menos 1.
+    n_val = max(1, int(round(len(rows) * val_frac))) if len(rows) >= 2 else 0
     n_made = {"train": 0, "val": 0}
     for i, (d, img_src, reps) in enumerate(rows):
         split = "val" if i < n_val else "train"
-        kpts = keypoints_from_corners(d["corners_true"], d["court_size_m"])
+        kpts = keypoints_from_corners(d["corners_true"], d["court_size_m"],
+                                      d.get("side_view", False))
         label_line = yolo_pose_label(kpts, d["frame_shape"], d["corners_true"])
         copies = 1 if split == "val" else reps
         for c in range(copies):
