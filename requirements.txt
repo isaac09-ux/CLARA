@@ -19,6 +19,9 @@ pillow>=10.0.0
 torchvision>=0.15.0
 timm>=0.9.0
 pytorch-lightning>=2.0.0
+# nltk: dependencia transitiva del repo torch.hub de PARSeq (strhub importa
+# nltk.edit_distance). Sin él, PARSeq no carga y el cascade queda solo-GLM.
+nltk>=3.8
 
 # Optional: cuantización dinámica INT8 en CPU para GLM-OCR (--identify sin GPU).
 # Reemplaza el torch.quantization.quantize_dynamic deprecado de PyTorch por

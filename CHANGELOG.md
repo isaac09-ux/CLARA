@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **CLARA-REASON: destilación Gemini→Ollama + métricas ricas al LLM**
+  (`src/clara_reason.py`). Decisión de arquitectura: Gemini (API Files) se
+  queda para videos NUEVOS; para videos YA analizados por Gemini, Ollama
+  destila SIN re-gastar cuota:
+  - `--vlm-json <ruta>`: ingiere el `*_scouting.json` de clara_vlm y el LLM
+    CONTRASTA cada afirmación del scout visual contra las métricas de CLARA-CV
+    (CONFIRMADA/REFUTADA/NO_EVALUABLE citando el dato). Mismo esquema de
+    salida — `source` sigue siendo `CLARA-REASON`; la destilación se distingue
+    por `metadata.modo="destilacion"` + `metadata.vlm_source` (LUCÍA intacta).
+    Validado E2E contra Ollama Cloud real (glm-4.6): refutó "ataque por zona 4"
+    citando `zonas_lado_B: B3=748 vs B4=190`.
+  - `resumir_metricas` ahora manda al LLM lo que antes NUNCA veía: toques por
+    jugadora + secuencias por rally (del JSON enriquecido de touch_machine,
+    que se auto-prefiere si existe el `*_enriched.json` hermano), pose por
+    track (torso/rodilla/stance), perfil de zonas, posición media y tiempo
+    seguido. `--roster` etiqueta los toques con dorsal/nombre. Presupuesto
+    ≤ ~2.5k tokens con topes.
+  - Gate de visión: `--keyframes` exige un modelo de VISIÓN explícito (el
+    default glm-4.6:cloud es de texto); host cloud sin OLLAMA_API_KEY aborta
+    claro (antes: warn + 401 críptico); payload sin `message` aborta con
+    snippet. `clara_vlm`: `GEMINI_MODEL` por entorno + error accionable si la
+    API rechaza el modelo.
+  - +18 tests (`tests/test_clara_reason.py`).
+
+- **Auditoría 2 (OCR/SAM3): fixes verificados.**
+  - jersey_id: el bono de acuerdo PARSeq↔GLM exigía coincidencia pero no
+    credibilidad (una lectura conf 0.1 que coincidía por azar sumaba bono) —
+    ahora requiere `conf >= ocr_conf_min`; un fallo transitorio de GLM ya no
+    quema la cuota de escaladas del track. `requirements.txt` añade `nltk`
+    (dependencia transitiva de PARSeq que faltaba: sin ella el cascade corría
+    solo-GLM en silencio).
+  - sam_court_calibration: el subcomando `run` crasheaba (AttributeError por
+    el `--device` eliminado); homografías degeneradas se descartan; **umbral
+    `min_score=0.45`**: si las líneas interiores no alinean (p.ej. SAM agarró
+    el piso ENTERO, medido interior=0.32 en un gym real), devuelve None y cae
+    a calibración asistida en vez de emitir una cal basura silenciosa; emite
+    `net_y`; sin imread redundante por frame.
+  - clara.py: warning fuerte si una auto-cal llega sin `pixel_corners`;
+    `validate_calibration` rechaza NaN/Inf. setup_calibration: `--ppm` en CLI.
+
 - **Auditoría de bugs/inconsistencias (115 agentes + verificación adversarial)
   — 30 hallazgos confirmados arreglados.** Los gordos:
   - **`setup_calibration.py` producía homografías TRANSPUESTAS** (cancha

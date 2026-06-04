@@ -533,7 +533,8 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
                        prompts=("volleyball court", "court floor",
                                 "wooden indoor sports floor", "playing court"),
                        device="cpu", ppm=40, n_sample_frames=3,
-                       conf=0.25, qc_path=None, verbose=True):
+                       conf=0.25, qc_path=None, verbose=True,
+                       min_score=0.45):
     """Auto-calibración por SAM3 para CLARA (puente sobre calibrate_frame).
 
     Segmenta el PISO con SAM3, fitea un cuadrilátero y arma la homografía
@@ -615,6 +616,21 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
             print("[sam-cal] ✗ SAM no produjo una cancha utilizable. Usa manual.")
         return None
     score, ordered, H_clara, frame, H_c2i = best
+    if score < min_score:
+        # Las líneas interiores proyectadas NO caen sobre líneas reales: SAM
+        # agarró el piso entero (o algo que no es la cancha). Emitir esa cal
+        # daría zonas/coords basura EN SILENCIO — medido: corridas buenas dan
+        # interior 0.65-0.77; un piso-entero da ~0.32. Mejor fallar claro.
+        if qc_path is not None:
+            cv2.imwrite(str(qc_path), draw_overlay(
+                frame, H_c2i, ordered,
+                {"interior": round(score, 3), "boundary": "-", "k": 0}))
+        if verbose:
+            print(f"[sam-cal] ✗ Score interior {score:.3f} < {min_score} — la "
+                  "máscara no parece la cancha (¿piso entero?). Revisa "
+                  f"{qc_path or 'el QC'} y calibra asistido "
+                  "(calibrate_assisted.py).")
+        return None
     if verbose:
         print(f"[sam-cal] ✓ Calibrado por SAM3 (interior={score:.3f})")
     if qc_path is not None:
