@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **Auditoría de bugs/inconsistencias (115 agentes + verificación adversarial)
+  — 30 hallazgos confirmados arreglados.** Los gordos:
+  - **`setup_calibration.py` producía homografías TRANSPUESTAS** (cancha
+    completa: la baseline de 9 m caía sobre el eje de 18 m → zonas y distancias
+    basura; media cancha: cercana/lejana invertidas respecto al comentario y
+    `net_y` al revés). Corregido al mapeo canónico (lejana→y=0, cercana→y=18)
+    con candados en `tests/test_setup_calibration.py`. ⚠ Si generaste un
+    cal.json con esta herramienta, REGENÉRALO (los de `calibrate_assisted`/
+    auto-cal no se afectan).
+  - **`court_segmentation`/`court_keypoints` no emitían `pixel_corners`** →
+    clara degradaba el filtro del balón a proyección y perdía la mayoría de
+    las detecciones aéreas. Ahora lo emiten; con auto-cal el `ball_filter`
+    del JSON debe decir `pixel_polygon` (espera MÁS balones que antes).
+  - **`--ball-model` con ruta inexistente se saltaba EN SILENCIO** (corrida
+    entera con cero balones, sin error) → ahora `FileNotFoundError` antes del
+    tracking. `validate_calibration()` da error claro si al cal.json le falta
+    una clave (antes KeyError críptico).
+  - **`scouting_data.json` ahora trae `fps` y `pixels_per_meter`**;
+    `touch_machine` los usa (antes INFERÍA el fps del último balón visto) y
+    escribe `touch_rallies` SIN pisar los `rallies` de clara (esquemas
+    distintos); el spacing de toques escala con el fps real; la atribución
+    usa también la trayectoria reconstruida.
+  - **Windows**: `python src/device_utils.py` crasheaba con UnicodeEncodeError
+    en consolas cp1252 (utf-8 forzado en los 15 entry points);
+    `detect_gpus()` ahora detecta la GPU física en Windows
+    (Win32_VideoController) — antes decía "no se detectó GPU física" en una
+    máquina con Radeon iGPU; hint AMD/Windows honesto (DirectML acelera la
+    ruta ONNX; YOLO/ViT siguen en CPU); `ball_vballnet` ya no tiene un
+    fallback CUDA hardcodeado que ignoraba DirectML/OpenVINO.
+  - Robustez: fps=0 del container no revienta; `team` nunca queda None;
+    fallos parciales del co-exec de SigLIP se refillean en CPU (antes filas
+    en cero silenciosas); keyframes temporales de clara_reason se borran;
+    `calibrate_assisted` emite `net_y`/`--net-side`, valida `--init-cal` y ya
+    no graba las esquinas default como "semilla" del aprendizaje;
+    `stitch_tracks` pierde su param `stride` muerto; +25 tests (143 en total).
+
 - **Reparto iGPU+CPU OBLIGATORIO — se elimina la elección de dispositivo**
   (`device_utils.py`, `clara.py`). Antes el reparto GPU integrada + CPU era el
   default pero se podía evitar (`--device cpu`, `--no-gpu`, `CLARA_DEVICE=cpu`,
