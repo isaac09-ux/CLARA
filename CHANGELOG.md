@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Forzar la iGPU: el reparto GPU+CPU deja de caer a CPU en silencio**
+  (`device_utils.py`, `clara.py`). El reparto iGPU+CPU ya existía, pero en un
+  install pelado —sin el runtime de la iGPU (`onnxruntime-openvino` /
+  `intel-extension-for-pytorch` / `onnxruntime-directml`...)— `auto` degradaba a
+  CPU **sin avisar**, así que parecía que "solo se usa la CPU". Tres cambios:
+  (1) **`--device gpu` (y los explícitos `cuda|mps|xpu|openvino|dml`) ahora
+  FUERZAN**: si NINGÚN motor (PyTorch/ONNX/rtmlib) alcanza una GPU, CLARA aborta
+  con código 2 y un mensaje accionable —qué `pip install` para tu hardware— en
+  vez de correr todo en CPU. `auto` y `cpu` siguen degradando a propósito.
+  (2) **Detección de GPU física vendor-agnóstica sin depender de torch/ort**
+  (`detect_gpus`, vía sysfs `/sys/class/drm` en Linux y `platform` en macOS):
+  detecta que TIENES una iGPU Intel/AMD/NVIDIA aunque su runtime de cómputo no
+  esté instalado —justo el caso que dejaba todo en CPU— para poder decir "tienes
+  una iGPU Intel, instala onnxruntime-openvino". (3) **`--device-check`** (y
+  `python src/device_utils.py [prefer]`): diagnostica el reparto sin procesar
+  video —imprime a qué dispositivo va cada motor, si la iGPU se usa, y el
+  `pip install` exacto si falta el runtime—. El banner `describe()` ahora también
+  muestra el hint de instalación cuando hay GPU física pero sin runtime, en vez
+  de un mudo "todo en CPU". API nueva en `device_utils`: `detect_gpus`,
+  `install_hint`, `is_force`, `acceleration_plan`, `require_acceleration`,
+  `run_doctor`, `NoAcceleratorError`. Las funciones previas (`pick_torch_device`,
+  `onnx_providers`, `rtmlib_device_backend`, `describe`) conservan su firma y
+  semántica. Tests nuevos en `tests/test_device_utils.py` (forzado lanza/no lanza,
+  detección, hints, plan), validados offline sin GPU/torch/onnxruntime.
+
 - **`jump_index.py` — índice de salto relativo por jugadora** (post-procesador
   nuevo, `src/jump_index.py`). Lee el `raw_tracks.json` que CLARA ya vuelca y
   mide cuánto despega cada jugadora respecto a su PROPIA estatura en píxeles, a

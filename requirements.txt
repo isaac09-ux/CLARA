@@ -33,7 +33,13 @@ transformers>=5.1.0
 # ── Aceleración por GPU integrada (--device auto) ──────────────────────────
 # CLARA reparte la inferencia entre la GPU integrada y la CPU (device_utils.py).
 # El acelerador se detecta solo, pero en un install pelado una iGPU Intel/AMD
-# NO se usa sin el runtime adecuado. Instala el que corresponda a tu hardware:
+# NO se usa sin el runtime adecuado. Instala el que corresponda a tu hardware.
+#
+# ¿No sabes qué te falta? Diagnostícalo (no procesa video):
+#     python src/clara.py --device-check      # o: python src/device_utils.py
+# Y para que CLARA FALLE en vez de caer a CPU si la iGPU no se usa: --device gpu
+#
+# Instala el que corresponda a tu hardware:
 #
 #   Intel (iGPU UHD/Iris) — ONNX (VballNet/RTMPose) vía OpenVINO HETERO:GPU,CPU:
 #       pip install onnxruntime-openvino

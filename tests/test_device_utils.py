@@ -198,6 +198,90 @@ class TestRtmlibBackend(unittest.TestCase):
                              ("cpu", "onnxruntime"))
 
 
+_INTEL_GPU = {"vendor": "intel", "name": "Intel iGPU", "kind": "igpu"}
+
+
+class TestForceGPU(unittest.TestCase):
+    """`gpu` (y cuda/openvino/dml/...) EXIGEN GPU: error si todo cae a CPU."""
+
+    def test_is_force_only_for_gpu_intents(self):
+        for p in ("gpu", "cuda", "mps", "xpu", "openvino", "dml"):
+            self.assertTrue(device_utils.is_force(p), p)
+        for p in ("auto", "cpu", None):
+            self.assertFalse(device_utils.is_force(p), p)
+
+    def test_force_raises_when_everything_is_cpu(self):
+        # iGPU Intel presente pero sin runtime (ni torch ni ort) -> todo CPU.
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent"):
+            with mock.patch.object(device_utils, "detect_gpus",
+                                   lambda: [_INTEL_GPU]):
+                with self.assertRaises(device_utils.NoAcceleratorError) as cm:
+                    device_utils.require_acceleration("gpu")
+                # El mensaje dice QUÉ instalar para el hardware detectado.
+                self.assertIn("onnxruntime-openvino", str(cm.exception))
+
+    def test_force_raises_even_without_physical_gpu(self):
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent"):
+            with mock.patch.object(device_utils, "detect_gpus", lambda: []):
+                with self.assertRaises(device_utils.NoAcceleratorError):
+                    device_utils.require_acceleration("cuda")
+
+    def test_force_ok_when_torch_accel_present(self):
+        with hardware(torch_mod=_fake_torch(cuda=True)):
+            plan = device_utils.require_acceleration("gpu")   # no raise
+            self.assertTrue(plan["any_gpu"])
+
+    def test_force_ok_when_onnx_gpu_ep_present(self):
+        with hardware(torch_mod=_fake_torch(),
+                      ort_providers=["OpenVINOExecutionProvider",
+                                     "CPUExecutionProvider"]):
+            plan = device_utils.require_acceleration("gpu")   # no raise
+            self.assertTrue(plan["onnx_on_gpu"])
+
+    def test_auto_never_raises(self):
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent"):
+            with mock.patch.object(device_utils, "detect_gpus",
+                                   lambda: [_INTEL_GPU]):
+                # auto degrada a CPU a propósito: jamás lanza (devuelve el plan).
+                plan = device_utils.require_acceleration("auto")
+                self.assertFalse(plan["any_gpu"])
+
+    def test_cpu_never_raises(self):
+        with hardware(torch_mod=_fake_torch(cuda=True)):
+            device_utils.require_acceleration("cpu")   # no raise
+
+
+class TestDetectAndPlan(unittest.TestCase):
+    def test_detect_gpus_never_throws_and_is_list(self):
+        self.assertIsInstance(device_utils.detect_gpus(), list)
+
+    def test_install_hint_intel_is_openvino(self):
+        _, cmd = device_utils.install_hint("intel")
+        self.assertIn("onnxruntime-openvino", cmd)
+
+    def test_plan_marks_missing_runtime(self):
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent"):
+            with mock.patch.object(device_utils, "detect_gpus",
+                                   lambda: [_INTEL_GPU]):
+                plan = device_utils.acceleration_plan("auto")
+                self.assertFalse(plan["any_gpu"])
+                self.assertTrue(plan["missing_runtime"])
+
+    def test_plan_any_gpu_true_with_accel(self):
+        with hardware(torch_mod=_fake_torch(mps=True)):
+            plan = device_utils.acceleration_plan("auto")
+            self.assertTrue(plan["any_gpu"])
+            self.assertFalse(plan["missing_runtime"])
+
+    def test_describe_shows_install_hint_when_runtime_missing(self):
+        with hardware(torch_mod="absent", ort_providers="absent"):
+            with mock.patch.object(device_utils, "detect_gpus",
+                                   lambda: [_INTEL_GPU]):
+                text = device_utils.describe("auto")
+                self.assertIn("onnxruntime-openvino", text)
+                self.assertIn("Intel iGPU", text)
+
+
 class TestNormalizeAndDescribe(unittest.TestCase):
     def test_env_sets_prefer(self):
         with hardware(env={"CLARA_DEVICE": "cpu"}):

@@ -26,8 +26,16 @@ Overrides por entorno:
   CLARA_DEVICE            fija el prefer global (auto|cpu|gpu|cuda|mps|xpu|openvino|dml)
   CLARA_OPENVINO_DEVICE   device_type del OpenVINO EP (default HETERO:GPU,CPU;
                           también GPU, CPU, AUTO:GPU,CPU, MULTI:GPU,CPU)
+
+Forzar la GPU (no caer a CPU en silencio):
+  prefer 'gpu' (y los explícitos cuda/mps/xpu/openvino/dml/...) EXIGEN GPU. Si
+  ningún motor alcanza una, `require_acceleration` lanza NoAcceleratorError con
+  qué instalar para el hardware detectado, en vez de correr todo en CPU sin que
+  el usuario se entere. 'auto' y 'cpu' degradan a CPU a propósito y nunca fuerzan.
+  Diagnóstico: `python src/device_utils.py [prefer]` (o `clara.py --device-check`).
 """
 import os
+import platform
 
 # EPs de ONNX Runtime que tocan una GPU (integrada o discreta), en orden de
 # preferencia. CPUExecutionProvider se añade SIEMPRE aparte, al final.
@@ -50,6 +58,32 @@ _PREFER_TO_EP = {
 }
 
 _CPU_EP = "CPUExecutionProvider"
+
+# IDs de fabricante PCI (campo `vendor` de /sys/class/drm/cardN/device/vendor en
+# Linux) -> fabricante. Sirve para detectar la GPU FÍSICA aunque su runtime de
+# cómputo no esté instalado (el caso en que CLARA cae a CPU sin avisar).
+_PCI_VENDOR_IDS = {
+    "0x8086": "intel",    # Intel iGPU (UHD/Iris) y Arc
+    "0x10de": "nvidia",   # NVIDIA
+    "0x1002": "amd",      # AMD/ATI
+    "0x1022": "amd",      # AMD (APU)
+}
+
+_VENDOR_GPU_NAME = {
+    "intel": "Intel iGPU",
+    "nvidia": "NVIDIA GPU",
+    "amd": "AMD GPU",
+    "apple": "Apple Silicon GPU",
+}
+
+# Prefers que SIGNIFICAN "quiero GPU": si se piden y ningún motor alcanza una
+# GPU, es un error (no caer a CPU en silencio). 'auto' y 'cpu' NO fuerzan.
+_FORCE_PREFERS = {"gpu", "cuda", "rocm", "mps", "xpu",
+                  "openvino", "dml", "directml", "coreml"}
+
+
+class NoAcceleratorError(RuntimeError):
+    """Se forzó la GPU (p.ej. --device gpu) pero ningún motor logra usarla."""
 
 
 def _torch():
@@ -220,26 +254,200 @@ def rtmlib_device_backend(prefer=None):
 
 
 # ============================================================
-#  Reporte legible (para el banner de arranque)
+#  Detección de GPU física y "forzar GPU"
 # ============================================================
-def describe(prefer=None):
-    """Texto multilínea de qué se eligió para cada motor. Para logging."""
+def detect_gpus():
+    """GPUs FÍSICAS presentes, SIN depender de torch/onnxruntime.
+
+    Mira el sistema directamente (sysfs en Linux, plataforma en macOS) para saber
+    si HAY una iGPU/GPU aunque su runtime de cómputo no esté instalado — justo el
+    caso en que CLARA cae a CPU sin que el usuario sepa por qué. Así el banner
+    puede decir "tienes una iGPU Intel, instala onnxruntime-openvino" en vez de
+    un mudo "todo en CPU". Best-effort y NUNCA lanza: si no puede mirar, [].
+
+    Devuelve lista de dicts {"vendor","name","kind"}, un elemento por fabricante
+    (vendor en intel|nvidia|amd|apple; kind en igpu|dgpu|gpu).
+    """
+    sysname = platform.system()
+    found = {}   # vendor -> dict (dedup por fabricante)
+    try:
+        if sysname == "Darwin":
+            if platform.machine().lower() in ("arm64", "aarch64"):
+                found["apple"] = {"vendor": "apple",
+                                  "name": _VENDOR_GPU_NAME["apple"],
+                                  "kind": "igpu"}
+        elif sysname == "Linux":
+            import glob
+            for vpath in sorted(glob.glob("/sys/class/drm/card*/device/vendor")):
+                try:
+                    with open(vpath) as fh:
+                        vid = fh.read().strip().lower()
+                except OSError:
+                    continue
+                vendor = _PCI_VENDOR_IDS.get(vid)
+                if vendor and vendor not in found:
+                    kind = {"nvidia": "dgpu", "intel": "igpu"}.get(vendor, "gpu")
+                    found[vendor] = {"vendor": vendor,
+                                     "name": _VENDOR_GPU_NAME[vendor],
+                                     "kind": kind}
+        # Windows: sin sysfs portable; nos apoyamos en los EPs/torch del runtime.
+    except Exception:
+        pass
+    return list(found.values())
+
+
+def install_hint(vendor):
+    """(etiqueta, comando_pip) para HABILITAR la GPU de `vendor`. cmd='' si nada.
+
+    OS-aware donde importa: AMD usa DirectML en Windows y ROCm en Linux.
+    """
+    sysname = platform.system()
+    if vendor == "intel":
+        return ("Intel iGPU",
+                "pip install onnxruntime-openvino"
+                "   (+ YOLO/ViT: pip install intel-extension-for-pytorch)")
+    if vendor == "nvidia":
+        return ("NVIDIA", "pip install onnxruntime-gpu   (+ torch con CUDA)")
+    if vendor == "amd":
+        if sysname == "Windows":
+            return ("AMD (Windows/DirectML)",
+                    "pip install onnxruntime-directml"
+                    "   (+ pip install torch-directml)")
+        return ("AMD (Linux/ROCm)",
+                "pip install onnxruntime-rocm"
+                "   (+ torch ROCm: https://pytorch.org)")
+    if vendor == "apple":
+        return ("Apple Silicon", "")   # mps/CoreML vienen out-of-the-box
+    return (vendor, "")
+
+
+def is_force(prefer=None):
+    """True si el prefer EXIGE GPU (no debe caer a CPU en silencio).
+
+    'gpu' y los explícitos (cuda/mps/xpu/openvino/dml/...) fuerzan; 'auto' y
+    'cpu' no (degradan a CPU a propósito).
+    """
+    return normalize_prefer(prefer) in _FORCE_PREFERS
+
+
+def acceleration_plan(prefer=None):
+    """Resumen estructurado: a qué dispositivo va cada motor y si alcanza GPU.
+
+    Única fuente de verdad para el banner (describe), el chequeo de forzar
+    (require_acceleration) y el doctor (run_doctor). Combina las tres rutas
+    (PyTorch, ONNX, rtmlib) con la detección de GPU física.
+    """
     prefer = normalize_prefer(prefer)
     tdev = pick_torch_device(prefer)
     providers, _ = onnx_providers(prefer)
     rdev, rbackend = rtmlib_device_backend(prefer)
-    torch = _torch()
-    ort = _ort()
+
+    torch_on_gpu = tdev != "cpu"
+    onnx_on_gpu = any(p != _CPU_EP for p in providers)
+    rtmlib_on_gpu = rdev in ("cuda", "mps") or rbackend == "openvino"
+    any_gpu = torch_on_gpu or onnx_on_gpu or rtmlib_on_gpu
+
+    gpus = detect_gpus()
+    return {
+        "prefer": prefer,
+        "force": is_force(prefer),
+        "torch_device": tdev,
+        "torch_on_gpu": torch_on_gpu,
+        "torch_installed": _torch() is not None,
+        "onnx_providers": providers,
+        "onnx_on_gpu": onnx_on_gpu,
+        "onnx_installed": _ort() is not None,
+        "rtmlib_device": rdev,
+        "rtmlib_backend": rbackend,
+        "rtmlib_on_gpu": rtmlib_on_gpu,
+        "any_gpu": any_gpu,
+        "physical_gpus": gpus,
+        "missing_runtime": bool(gpus) and not any_gpu,
+    }
+
+
+def _gpu_hint_lines(plan):
+    """Líneas con la GPU física detectada y el pip que la habilita."""
+    gpus = plan["physical_gpus"]
+    if not gpus:
+        return ["  No se detectó GPU física (¿VM/contenedor/headless?)."]
+    out = []
+    for g in gpus:
+        _, cmd = install_hint(g["vendor"])
+        if cmd:
+            out.append(f"  • {g['name']} detectada → {cmd}")
+        else:
+            out.append(f"  • {g['name']} detectada → ya soportada sin extra")
+    return out
+
+
+def require_acceleration(prefer=None):
+    """Garantiza el reparto iGPU+CPU cuando se FUERZA la GPU.
+
+    Si `prefer` exige GPU (gpu/cuda/openvino/dml/...) y NINGÚN motor alcanza una,
+    lanza NoAcceleratorError con qué instalar para el hardware detectado, en vez
+    de dejar que todo corra en CPU en silencio. Para 'auto'/'cpu' no hace nada.
+    Devuelve el plan si todo bien (útil para encadenar).
+    """
+    plan = acceleration_plan(prefer)
+    if not plan["force"] or plan["any_gpu"]:
+        return plan
     lines = [
-        f"Dispositivo (prefer={prefer}):",
-        f"  PyTorch (YOLO/ViT/SAM): {tdev}"
-        + ("" if torch is not None else "   [torch no instalado]"),
-        f"  ONNX (VballNet):        {' + '.join(providers)}"
-        + ("" if ort is not None else "   [onnxruntime no instalado]"),
-        f"  RTMPose:                device={rdev}, backend={rbackend}",
+        f"✖ Pediste --device {plan['prefer']} (forzar GPU) pero NINGÚN motor "
+        "encontró una GPU utilizable: todo correría en CPU.",
     ]
-    if tdev == "cpu" and providers == [_CPU_EP]:
-        lines.append("  ⚠ Sin GPU integrada detectada — todo en CPU. "
-                     "Instala el extra de aceleración para tu hardware "
-                     "(ver requirements.txt).")
+    lines += _gpu_hint_lines(plan)
+    lines += [
+        "Soluciones:",
+        "  • Instala el runtime de tu hardware (arriba) y reintenta.",
+        "  • O usa --device auto: reparte lo que se pueda y cae a CPU sin error.",
+        "  • O usa --no-gpu / --device cpu para correr en CPU a propósito.",
+    ]
+    raise NoAcceleratorError("\n".join(lines))
+
+
+# ============================================================
+#  Reporte legible (para el banner de arranque)
+# ============================================================
+def describe(prefer=None):
+    """Texto multilínea de qué se eligió para cada motor. Para logging."""
+    plan = acceleration_plan(prefer)
+    torch_note = "" if plan["torch_installed"] else "   [torch no instalado]"
+    ort_note = "" if plan["onnx_installed"] else "   [onnxruntime no instalado]"
+    forced = "  (FORZADO: error si no hay GPU)" if plan["force"] else ""
+    lines = [
+        f"Dispositivo (prefer={plan['prefer']}):{forced}",
+        f"  PyTorch (YOLO/ViT/SAM): {plan['torch_device']}{torch_note}",
+        f"  ONNX (VballNet):        {' + '.join(plan['onnx_providers'])}{ort_note}",
+        f"  RTMPose:                device={plan['rtmlib_device']}, "
+        f"backend={plan['rtmlib_backend']}",
+    ]
+    if not plan["any_gpu"]:
+        if plan["physical_gpus"]:
+            lines.append("  ⚠ Hay GPU pero su runtime NO está instalado — todo "
+                         "en CPU. Instala:")
+            lines += _gpu_hint_lines(plan)
+        else:
+            lines.append("  ⚠ Sin GPU integrada detectada — todo en CPU. "
+                         "Instala el extra de aceleración para tu hardware "
+                         "(ver requirements.txt).")
     return "\n".join(lines)
+
+
+def run_doctor(prefer=None):
+    """Imprime el reporte de dispositivo y confirma el reparto. Para CLI.
+
+    `clara.py --device-check` y `python src/device_utils.py [prefer]` lo usan.
+    Devuelve un código de salida (0 = informativo, siempre).
+    """
+    plan = acceleration_plan(prefer)
+    print(describe(prefer))
+    if plan["any_gpu"]:
+        print("✓ Reparto GPU+CPU ACTIVO: la inferencia usa la GPU; la CPU corre "
+              "el resto del pipeline y los ops que la GPU no soporta.")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    raise SystemExit(run_doctor(sys.argv[1] if len(sys.argv) > 1 else None))
