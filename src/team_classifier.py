@@ -1,0 +1,317 @@
+"""
+team_classifier.py — Rama "color" de equipos, repartida iGPU+CPU.
+
+Implementa la receta de roboflow/sports (SigLIP → UMAP → KMeans) para agrupar a
+las jugadoras en DOS equipos por apariencia, pero con el reparto iGPU+CPU que
+exige CLARA (filosofía device_utils.py: la iGPU corre la red, la CPU el resto;
+y cuando se puede, AMBAS a la vez):
+
+  • SigLIP (extract_features) es lo PESADO y se reparte DE VERDAD: dos workers en
+    paralelo —uno en la iGPU (xpu/mps/cuda) y otro en la CPU—, cada uno con su
+    copia del modelo, jalando lotes de una COLA compartida. El device más rápido
+    jala más lotes → auto-balanceo, ambos trabajan a la vez. Sin iGPU: un solo
+    worker en CPU. (Reparto a nivel inferencia.)
+  • UMAP(3) + KMeans(2) corren en CPU (umap-learn/sklearn no usan GPU). Esa es la
+    parte del reparto que le toca a la CPU. (Reparto a nivel pipeline.)
+
+El GATE de CLARA (team_sep) NO cambia: sigue decidiendo si confiar en el color o
+caer a `side` (geometría). La separación se mide SIEMPRE en espacio coseno
+(centroides de los dos grupos) × balance, así el umbral del gate (0.15) sigue
+valiendo: el clip de un solo color (negro) da separación ≈ 0 → el gate cae a
+`side` aunque SigLIP haya corrido.
+
+Degradación con gracia (como todo motor opcional de CLARA): si faltan
+umap/sklearn, cae al 2-means esférico de vit_processor; si falta
+transformers/SigLIP, ViTEmbedder (DINOv2) sigue siendo el embebedor. Un install
+pelado nunca rompe.
+
+Patrón espejo de vit_processor.ViTEmbedder: import perezoso de transformers,
+device explícito, inferencia por lote, fallo con mensaje claro si falta el
+paquete. embed_batch tiene la MISMA firma que ViTEmbedder.embed_batch, así es un
+reemplazo directo en el loop de clara.py.
+"""
+from collections import defaultdict
+
+import numpy as np
+
+try:
+    import cv2
+except ImportError as e:                     # cv2 es core de CLARA, pero por si acaso
+    raise ImportError("opencv no instalado") from e
+
+# Modelo de la receta roboflow/sports (sports/common/team.py).
+DEFAULT_SIGLIP = "google/siglip-base-patch16-224"
+
+# Mínimo de muestras (recortes) para fiarse de UMAP. Por debajo, UMAP es
+# inestable (pocos vecinos) y caemos al 2-means esférico sobre las medianas.
+MIN_UMAP_SAMPLES = 24
+
+
+# ============================================================
+#  EMBEDDER SigLIP repartido iGPU+CPU
+# ============================================================
+class SiglipEmbedder:
+    """SigLIP (HuggingFace) para sacar features de recortes BGR, repartido iGPU+CPU.
+
+    Mean-pooling del last_hidden_state (como roboflow/sports) + L2-norm (para el
+    coseno del re-ID/cosido y para que la separación del gate sea comparable).
+
+    Co-ejecución: si hay un acelerador real (device != 'cpu'), carga una 2ª copia
+    del modelo en CPU y procesa los lotes con DOS workers en paralelo que jalan de
+    una cola compartida (auto-balanceo). Si la 2ª copia no entra en RAM, degrada a
+    iGPU-solo sin romper.
+    """
+
+    def __init__(self, model_name=DEFAULT_SIGLIP, device="cpu",
+                 cpu_coexec=True, batch_size=16):
+        try:
+            from transformers import AutoProcessor, SiglipVisionModel
+            import torch
+        except ImportError as e:
+            raise ImportError(
+                "transformers/torch no instalados. Instala con: "
+                "pip install transformers"
+            ) from e
+        self._torch = torch
+        device = str(device)
+        # La iGPU Intel ('xpu') necesita IPEX importado para registrar el device.
+        if device.startswith("xpu"):
+            try:
+                import intel_extension_for_pytorch  # noqa: F401
+            except Exception:
+                pass
+        print(f"[Team] Cargando SigLIP {model_name} (device={device})...")
+        self.processor = AutoProcessor.from_pretrained(model_name)
+        self.model = (SiglipVisionModel.from_pretrained(model_name)
+                      .to(device).eval())
+        self.device = device
+        self.model_name = model_name
+        self.batch_size = max(int(batch_size), 1)
+        self.dim = int(getattr(self.model.config, "hidden_size", 768))
+
+        # 2ª copia en CPU para el reparto en paralelo (ambos trabajan a la vez).
+        self._coexec = False
+        self.cpu_model = None
+        self.cpu_processor = None
+        if cpu_coexec and device != "cpu":
+            try:
+                self.cpu_model = (SiglipVisionModel.from_pretrained(model_name)
+                                  .to("cpu").eval())
+                self.cpu_processor = AutoProcessor.from_pretrained(model_name)
+                self._coexec = True
+                print(f"[Team] Reparto iGPU+CPU ACTIVO: 2 workers en paralelo "
+                      f"({device} + cpu, cola compartida).")
+            except Exception as e:
+                print(f"⚠ [Team] sin co-ejecución CPU ({e}); solo {device}.")
+
+    # --- inferencia de un lote en un device dado -----------------------------
+    def _embed_on(self, model, device, processor, pil_batch):
+        """Lote de PIL -> features [n, dim] L2-norm (mean-pool del SigLIP)."""
+        torch = self._torch
+        inputs = processor(images=pil_batch, return_tensors="pt").to(device)
+        with torch.no_grad():
+            outputs = model(**inputs)
+        # roboflow/sports: media sobre los tokens del last_hidden_state.
+        emb = torch.mean(outputs.last_hidden_state, dim=1)
+        emb = torch.nn.functional.normalize(emb, dim=1)
+        return emb.cpu().numpy().astype(np.float32)
+
+    @staticmethod
+    def _to_pil(bgr):
+        from PIL import Image
+        return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+    def embed_batch(self, crops):
+        """crops: lista de recortes BGR (np.uint8) o None.
+
+        Devuelve np.ndarray [N, dim] L2-norm. Recortes inválidos (None/vacíos/
+        < 8 px) dan una fila de ceros (preserva el alineamiento con la entrada).
+        Misma firma que vit_processor.ViTEmbedder.embed_batch.
+        """
+        valid, idx = [], []
+        for i, c in enumerate(crops):
+            if c is None or c.size == 0 or min(c.shape[:2]) < 8:
+                continue
+            valid.append(self._to_pil(c))
+            idx.append(i)
+        out = np.zeros((len(crops), self.dim), dtype=np.float32)
+        if not valid:
+            return out
+
+        # Lotes (posición_en_valid, lista_PIL).
+        batches = [(s, valid[s:s + self.batch_size])
+                   for s in range(0, len(valid), self.batch_size)]
+        feats = np.zeros((len(valid), self.dim), dtype=np.float32)
+
+        if self._coexec and self.cpu_model is not None:
+            self._run_coexec(batches, feats)
+        else:
+            for start, pil in batches:
+                f = self._embed_on(self.model, self.device,
+                                   self.processor, pil)
+                feats[start:start + len(pil)] = f
+
+        out[np.asarray(idx, dtype=int)] = feats
+        return out
+
+    def _run_coexec(self, batches, feats):
+        """Procesa los lotes con 2 workers (iGPU + CPU) jalando de una cola.
+
+        El device más rápido jala más lotes (auto-balanceo). Si un worker falla
+        en un lote, lo re-encola UNA vez para que el otro lo reintente (un
+        hipo de la iGPU no pierde datos).
+        """
+        import queue
+        import threading
+
+        q = queue.Queue()
+        for start, pil in batches:
+            q.put((start, pil, 0))            # (posición, PIL, intentos)
+        errors = []
+
+        def worker(model, device, processor):
+            while True:
+                try:
+                    start, pil, attempts = q.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    f = self._embed_on(model, device, processor, pil)
+                    feats[start:start + len(pil)] = f   # filas disjuntas: GIL-safe
+                except Exception as e:                  # noqa: BLE001
+                    if attempts == 0:
+                        q.put((start, pil, 1))          # reintenta en el otro worker
+                    else:
+                        errors.append(e)
+                finally:
+                    q.task_done()
+
+        threads = [
+            threading.Thread(target=worker,
+                             args=(self.model, self.device, self.processor),
+                             daemon=True),
+            threading.Thread(target=worker,
+                             args=(self.cpu_model, "cpu", self.cpu_processor),
+                             daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # Solo es fatal si NINGÚN lote salió (p.ej. modelo roto en ambos).
+        if errors and not feats.any():
+            raise errors[0]
+
+
+# ============================================================
+#  ASIGNACIÓN DE EQUIPOS (UMAP + KMeans, con fallback esférico)
+# ============================================================
+def _cosine_separation(track_emb, labels):
+    """Separación ∈ [0,2] entre los dos grupos etiquetados, en espacio coseno.
+
+    Misma escala/semántica que vit_processor.assign_teams (centroides L2-norm,
+    1 - coseno, penalizado por balance) → el umbral del gate (0.15) sigue
+    valiendo. Un split degenerado (un grupo se traga casi todo) o de un solo
+    color (centroides casi iguales) da ≈ 0 → el gate cae a `side`.
+    """
+    groups = {0: [], 1: []}
+    for tid, lab in labels.items():
+        v = track_emb.get(tid)
+        if v is not None and np.any(v):
+            groups[int(lab)].append(np.asarray(v, dtype=np.float32))
+    if not groups[0] or not groups[1]:
+        return 0.0
+    cents = []
+    for k in (0, 1):
+        m = np.mean(np.stack(groups[k]), axis=0)
+        cents.append(m / (np.linalg.norm(m) + 1e-9))
+    raw_sep = float(1.0 - np.dot(cents[0], cents[1]))
+    n0, n1 = len(groups[0]), len(groups[1])
+    balance = min(n0, n1) / max(n0, n1, 1)
+    return raw_sep * min(1.0, 2.0 * balance)
+
+
+def _nearest_label(tid, track_emb, labeled):
+    """Etiqueta del track YA etiquetado más parecido (coseno). Default 0."""
+    v = track_emb.get(tid)
+    if v is None:
+        return 0
+    best_sim, best_lab = -2.0, 0
+    for t2, lab in labeled.items():
+        if t2 == tid:
+            continue
+        w = track_emb.get(t2)
+        if w is None:
+            continue
+        sim = float(np.dot(v, w))
+        if sim > best_sim:
+            best_sim, best_lab = sim, lab
+    return best_lab
+
+
+def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES):
+    """Asigna equipo A/B por apariencia. Receta roboflow (UMAP+KMeans) con fallback.
+
+    track_emb:        {tid: emb mediano L2-norm}  — para separación y fallback.
+    samples_by_track: {tid: [emb por muestra]}     — puntos (recortes) para UMAP.
+
+    Devuelve ({tid: 'A'|'B'}, separation, method).
+
+    UMAP(n_components=3) + KMeans(2) sobre TODAS las muestras en CPU (como
+    roboflow/sports, que fitea sobre recortes de varios frames), luego voto por
+    mayoría a equipo por track. La separación se mide en espacio coseno (ver
+    _cosine_separation) para que el gate (team_sep ≥ 0.15) siga siendo válido.
+
+    Fallbacks: si faltan umap/sklearn o hay pocas muestras, 2-means esférico de
+    vit_processor sobre las medianas (comportamiento previo, sin regresión).
+    """
+    from vit_processor import assign_teams as _spherical
+
+    tids = list(track_emb.keys())
+    if len(tids) < 2:
+        return ({t: "A" for t in tids}, 0.0, "trivial")
+
+    # Reúne los puntos (un recorte = un punto) y su track dueño.
+    pts, owner = [], []
+    for tid in tids:
+        for v in samples_by_track.get(tid, []):
+            v = np.asarray(v, dtype=np.float32)
+            if v.size and np.any(v):
+                pts.append(v)
+                owner.append(tid)
+
+    labels = None
+    method = "spherical-2means"
+    if len(pts) >= min_samples:
+        try:
+            import umap
+            from sklearn.cluster import KMeans
+            X = np.stack(pts).astype(np.float32)
+            n_neighbors = int(min(15, max(2, len(pts) - 1)))
+            proj = umap.UMAP(n_components=3, n_neighbors=n_neighbors,
+                             random_state=42).fit_transform(X)
+            lab = KMeans(n_clusters=2, n_init=10,
+                         random_state=0).fit_predict(proj)
+            # Voto por mayoría: equipo del track = cluster más visto en sus recortes.
+            votes = defaultdict(lambda: [0, 0])
+            for o, l in zip(owner, lab):
+                votes[o][int(l)] += 1
+            labels = {t: (0 if v[0] >= v[1] else 1) for t, v in votes.items()}
+            method = "siglip+umap+kmeans"
+        except ImportError:
+            labels = None                     # umap/sklearn no instalados
+        except Exception as e:                # noqa: BLE001 — UMAP/KMeans inestables
+            print(f"⚠ [Team] UMAP/KMeans falló ({e}); 2-means esférico.")
+            labels = None
+
+    if labels is None:
+        labels_str, sep = _spherical(track_emb)
+        return (labels_str, sep, "spherical-2means")
+
+    # Completa tracks sin recortes válidos (UMAP no los cubrió) por vecino coseno.
+    for t in tids:
+        labels.setdefault(t, _nearest_label(t, track_emb, labels))
+
+    sep = _cosine_separation(track_emb, labels)
+    labels_str = {t: ("A" if labels[t] == 0 else "B") for t in tids}
+    return (labels_str, sep, method)
