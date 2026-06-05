@@ -51,10 +51,14 @@ setx GEMINI_API_KEY "AIza...tu_key"
 ## 4. El detalle de modelos (importante)
 
 Desde **abril 2026 los modelos Pro están detrás de facturación.** El script
-usa `gemini-3-pro` por default, que ya pide billing activado.
+usa `gemini-3-pro-preview` por default (verificado contra la API: el ID
+`gemini-3-pro` a secas NO existe), que pide billing activado.
 
-- **Gratis para probar:** corre con un modelo **Flash** (míralo en el dropdown
-  de AI Studio) pasándolo con `--model`. Lee menos fino pero arranca sin pagar.
+- **Gratis para probar:** corre con un modelo **Flash** pasándolo con
+  `--model`. Verificado en vivo: `--model gemini-2.5-flash --fps 5
+  --media-res high` analizó un clip real de 79 s con scouting útil
+  (equipos, atacante principal, dorsales). Lee menos fino que Pro pero
+  arranca sin pagar.
 - **Pro de verdad:** activa billing en Google Cloud. El video gasta tokens
   pero un clip de pocos minutos es barato. Es el bueno para scouting serio.
 

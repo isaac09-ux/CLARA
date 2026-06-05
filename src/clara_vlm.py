@@ -43,7 +43,10 @@ except ImportError:
 # Modelo. Si cambia el nombre, verificalo en AI Studio. Override sin tocar
 # código: variable de entorno GEMINI_MODEL (o el flag --model, que gana).
 # Para razonamiento tactico conviene el Pro sobre el Flash.
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3-pro")
+# VERIFICADO contra la API (2026-06): 'gemini-3-pro' a secas NO existe; el ID
+# real es 'gemini-3-pro-preview' (y requiere billing — sin billing usa un
+# Flash: gemini-2.5-flash funcionó bien con --fps 5 --media-res high).
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3-pro-preview")
 
 # Temperatura baja = lecturas mas consistentes y aterrizadas, menos invento.
 TEMPERATURE = 0.2
@@ -221,25 +224,48 @@ def analizar(client, archivo, fps=None, desde=None, hasta=None, media_res=None):
     if media_res:
         cfg["media_resolution"] = getattr(
             types.MediaResolution, f"MEDIA_RESOLUTION_{media_res.upper()}")
-    try:
-        respuesta = client.models.generate_content(
-            model=MODEL,
-            contents=construir_contents(archivo, PROMPT, fps, desde, hasta),
-            config=types.GenerateContentConfig(**cfg),
-        )
-    except Exception as e:
-        msg = str(e)
-        if any(s in msg.lower() for s in ("not found", "404", "permission",
-                                          "model", "invalid")):
-            # El modelo configurado no existe / no está habilitado para esta
-            # API key (los nombres cambian; el Pro suele requerir billing).
-            raise SystemExit(
-                f"[clara_vlm] ✗ Gemini rechazó el modelo '{MODEL}': {msg[:300]}\n"
-                "  Revisa el nombre vigente en AI Studio "
-                "(https://aistudio.google.com) y pásalo con --model o la "
-                "variable GEMINI_MODEL. Para probar gratis suele servir un "
-                "modelo Flash; los Pro requieren billing.")
-        raise
+    respuesta = None
+    for intento in range(3):
+        try:
+            respuesta = client.models.generate_content(
+                model=MODEL,
+                contents=construir_contents(archivo, PROMPT, fps, desde, hasta),
+                config=types.GenerateContentConfig(**cfg),
+            )
+            break
+        except Exception as e:
+            msg = str(e)
+            low = msg.lower()
+            # Clasificar el error ANTES de adivinar (medido en vivo): un 503
+            # de "high demand" contiene la palabra 'model' y el matcher viejo
+            # lo etiquetaba como "modelo rechazado". Un 503 se REINTENTA.
+            if "503" in low or "unavailable" in low or "high demand" in low:
+                if intento < 2:
+                    espera = 20 * (intento + 1)
+                    print(f"      503 (demanda alta) — reintento en {espera}s "
+                          f"({intento + 2}/3)...")
+                    time.sleep(espera)
+                    continue
+                raise SystemExit(
+                    "[clara_vlm] ✗ Gemini saturado (503) tras 3 intentos. "
+                    "Reintenta en unos minutos o cambia de modelo con --model.")
+            if "429" in low or "resource_exhausted" in low or "quota" in low:
+                raise SystemExit(
+                    f"[clara_vlm] ✗ Cuota agotada para '{MODEL}' (429): "
+                    f"{msg[:200]}\n  Los modelos Pro requieren billing. "
+                    "Gratis: usa un Flash (--model gemini-2.5-flash) o espera "
+                    "a que la cuota se reinicie.")
+            if any(s in low for s in ("not found", "404", "permission",
+                                      "invalid")):
+                # El modelo configurado no existe / no está habilitado para
+                # esta API key (los nombres cambian).
+                raise SystemExit(
+                    f"[clara_vlm] ✗ Gemini rechazó el modelo '{MODEL}': "
+                    f"{msg[:300]}\n  Revisa el nombre vigente en AI Studio "
+                    "(https://aistudio.google.com) y pásalo con --model o la "
+                    "variable GEMINI_MODEL. Para probar gratis suele servir "
+                    "un modelo Flash; los Pro requieren billing.")
+            raise
 
     texto = (respuesta.text or "").strip()
     if not texto:
