@@ -272,6 +272,29 @@ It adds `touches[]` (frame, position, attributed `track_id`) and `rallies[]`
 `ball_track` + `track_samples`, both emitted by default. See
 [docs/integrations.md](docs/integrations.md#touch_machine-touch--rally-detection).
 
+## Touch gate — guarda espacial de la atribución (post-processor)
+
+`src/touch_gate.py` fixes a perspective trap in the attribution above. `touch_machine`
+asigna cada toque a la jugadora más cercana **en metros**, pero en el contacto el
+balón está 2-3 m de altura y la homografía (plano del piso) lo proyecta lejos de
+los pies — en scrambles eso cuelga toques fantasma (balón al otro lado de la
+cancha). `touch_gate` verifica **en píxeles** que el balón tocó de verdad la
+silueta de esa jugadora (keypoints + segmentos de extremidades, escalado por
+torso), usando el `bbox`/`pose` que CLARA ya guarda en `raw_tracks.json`:
+
+```bash
+python src/clara.py video.mp4 --pose rtmlib              # exporta raw_tracks.json
+python src/touch_machine.py results/scouting_data.json   # gatea solo si está el raw
+#   -> *_enriched.json: cada toque con gate_verdict (real/suspect/reject/unknown),
+#      gate_ratio y contact_confidence; los reject se DESATRIBUYEN (no se borran).
+```
+
+Corre **sola** dentro de `touch_machine` cuando `raw_tracks.json` está junto al
+JSON (sin él, comportamiento idéntico al anterior); o como post-filtro standalone
+para re-validar salidas viejas: `python src/touch_gate.py results/scouting_data_enriched.json`.
+Confirma **proximidad, no causalidad** — el upgrade de fondo sigue siendo el
+event-spotting. See [docs/touch_gate.md](docs/touch_gate.md).
+
 ## Jump index (post-processor)
 
 `src/jump_index.py` ranks players by how high they spring **relative to their
@@ -376,6 +399,7 @@ clara/
 │   ├── device_utils.py       — selección de dispositivo (GPU integrada + CPU)
 │   ├── clara_report.py       — HTML report generator
 │   ├── touch_machine.py      — touch & rally detection (post-processor)
+│   ├── touch_gate.py         — spatial guard for touch attribution (post-processor)
 │   ├── jump_index.py         — relative jump-height index (post-processor)
 │   ├── ball_threshold_sweep.py — VballNet threshold sweep (recall/precision/F1)
 │   ├── play_gate.py          — PLAY/NO-PLAY gate, ball-recall-independent (post-proc)
@@ -394,6 +418,7 @@ clara/
 │   ├── vballnet.md           — VballNet integration notes
 │   ├── training_vballnet.md  — VballNet threshold + fine-tune guide
 │   ├── play_gate.md          — PLAY/NO-PLAY gate design + learned upgrade
+│   ├── touch_gate.md         — spatial guard for touch attribution (px contact check)
 │   ├── event_spotting.md     — E2E-Spot / T-DEED roadmap + label bootstrap
 │   └── clara_vlm.md          — CLARA-VLM (Gemini) setup & usage
 └── clara_train_colab.ipynb   — Colab notebook for YOLO training
