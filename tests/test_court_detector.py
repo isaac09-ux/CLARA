@@ -169,6 +169,24 @@ class TestConsenso(unittest.TestCase):
         self.assertEqual(fuente, "ninguna")
 
 
+class TestEvidenciaJuez(unittest.TestCase):
+    def test_overlay_semilla_pinta_la_mascara(self):
+        frame = frame_sintetico()
+        mask = np.zeros((H, W), np.uint8)
+        mask[200:600, 300:1000] = 255
+        out = cd._overlay_semilla(frame, mask)
+        self.assertEqual(out.shape, frame.shape)
+        # dentro de la máscara el frame cambió (tinte amarillo); fuera, no
+        self.assertFalse(np.array_equal(out[400, 650], frame[400, 650]))
+        self.assertTrue(np.array_equal(out[50, 50], frame[50, 50]))
+
+    def test_prompt_describe_las_tres_imagenes(self):
+        self.assertIn("Imagen 1", cd.JUEZ_PROMPT)
+        self.assertIn("SEMILLA", cd.JUEZ_PROMPT)
+        self.assertIn("Imagen 3", cd.JUEZ_PROMPT)
+        self.assertIn("ninguno", cd.JUEZ_PROMPT)
+
+
 class TestParseVeredicto(unittest.TestCase):
     def test_json_limpio(self):
         v = cd._parse_veredicto('{"ganador":"B","confianza":0.8,"razon":"x"}')

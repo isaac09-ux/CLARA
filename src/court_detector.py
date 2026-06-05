@@ -139,7 +139,12 @@ def _area_quad(corners):
 def etapa_sam(frame, segmenter,
               prompts=("volleyball court", "court floor",
                        "wooden indoor sports floor", "playing court")):
-    """Esquinas según SAM3 (segmentación del piso por prompt). (corners, diag)."""
+    """Esquinas según SAM3 (segmentación del piso por prompt).
+
+    Devuelve (corners, diag, mask). La MÁSCARA cruda (la "semilla" de SAM) se
+    conserva porque el juez VLM la usa como evidencia: ver el área segmentada
+    le permite juzgar si SAM se desbordó (piso entero) o acertó la cancha.
+    """
     diag = {"etapa": "sam3"}
     tmp = os.path.join(tempfile.gettempdir(), "clara_consensus_frame.jpg")
     try:
@@ -147,7 +152,7 @@ def etapa_sam(frame, segmenter,
         mask = segmenter.court_mask(tmp, prompts, image=frame)
     except Exception as e:                               # noqa: BLE001
         diag["error"] = f"{type(e).__name__}: {e}"
-        return None, diag
+        return None, diag, None
     finally:
         try:
             os.remove(tmp)
@@ -155,7 +160,8 @@ def etapa_sam(frame, segmenter,
             pass
     corners, qdiag = quad_from_mask(mask)
     diag.update(qdiag or {})
-    return (None if corners is None else np.asarray(corners, np.float32)), diag
+    return ((None if corners is None else np.asarray(corners, np.float32)),
+            diag, mask)
 
 
 # ---------------------------------------------------------------------------
@@ -319,12 +325,35 @@ def _overlay_candidatos(frame, cand_a, cand_b, final=None, scores=None):
     return out
 
 
-JUEZ_PROMPT = """Eres un juez experto en canchas de voleibol. La imagen muestra
-un gimnasio con DOS cuadrilateros candidatos a ser el contorno EXACTO de la
-cancha de voleibol (las lineas que delimitan el area de juego 9x18 m):
-  - Candidato A en ROJO (lo propuso un segmentador del piso)
-  - Candidato B en AZUL (lo propuso un detector de lineas)
-Decide cual de los dos sigue MEJOR las lineas reales de la cancha de voleibol
+def _overlay_semilla(frame, mask):
+    """La SEMILLA de SAM como evidencia visual: el área segmentada en AMARILLO
+    translúcido sobre el frame, con su contorno. Es la imagen 2 del juez."""
+    out = frame.copy()
+    amarillo = np.zeros_like(out)
+    amarillo[:, :] = (0, 220, 230)
+    m3 = (mask > 0)
+    out[m3] = cv2.addWeighted(out, 0.55, amarillo, 0.45, 0)[m3]
+    cnts, _ = cv2.findContours((mask > 0).astype(np.uint8),
+                               cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(out, cnts, -1, (0, 220, 230), 2)
+    cv2.putText(out, "SEMILLA SAM (area segmentada)", (12, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    return out
+
+
+JUEZ_PROMPT = """Eres un juez experto en canchas de voleibol. Recibes EVIDENCIA
+sobre el mismo gimnasio:
+- Imagen 1: el frame con DOS cuadrilateros candidatos a ser el contorno EXACTO
+  de la cancha de voleibol (area de juego 9x18 m):
+    Candidato A en ROJO (lo propuso un segmentador del piso, SAM)
+    Candidato B en AZUL (lo propuso un detector de lineas)
+- Imagen 2 (si esta): la SEMILLA de SAM — en amarillo el area que el
+  segmentador cree que es la cancha. Usala para juzgar si A se DESBORDO
+  (piso/gimnasio entero) o acerto el area de juego.
+- Imagen 3 (si esta): OTRO momento del mismo video, sin marcas — contexto de
+  juego: donde se mueven las jugadoras y donde esta la red. La cancha real es
+  donde ocurre el juego.
+Decide cual candidato sigue MEJOR las lineas reales de la cancha de voleibol
 (no la cancha de basket, no el piso completo, no la red, no las gradas).
 IMPORTANTE: si NINGUNO de los dos delimita la cancha de voleibol (p.ej. uno
 abarca el piso entero y el otro es un recorte angosto alrededor de la red),
@@ -335,23 +364,40 @@ Responde UNICAMENTE un objeto JSON:
 
 
 def juez_qwen(frame, cand_a, cand_b, scores, model=DEFAULT_JUDGE_MODEL,
-              host=None, api_key=None):
-    """Le muestra el frame con ambos candidatos a qwen3-vl y devuelve el
-    veredicto {'ganador','confianza','razon'} o None si el juez no está
-    disponible (sin key, error de red, JSON ilegible) — el consenso degrada
-    a decidir por score, nunca se cae por el juez."""
+              host=None, api_key=None, mask_sam=None, frame_contexto=None):
+    """Le muestra la evidencia a qwen3-vl y devuelve el veredicto
+    {'ganador','confianza','razon'} o None si el juez no está disponible
+    (sin key, error de red, JSON ilegible) — el consenso degrada a decidir
+    por score, nunca se cae por el juez.
+
+    Evidencia (las extras son opcionales y mejoran el juicio):
+      1. frame con ambos candidatos dibujados
+      2. mask_sam: la semilla del segmentador (amarillo translúcido)
+      3. frame_contexto: otro momento del video, crudo (dónde fluye el juego)
+    """
     from clara_reason import DEFAULT_CLOUD_HOST, ollama_chat
     api_key = api_key or os.environ.get("OLLAMA_API_KEY")
     host = host or os.environ.get("OLLAMA_HOST") or DEFAULT_CLOUD_HOST
     if not api_key and "localhost" not in host:
         return None
-    overlay = _overlay_candidatos(frame, cand_a, cand_b, scores=scores)
-    tmp = os.path.join(tempfile.gettempdir(), "clara_juez_overlay.jpg")
+    tdir = tempfile.gettempdir()
+    rutas = []
+
+    def _guardar(img, nombre):
+        p = os.path.join(tdir, nombre)
+        cv2.imwrite(p, img)
+        rutas.append(p)
+
     try:
-        cv2.imwrite(tmp, overlay)
+        _guardar(_overlay_candidatos(frame, cand_a, cand_b, scores=scores),
+                 "clara_juez_overlay.jpg")
+        if mask_sam is not None:
+            _guardar(_overlay_semilla(frame, mask_sam), "clara_juez_semilla.jpg")
+        if frame_contexto is not None:
+            _guardar(frame_contexto, "clara_juez_contexto.jpg")
         raw = ollama_chat(host, api_key, model,
                           [{"role": "user", "content": JUEZ_PROMPT}],
-                          images=[tmp])
+                          images=rutas)
         return _parse_veredicto(raw)
     except SystemExit as e:        # ollama_chat usa SystemExit para errores API
         print(f"[consenso] ⚠ juez no disponible ({e}); decido por score.",
@@ -362,10 +408,11 @@ def juez_qwen(frame, cand_a, cand_b, scores, model=DEFAULT_JUDGE_MODEL,
               "decido por score.", file=sys.stderr)
         return None
     finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        for p in rutas:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 def _parse_veredicto(raw):
@@ -443,13 +490,15 @@ def consensuar(cand_a, cand_b, score_a, score_b, frame_w,
 # Detección por frame y puente a CLARA
 # ---------------------------------------------------------------------------
 def detect_court_corners(frame, segmenter, usar_juez=True,
-                         judge_model=DEFAULT_JUDGE_MODEL, verbose=True):
+                         judge_model=DEFAULT_JUDGE_MODEL, verbose=True,
+                         frame_contexto=None):
     """Consenso de 3 etapas sobre UN frame.
 
-    Devuelve {'corners' (4,2 float32 TL,TR,BR,BL), 'score', 'fuente',
-    'diag', 'candidatos': {'sam':..., 'lineas':...}} o None.
+    frame_contexto: otro momento del video (crudo) — evidencia extra para el
+    juez (dónde fluye el juego). Devuelve {'corners' (4,2 float32
+    TL,TR,BR,BL), 'score', 'fuente', 'diag', 'candidatos'} o None.
     """
-    cand_a, diag_a = etapa_sam(frame, segmenter)
+    cand_a, diag_a, mask_sam = etapa_sam(frame, segmenter)
     cand_b, diag_b = etapa_lineas(frame)
     score_a = score_esquinas(frame, cand_a) if cand_a is not None else -1.0
     score_b = score_esquinas(frame, cand_b) if cand_b is not None else -1.0
@@ -458,7 +507,8 @@ def detect_court_corners(frame, segmenter, usar_juez=True,
     if usar_juez and cand_a is not None and cand_b is not None:
         scores = {"A": score_a, "B": score_b}
         juez_fn = lambda: juez_qwen(frame, cand_a, cand_b, scores,  # noqa: E731
-                                    model=judge_model)
+                                    model=judge_model, mask_sam=mask_sam,
+                                    frame_contexto=frame_contexto)
 
     final, fuente, diag = consensuar(cand_a, cand_b, score_a, score_b,
                                      frame.shape[1], juez_fn=juez_fn)
@@ -504,6 +554,13 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
         print(f"[consenso] Video {W}x{Hf}, {n_sample_frames} frames, "
               f"juez={'on' if usar_juez else 'off'}")
     idxs = np.linspace(0, max(total - 1, 0), n_sample_frames, dtype=int)
+    # Frame de CONTEXTO para el juez: un momento distinto a los muestreados
+    # (cuarto del video) — le enseña al VLM dónde fluye el juego realmente.
+    contexto = None
+    cap.set(cv2.CAP_PROP_POS_FRAMES, max(total // 4, 1))
+    ok, f_ctx = cap.read()
+    if ok:
+        contexto = f_ctx
     best = None    # (score, resultado, frame)
     try:
         for fi in idxs:
@@ -512,7 +569,8 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
             if not ok:
                 continue
             res = detect_court_corners(frame, segmenter, usar_juez=usar_juez,
-                                       judge_model=judge_model, verbose=verbose)
+                                       judge_model=judge_model, verbose=verbose,
+                                       frame_contexto=contexto)
             if res and (best is None or res["score"] > best[0]):
                 best = (res["score"], res, frame.copy())
     finally:
