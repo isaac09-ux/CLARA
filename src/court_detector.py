@@ -63,12 +63,47 @@ from sam_court_calibration import (CANONICAL_CORNERS, COURT_L, COURT_W,
                                    CourtSegmenter, line_alignment,
                                    order_quad, quad_from_mask)
 
-DEFAULT_JUDGE_MODEL = "qwen3-vl:235b"
+# Modelo del juez/proponente, por HOST (verificado contra la API 2026-06):
+#   - CLOUD (ollama.com): el ÚNICO de visión que el plan actual permite es
+#     qwen3-vl:235b (qwen2.5vl NO existe en cloud — 404 en todas las
+#     variantes probadas).
+#   - LOCAL (localhost): gemma4:e2b — multimodal, ya descargado en esta
+#     máquina y el único tamaño que corre razonable en CPU puro (Ryzen 5
+#     5625U: la Vega 7 por Vulkan es 3-4× MÁS LENTA que la CPU para LLM,
+#     así que el juez local va en CPU).
+# Override siempre disponible con --judge-model.
+DEFAULT_JUDGE_MODEL_CLOUD = "qwen3-vl:235b"
+DEFAULT_JUDGE_MODEL_LOCAL = "gemma4:e2b"
+
+
+def _es_host_local(host):
+    """¿Este host de Ollama es la propia máquina? Reconoce las formas comunes
+    de loopback — '127.0.0.1' NO contiene 'localhost' (bug medido: con
+    --judge-host http://127.0.0.1:11434 el juez moría en silencio sin API key
+    y, con key, mandaba el modelo CLOUD al servidor local)."""
+    h = (host or "").lower()
+    return any(x in h for x in ("localhost", "127.0.0.1", "::1", "0.0.0.0"))
+
+
+def _resolver_modelo_juez(model, host):
+    """Modelo explícito gana; si no, el default según el host activo."""
+    if model:
+        return model
+    h = host or os.environ.get("OLLAMA_HOST") or ""
+    return (DEFAULT_JUDGE_MODEL_LOCAL if _es_host_local(h)
+            else DEFAULT_JUDGE_MODEL_CLOUD)
 # Tolerancia de ACUERDO entre etapas: distancia media de esquinas como
 # fracción del ancho del frame. 4% de 1280 px ≈ 51 px — dos métodos
 # independientes a <4% están viendo la misma cancha.
 ACUERDO_TOL_FRAC = 0.04
 MIN_SCORE_DEFAULT = 0.45      # mismo umbral honesto que auto_calibrate_sam
+# Zona GRIS del veto: el validador VLM solo puede bloquear una cal cuyo score
+# esté en [min_score, VETO_SCORE_UMBRAL). Con score fuerte la GEOMETRÍA manda
+# y el veto se degrada a advertencia — medido en vivo: gemma4:e2b vetó en
+# falso un quad 0.787 visualmente correcto ("la imagen no contiene
+# información geométrica"). El VLM desempata casos dudosos; no manda sobre
+# evidencia geométrica fuerte.
+VETO_SCORE_UMBRAL = 0.60
 
 
 # ---------------------------------------------------------------------------
@@ -92,12 +127,34 @@ def resolver_pesos_sam(weights=None):
 # ---------------------------------------------------------------------------
 def _reordenar_por_posicion(corners):
     """[TL,TR,BR,BL] por POSICIÓN en imagen (suma/diferencia) — idéntico al
-    reorden de auto_calibrate_sam, para compartir convención canónica."""
+    reorden de auto_calibrate_sam, para compartir convención canónica.
+
+    Si suma/diferencia asignan el MISMO punto a dos roles (quad muy sesgado —
+    medido en vivo: trapecio de etapa_lineas con área 472k px² colapsaba a
+    [P0,P2,P2,P0] con área 0 y score -1), cae al orden ANGULAR alrededor del
+    centro, que siempre produce un polígono simple, rotado para que el primer
+    punto sea el de menor suma (TL)."""
     c = np.asarray(corners, np.float32).reshape(4, 2)
     s = c.sum(1)
     d = c[:, 0] - c[:, 1]
-    return np.array([c[np.argmin(s)], c[np.argmax(d)],
-                     c[np.argmax(s)], c[np.argmin(d)]], np.float32)
+    idx = [int(np.argmin(s)), int(np.argmax(d)),
+           int(np.argmax(s)), int(np.argmin(d))]
+    if len(set(idx)) == 4:
+        return c[idx]
+    ctr = c.mean(0)
+    ang = np.arctan2(c[:, 1] - ctr[1], c[:, 0] - ctr[0])
+    o = c[np.argsort(ang)]
+    # El orden angular garantiza polígono simple, pero NO que los roles sean
+    # coherentes: exigir sanidad de perspectiva (fondo ARRIBA del frente,
+    # izquierda a la IZQUIERDA de derecha) en alguna rotación — si ninguna
+    # la cumple, devolver el colapso clásico: score -1 y el candidato se
+    # descarta (fallar claro vale más que una homografía rotada).
+    for k in range(4):
+        r = np.roll(o, -k, axis=0)
+        if (r[0][1] < r[3][1] and r[1][1] < r[2][1]
+                and r[0][0] < r[1][0] and r[3][0] < r[2][0]):
+            return r
+    return c[idx]
 
 
 def score_esquinas(frame, corners):
@@ -133,6 +190,46 @@ def _area_quad(corners):
                          - c[(i + 1) % 4][0] * c[i][1] for i in range(4)))
 
 
+def _extension_plausible(corners, w, h, min_area_frac=0.05):
+    """Gates compartidos de '¿esto PUEDE ser una cancha filmada?': dentro del
+    frame extendido, área mínima y extensión real (una cancha cubre la mayor
+    parte del ancho — el quad angosto de la RED motivó este gate). Los usan la
+    etapa de líneas Y las esquinas propuestas por Qwen. (ok, motivo)."""
+    c = np.asarray(corners, np.float64).reshape(4, 2)
+    m = 0.35
+    if not ((c[:, 0] > -m * w).all() and (c[:, 0] < (1 + m) * w).all()
+            and (c[:, 1] > -m * h).all() and (c[:, 1] < (1 + m) * h).all()):
+        return False, "esquinas fuera del frame extendido"
+    # Quad ASTILLA (medido en vivo): dos esquinas a ~7px porque las líneas
+    # "extremas" de un grupo convergen — el área shoelace pasa el gate pero
+    # no hay 4 esquinas reales. Una cancha filmada tiene sus esquinas a una
+    # fracción apreciable de la diagonal del frame.
+    min_sep = 0.04 * float(np.hypot(w, h))
+    for i in range(4):
+        for j in range(i + 1, 4):
+            if float(np.linalg.norm(c[i] - c[j])) < min_sep:
+                return False, "esquinas casi duplicadas (quad astilla)"
+    if _area_quad(c) < min_area_frac * w * h:
+        return False, "area del cuadrilatero demasiado chica"
+    ancho = float(c[:, 0].max() - c[:, 0].min())
+    alto = float(c[:, 1].max() - c[:, 1].min())
+    if ancho < 0.45 * w or alto < 0.20 * h:
+        return False, (f"extension implausible para cancha "
+                       f"({ancho:.0f}x{alto:.0f}px — ¿la red?)")
+    # Banda DIAGONAL (medido en vivo: un trapecio sesgado sobre gradas/red
+    # puntuaba 0.800 de chiripa): en una cancha FILMADA el borde del fondo se
+    # solapa horizontalmente con el del frente — la perspectiva encoge el
+    # fondo DENTRO del frente. Un quad cuyo borde superior no pisa el rango x
+    # del inferior es una banda diagonal, no una cancha.
+    r = _reordenar_por_posicion(c)
+    top_lo, top_hi = sorted((float(r[0][0]), float(r[1][0])))
+    bot_lo, bot_hi = sorted((float(r[3][0]), float(r[2][0])))
+    solape = min(top_hi, bot_hi) - max(top_lo, bot_lo)
+    if solape < 0.15 * min(top_hi - top_lo, bot_hi - bot_lo):
+        return False, "bordes fondo/frente sin solape horizontal (banda diagonal)"
+    return True, ""
+
+
 # ---------------------------------------------------------------------------
 # Etapa 1 — SAM3
 # ---------------------------------------------------------------------------
@@ -146,7 +243,9 @@ def etapa_sam(frame, segmenter,
     le permite juzgar si SAM se desbordó (piso entero) o acertó la cancha.
     """
     diag = {"etapa": "sam3"}
-    tmp = os.path.join(tempfile.gettempdir(), "clara_consensus_frame.jpg")
+    # PID en el nombre: dos procesos de CLARA a la vez no se pisan el frame
+    tmp = os.path.join(tempfile.gettempdir(),
+                       f"clara_consensus_frame_{os.getpid()}.jpg")
     try:
         cv2.imwrite(tmp, frame)
         mask = segmenter.court_mask(tmp, prompts, image=frame)
@@ -277,24 +376,9 @@ def etapa_lineas(frame, min_area_frac=0.05):
             pts.append(p)
     corners = order_quad(np.array(pts, np.float64))
 
-    # Sanidad: dentro del frame extendido, área razonable y EXTENSIÓN de
-    # cancha real. El gate de extensión existe por un fallo medido en vivo:
-    # la red (banda blanca vertical + antena) producía un quad angosto que
-    # pasaba el área mínima — una cancha filmada para análisis SIEMPRE cubre
-    # la mayor parte del ancho del frame.
-    m = 0.35
-    if not ((corners[:, 0] > -m * w).all() and (corners[:, 0] < (1 + m) * w).all()
-            and (corners[:, 1] > -m * h).all() and (corners[:, 1] < (1 + m) * h).all()):
-        diag["error"] = "esquinas fuera del frame extendido"
-        return None, diag
-    if _area_quad(corners) < min_area_frac * w * h:
-        diag["error"] = "area del cuadrilatero demasiado chica"
-        return None, diag
-    ancho = float(corners[:, 0].max() - corners[:, 0].min())
-    alto = float(corners[:, 1].max() - corners[:, 1].min())
-    if ancho < 0.45 * w or alto < 0.20 * h:
-        diag["error"] = (f"extension implausible para cancha "
-                         f"({ancho:.0f}x{alto:.0f}px — ¿la red?)")
+    ok, motivo = _extension_plausible(corners, w, h, min_area_frac)
+    if not ok:
+        diag["error"] = motivo
         return None, diag
     return corners.astype(np.float32), diag
 
@@ -302,26 +386,55 @@ def etapa_lineas(frame, min_area_frac=0.05):
 # ---------------------------------------------------------------------------
 # Etapa 3 — Juez QwenVL (Ollama Cloud)
 # ---------------------------------------------------------------------------
-def _overlay_candidatos(frame, cand_a, cand_b, final=None, scores=None):
+def _overlay_candidatos(frame, cand_a, cand_b, final=None, scores=None,
+                        propuesta=None, alpha=0.55):
     """Frame con los candidatos dibujados: A=ROJO (SAM3), B=AZUL (líneas),
-    final=VERDE. Es lo que ve el juez y lo que se guarda como QC."""
-    out = frame.copy()
+    final=VERDE, propuesta VLM no adoptada=AMARILLO (guía para el asistido).
+    Es lo que ve el juez y lo que se guarda como QC.
 
-    def draw(c, color, tag):
+    Las LÍNEAS van semitransparentes (alpha): pintadas "sobre el piso", no
+    encima de los cuerpos — feedback de la entrenadora: una línea opaca
+    cruzando a las jugadoras se lee como error. Las etiquetas (texto) sí van
+    opacas: son anotación, no piso."""
+    out = frame.copy()
+    capa = frame.copy()
+    quads = [(cand_a, (0, 0, 255), "A"),
+             (cand_b, (255, 80, 0), "B"),
+             (propuesta, (0, 220, 230), "VLM?"),
+             (final, (0, 220, 0), "FINAL")]
+    for c, color, _tag in quads:
         if c is None:
-            return
+            continue
         pts = _reordenar_por_posicion(c).astype(int)
-        cv2.polylines(out, [pts.reshape(-1, 1, 2)], True, color, 3)
+        cv2.polylines(capa, [pts.reshape(-1, 1, 2)], True, color, 3)
+    out = cv2.addWeighted(capa, alpha, out, 1.0 - alpha, 0)
+    for c, color, tag in quads:
+        if c is None:
+            continue
+        pts = _reordenar_por_posicion(c).astype(int)
         cv2.putText(out, tag, tuple(pts[0] + np.array([6, -8])),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
-
-    draw(cand_a, (0, 0, 255), "A")
-    draw(cand_b, (255, 80, 0), "B")
-    draw(final, (0, 220, 0), "FINAL")
     if scores:
         cv2.putText(out, f"A(sam)={scores.get('A', -1):.2f}  "
                          f"B(lineas)={scores.get('B', -1):.2f}",
                     (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    return out
+
+
+def _overlay_cuadricula(img, paso=100):
+    """Cuadrícula tenue con coordenadas en los bordes. Ancla las COORDENADAS
+    que Qwen propone: un VLM apunta mucho mejor cuando ve la regla."""
+    out = img.copy()
+    h, w = out.shape[:2]
+    gris = (170, 170, 170)
+    for x in range(paso, w, paso):
+        cv2.line(out, (x, 0), (x, h), gris, 1, cv2.LINE_AA)
+        cv2.putText(out, str(x), (x + 3, 16), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45, gris, 1)
+    for y in range(paso, h, paso):
+        cv2.line(out, (0, y), (w, y), gris, 1, cv2.LINE_AA)
+        cv2.putText(out, str(y), (4, y - 4), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45, gris, 1)
     return out
 
 
@@ -341,8 +454,10 @@ def _overlay_semilla(frame, mask):
     return out
 
 
-JUEZ_PROMPT = """Eres un juez experto en canchas de voleibol. Recibes EVIDENCIA
-sobre el mismo gimnasio:
+JUEZ_PROMPT = """Eres parte del EQUIPO de deteccion de canchas de voleibol:
+ademas de juzgar, APORTAS tu propia lectura. Recibes EVIDENCIA del mismo
+gimnasio (la imagen mide {w}x{h} px y trae una cuadricula con coordenadas
+cada 100 px para que apuntes con precision):
 - Imagen 1: el frame con DOS cuadrilateros candidatos a ser el contorno EXACTO
   de la cancha de voleibol (area de juego 9x18 m):
     Candidato A en ROJO (lo propuso un segmentador del piso, SAM)
@@ -353,17 +468,23 @@ sobre el mismo gimnasio:
 - Imagen 3 (si esta): OTRO momento del mismo video, sin marcas — contexto de
   juego: donde se mueven las jugadoras y donde esta la red. La cancha real es
   donde ocurre el juego.
-Decide cual candidato sigue MEJOR las lineas reales de la cancha de voleibol
-(no la cancha de basket, no el piso completo, no la red, no las gradas).
-IMPORTANTE: si NINGUNO de los dos delimita la cancha de voleibol (p.ej. uno
-abarca el piso entero y el otro es un recorte angosto alrededor de la red),
-responde "ninguno" — un mal candidato elegido contamina todo el analisis.
+TU DOBLE TRABAJO:
+1. JUEZ: decide cual candidato sigue MEJOR las lineas reales de la cancha de
+   voleibol (no la cancha de basket, no el piso completo, no la red, no las
+   gradas). Si NINGUNO la delimita, responde "ninguno" — un mal candidato
+   contamina todo el analisis.
+2. EQUIPO: da TU lectura de las 4 esquinas de la cancha en pixeles usando la
+   cuadricula (orden: lejana-izquierda, lejana-derecha, cercana-derecha,
+   cercana-izquierda). Si las lineas no se ven con claridad suficiente,
+   pon null — una propuesta inventada es peor que ninguna. Tu propuesta se
+   VERIFICARA contra las lineas reales igual que las de los demas.
 Responde UNICAMENTE un objeto JSON:
-{"ganador": "A" | "B" | "empate" | "ninguno", "confianza": 0.0-1.0,
- "razon": "una frase concreta"}"""
+{{"ganador": "A" | "B" | "empate" | "ninguno", "confianza": 0.0-1.0,
+ "razon": "una frase concreta",
+ "esquinas": [[x,y],[x,y],[x,y],[x,y]] | null}}"""
 
 
-def juez_qwen(frame, cand_a, cand_b, scores, model=DEFAULT_JUDGE_MODEL,
+def juez_qwen(frame, cand_a, cand_b, scores, model=None,
               host=None, api_key=None, mask_sam=None, frame_contexto=None):
     """Le muestra la evidencia a qwen3-vl y devuelve el veredicto
     {'ganador','confianza','razon'} o None si el juez no está disponible
@@ -378,8 +499,11 @@ def juez_qwen(frame, cand_a, cand_b, scores, model=DEFAULT_JUDGE_MODEL,
     from clara_reason import DEFAULT_CLOUD_HOST, ollama_chat
     api_key = api_key or os.environ.get("OLLAMA_API_KEY")
     host = host or os.environ.get("OLLAMA_HOST") or DEFAULT_CLOUD_HOST
-    if not api_key and "localhost" not in host:
+    if not api_key and not _es_host_local(host):
         return None
+    # Sin esto, model=None viaja tal cual en el payload y Ollama responde
+    # error → el juez moría en silencio con los defaults (bug medido).
+    model = _resolver_modelo_juez(model, host)
     tdir = tempfile.gettempdir()
     rutas = []
 
@@ -389,14 +513,19 @@ def juez_qwen(frame, cand_a, cand_b, scores, model=DEFAULT_JUDGE_MODEL,
         rutas.append(p)
 
     try:
-        _guardar(_overlay_candidatos(frame, cand_a, cand_b, scores=scores),
-                 "clara_juez_overlay.jpg")
+        h, w = frame.shape[:2]
+        pid = os.getpid()   # PID: dos procesos de CLARA no se pisan los jpg
+        _guardar(_overlay_cuadricula(
+            _overlay_candidatos(frame, cand_a, cand_b, scores=scores)),
+            f"clara_juez_overlay_{pid}.jpg")
         if mask_sam is not None:
-            _guardar(_overlay_semilla(frame, mask_sam), "clara_juez_semilla.jpg")
+            _guardar(_overlay_semilla(frame, mask_sam),
+                     f"clara_juez_semilla_{pid}.jpg")
         if frame_contexto is not None:
-            _guardar(frame_contexto, "clara_juez_contexto.jpg")
+            _guardar(frame_contexto, f"clara_juez_contexto_{pid}.jpg")
         raw = ollama_chat(host, api_key, model,
-                          [{"role": "user", "content": JUEZ_PROMPT}],
+                          [{"role": "user",
+                            "content": JUEZ_PROMPT.format(w=w, h=h)}],
                           images=rutas)
         return _parse_veredicto(raw)
     except SystemExit as e:        # ollama_chat usa SystemExit para errores API
@@ -415,7 +544,70 @@ def juez_qwen(frame, cand_a, cand_b, scores, model=DEFAULT_JUDGE_MODEL,
                 pass
 
 
-def _parse_veredicto(raw):
+PROPUESTA_PROMPT = """Eres un detector experto de canchas de voleibol. La
+imagen 1 mide {w}x{h} px y trae una cuadricula con coordenadas cada 100 px.
+La imagen 2 (si esta) es otro momento del mismo video — el contexto de juego:
+la cancha real es donde se mueven las jugadoras y esta la red.
+Da las 4 esquinas del area de juego de voleibol (9x18 m) en pixeles, usando
+la cuadricula como regla (orden: lejana-izquierda, lejana-derecha,
+cercana-derecha, cercana-izquierda). No confundas la cancha de voleibol con
+la de basket, el piso completo ni las gradas. Si las lineas no se distinguen
+con claridad, responde esquinas null — inventar es peor que abstenerse.
+Tu propuesta se VERIFICARA contra las lineas reales de la imagen.
+Responde UNICAMENTE un objeto JSON:
+{{"esquinas": [[x,y],[x,y],[x,y],[x,y]] | null, "confianza": 0.0-1.0,
+ "razon": "una frase concreta"}}"""
+
+
+def qwen_propone(frame, frame_contexto=None, model=None,
+                 host=None, api_key=None):
+    """RESCATE en equipo: cuando ninguna etapa clásica vio la cancha, Qwen
+    propone las esquinas desde cero (con cuadrícula y contexto). Devuelve
+    (4,2) float32 o None. La propuesta NO se acepta a ciegas: el llamador la
+    pasa por los mismos gates y score que a las demás etapas."""
+    from clara_reason import DEFAULT_CLOUD_HOST, ollama_chat
+    api_key = api_key or os.environ.get("OLLAMA_API_KEY")
+    host = host or os.environ.get("OLLAMA_HOST") or DEFAULT_CLOUD_HOST
+    if not api_key and not _es_host_local(host):
+        return None
+    model = _resolver_modelo_juez(model, host)   # mismo bug que el juez
+    h, w = frame.shape[:2]
+    tdir = tempfile.gettempdir()
+    rutas = []
+    try:
+        p1 = os.path.join(tdir, f"clara_propuesta_frame_{os.getpid()}.jpg")
+        cv2.imwrite(p1, _overlay_cuadricula(frame))
+        rutas.append(p1)
+        if frame_contexto is not None:
+            p2 = os.path.join(tdir,
+                              f"clara_propuesta_contexto_{os.getpid()}.jpg")
+            cv2.imwrite(p2, frame_contexto)
+            rutas.append(p2)
+        raw = ollama_chat(host, api_key, model,
+                          [{"role": "user",
+                            "content": PROPUESTA_PROMPT.format(w=w, h=h)}],
+                          images=rutas)
+        v = _parse_veredicto(raw, requiere_ganador=False)
+        if v and v.get("esquinas"):
+            return np.float32(v["esquinas"])
+        return None
+    except SystemExit as e:
+        print(f"[consenso] ⚠ propuesta Qwen no disponible ({e}).",
+              file=sys.stderr)
+        return None
+    except Exception as e:                              # noqa: BLE001
+        print(f"[consenso] ⚠ propuesta Qwen falló ({type(e).__name__}: {e}).",
+              file=sys.stderr)
+        return None
+    finally:
+        for p in rutas:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _parse_veredicto(raw, requiere_ganador=True):
     """Parsea el JSON del juez con cinturón (texto alrededor, fences)."""
     if not raw:
         return None
@@ -427,11 +619,96 @@ def _parse_veredicto(raw):
         v = json.loads(t[i:j + 1])
     except json.JSONDecodeError:
         return None
-    if v.get("ganador") not in ("A", "B", "empate", "ninguno"):
+    if requiere_ganador and v.get("ganador") not in ("A", "B", "empate",
+                                                     "ninguno"):
         return None
-    return {"ganador": v["ganador"],
-            "confianza": float(v.get("confianza") or 0.0),
-            "razon": str(v.get("razon") or "")[:200]}
+    try:
+        conf = float(v.get("confianza") or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0   # el VLM a veces responde "alta" — no numérico no revienta
+    out = {"ganador": v.get("ganador"),
+           "confianza": conf,
+           "razon": str(v.get("razon") or "")[:200]}
+    # Veredicto del VALIDADOR final (estricto: solo bool real — "no" es truthy)
+    if isinstance(v.get("valido"), bool):
+        out["valido"] = v["valido"]
+    # Propuesta PROPIA de Qwen (trabajo en equipo): 4 puntos numéricos o nada.
+    esq = v.get("esquinas")
+    if (isinstance(esq, (list, tuple)) and len(esq) == 4
+            and all(isinstance(p, (list, tuple)) and len(p) == 2
+                    and all(isinstance(x, (int, float)) and np.isfinite(x)
+                            for x in p) for p in esq)):
+        out["esquinas"] = [[float(p[0]), float(p[1])] for p in esq]
+    return out
+
+
+VALIDACION_PROMPT = """Eres el VALIDADOR final de un detector de canchas de
+voleibol. La imagen 1 mide {w}x{h} px, trae una cuadricula con coordenadas
+cada 100 px y un cuadrilatero VERDE: el candidato GANADOR a contorno del area
+de juego (9x18 m). La imagen 2 (si esta) es otro momento del mismo video sin
+marcas — contexto de juego: la cancha real es donde se mueven las jugadoras y
+esta la red. TU TRABAJO: decide si el cuadrilatero VERDE delimita el area de
+juego de voleibol (no la cancha de basket, no el piso completo, no la red, no
+las gradas). Se estricto: una calibracion mala contamina TODO el analisis.
+Si ves las 4 esquinas reales con claridad y difieren del verde, aportalas en
+"esquinas" (orden: lejana-izquierda, lejana-derecha, cercana-derecha,
+cercana-izquierda); si no, pon null — inventar es peor que abstenerse. Tu
+propuesta se VERIFICARA contra las lineas reales igual que las de los demas.
+Responde UNICAMENTE un objeto JSON:
+{{"valido": true | false, "confianza": 0.0-1.0,
+ "razon": "una frase concreta",
+ "esquinas": [[x,y],[x,y],[x,y],[x,y]] | null}}"""
+
+
+def juez_valida(frame, corners, model=None, host=None, api_key=None,
+                frame_contexto=None):
+    """VETO FINAL: valida el quad GANADOR antes de emitir la calibración —
+    una sola llamada VLM por video, en el rol donde el juez local chico
+    demostró ser confiable (medido 2026-06: gemma4:e2b acertó 3/3 veredictos
+    pero alucina cuando propone esquinas). Devuelve {'valido','confianza',
+    'razon'[,'esquinas']} o None si el juez no está disponible o su respuesta
+    no trae un veredicto usable — sin validador se emite por score, este
+    módulo nunca se cae por el VLM."""
+    from clara_reason import DEFAULT_CLOUD_HOST, ollama_chat
+    api_key = api_key or os.environ.get("OLLAMA_API_KEY")
+    host = host or os.environ.get("OLLAMA_HOST") or DEFAULT_CLOUD_HOST
+    if not api_key and not _es_host_local(host):
+        return None
+    model = _resolver_modelo_juez(model, host)
+    h, w = frame.shape[:2]
+    tdir = tempfile.gettempdir()
+    rutas = []
+    try:
+        p1 = os.path.join(tdir, f"clara_valida_frame_{os.getpid()}.jpg")
+        cv2.imwrite(p1, _overlay_cuadricula(
+            _overlay_candidatos(frame, None, None, final=corners)))
+        rutas.append(p1)
+        if frame_contexto is not None:
+            p2 = os.path.join(tdir, f"clara_valida_ctx_{os.getpid()}.jpg")
+            cv2.imwrite(p2, frame_contexto)
+            rutas.append(p2)
+        raw = ollama_chat(host, api_key, model,
+                          [{"role": "user",
+                            "content": VALIDACION_PROMPT.format(w=w, h=h)}],
+                          images=rutas)
+        v = _parse_veredicto(raw, requiere_ganador=False)
+        if v is None or "valido" not in v:
+            return None
+        return v
+    except SystemExit as e:        # ollama_chat usa SystemExit para errores API
+        print(f"[consenso] ⚠ validador no disponible ({e}); emito por score.",
+              file=sys.stderr)
+        return None
+    except Exception as e:                              # noqa: BLE001
+        print(f"[consenso] ⚠ validador falló ({type(e).__name__}: {e}); "
+              "emito por score.", file=sys.stderr)
+        return None
+    finally:
+        for p in rutas:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -490,28 +767,68 @@ def consensuar(cand_a, cand_b, score_a, score_b, frame_w,
 # Detección por frame y puente a CLARA
 # ---------------------------------------------------------------------------
 def detect_court_corners(frame, segmenter, usar_juez=True,
-                         judge_model=DEFAULT_JUDGE_MODEL, verbose=True,
+                         judge_model=None, judge_host=None, verbose=True,
                          frame_contexto=None):
     """Consenso de 3 etapas sobre UN frame.
 
     frame_contexto: otro momento del video (crudo) — evidencia extra para el
-    juez (dónde fluye el juego). Devuelve {'corners' (4,2 float32
-    TL,TR,BR,BL), 'score', 'fuente', 'diag', 'candidatos'} o None.
+    juez (dónde fluye el juego). judge_host: host de Ollama para el juez
+    (None = $OLLAMA_HOST o cloud; http://localhost:11434 = juez local sin
+    key). Devuelve {'corners' (4,2 float32 TL,TR,BR,BL), 'score', 'fuente',
+    'diag', 'candidatos'} o None.
     """
     cand_a, diag_a, mask_sam = etapa_sam(frame, segmenter)
     cand_b, diag_b = etapa_lineas(frame)
     score_a = score_esquinas(frame, cand_a) if cand_a is not None else -1.0
     score_b = score_esquinas(frame, cand_b) if cand_b is not None else -1.0
+    # Un candidato cuya homografía es SINGULAR (score -1) no puede ser cancha:
+    # se descarta ANTES del consenso — si no, gana "por default" cuando la
+    # otra etapa falla, o le gasta una llamada de juez VLM a basura (medido
+    # en vivo: quads astilla de etapa_lineas llegaban con score -1.0).
+    if cand_a is not None and score_a < 0:
+        diag_a["error"] = "homografia degenerada (score -1)"
+        cand_a = None
+    if cand_b is not None and score_b < 0:
+        diag_b["error"] = "homografia degenerada (score -1)"
+        cand_b = None
 
     juez_fn = None
     if usar_juez and cand_a is not None and cand_b is not None:
         scores = {"A": score_a, "B": score_b}
         juez_fn = lambda: juez_qwen(frame, cand_a, cand_b, scores,  # noqa: E731
-                                    model=judge_model, mask_sam=mask_sam,
+                                    model=judge_model, host=judge_host,
+                                    mask_sam=mask_sam,
                                     frame_contexto=frame_contexto)
 
     final, fuente, diag = consensuar(cand_a, cand_b, score_a, score_b,
                                      frame.shape[1], juez_fn=juez_fn)
+    score = score_esquinas(frame, final) if final is not None else -1.0
+
+    # ── TRABAJO EN EQUIPO: la lectura PROPIA de Qwen compite por score ──
+    # Dos vías: (a) el juez aportó "esquinas" junto con su veredicto (incluso
+    # si dijo "ninguno" — su lectura puede ser mejor que ambos candidatos);
+    # (b) RESCATE: ninguna etapa clásica vio nada y el juez nunca corrió, así
+    # que se le pide a Qwen proponer desde cero. En ambos casos la propuesta
+    # pasa por los MISMOS gates y score que las demás etapas — equipo, no fe.
+    h_img, w_img = frame.shape[:2]
+    propuesta, via = None, None
+    veredicto = diag.get("juez") or {}
+    if veredicto.get("esquinas"):
+        propuesta, via = np.float32(veredicto["esquinas"]), "qwen-propone"
+    elif usar_juez and cand_a is None and cand_b is None:
+        propuesta, via = qwen_propone(frame, frame_contexto,
+                                      model=judge_model,
+                                      host=judge_host), "qwen-rescate"
+    if propuesta is not None:
+        ok, motivo = _extension_plausible(propuesta, w_img, h_img)
+        if ok:
+            s_q = score_esquinas(frame, propuesta)
+            diag["score_qwen"] = round(s_q, 3)
+            if s_q > score:
+                final, fuente, score = propuesta, via, s_q
+        else:
+            diag["qwen_rechazada"] = motivo
+
     if final is None:
         if verbose:
             if fuente == "juez->ninguno":
@@ -521,10 +838,10 @@ def detect_court_corners(frame, segmenter, usar_juez=True,
                 print(f"[consenso] sin candidatos: sam={diag_a.get('error')} "
                       f"lineas={diag_b.get('error')}")
         return None
-    score = score_esquinas(frame, final)
     if verbose:
         print(f"[consenso] fuente={fuente} score={score:.3f} "
               f"(sam={score_a:.3f} lineas={score_b:.3f} "
+              f"qwen={diag.get('score_qwen', '-')} "
               f"acuerdo={diag.get('acuerdo_px', '-')}px"
               + (f" juez={diag['juez']['ganador']}" if "juez" in diag else "")
               + ")")
@@ -533,17 +850,73 @@ def detect_court_corners(frame, segmenter, usar_juez=True,
             "candidatos": {"sam": cand_a, "lineas": cand_b}}
 
 
+def _cobertura_movimiento(frames, corners, umbral_diff=25):
+    """Fracción del MOVIMIENTO del video que cae DENTRO del quad [0,1], o
+    None si no hay señal suficiente. La idea de la entrenadora hecha código:
+    el juego ocurre en la cancha, así que un quad correcto contiene la mayor
+    parte de la energía de movimiento entre frames muestreados — y un quad
+    que no llega al fondo cercano (jugadoras de la zona cercana fuera) o que
+    se traga gradas con público, se delata. Misma filosofía que
+    court_motion_calibration, aquí como VERIFICADOR barato (sin VLM)."""
+    if len(frames) < 2:
+        return None
+    h, w = frames[0].shape[:2]
+    mov = np.zeros((h, w), bool)
+    base = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY)
+    for f in frames[1:]:
+        if f.shape[:2] != (h, w):
+            continue
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        mov |= cv2.absdiff(g, base) > umbral_diff
+        base = g
+    total = float(mov.sum())
+    if total < 0.001 * w * h:    # video casi estático: señal insuficiente
+        return None
+    dentro = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(dentro, [_reordenar_por_posicion(corners).astype(int)], 1)
+    return float(mov[dentro.astype(bool)].sum()) / total
+
+
+def _leer_frame(cap, idx, retrocede=5):
+    """Lee el frame `idx`; si no decodifica, retrocede de a 1 (huecos chicos)
+    y luego en saltos GEOMÉTRICOS. CAP_PROP_FRAME_COUNT miente — y a veces en
+    grande (medido: val_multiuso reporta 292 frames y solo 242 decodifican,
+    un recorte de ffmpeg con metadata vieja) — y el muestreo lineal incluye
+    total-1: sin esto se pierde un frame de muestra EN SILENCIO.
+    Devuelve (frame, idx_real) o (None, None)."""
+    idx = int(idx)
+    candidatos = list(range(idx, max(idx - retrocede, 0) - 1, -1))
+    salto = max(retrocede * 2, 8)
+    while idx - salto > 0:
+        candidatos.append(idx - salto)
+        salto *= 2
+    if not candidatos or candidatos[-1] != 0:
+        candidatos.append(0)
+    for i in candidatos:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        ok, frame = cap.read()
+        if ok:
+            return frame, i
+    return None, None
+
+
 def auto_calibrate_consensus(video_path, weights=None, ppm=40,
                              n_sample_frames=3, conf=0.25, qc_path=None,
                              min_score=MIN_SCORE_DEFAULT, usar_juez=True,
-                             judge_model=DEFAULT_JUDGE_MODEL, verbose=True):
+                             judge_model=None, judge_host=None, verbose=True,
+                             segmenter=None):
     """Puente a CLARA: muestrea frames, corre el consenso en cada uno y emite
     el cal.json del mejor (misma convención/contrato que los demás backends).
-    None si ningún frame supera min_score — fallar claro, no cal basura."""
+    Con juez: el VLM además RESCATA consensos débiles (propone y compite por
+    score) y VALIDA el quad ganador antes de emitirlo (veto final).
+    None si nada supera min_score o el validador veta — fallar claro, no cal
+    basura. segmenter: inyectable (tests / reuso); si es None se crea de
+    weights."""
     import device_utils
-    weights = resolver_pesos_sam(weights)
-    segmenter = CourtSegmenter(weights=weights, conf=conf,
-                               device=device_utils.pick_torch_device())
+    if segmenter is None:
+        weights = resolver_pesos_sam(weights)
+        segmenter = CourtSegmenter(weights=weights, conf=conf,
+                                   device=device_utils.pick_torch_device())
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise FileNotFoundError(f"No pude abrir video: {video_path}")
@@ -561,41 +934,145 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
     ok, f_ctx = cap.read()
     if ok:
         contexto = f_ctx
-    best = None    # (score, resultado, frame)
+    best = None         # (score, resultado, frame)
+    rescate_vlm = None  # (score, corners, frame): esquinas que SOLO vio el VLM
+    frames_mov = [] if contexto is None else [contexto]   # p/ cobertura mov.
     try:
         for fi in idxs:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
-            ok, frame = cap.read()
-            if not ok:
+            frame, fi_real = _leer_frame(cap, fi)
+            if frame is None:
+                if verbose:
+                    print(f"[consenso] frame {int(fi)} ilegible — saltado")
                 continue
+            frames_mov.append(frame.copy())
             res = detect_court_corners(frame, segmenter, usar_juez=usar_juez,
-                                       judge_model=judge_model, verbose=verbose,
+                                       judge_model=judge_model,
+                                       judge_host=judge_host, verbose=verbose,
                                        frame_contexto=contexto)
-            if res and (best is None or res["score"] > best[0]):
+            if not res:
+                continue
+            if res["fuente"] == "qwen-rescate":
+                # Esquinas de FUENTE ÚNICA (ninguna etapa clásica las
+                # corrobora): guía para el asistido, jamás candidatas a
+                # emisión — ver el comentario del rescate más abajo.
+                if rescate_vlm is None or res["score"] > rescate_vlm[0]:
+                    rescate_vlm = (res["score"], res["corners"], frame.copy())
+                continue
+            if best is None or res["score"] > best[0]:
                 best = (res["score"], res, frame.copy())
     finally:
         cap.release()
 
-    if best is None:
+    # ── RESCATE = SOLO GUÍA: si el consenso quedó ausente o débil, el VLM
+    # propone desde cero — pero sus esquinas JAMÁS se auto-emiten. Medido en
+    # vivo (gym Chihuahua, muchas líneas pintadas): dos propuestas cloud
+    # plausibles puntuaron 0.537 y 0.745 y AMBAS eran cancha mala (anchas,
+    # cortas del fondo cercano — lo vio la entrenadora en el QC). El score de
+    # alineación NO discrimina propuestas de fuente única en gyms con líneas
+    # densas, así que van en AMARILLO al QC como guía del calibrado asistido.
+    if (usar_juez and rescate_vlm is None
+            and (best is None or best[0] < min_score)):
+        frame_r = best[2] if best is not None else contexto
+        if frame_r is not None:
+            propuesta = qwen_propone(frame_r, contexto, model=judge_model,
+                                     host=judge_host)
+            if propuesta is None:
+                if verbose:
+                    print("[consenso] rescate VLM: sin propuesta "
+                          "(se abstuvo o no disponible)")
+            else:
+                hr, wr = frame_r.shape[:2]
+                ok_g, motivo = _extension_plausible(propuesta, wr, hr)
+                if ok_g:
+                    rescate_vlm = (score_esquinas(frame_r, propuesta),
+                                   propuesta, frame_r.copy())
+                elif verbose:
+                    print(f"[consenso] sugerencia VLM rechazada ({motivo})")
+
+    propuesta_qc, frame_qc = None, (best[2] if best is not None else None)
+    if rescate_vlm is not None and (best is None or best[0] < min_score):
+        propuesta_qc = rescate_vlm[1]
+        if frame_qc is None:
+            frame_qc = rescate_vlm[2]
         if verbose:
-            print("[consenso] ✗ ninguna etapa produjo cancha utilizable.")
+            print(f"[consenso] sugerencia VLM (score={rescate_vlm[0]:.3f}) "
+                  "en AMARILLO en el QC — solo guía: las esquinas que solo "
+                  "vio el VLM no se auto-emiten.")
+
+    if best is None:
+        if qc_path is not None and frame_qc is not None:
+            cv2.imwrite(str(qc_path), _overlay_candidatos(
+                frame_qc, None, None, propuesta=propuesta_qc))
+            if verbose:
+                print(f"[consenso] QC en {qc_path} — REVÍSALO.")
+        if verbose:
+            print("[consenso] ✗ ninguna etapa produjo cancha utilizable."
+                  + (" Usa la sugerencia AMARILLA del QC como guía para "
+                     "calibrar asistido." if propuesta_qc is not None else ""))
         return None
     score, res, frame = best
+
+    # ── VETO FINAL: el juez valida el quad GANADOR antes de emitirlo — una
+    # sola llamada VLM por video, en el rol donde el juez local es confiable
+    # (juzgar). Sus esquinas, si aporta, compiten por score como las de
+    # todos. No se re-valida un frame que un juez ya arbitró.
+    veto = None
+    if usar_juez and score >= min_score and "juez" not in res["diag"]:
+        v = juez_valida(frame, res["corners"], model=judge_model,
+                        host=judge_host, frame_contexto=contexto)
+        if v is not None:
+            res["diag"]["juez_valida"] = v
+            mejorado = False
+            if v.get("esquinas"):
+                prop = np.float32(v["esquinas"])
+                hf, wf = frame.shape[:2]
+                ok_g, _motivo = _extension_plausible(prop, wf, hf)
+                if ok_g:
+                    s_v = score_esquinas(frame, prop)
+                    if s_v > score:
+                        res["corners"] = _reordenar_por_posicion(prop)
+                        res["fuente"] = "juez-valida-mejora"
+                        score = res["score"] = s_v
+                        mejorado = True
+            if v.get("valido") is False and not mejorado:
+                if score < VETO_SCORE_UMBRAL:
+                    veto = v
+                elif verbose:
+                    print(f"[consenso] ⚠ el validador duda del quad pero el "
+                          f"score {score:.3f} ≥ {VETO_SCORE_UMBRAL} — la "
+                          "geometría manda; emito CON ADVERTENCIA (revisa "
+                          "el QC).")
+            elif verbose:
+                print(f"[consenso] validador: OK "
+                      f"(conf={v.get('confianza', 0):.2f} "
+                      f"{v.get('razon', '')[:60]})")
+
     if qc_path is not None:
         cv2.imwrite(str(qc_path), _overlay_candidatos(
             frame, res["candidatos"]["sam"], res["candidatos"]["lineas"],
-            final=res["corners"],
+            final=(None if (score < min_score or veto is not None)
+                   else res["corners"]),
             scores={"A": res["diag"].get("score_sam") or -1,
-                    "B": res["diag"].get("score_lineas") or -1}))
+                    "B": res["diag"].get("score_lineas") or -1},
+            propuesta=propuesta_qc))
         if verbose:
             print(f"[consenso] QC en {qc_path} — REVÍSALO.")
+    if veto is not None:
+        if verbose:
+            print("[consenso] ✗ el validador RECHAZÓ el quad ganador "
+                  f"({veto.get('razon', '')[:80]}) — sin cal. "
+                  "Calibra asistido.")
+        return None
     if score < min_score:
         if verbose:
             print(f"[consenso] ✗ score {score:.3f} < {min_score} — ni el "
-                  "consenso ve la cancha con confianza. Calibra asistido.")
+                  "consenso ve la cancha con confianza. Calibra asistido."
+                  + (" El VLM dejó una sugerencia AMARILLA en el QC — "
+                     "úsala de guía." if propuesta_qc is not None else ""))
         return None
 
     ordered = res["corners"]
+    cob_mov = _cobertura_movimiento(frames_mov, ordered)
     canon_px = (CANONICAL_CORNERS * ppm).astype(np.float32)
     H_clara = cv2.getPerspectiveTransform(ordered, canon_px)
     return {
@@ -618,8 +1095,15 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
             "interior_score": round(score, 3),
             "score_sam": res["diag"].get("score_sam"),
             "score_lineas": res["diag"].get("score_lineas"),
+            "score_qwen": res["diag"].get("score_qwen"),
             "acuerdo_px": res["diag"].get("acuerdo_px"),
             "juez": res["diag"].get("juez"),
+            "juez_valida": res["diag"].get("juez_valida"),
+            # Señal INFORMATIVA (no gate — medido: la cobertura cruda premia
+            # quads grandes; piso entero dio 0.704 vs 0.471 de la cancha
+            # real): fracción del movimiento del video dentro del quad.
+            "cobertura_movimiento": (None if cob_mov is None
+                                     else round(cob_mov, 3)),
             "corners_px": ordered.astype(int).tolist(),
         },
     }
@@ -641,8 +1125,12 @@ def _main():
     ap.add_argument("--qc", default="consensus_qc.jpg")
     ap.add_argument("--frames", type=int, default=3)
     ap.add_argument("--min-score", type=float, default=MIN_SCORE_DEFAULT)
-    ap.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL,
-                    help=f"VLM juez en Ollama (default {DEFAULT_JUDGE_MODEL})")
+    ap.add_argument("--judge-model", default=None,
+                    help="VLM juez/proponente en Ollama (default: qwen3-vl:235b en cloud, gemma4:e2b en local)")
+    ap.add_argument("--judge-host", default=None,
+                    help="host de Ollama para el juez (default: $OLLAMA_HOST "
+                         "o cloud). Local sin API key: http://localhost:11434 "
+                         "(modelo default gemma4:e2b)")
     ap.add_argument("--no-judge", action="store_true",
                     help="sin juez VLM: el desacuerdo lo decide el score")
     a = ap.parse_args()
@@ -651,7 +1139,8 @@ def _main():
                                    n_sample_frames=a.frames, qc_path=a.qc,
                                    min_score=a.min_score,
                                    usar_juez=not a.no_judge,
-                                   judge_model=a.judge_model)
+                                   judge_model=a.judge_model,
+                                   judge_host=a.judge_host)
     if cal is None:
         raise SystemExit(1)
     Path(a.out).write_text(json.dumps(cal, indent=2))
