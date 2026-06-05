@@ -291,6 +291,74 @@ All near the top of `touch_machine.py`:
 
 ---
 
+## touch_gate (spatial guard for attribution)
+
+`src/touch_gate.py` is a **spatial guard** over `touch_machine`'s attribution. The
+attribution picks the nearest player **in meters**, with a deliberately loose
+`MAX_ATTRIBUTION_DIST_M` (the ball is 2-3 m up at contact and the floor-plane
+homography projects it well past the player's feet). In scrambles that loose radius
+mis-attributes ghost touches. `touch_gate` re-checks each attribution **in pixels**:
+is the ball actually on that player's body silhouette?
+
+### What it produces
+
+Per touch (in `touches[]`):
+
+- **`gate_verdict`** — `real` / `suspect` / `reject` / `unknown`.
+- **`gate_ratio`** — ball→silhouette distance ÷ apparent body height (in "statures").
+- **`contact_confidence`** — `1.0` at contact, decaying to `0.0` across the suspect band.
+- **`gate_rejected_track_id`** — on a `reject`, the now-removed `track_id` (the touch
+  is **un-attributed**, not deleted: `track_id → None`).
+
+Plus `touch_gate_version` + `touch_gate_summary` on the JSON root.
+
+### How it works
+
+1. Ball→body distance **in pixels** = min over the player's COCO-17 keypoints **and**
+   limb segments (arms *and* legs, so a low dig/pancake near the feet counts).
+   No usable pose → falls back to the bbox edge.
+2. Normalizes by **apparent body size** (torso ×2.2 ≈ standing height, floored at
+   bbox height) — robust to a crouched dig where the bbox shrinks but the torso holds.
+3. Per-keypoint confidence (`sc`) drops hallucinated keypoints, so a mis-estimated
+   wrist on top of a far ball can't fake a `real`.
+4. `ratio <= 0.50` → `real`; `< 1.00` → `suspect` (kept, marked); `>= 1.00` → `reject`
+   (un-attributed).
+
+### Prerequisites
+
+| Field | Provides | From |
+|---|---|---|
+| `touches[].img_x/img_y` | ball pixel position at the touch | `touch_machine` |
+| `raw_tracks.json` (`bbox` + `pose`) | per-frame player pixels | `clara.py --pose rtmlib` |
+
+`raw_tracks.json` is written **pre-stitch**, but a stitched survivor keeps its
+original id (`stitch_tracks` merges B into A and keeps A), so a post-stitch
+`touch.track_id` still keys into it. The nearest-frame lookup is bounded by
+`MATCH_WINDOW_S` (0.30 s); outside it the touch is `unknown` (kept, never dropped).
+
+### Run
+
+```bash
+# Inline — runs automatically inside touch_machine when raw_tracks.json is present:
+python src/touch_machine.py results/scouting_data.json     # --no-gate to disable
+
+# Standalone post-filter — re-validate / audit older outputs (like play_gate):
+python src/touch_gate.py results/scouting_data_enriched.json
+python src/touch_gate.py results/clip30s_scout             # or point at the folder
+```
+
+### Tuning knobs
+
+Near the top of `touch_gate.py`: `ACCEPT_RATIO` (0.50), `REJECT_RATIO` (1.00),
+`KP_CONF_MIN` (0.30), `MATCH_WINDOW_S` (0.30 s).
+
+> Honest limit: this confirms **proximity, not causality** — it kills the
+> spatially impossible (over half of real-game attributions) but doesn't prove
+> contact. That's the temporal event-spotter's job (see `event_spotting.md`); this
+> guard also pre-filters candidates for it.
+
+---
+
 ## jump_index (relative jump height)
 
 `src/jump_index.py` is a **standalone post-processor**, like `touch_machine`: it

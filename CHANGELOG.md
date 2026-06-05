@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **touch_gate: guarda espacial contra los toques fantasma de la atribución.**
+  `touch_machine` atribuye cada toque a la jugadora más cercana **en metros**, con
+  `MAX_ATTRIBUTION_DIST_M` laxo a propósito (el balón está 2-3 m de altura en el
+  contacto y la homografía al piso lo proyecta lejos de los pies). En los scrambles
+  ese radio cuela toques imposibles —balón al otro lado de la cancha, cocientes de
+  10-37× la estatura—. `touch_gate.py` re-chequea cada atribución **en píxeles**:
+  mide balón→silueta contra los keypoints **y** los segmentos de extremidades
+  (brazos *y* piernas, para el dig bajo), escalado por torso (robusto a la postura
+  agachada), descartando keypoints alucinados por su `sc`. Insumo: el `bbox`/`pose`
+  que CLARA ya guarda en `raw_tracks.json` (`--pose`).
+  - **Wired en touch_machine, no destructivo.** Corre sola tras la atribución si
+    `raw_tracks.json` está junto al JSON; anota cada toque con
+    `gate_verdict` (real/suspect/reject/unknown), `gate_ratio` y
+    `contact_confidence`, y **DESATRIBUYE** los `reject` (`track_id→None`,
+    guardando `gate_rejected_track_id`) antes de agrupar rallies — el toque no se
+    borra. Sin `raw_tracks.json` el comportamiento es idéntico al anterior
+    (`--no-gate` para apagarla). También standalone como post-filtro (idiom de
+    play_gate): `python src/touch_gate.py *_enriched.json`.
+  - Casa el frame del toque con `raw_tracks.json` (pre-stitch) por el id
+    superviviente (post-stitch conserva su id original) con ventana temporal
+    `MATCH_WINDOW_S` — fuera de ella, `unknown` (se conserva, nunca se tira por
+    falta de dato). Confirma **proximidad, no causalidad** (eso es el
+    event-spotting); pre-filtra candidatos para él. `docs/touch_gate.md`. +16 tests.
+
 - **Refuerzo del balón + dos rutas nuevas (caminos 1/2/3).** El recall del balón
   (VballNet 34-68%) gatea `segment_rallies` y `touch_machine`, así que se ataca
   primero y se abren dos caminos que ya no dependen de él. Todo en módulos

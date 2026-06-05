@@ -13,6 +13,10 @@ Pipeline:
   3. Calcula magnitud de aceleración en píxeles/frame².
   4. Detecta picos: aceleración alta + separación mínima + prominencia.
   5. Atribuye cada toque al jugador más cercano (interpolando su track).
+  5b. Guarda espacial (touch_gate): si hay raw_tracks.json junto al JSON,
+      verifica EN PÍXELES que el balón tocó el cuerpo de la jugadora atribuida y
+      DESATRIBUYE lo espacialmente imposible (la atribución en metros se engaña
+      con la perspectiva). Opt-in por presencia del archivo.
   6. Agrupa toques en rallies por gap temporal.
 
 Prereq: scouting_data.json (CLARA v0.8.1+) ya trae todo lo necesario:
@@ -25,6 +29,8 @@ sigue aceptando un `tracks` que ya contenga las muestras crudas.)
 Uso:
     python touch_machine.py scouting_data.json
     python touch_machine.py scouting_data.json --out enriched.json --plot
+    # La guarda espacial corre sola si raw_tracks.json está junto al JSON (CLARA
+    # con --pose); desactívala con --no-gate. Ver touch_gate.py / docs/touch_gate.md.
 """
 
 import argparse
@@ -435,7 +441,18 @@ def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path):
 
 # ─── 7. Orquestación ────────────────────────────────────────────────────
 
-def run(scouting_path, out_path=None, plot=False):
+def _find_raw_tracks(scouting_path, explicit):
+    """Ubica raw_tracks.json para la guarda espacial: el argumento explícito o el
+    hermano del scouting JSON. Devuelve None si no existe (la guarda se omite y el
+    comportamiento queda idéntico al de antes)."""
+    if explicit:
+        p = Path(explicit)
+        return p if p.exists() else None
+    sib = Path(scouting_path).with_name("raw_tracks.json")
+    return sib if sib.exists() else None
+
+
+def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
     # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
     # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
     import device_utils
@@ -483,6 +500,33 @@ def run(scouting_path, out_path=None, plot=False):
     attributed = sum(1 for t in touches if t["track_id"] is not None)
     print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
 
+    # ─── Guarda espacial (touch_gate) ───
+    # La atribución de arriba mide en METROS al centroide; con perspectiva el
+    # balón en contacto (2-3 m de altura) proyecta lejos de los pies, así que
+    # MAX_ATTRIBUTION_DIST_M es laxo y cuela toques fantasma en scrambles.
+    # touch_gate verifica EN PÍXELES que el balón tocó el cuerpo de la jugadora
+    # atribuida (keypoints+bbox de raw_tracks.json) y DESATRIBUYE lo imposible.
+    # Opt-in por presencia de raw_tracks.json — sin él el resultado no cambia.
+    gate_summary = None
+    if gate:
+        rt_path = _find_raw_tracks(scouting_path, raw_tracks)
+        if rt_path is not None:
+            try:
+                import touch_gate
+                rt = touch_gate.load_raw_tracks(rt_path)
+                gate_summary = touch_gate.gate_attributed_touches(
+                    touches, rt, fps)
+                c = gate_summary["counts"]
+                print(f"▸ guarda espacial ({rt_path.name}): real {c['real']} · "
+                      f"suspect {c['suspect']} · reject {c['reject']} · "
+                      f"unknown {c['unknown']} → "
+                      f"{gate_summary['rejected_attributions']} atribuciones caídas")
+            except Exception as e:
+                print(f"⚠ touch_gate no pudo correr ({e}); sigo sin guarda espacial")
+        else:
+            print("▸ guarda espacial omitida (sin raw_tracks.json junto al JSON; "
+                  "corre CLARA con --pose para exportarlo)")
+
     rallies = group_into_rallies(touches, fps)
     print(f"▸ rallies:  {len(rallies)}")
 
@@ -493,6 +537,9 @@ def run(scouting_path, out_path=None, plot=False):
     # este esquema distinto. Ahora conviven los dos.
     data["touch_rallies"] = [{k: v for k, v in r.items() if k != "touches"}
                              for r in rallies]
+    if gate_summary is not None:
+        data["touch_gate_version"] = gate_summary["version"]
+        data["touch_gate_summary"] = gate_summary
 
     if out_path is None:
         out_path = scouting_path.with_name(scouting_path.stem + "_enriched.json")
@@ -524,8 +571,14 @@ def main():
     p.add_argument("scouting_json", help="ruta al scouting_data.json de CLARA")
     p.add_argument("--out", help="ruta del JSON enriquecido (default: ..._enriched.json)")
     p.add_argument("--plot", action="store_true", help="diagnóstico visual (PNG)")
+    p.add_argument("--raw-tracks", default=None,
+                   help="raw_tracks.json para la guarda espacial "
+                        "(default: el hermano del scouting JSON)")
+    p.add_argument("--no-gate", action="store_true",
+                   help="desactiva la guarda espacial (touch_gate)")
     args = p.parse_args()
-    run(args.scouting_json, args.out, args.plot)
+    run(args.scouting_json, args.out, args.plot,
+        raw_tracks=args.raw_tracks, gate=not args.no_gate)
 
 
 if __name__ == "__main__":
