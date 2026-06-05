@@ -705,6 +705,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         use_roi=True,
         track_court=False,
         person_imgsz=None,
+        court_consensus=False,
+        judge_host=None,
+        judge_model=None,
+        usar_juez=True,
         save_diagnostic=True):
 
     out = Path(output_dir)
@@ -715,7 +719,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Si funciona, se usa esa calibracion. Si falla, cae al cal.json manual
     # (si existe) o aborta pidiendo MIRA.
     if (court_model is not None or court_seg_model is not None
-            or court_motion or court_sam is not None):
+            or court_motion or court_sam is not None or court_consensus):
         auto_cal = None
 
         if court_model is not None:
@@ -742,10 +746,27 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                              vballnet_model=vballnet_model,
                                              qc_path=str(out / "cal_check.jpg"))
 
-        # Fallback por SAM3: segmenta el PISO con prompt de texto (ignora las
-        # lineas de basket que envenenan a los otros metodos). El mas robusto en
-        # gimnasios multiuso/oblicuos. Lento en CPU. Mismo cal.json y convencion.
-        if auto_cal is None and court_sam is not None:
+        # CONSENSO de 3 etapas (SAM3 + lineas + juez QwenVL): los detectores se
+        # vigilan entre si y el juez VLM arbitra desacuerdos viendo la semilla
+        # de SAM y footage de contexto. El mas robusto del catalogo; con
+        # OLLAMA_API_KEY el juez puede ademas rechazar a AMBOS (falla claro en
+        # vez de emitir cal basura). Pesos: --court-sam si se dio, o se
+        # resuelven solos ($CLARA_SAM3_WEIGHTS / ~/Downloads/sam3.pt).
+        if auto_cal is None and court_consensus:
+            from court_detector import auto_calibrate_consensus
+            print("[•] Intentando auto-calibracion por CONSENSO "
+                  "(SAM3 + lineas + juez)...")
+            auto_cal = auto_calibrate_consensus(
+                video_path, weights=court_sam,
+                judge_host=judge_host, judge_model=judge_model,
+                usar_juez=usar_juez,
+                qc_path=str(out / "cal_check.jpg"))
+
+        # Fallback por SAM3 SOLO: segmenta el PISO con prompt de texto (ignora
+        # las lineas de basket que envenenan a los otros metodos). Lento en
+        # CPU. Mismo cal.json y convencion. (Si quieres SAM vigilado por
+        # lineas+juez, usa --court-consensus.)
+        if auto_cal is None and court_sam is not None and not court_consensus:
             from sam_court_calibration import auto_calibrate_sam
             print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
             auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
@@ -1901,6 +1922,27 @@ if __name__ == "__main__":
                         "metodo mas robusto en gimnasios multiuso/oblicuos donde "
                         "los demas fallan. Lento en CPU (~3-4 min/frame). Mismo "
                         "cal.json. Se usa como fallback final de la cadena.")
+    p.add_argument("--court-consensus", action="store_true",
+                   help="Auto-calibracion por CONSENSO de 3 etapas: SAM3 + "
+                        "deteccion de lineas + juez VLM via Ollama. Juez "
+                        "LOCAL sin API key: OLLAMA_HOST=http://localhost:11434 "
+                        "(modelo gemma4:e2b); cloud con OLLAMA_API_KEY "
+                        "(qwen3-vl:235b). Los detectores se vigilan entre si "
+                        "y el juez arbitra desacuerdos o rechaza a ambos — "
+                        "nunca emite una cal basura en silencio. Pesos SAM3: "
+                        "--court-sam si se da, o $CLARA_SAM3_WEIGHTS / "
+                        "~/Downloads/sam3.pt. Juez: --judge-host/--judge-model.")
+    p.add_argument("--judge-host", default=None,
+                   help="Host de Ollama para el juez VLM de --court-consensus. "
+                        "http://localhost:11434 = juez LOCAL sin API key "
+                        "(default gemma4:e2b). Default: $OLLAMA_HOST o cloud.")
+    p.add_argument("--judge-model", default=None,
+                   help="Modelo del juez VLM de --court-consensus (default "
+                        "segun host: gemma4:e2b local, qwen3-vl:235b cloud).")
+    p.add_argument("--no-judge", action="store_true",
+                   help="Desactiva el juez/validador VLM de --court-consensus "
+                        "(el consenso decide solo por score). Escape si el "
+                        "juez falla o no hay Ollama disponible.")
     p.add_argument("--vit", action="store_true",
                    help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
                         "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
@@ -2018,9 +2060,10 @@ if __name__ == "__main__":
                 "--device-check)")
     if (a.calibration is None and a.court_model is None and
             a.court_seg_model is None and not a.court_motion
-            and a.court_sam is None):
+            and a.court_sam is None and not a.court_consensus):
         p.error("Se requiere --calibration cal.json, --court-model, "
-                "--court-seg-model, --court-motion o --court-sam")
+                "--court-seg-model, --court-motion, --court-sam o "
+                "--court-consensus")
     try:
         run(a.video, a.calibration, a.out, a.stride,
             a.person_conf, a.ball_conf,
@@ -2044,7 +2087,11 @@ if __name__ == "__main__":
             roi_margin_m=a.roi_margin,
             use_roi=not a.no_roi,
             track_court=a.track_court,
-            person_imgsz=a.imgsz)
+            person_imgsz=a.imgsz,
+            court_consensus=a.court_consensus,
+            judge_host=a.judge_host,
+            judge_model=a.judge_model,
+            usar_juez=not a.no_judge)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.
