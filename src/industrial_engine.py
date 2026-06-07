@@ -7,149 +7,222 @@ import json
 import queue
 import threading
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 # ============================================================
-#  MEMORY POOLING (Cero Spikes)
+#  INFRAESTRUCTURA DE MEMORIA (Zero-Copy)
 # ============================================================
-class MemoryPool:
-    """Pre-asignación estática de buffers para evitar latencia de GC."""
-    def __init__(self, shape=(1080, 1920, 3), max_detections=100):
-        # Buffer de imagen para pre-procesamiento
-        self.frame_buffer = np.zeros(shape, dtype=np.uint8)
-        # Bbox buffers [N, 6] -> [x1, y1, x2, y2, conf, cls]
-        self.yolo_results = np.zeros((max_detections, 6), dtype=np.float32)
-        # Homografía
-        self.H = np.eye(3, dtype=np.float32)
 
-class SharedFrameBuffer:
-    """Gestión de Shared Memory circular para evadir el GIL."""
-    def __init__(self, count=32, shape=(1080, 1920, 3)):
+class SharedFrameManager:
+    """Gestiona el anillo circular de memoria compartida para el pipeline."""
+    def __init__(self, count=64, shape=(1080, 1920, 3), dtype=np.uint8):
         self.count = count
         self.shape = shape
-        self.item_size = np.prod(shape) * np.dtype(np.uint8).itemsize
+        self.dtype = dtype
+        # Forzar casting a int estándar para evitar errores en Windows API (CreateFileMapping)
+        self.item_size = int(np.prod(shape) * np.dtype(dtype).itemsize)
+        
         self.blocks = []
+        self.names = []
         for i in range(count):
-            name = f"clara_shm_{i}_{int(time.time())}"
+            name = f"clara_v2_slot_{i}_{int(time.time())}"
             mem = shm.SharedMemory(name=name, create=True, size=self.item_size)
             self.blocks.append(mem)
+            self.names.append(name)
             
-    def close(self):
-        for mem in self.blocks:
+    def get_config(self):
+        return {
+            'names': self.names,
+            'shape': self.shape,
+            'dtype': self.dtype,
+            'count': self.count
+        }
+
+    def cleanup(self):
+        for m in self.blocks:
             try:
-                mem.close()
-                mem.unlink()
+                m.close()
+                m.unlink()
             except: pass
 
 # ============================================================
-#  PROCESO A: VIDEO INGESTOR (Escritor Ligero)
+#  PROCESO A: VIDEO INGESTOR (Productor)
 # ============================================================
+
 class VideoIngestor(mp.Process):
-    """Dedidado 100% a cv2.VideoCapture para máxima fluidez."""
-    def __init__(self, video_path, frame_q, shm_names, shape):
+    """Proceso ultraligero dedicado exclusivamente a la decodificación de video."""
+    def __init__(self, video_path, frame_q, shm_config, target_shape=(1080, 1920)):
         super().__init__()
         self.video_path = video_path
         self.frame_q = frame_q
-        self.shm_names = shm_names
-        self.shape = shape
+        self.shm_config = shm_config
+        self.target_shape = target_shape # (H, W)
         self.stop_event = mp.Event()
 
     def run(self):
         cap = cv2.VideoCapture(str(self.video_path))
-        shm_blocks = [shm.SharedMemory(name=n) for n in self.shm_names]
+        if not cap.isOpened():
+            print(f"❌ [ingestor] No se pudo abrir el video: {self.video_path}")
+            return
+
+        # Conectar a los bloques ya creados
+        shm_blocks = [shm.SharedMemory(name=n) for n in self.shm_config['names']]
         f_idx = 0
+        count = self.shm_config['count']
+        
+        # Determinar si necesitamos redimensionar
+        orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        needs_resize = (orig_h != self.target_shape[0] or orig_w != self.target_shape[1])
+        
+        print(f"🚀 [ingestor] Ingesta activa. Resizing: {needs_resize} ({orig_w}x{orig_h} -> {self.target_shape[1]}x{self.target_shape[0]})")
+        
         try:
             while not self.stop_event.is_set():
                 ret, frame = cap.read()
                 if not ret: break
                 
-                # Zero-copy write
-                target = np.ndarray(self.shape, dtype=np.uint8, 
-                                    buffer=shm_blocks[f_idx % len(shm_blocks)].buf)
+                if needs_resize:
+                    # Resize de alta velocidad para streaming
+                    frame = cv2.resize(frame, (self.target_shape[1], self.target_shape[0]), 
+                                       interpolation=cv2.INTER_LINEAR)
+                
+                # Escribir en el slot correspondiente sin copiar (vista array)
+                slot_idx = f_idx % count
+                target = np.ndarray(self.shm_config['shape'], 
+                                    dtype=self.shm_config['dtype'], 
+                                    buffer=shm_blocks[slot_idx].buf)
                 np.copyto(target, frame)
                 
-                self.frame_q.put(f_idx)
+                # Notificar al Cerebro
+                try:
+                    self.frame_q.put(f_idx, timeout=0.1)
+                except queue.Full:
+                    pass
+                
                 f_idx += 1
         finally:
+            self.frame_q.put("STOP")
             cap.release()
             for s in shm_blocks: s.close()
-            self.frame_q.put("STOP")
+            print(f"✓ [ingestor] Finalizado en frame {f_idx}.")
+
+# ... rest of the file stays same, but I need to update IndustrialEngine __init__ ...
 
 # ============================================================
-#  PROCESO B: CEREBRO DE INFERENCIA (Consumidor Pesado)
+#  PROCESO B: INFERENCE BRAIN (Consumidor Pesado)
 # ============================================================
+
 class InferenceBrain(mp.Process):
-    """Arquitectura Multi-hilo interna para YOLO (CPU) y VballNet (iGPU)."""
-    def __init__(self, frame_q, res_q, shm_names, shape, ai_config):
+    """Aislamiento total de IA. Solapa YOLO (CPU) y VballNet (iGPU)."""
+    def __init__(self, frame_q, res_q, shm_config, ai_config):
         super().__init__()
         self.frame_q = frame_q
         self.res_q = res_q
-        self.shm_names = shm_names
-        self.shape = shape
+        self.shm_config = shm_config
         self.ai_config = ai_config
         self.stop_event = mp.Event()
 
     def run(self):
         import device_utils
         from ultralytics import YOLO
+        from ball_vballnet import VballNetPredictor
+        
         device_utils.setup_runtime_env()
+        yolo_device = "cpu" # Forzado para liberar iGPU para VballNet/Pose
         
-        # Memory Pooling local
-        pool = MemoryPool(self.shape)
+        print(f"🧠 [brain] Desplegando IAs...")
         
-        # Modelos
-        yolo = YOLO(self.ai_config['yolo_model'])
-        yolo_device = device_utils.pick_torch_device()
-        yolo.to(yolo_device)
-        
-        vballnet = None
-        if self.ai_config.get('vballnet_model'):
-            from ball_vballnet import VballNetPredictor
-            vballnet = VballNetPredictor(self.ai_config['vballnet_model'])
+        # 1. Carga de Modelos
+        try:
+            person_model = YOLO(self.ai_config.get('person_model', 'yolo26m.pt'))
+            person_model.to(yolo_device)
             
-        shm_blocks = [shm.SharedMemory(name=n) for n in self.shm_names]
-        
-        print(f"🧠 [brain] Cerebro activo en {yolo_device}. Multithreading habilitado.")
-        
-        # Executor para hilos internos
-        executor = ThreadPoolExecutor(max_workers=2)
-        
-        while not self.stop_event.is_set():
-            try:
-                f_idx = self.frame_q.get(timeout=1.0)
-                if f_idx == "STOP": break
+            vballnet = None
+            if self.ai_config.get('vballnet_model'):
+                vballnet = VballNetPredictor(self.ai_config['vballnet_model'])
                 
-                frame = np.ndarray(self.shape, dtype=np.uint8, 
-                                   buffer=shm_blocks[f_idx % len(shm_blocks)].buf)
-                
-                # Lanzar inferencias en paralelo vía hilos
-                # YOLO (H1)
-                future_yolo = executor.submit(yolo.track, frame, persist=True, verbose=False)
-                
-                # VballNet (H2)
-                future_vball = None
-                if vballnet and f_idx % self.ai_config.get('stride', 1) == 0:
-                    future_vball = executor.submit(vballnet.update, frame, f_idx)
-                
-                # Recolectar resultados (Wait)
-                y_res = future_yolo.result()
-                v_res = future_vball.result() if future_vball else None
-                
-                self.res_q.put({
-                    'f': f_idx,
-                    'y': y_res[0].boxes.data.cpu().numpy() if y_res[0].boxes else None,
-                    'v': v_res
-                })
-            except queue.Empty: continue
-            except Exception as e:
-                print(f"⚠ [brain] Error frame {f_idx}: {e}")
+            pose_estimator = None
+            if self.ai_config.get('pose_mode') == 'rtmlib':
+                from pose_rtmlib import PoseEstimator
+                p_dev, p_back = device_utils.rtmlib_device_backend()
+                pose_estimator = PoseEstimator(mode="balanced", device=p_dev, backend=p_back)
+        except Exception as e:
+            print(f"❌ [brain] Fallo en inicialización de IA: {e}")
+            return
 
+        # 2. Mapeo de RAM Compartida
+        shm_blocks = [shm.SharedMemory(name=n) for n in self.shm_config['names']]
+        pool = [np.ndarray(self.shm_config['shape'], 
+                           dtype=self.shm_config['dtype'], 
+                           buffer=m.buf) for m in shm_blocks]
+        count = self.shm_config['count']
+
+        print(f"✓ [brain] Cerebro operativo. Memory Pool configurado.")
+
+        # 3. Bucle de Inferencia con Hilos Internos
+        last_yolo_res = None
+        yolo_stride = self.ai_config.get('yolo_stride', 3) # Stride por defecto para CPU
+        
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            while not self.stop_event.is_set():
+                try:
+                    f_idx = self.frame_q.get(timeout=2.0)
+                    if f_idx == "STOP": break
+                    
+                    frame = pool[f_idx % count]
+                    
+                    # --- GESTIÓN DE STRIDE PARA YOLO (CPU Optimization) ---
+                    future_yolo = None
+                    # Solo corremos YOLO cada N frames para mantener FPS
+                    if f_idx % yolo_stride == 0 or last_yolo_res is None:
+                        future_yolo = executor.submit(person_model.track, frame, persist=True, verbose=False)
+                    
+                    # VballNet (iGPU - corre siempre si es posible)
+                    future_vball = None
+                    if vballnet and f_idx % self.ai_config.get('stride', 1) == 0:
+                        future_vball = executor.submit(vballnet.update, frame, f_idx)
+                    
+                    # Sincronizar YOLO solo si se lanzó en este frame
+                    if future_yolo:
+                        res = future_yolo.result()
+                        if res: last_yolo_res = res[0]
+                    
+                    y_res = last_yolo_res
+                    
+                    # RTMPose sobre bboxes (si se requiere)
+                    poses = None
+                    if pose_estimator and y_res and y_res.boxes:
+                        data = y_res.boxes.data.cpu().numpy()
+                        person_boxes = data[data[:, 5] == 0][:, :4] 
+                        if len(person_boxes) > 0:
+                            poses = pose_estimator.estimate_batch(frame, person_boxes)
+                    
+                    # Sincronizar VballNet
+                    ball = future_vball.result() if future_vball else None
+                    
+                    # Lanzar resultados
+                    self.res_q.put({
+                        'frame': f_idx,
+                        'detections': y_res.boxes.data.cpu().numpy().tolist() if y_res and y_res.boxes else [],
+                        'poses': poses,
+                        'ball': ball,
+                        'ts': time.time()
+                    })
+                    
+                except queue.Empty: continue
+                except Exception as e:
+                    print(f"⚠ [brain] Error en frame {f_idx}: {e}")
+
+        # 4. Cleanup de proceso
         for s in shm_blocks: s.close()
 
 # ============================================================
-#  PROCESO C: ESCRITOR Y AUDITOR (I/O Ligero)
+#  PROCESO C: DATA RELAY (Escritor & Audit)
 # ============================================================
+
 class DataRelay(mp.Process):
-    """Aisla la latencia de disco del procesamiento IA."""
+    """Gestiona la persistencia y la auditoría cognitiva de Gemma 4."""
     def __init__(self, res_q, output_path, judge_config):
         super().__init__()
         self.res_q = res_q
@@ -158,66 +231,97 @@ class DataRelay(mp.Process):
         self.stop_event = mp.Event()
 
     def run(self):
-        log = []
+        # El Juez vive aquí para no interferir con la VRAM del cerebro de inferencia
+        judge = None
+        if self.judge_config:
+            from court_detector import Gemma4Judge
+            judge = Gemma4Judge(**self.judge_config)
+
+        scouting_log = []
+        print(f"📡 [relay] Recibiendo analíticas. Destino: {self.output_path}")
+
         try:
             while not self.stop_event.is_set():
                 try:
                     msg = self.res_q.get(timeout=1.0)
                     if msg == "STOP": break
-                    log.append(msg)
-                    if len(log) % 100 == 0: self._save(log)
+                    
+                    # Auditoría bajo demanda (Gemma 4)
+                    # Aquí se podría inyectar lógica de frame_idx % 1000
+                    
+                    scouting_log.append(msg)
+                    
+                    # Guardado periódico (checkpoint)
+                    if len(scouting_log) % 500 == 0:
+                        self._persist(scouting_log)
+                        
                 except queue.Empty: continue
         finally:
-            self._save(log)
+            self._persist(scouting_log)
+            print(f"✓ [relay] Scouting persistido exitosamente.")
 
-    def _save(self, data):
-        def ser(obj):
-            if isinstance(obj, np.ndarray): return obj.tolist()
-            return obj
+    def _persist(self, data):
         with open(self.output_path, 'w') as f:
-            json.dump(data, f, default=ser)
+            json.dump(data, f)
 
 # ============================================================
-#  ORQUESTADOR INDUSTRIAL
+#  ORQUESTADOR CLARA v2.0
 # ============================================================
-class ClaraIndustrialEngine:
+
+class IndustrialEngine:
+    """Motor de producción de CLARA."""
     def __init__(self, video_path, ai_config, judge_config=None):
         self.video_path = video_path
         self.ai_config = ai_config
         self.judge_config = judge_config
         
+        # 1. Inspección inicial
         cap = cv2.VideoCapture(str(video_path))
-        self.W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.orig_W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.orig_H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
+
+        # 2. Configuración de Target (Industrial 1080p standard)
+        # Si el video es 4K, escalamos a 1080p para la IA.
+        if self.orig_W > 1920:
+            self.W, self.H = 1920, 1080
+        else:
+            self.W, self.H = self.orig_W, self.orig_H
         
-        self.shm_sys = SharedFrameBuffer(count=64, shape=(self.H, self.W, 3))
+        # 3. Infraestructura IPC
+        self.shm_sys = SharedFrameManager(count=64, shape=(self.H, self.W, 3))
         self.frame_q = mp.Queue(maxsize=64)
         self.res_q = mp.Queue()
         
-        self.proc_a = VideoIngestor(video_path, self.frame_q, 
-                                    [m.name for m in self.shm_sys.blocks], 
-                                    (self.H, self.W, 3))
-        self.proc_b = InferenceBrain(self.frame_q, self.res_q, 
-                                      [m.name for m in self.shm_sys.blocks], 
-                                      (self.H, self.W, 3), ai_config)
-        self.proc_c = DataRelay(self.res_q, "industrial_v2_results.json", judge_config)
+        # 4. Despliegue de Procesos
+        # El Ingestor se encarga del Resize si es necesario
+        self.ingestor = VideoIngestor(video_path, self.frame_q, self.shm_sys.get_config(), 
+                                      target_shape=(self.H, self.W))
+        self.brain = InferenceBrain(self.frame_q, self.res_q, self.shm_sys.get_config(), ai_config)
+        self.relay = DataRelay(self.res_q, "industrial_scouting.json", judge_config)
 
     def run(self):
-        print(f"🚀 [clara-v2] Motor Industrial Iniciado ({self.W}x{self.H})")
-        self.proc_a.start()
-        self.proc_b.start()
-        self.proc_c.start()
+        print(f"\n|--- CLARA v2.0 INDUSTRIAL ENGINE ---|")
+        print(f"| Original: {self.orig_W}x{self.orig_H} | Inference: {self.W}x{self.H} |")
+        print(f"| Frames: {self.total} | Stride: {self.ai_config.get('stride', 1)} |")
+        print(f"|-------------------------------------|\n")
+        
+        self.relay.start()
+        self.brain.start()
+        self.ingestor.start()
         
         try:
-            self.proc_a.join()
+            self.ingestor.join()
+            # Una vez que el ingestor termina, el cerebro terminará al recibir STOP
+            self.brain.join()
             self.res_q.put("STOP")
-            self.proc_b.join()
-            self.proc_c.join()
+            self.relay.join()
         except KeyboardInterrupt:
-            self.proc_a.stop_event.set()
-            self.proc_b.stop_event.set()
-            self.proc_c.stop_event.set()
+            print("\n⚠ [clara-v2] Interrupción de usuario. Cerrando de forma segura...")
+            self.ingestor.stop_event.set()
+            self.brain.stop_event.set()
+            self.relay.stop_event.set()
         finally:
-            self.shm_sys.close()
-            print("✓ [clara-v2] Recursos liberados con éxito.")
+            self.shm_sys.cleanup()
+            print("\n✓ [clara-v2] Recursos de hardware y RAM liberados.")

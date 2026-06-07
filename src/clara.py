@@ -1151,6 +1151,32 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print("\n[info] Proceso industrial finalizado. Analíticas guardadas en industrial_results.json")
         return
 
+    # --- MODO INDUSTRIAL (v2.0) ---
+    if getattr(args, "industrial", False):
+        from industrial_engine import IndustrialEngine
+        
+        # Configuración de IA para el cerebro de inferencia
+        ai_config = {
+            'person_model': person_model_path or "yolo11n.pt", # YOLO26m en el script legacy es yolo11n o similar
+            'vballnet_model': vballnet_model,
+            'vball_threshold': ball_conf,
+            'stride': vballnet_stride,
+            'pose_mode': 'rtmlib' if not getattr(args, "no_pose", False) else None
+        }
+        
+        judge_config = None
+        if usar_juez:
+            judge_config = {
+                'model': judge_model,
+                'host': judge_host
+            }
+            
+        engine = IndustrialEngine(video_path, ai_config, judge_config)
+        engine.run()
+        
+        print("\n[info] Proceso industrial finalizado. Analíticas guardadas en industrial_scouting.json")
+        return
+
     # Inicialización del pipeline asíncrono y paralelo (Fase 3 - Legacy/Async)
     reader = AsyncFrameReader(video_path).start()
     pool = InferencePool()
