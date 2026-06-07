@@ -358,32 +358,53 @@ class CourtSegmenter:
             overrides["device"] = device
         self.predictor = SAM3SemanticPredictor(overrides=overrides)
 
-    def court_mask(self, image_path: str, prompts: Sequence[str],
-                   image: Optional[np.ndarray] = None) -> np.ndarray:
-        """Return a uint8 0/255 mask = union of all instances for the prompts,
-        keeping only the largest connected component (the court floor).
-
-        image: el frame YA decodificado (opcional). Evita el cv2.imread
-        redundante — el llamador (auto_calibrate_sam) ya tiene el frame en
-        memoria y solo necesitamos h,w para el lienzo de la unión.
-        """
-        self.predictor.set_image(image_path)
-        results = self.predictor(text=list(prompts))
-        img = image if image is not None else cv2.imread(image_path)
-        h, w = img.shape[:2]
-        union = np.zeros((h, w), np.uint8)
-
-        r0 = results[0] if isinstance(results, (list, tuple)) else results
-        masks = getattr(r0, "masks", None)
-        if masks is not None and getattr(masks, "data", None) is not None:
-            for m in masks.data.cpu().numpy():
+    def court_mask_from_box(self, frame: np.ndarray, box: Sequence[float]) -> Optional[np.ndarray]:
+        """Genera una máscara binaria para una caja específica usando SAM."""
+        h, w = frame.shape[:2]
+        # Bbox format: [x1, y1, x2, y2]
+        try:
+            # SAM3 en ultralytics permite pasar bboxes directas
+            results = self.predictor(image=frame, bboxes=[box])
+            r0 = results[0] if isinstance(results, (list, tuple)) else results
+            masks = getattr(r0, "masks", None)
+            if masks is not None and getattr(masks, "data", None) is not None:
+                m = masks.data[0].cpu().numpy()
                 mm = (m > 0.5).astype(np.uint8)
                 if mm.shape[:2] != (h, w):
                     mm = cv2.resize(mm, (w, h), interpolation=cv2.INTER_NEAREST)
-                union |= mm
-        union *= 255
+                return mm * 255
+        except:
+            pass
+        return None
 
-        # Cerrar huecos (jugadoras) y PUENTEAR piezas cercanas (madera + zonas
+    def court_mask(self, frame_path_or_img, prompts, image=None):
+        """Genera una máscara de la cancha por prompts de texto.
+        frame_path_or_img: ruta al .jpg o np.array BGR.
+        prompts: lista de strings (ej: ['volleyball court', 'court floor']).
+        """
+        import cv2
+        if isinstance(frame_path_or_img, (str, Path)):
+            img = cv2.imread(str(frame_path_or_img))
+        else:
+            img = frame_path_or_img
+        
+        # SAM3 en ultralytics permite pasar prompts de texto directos
+        results = self.predictor(image=img, texts=list(prompts))
+        r0 = results[0] if isinstance(results, (list, tuple)) else results
+        masks = getattr(r0, "masks", None)
+        if masks is None or getattr(masks, "data", None) is None:
+            return np.zeros(img.shape[:2], np.uint8)
+        
+        # Union de todas las mascaras que pasen el conf
+        data = masks.data.cpu().numpy()
+        union = np.zeros(img.shape[:2], np.uint8)
+        for i in range(len(data)):
+            m = (data[i] > 0.5).astype(np.uint8) * 255
+            if m.shape[:2] != img.shape[:2]:
+                m = cv2.resize(m, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+            union = cv2.bitwise_or(union, m)
+
+        # Cierre morfológico agresivo (para unir las líneas de saque y marcas
         # pintadas que SAM segmenta por separado) antes de quedarnos con el
         # componente mayor -> apunta a cobertura de cancha COMPLETA, no parcial.
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (81, 81))

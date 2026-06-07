@@ -207,6 +207,19 @@ def torch_accelerators():
     return avail
 
 
+def setup_runtime_env():
+    """
+    Configura variables de entorno para evitar picos de CPU y colisiones de hilos.
+    Evita que las librerías de álgebra lineal (BLAS/MKL) lancen demasiados hilos
+    internos que compitan con nuestro ThreadPool de inferencia.
+    """
+    import os
+    os.environ["OMP_NUM_THREADS"] = "2"
+    os.environ["MKL_NUM_THREADS"] = "2"
+    os.environ["NUMEXPR_NUM_THREADS"] = "2"
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "2"
+
+
 def pick_torch_device(prefer=None):
     """Device string de PyTorch: 'cuda' | 'mps' | 'xpu' | 'cpu'.
 

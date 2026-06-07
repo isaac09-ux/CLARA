@@ -39,6 +39,10 @@ import numpy as np
 import json
 import argparse
 import sys
+import time
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from collections import defaultdict, Counter
 from ultralytics import YOLO
@@ -132,8 +136,108 @@ def validate_calibration(cal, source="cal.json"):
 
 
 def project(H, x, y):
-    pt = np.array([[[x, y]]], dtype=np.float32)
-    return cv2.perspectiveTransform(pt, np.array(H))[0][0]
+    """Proyecta un solo punto usando la homografía H (numpy 3x3).
+    Optimizado con aritmética directa para evitar el overhead de cv2 y la
+    re-conversión de H a np.array en cada llamada."""
+    w = H[2, 0] * x + H[2, 1] * y + H[2, 2]
+    if abs(w) < 1e-9:
+        return (0.0, 0.0)
+    return (
+        (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / w,
+        (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / w
+    )
+
+
+def project_batch(H, pts):
+    """Proyecta múltiples puntos (N, 2) usando la homografía H.
+    Vectorizado en OpenCV para máximo rendimiento en lotes."""
+    if len(pts) == 0:
+        return np.empty((0, 2))
+    pts_arr = np.asarray(pts, dtype=np.float32).reshape(-1, 1, 2)
+    return cv2.perspectiveTransform(pts_arr, H).reshape(-1, 2)
+
+
+class AsyncFrameReader:
+    def __init__(self, video_path, queue_size=64):
+        """Hilo productor industrial con Backpressure para evitar desborde de RAM."""
+        self.cap = cv2.VideoCapture(str(video_path))
+        self.q = queue.Queue(maxsize=queue_size)
+        self.stopped = False
+        self.cond = threading.Condition()
+        self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.thread = threading.Thread(target=self._produce, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def _produce(self):
+        while not self.stopped:
+            with self.cond:
+                while self.q.full() and not self.stopped:
+                    self.cond.wait(timeout=0.1)
+                if self.stopped: break
+                
+                ok, frame = self.cap.read()
+                if not ok:
+                    self.stopped = True
+                    self.cond.notify_all()
+                    break
+                self.q.put(frame)
+                self.cond.notify_all()
+
+    def get(self):
+        with self.cond:
+            while self.q.empty() and not self.stopped:
+                if not self.cond.wait(timeout=5.0): return None
+            if self.q.empty(): return None
+            frame = self.q.get()
+            self.cond.notify_all()
+            return frame
+
+    def stop(self):
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
+        self.cap.release()
+
+
+class InferenceWorker:
+    """Aisla fallos de modelos locales (YOLO, VballNet, Pose) para evitar crashes globales."""
+    def __init__(self, executor):
+        self.executor = executor
+
+    def safe_submit(self, fn, *args, **kwargs):
+        return self.executor.submit(self._wrap_safe, fn, *args, **kwargs)
+
+    @staticmethod
+    def _wrap_safe(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            # Registro industrial de errores sin detener el pipeline
+            print(f"⚠ [WORKER ERROR] {type(e).__name__}: {e}")
+            return None
+
+
+class InferencePool:
+    def __init__(self, max_detections=64):
+        """Pre-asignación de matrices para evitar picos de Garbage Collector."""
+        self.pts_buffer = np.zeros((max_detections, 1, 2), dtype=np.float32)
+        self.out_buffer = np.zeros((max_detections, 1, 2), dtype=np.float32)
+
+    def project_fast(self, H, pts):
+        """Versión zero-copy de project_batch."""
+        n = len(pts)
+        if n == 0:
+            return np.empty((0, 2), dtype=np.float32)
+        if n > len(self.pts_buffer):
+            return project_batch(H, pts)
+        
+        self.pts_buffer[:n, 0, :] = pts
+        cv2.perspectiveTransform(self.pts_buffer[:n], H.astype(np.float32), 
+                                 dst=self.out_buffer[:n])
+        return self.out_buffer[:n].reshape(-1, 2)
 
 
 def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
@@ -228,10 +332,9 @@ def point_in_polygon(px, py, polygon):
 
     UNIFICADO: única prueba punto-en-polígono de CLARA. La usan tanto el ROI
     de jugadoras (court_roi_polygon — trapecio en perspectiva) como el filtro
-    del balón (ball_valid_region — bbox recto con headroom). Antes había dos
-    implementaciones (point_in_roi con cv2 y point_in_polygon con ray-casting);
-    esta las reemplaza. Acepta el polígono como np.array (N,2) o lista de
-    (x,y), en float o int. polygon None => sin filtro => todo pasa.
+    del balón (ball_valid_region — bbox recto con headroom). Acepta el polígono
+    como np.array (N,2) o lista de (x,y), en float o int. polygon None => sin
+    filtro => todo pasa.
     """
     if polygon is None:
         return True
@@ -391,45 +494,61 @@ def _vballnet_cache_key(video_path, model_path, threshold, stride):
     return sig
 
 
+def _load_vballnet_cache(video_path, model_path, threshold, stride, cache_path=None):
+    if cache_path is None:
+        cache_path = Path(video_path).with_suffix(".vballnet_cache.json")
+    cache_path = Path(cache_path)
+    if not cache_path.exists():
+        return None
+    key = _vballnet_cache_key(video_path, model_path, threshold, stride)
+    try:
+        with open(cache_path) as f:
+            cached = json.load(f)
+        if cached.get("key") == key:
+            return cached["detections"]
+    except:
+        pass
+    return None
+
+
+def _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
+                         cache_path=None):
+    if cache_path is None:
+        cache_path = Path(video_path).with_suffix(".vballnet_cache.json")
+    cache_path = Path(cache_path)
+    key = _vballnet_cache_key(video_path, model_path, threshold, stride)
+    try:
+        tmp = cache_path.with_name(cache_path.name + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump({"key": key, "detections": raw}, f)
+        tmp.replace(cache_path)
+        return True
+    except:
+        return False
+
+
 def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
                             use_cache=True, cache_path=None, device=None):
     """detect_balls envuelto en cache de disco. Devuelve la lista cruda de
     detecciones (frame, x, y, radius, confidence)."""
     from ball_vballnet import detect_balls
 
-    if cache_path is None:
-        cache_path = Path(video_path).with_suffix(".vballnet_cache.json")
-    cache_path = Path(cache_path)
-    key = _vballnet_cache_key(video_path, model_path, threshold, stride)
-
-    if use_cache and cache_path.exists():
-        try:
-            with open(cache_path) as f:
-                cached = json.load(f)
-            if cached.get("key") == key:
-                dets = cached["detections"]
-                print(f"[VballNet] cache HIT: {len(dets)} detecciones desde "
-                      f"{cache_path.name} — saltando la pasada")
-                return dets
-            print("[VballNet] cache existe pero cambió video/modelo/stride — "
-                  "recomputando")
-        except (json.JSONDecodeError, KeyError, OSError) as e:
-            print(f"[VballNet] cache ilegible ({e}) — recomputando")
+    if use_cache:
+        dets = _load_vballnet_cache(video_path, model_path, threshold, stride,
+                                    cache_path=cache_path)
+        if dets is not None:
+            print(f"[VballNet] cache HIT: {len(dets)} detecciones — "
+                  "saltando la pasada")
+            return dets
 
     raw = detect_balls(video_path, model_path,
                        threshold=threshold, stride=stride, verbose=verbose,
                        device=device)
 
     if use_cache:
-        try:
-            tmp = cache_path.with_name(cache_path.name + ".tmp")
-            with open(tmp, "w") as f:
-                json.dump({"key": key, "detections": raw}, f)
-            tmp.replace(cache_path)   # escritura atómica: un crash no corrompe
-            print(f"[VballNet] cache guardado → {cache_path.name} "
-                  f"({len(raw)} detecciones)")
-        except OSError as e:
-            print(f"[VballNet] no se pudo guardar cache ({e}) — continúo")
+        if _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
+                                cache_path=cache_path):
+            print(f"[VballNet] cache guardado ({len(raw)} detecciones)")
 
     return raw
 
@@ -760,7 +879,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 video_path, weights=court_sam,
                 judge_host=judge_host, judge_model=judge_model,
                 usar_juez=usar_juez,
-                qc_path=str(out / "cal_check.jpg"))
+                qc_path=str(out / "cal_check.jpg"),
+                locator_model=locator_model)
 
         # Fallback por SAM3 SOLO: segmenta el PISO con prompt de texto (ignora
         # las lineas de basket que envenenan a los otros metodos). Lento en
@@ -971,112 +1091,260 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # frame, el IoU cae por debajo de match_thresh y ByteTrack crea un
     # ID nuevo -> tracks fragmentados. El submuestreo para analitica se
     # hace DESPUES, en el loop, no aqui.
-    # Resolución de detección. El default de YOLO (640) downscalea frames anchos
+    # Configura afinidad y variables de entorno para threading
+    device_utils.setup_runtime_env()
+
+    # RESOLUCIÓN de detección. El default de YOLO (640) downscalea frames anchos
     # y PIERDE a las jugadoras chicas del fondo (vista frontal/lejana): a 640 se
     # detectan ~la mitad de las lejanas que a tamaño nativo. Auto = lado mayor
     # del frame, cap 1280 (sweet spot recall/velocidad en CPU). --imgsz lo fija.
     eff_imgsz = person_imgsz if person_imgsz else min(max(int(W), int(Hf)), 1280)
-    results = person_model.track(
-        source=video_path,
-        persist=True,
-        tracker=tracker_arg,
-        classes=classes_to_track,
-        conf=min(person_conf, ball_conf),
-        device=yolo_device,
-        imgsz=eff_imgsz,
-        verbose=False,
-        stream=True,
-    )
 
-    for frame_idx, r in enumerate(results):
-        # Cal adaptable: actualizar H con flujo óptico en CADA frame (desplaz.
-        # chico = tracking estable), aunque la analítica solo muestree a stride.
-        if track_court:
-            _fimg = getattr(r, "orig_img", None)
-            if _fimg is not None:
+    # Optimización Fase 2: Cargar modelo de balón antes del loop para procesar en una sola pasada.
+    ball_model = None
+    if ball_detector == "yolo" and ball_model_path:
+        ball_model = YOLO(ball_model_path)
+        if yolo_device != "cpu":
+            try:
+                ball_model.to(yolo_device)
+            except: pass
+
+    # Fusión Fase 2: VballNet en tiempo real si no hay cache
+    vballnet_predictor = None
+    vballnet_new_raw_dets = []
+    vballnet_cached_dets = None
+    if ball_detector == "vballnet":
+        vballnet_cached_dets = _load_vballnet_cache(video_path, vballnet_model,
+                                                    vballnet_threshold,
+                                                    vballnet_stride)
+        if vballnet_cached_dets is not None:
+            print(f"[VballNet] cache HIT: {len(vballnet_cached_dets)} detecciones "
+                  "— proyectando en el loop")
+        else:
+            from ball_vballnet import VballNetPredictor
+            vballnet_predictor = VballNetPredictor(vballnet_model,
+                                                   threshold=vballnet_threshold)
+            print(f"[VballNet] Iniciando predictor para fusión en tiempo real...")
+
+    # --- MODO INDUSTRIAL (v2.0) ---
+    if getattr(args, "industrial", False):
+        from industrial_engine import IndustrialEngine
+        
+        # Configuración para el motor industrial
+        ind_config = {
+            'person_model': person_model_path or "yolo11n.pt",
+            'vballnet_model': vballnet_model,
+            'vball_stride': vballnet_stride,
+            'yolo_device': yolo_device
+        }
+        
+        judge_config = None
+        if usar_juez:
+            judge_config = {
+                'model': judge_model,
+                'host': judge_host
+            }
+            
+        engine = IndustrialEngine(video_path, ind_config, judge_config)
+        engine.run()
+        
+        print("\n[info] Proceso industrial finalizado. Analíticas guardadas en industrial_results.json")
+        return
+
+    # Inicialización del pipeline asíncrono y paralelo (Fase 3 - Legacy/Async)
+    reader = AsyncFrameReader(video_path).start()
+    pool = InferencePool()
+    executor = ThreadPoolExecutor(max_workers=3) # +1 para el Juez asíncrono
+    
+    # Juez VLM asíncrono (Fase 4: Gemma 4)
+    judge = None
+    if usar_juez:
+        from court_detector import Gemma4Judge
+        judge = Gemma4Judge(model=judge_model, host=judge_host)
+    
+    current_audit_future = None
+    current_score = cal.get("auto_calibration", {}).get("interior_score", 0.7)
+
+    try:
+        for frame_idx in range(total_frames):
+            frame_img = reader.get()
+            if frame_img is None:
+                break
+
+            # Disparo paralelo de inferencia (CPU vs GPU/DML)
+            # 1. YOLO Tracker (Estado secuencial)
+            future_yolo = executor.submit(person_model.track, frame_img, 
+                                          persist=True, tracker=tracker_arg,
+                                          classes=classes_to_track,
+                                          conf=min(person_conf, ball_conf),
+                                          device=yolo_device, imgsz=eff_imgsz,
+                                          verbose=False)
+            
+            # 2. VballNet (Independiente)
+            future_vball = None
+            if vballnet_predictor and frame_idx % vballnet_stride == 0:
+                future_vball = executor.submit(vballnet_predictor.update, 
+                                                frame_img, frame_idx)
+
+            # 3. Auditoría Cognitiva (Asíncrona y solo en puntos críticos)
+            if judge and current_audit_future is None and (frame_idx % 1000 == 0 or current_score < 0.45):
+                # Usamos una copia del frame para no bloquear el pipeline
+                current_audit_future = executor.submit(judge.audit_result, 
+                                                        frame_img.copy(), 
+                                                        cal.get("pixel_corners", []), 
+                                                        current_score)
+
+            # Recolectar resultados de YOLO
+            r = future_yolo.result()[0]
+            
+            # Revisar si terminó una auditoría VLM
+            if current_audit_future and current_audit_future.done():
+                status, razon = current_audit_future.result()
+                if status == "RED":
+                    print(f"\n✗ [BREACH] Gemma 4 rechazó la calibración: {razon}")
+                    # Bloqueo industrial: detenemos el proceso para evitar datos basura
+                    break
+                elif status == "YELLOW" and verbose:
+                    print(f"\n⚠ [ALERTA] Gemma 4 advierte: {razon}")
+                current_audit_future = None
+
+            # 1. Cal adaptable: actualizar H con flujo óptico en CADA frame (desplaz.
+            # chico = tracking estable), aunque la analítica solo muestree a stride.
+            if track_court:
                 if _court_tracker is None:
                     from court_tracker import CourtTracker
-                    _court_tracker = CourtTracker(_fimg, H_base, court_w,
+                    _court_tracker = CourtTracker(frame_img, H_base, court_w,
                                                   court_h, ppm)
-                else:
-                    H = _court_tracker.update(_fimg)
-        # ByteTrack ya proceso este frame y actualizo sus IDs internamente
-        # (basta con consumir `r` del generador). Solo recolectamos un
-        # sample para analitica cada `stride` frames: el tracking necesita
-        # continuidad total, la analitica de zonas/heatmap no.
-        if frame_idx % stride != 0:
-            continue
-        actual_frame = frame_idx
-        # Con cal adaptable, el ROI (trapecio de cancha en imagen) se recalcula
-        # con la H actual del frame — sigue a la cámara.
-        if track_court and use_roi:
-            roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m)
+                H = _court_tracker.update(frame_img)
 
-        if r.boxes is not None:
-            cls = r.boxes.cls.int().cpu().tolist()
-            xyxy = r.boxes.xyxy.cpu().numpy()
-            confs = r.boxes.conf.cpu().tolist()
-            ids = (r.boxes.id.int().cpu().tolist()
-                   if r.boxes.id is not None else [None] * len(cls))
-
-            valid_persons = []
-            for c, box, conf, tid in zip(cls, xyxy, confs, ids):
-                x1, y1, x2, y2 = box
-                cx = (x1 + x2) / 2.0
-                ground_y = y2 if c == 0 else (y1 + y2) / 2.0
-                cx_m, cy_m = project(H, cx, ground_y)
-                court_x = float(cx_m) / ppm
-                court_y = float(cy_m) / ppm
-
-                if c == 0:
-                    if conf < person_conf or tid is None:
-                        continue
-                    status, _ = classify_detection(
-                        box, Hf, W, court_horizon_y,
-                        max_h_ratio, max_w_ratio, is_ball=False,
-                    )
-                    if status != "ok":
-                        rejected_counts[status] += 1
-                        continue
-                    # ROI en espacio de imagen: el punto de pie debe caer
-                    # dentro de la zona de juego. Filtra público/banca/equipo
-                    # lejano que is_in_court() deja pasar (ver court_roi_polygon).
-                    if not point_in_polygon(cx, ground_y, roi_poly):
-                        rejected_counts["fg_outside_roi"] += 1
-                        continue
-                    sample = {
-                        "frame": actual_frame,
-                        "court_x": court_x, "court_y": court_y,
-                        "conf": conf,
-                        "bbox": [float(x1), float(y1), float(x2), float(y2)],
-                    }
-                    raw_tracks[tid].append(sample)
-                    if pose_estimator or vit_embedder:
-                        valid_persons.append((tid, sample,
-                                              [float(x1), float(y1),
-                                               float(x2), float(y2)]))
-                elif c == 32 and ball_detector == "yolo" and conf >= ball_conf:
-                    status, _ = classify_detection(
-                        box, Hf, W, court_horizon_y,
-                        max_h_ratio, max_w_ratio, is_ball=True,
-                    )
-                    if status != "ok":
-                        rejected_counts[f"ball_{status}"] += 1
-                        continue
+            # 2. Fusión Fase 2: VballNet (si no hay cache)
+            if future_vball:
+                det = future_yolo.result() # Wait for vball if needed
+                det = future_vball.result()
+                if det:
+                    vballnet_new_raw_dets.append(det)
+                    cx_m, cy_m = project(H, det["x"], det["y"])
                     ball_detections.append({
-                        "frame": actual_frame,
-                        # cx / ground_y = centro del bbox del balón (px).
-                        "img_x": float(cx), "img_y": float(ground_y),
-                        "court_x": court_x, "court_y": court_y,
-                        "conf": conf,
+                        "frame": det["frame"],
+                        "img_x": float(det["x"]), "img_y": float(det["y"]),
+                        "court_x": float(cx_m) / ppm,
+                        "court_y": float(cy_m) / ppm,
+                        "conf": det["confidence"],
                     })
 
-            if pose_estimator and valid_persons:
-                # ultralytics ya tiene el frame decodificado; usarlo directo
-                # es O(1) vs. seek aleatorio con cap.set(POS_FRAMES) que
-                # invalida el cache del decodificador en cada muestra.
-                frame_img = getattr(r, "orig_img", None)
-                if frame_img is not None:
+            # 3. Inyectar VballNet desde cache si existe (para proyectar con H actual)
+            if vballnet_cached_dets:
+                while vballnet_cached_dets and vballnet_cached_dets[0]["frame"] <= frame_idx:
+                    d = vballnet_cached_dets.pop(0)
+                    if d["frame"] == frame_idx:
+                        cx_m, cy_m = project(H, d["x"], d["y"])
+                        ball_detections.append({
+                            "frame": d["frame"],
+                            "img_x": float(d["x"]), "img_y": float(d["y"]),
+                            "court_x": float(cx_m) / ppm,
+                            "court_y": float(cy_m) / ppm,
+                            "conf": d["confidence"],
+                        })
+
+            # Solo recolectamos un sample para analitica cada `stride` frames
+            if frame_idx % stride != 0:
+                continue
+            actual_frame = frame_idx
+
+            if track_court and use_roi:
+                roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m)
+
+            if r.boxes is not None:
+                cls = r.boxes.cls.int().cpu().tolist()
+                xyxy = r.boxes.xyxy.cpu().numpy()
+                confs = r.boxes.conf.cpu().tolist()
+                ids = (r.boxes.id.int().cpu().tolist()
+                       if r.boxes.id is not None else [None] * len(cls))
+
+                # Optimización Fase 3: Proyección fast (Memory Pooling)
+                pts_to_project = []
+                for c, box in zip(cls, xyxy):
+                    x1, y1, x2, y2 = box
+                    cx = (x1 + x2) / 2.0
+                    gy = y2 if c == 0 else (y1 + y2) / 2.0
+                    pts_to_project.append([cx, gy])
+                
+                projected = pool.project_fast(H, pts_to_project)
+                
+                if ball_model is not None:
+                    ball_res = ball_model(frame_img, verbose=False, conf=ball_conf)[0]
+                    if ball_res.boxes is not None and len(ball_res.boxes) > 0:
+                        for box, conf in zip(ball_res.boxes.xyxy.cpu().numpy(),
+                                             ball_res.boxes.conf.cpu().tolist()):
+                            x1, y1, x2, y2 = box
+                            status, _ = classify_detection(
+                                box, Hf, W, court_horizon_y,
+                                max_h_ratio, max_w_ratio, is_ball=True,
+                            )
+                            if status != "ok":
+                                rejected_counts[f"ball_{status}"] += 1
+                                continue
+                            cx = (x1 + x2) / 2.0
+                            cy = (y1 + y2) / 2.0
+                            cx_m, cy_m = project(H, cx, cy)
+                            ball_detections.append({
+                                "frame": actual_frame,
+                                "img_x": float(cx), "img_y": float(cy),
+                                "court_x": float(cx_m) / ppm,
+                                "court_y": float(cy_m) / ppm,
+                                "conf": conf,
+                            })
+
+                valid_persons = []
+                for i, (c, box, conf, tid) in enumerate(zip(cls, xyxy, confs, ids)):
+                    x1, y1, x2, y2 = box
+                    cx_m, cy_m = projected[i]
+                    court_x = float(cx_m) / ppm
+                    court_y = float(cy_m) / ppm
+
+                    if c == 0:
+                        if conf < person_conf or tid is None:
+                            continue
+                        status, _ = classify_detection(
+                            box, Hf, W, court_horizon_y,
+                            max_h_ratio, max_w_ratio, is_ball=False,
+                        )
+                        if status != "ok":
+                            rejected_counts[status] += 1
+                            continue
+                        cx = (x1 + x2) / 2.0
+                        if not point_in_polygon(cx, y2, roi_poly):
+                            rejected_counts["fg_outside_roi"] += 1
+                            continue
+                        sample = {
+                            "frame": actual_frame,
+                            "court_x": court_x, "court_y": court_y,
+                            "conf": conf,
+                            "bbox": [float(x1), float(y1), float(x2), float(y2)],
+                        }
+                        raw_tracks[tid].append(sample)
+                        if pose_estimator or vit_embedder:
+                            valid_persons.append((tid, sample,
+                                                  [float(x1), float(y1),
+                                                   float(x2), float(y2)]))
+                    elif c == 32 and ball_detector == "yolo" and conf >= ball_conf:
+                        status, _ = classify_detection(
+                            box, Hf, W, court_horizon_y,
+                            max_h_ratio, max_w_ratio, is_ball=True,
+                        )
+                        if status != "ok":
+                            rejected_counts[f"ball_{status}"] += 1
+                            continue
+                        cx = (x1 + x2) / 2.0
+                        cy = (y1 + y2) / 2.0
+                        ball_detections.append({
+                            "frame": actual_frame,
+                            "img_x": float(cx), "img_y": float(cy),
+                            "court_x": court_x, "court_y": court_y,
+                            "conf": conf,
+                        })
+
+                if pose_estimator and valid_persons:
                     bboxes = [vp[2] for vp in valid_persons]
                     try:
                         pose_results = pose_estimator.estimate_batch(
@@ -1093,10 +1361,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         if samples_processed % 50 == 0:
                             print(f"⚠ Pose error frame {actual_frame}: {e}")
 
-            # ─── Embeddings de apariencia (ViT) ───
-            if vit_embedder and valid_persons:
-                frame_img = getattr(r, "orig_img", None)
-                if frame_img is not None:
+                # ─── Embeddings de apariencia (ViT) ───
+                if vit_embedder and valid_persons:
                     todo = [(tid, s, bb) for (tid, s, bb) in valid_persons
                             if vit_obs[tid] < VIT_MAX_OBS]
                     if todo:
@@ -1106,20 +1372,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             embs = vit_embedder.embed_batch(crops)
                             for (tid, s, _), emb in zip(todo, embs):
                                 if np.any(emb):
-                                    s["vit_emb"] = emb        # np.ndarray (en memoria)
+                                    s["vit_emb"] = emb
                                     vit_obs[tid] += 1
                         except Exception as e:
                             if samples_processed % 50 == 0:
                                 print(f"⚠ ViT error frame {actual_frame}: {e}")
 
-            # ─── Identificación por jersey (cascade PARSeq-small → GLM-OCR) ───
-            # Reusa el frame ya decodificado, el bbox y —si hay --pose— el
-            # recorte cropeado por pose para leer el número. id_stride espacia el
-            # OCR (caro); el cascade y los topes por track acotan el resto.
-            if (identifier and valid_persons
-                    and samples_processed % id_stride == 0):
-                frame_img = getattr(r, "orig_img", None)
-                if frame_img is not None:
+                # ─── Identificación por jersey ───
+                if (identifier and valid_persons
+                        and samples_processed % id_stride == 0):
                     for tid, sample, bb in valid_persons:
                         try:
                             identifier.observe(tid, frame_img, bb,
@@ -1128,71 +1389,23 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             if samples_processed % 50 == 0:
                                 print(f"⚠ ID error frame {actual_frame}: {e}")
 
-        samples_processed += 1
-        if samples_processed % 200 == 0:
-            pct = actual_frame / total_frames * 100
-            print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
+            samples_processed += 1
+            if samples_processed % 200 == 0:
+                pct = actual_frame / total_frames * 100
+                print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
+    finally:
+        # Limpieza de recursos (Fase 3)
+        reader.stop()
+        executor.shutdown()
+        
+        # Guardar cache de VballNet si se generó nuevo
+        if vballnet_new_raw_dets and vballnet_cache:
+            _save_vballnet_cache(video_path, vballnet_model,
+                                 vballnet_threshold, vballnet_stride,
+                                 vballnet_new_raw_dets)
+            print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
-    # ─── Detección de balón ───
-    if track_court and (ball_detector == "vballnet" or ball_model_path):
-        # Limitación conocida: la pasada de balón corre DESPUÉS del loop, así
-        # que sus court_x/court_y se proyectan con la H del ÚLTIMO frame. Con
-        # cámara en movimiento eso desfasa las coords de cancha del balón
-        # (img_x/img_y no se afectan). TODO: retener {frame: H} del tracker.
-        print("⚠ --track-court + balón: court_x/court_y del balón usan la "
-              "homografía FINAL del clip; con cámara en movimiento tómalas "
-              "como aproximadas (img_x/img_y sí son exactas).")
-    if ball_detector == "yolo" and ball_model_path:
-        print(f"\n[•] Detectando balón con modelo custom YOLO26...")
-        ball_model = YOLO(ball_model_path)
-        cap = cv2.VideoCapture(video_path)
-        for sample_idx in range(samples_processed):
-            fi = sample_idx * stride
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-            ok, frame = cap.read()
-            if not ok:
-                break
-            ball_res = ball_model(frame, verbose=False, conf=ball_conf)[0]
-            if ball_res.boxes is not None and len(ball_res.boxes) > 0:
-                for box, conf in zip(ball_res.boxes.xyxy.cpu().numpy(),
-                                     ball_res.boxes.conf.cpu().tolist()):
-                    x1, y1, x2, y2 = box
-                    status, _ = classify_detection(
-                        box, Hf, W, court_horizon_y,
-                        max_h_ratio, max_w_ratio, is_ball=True,
-                    )
-                    if status != "ok":
-                        rejected_counts[f"ball_{status}"] += 1
-                        continue
-                    cx = (x1 + x2) / 2.0
-                    cy = (y1 + y2) / 2.0
-                    cx_m, cy_m = project(H, cx, cy)
-                    ball_detections.append({
-                        "frame": fi,
-                        "img_x": float(cx), "img_y": float(cy),
-                        "court_x": float(cx_m) / ppm,
-                        "court_y": float(cy_m) / ppm,
-                        "conf": conf,
-                    })
-        cap.release()
-
-    elif ball_detector == "vballnet":
-        print(f"\n[•] Detectando balón con VballNet "
-              f"(stride={vballnet_stride}, threshold={vballnet_threshold})...")
-        ball_detections.extend(
-            detect_balls_vballnet(video_path, vballnet_model, H, ppm,
-                                   court_w, court_h,
-                                   frame_h=Hf, frame_w=W,
-                                   court_horizon_y=court_horizon_y,
-                                   max_h_ratio=max_h_ratio,
-                                   max_w_ratio=max_w_ratio,
-                                   rejected_counts=rejected_counts,
-                                   threshold=vballnet_threshold,
-                                   stride=vballnet_stride,
-                                   use_cache=vballnet_cache,
-                                   device=None,
-                                   verbose=True)
-        )
+    # ─── Detección de balón (Legacy cleanup) ───
 
     # ─── Track stitching: cose tracks fragmentados ───
     # ByteTrack parte una jugadora en varios IDs cuando hay oclusion.
@@ -1813,42 +2026,44 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
 def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
                           roi_poly=None):
     cap = cv2.VideoCapture(video_path)
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
-    ok, frame = cap.read()
-    cap.release()
-    if not ok:
-        return
-    Hf, Wf = frame.shape[:2]
-    corners = cal.get("pixel_corners", [])
-    if corners:
-        pts = np.array(corners, dtype=np.int32)
-        cv2.polylines(frame, [pts], True, (60, 220, 230), 2)
-        for x, y in corners:
-            cv2.circle(frame, (int(x), int(y)), 6, (60, 220, 230), -1)
-    # ROI de zona de juego (verde): todo punto de pie fuera de aquí se descarta.
-    if roi_poly is not None:
-        cv2.polylines(frame, [roi_poly.reshape(-1, 1, 2)], True,
-                      (90, 156, 122), 2, cv2.LINE_AA)
-    hor = cal.get("court_horizon_y")
-    if hor is not None:
-        cv2.line(frame, (0, int(hor)), (Wf, int(hor)),
-                 (60, 156, 220), 1, cv2.LINE_AA)
-    y_off = 30
-    cv2.putText(frame, "DIAGNOSTICO CLARA",
-                (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                (232, 224, 208), 1)
-    y_off += 24
-    cv2.putText(frame, f"Rechazos: {sum(rejected_counts.values())}",
-                (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                (232, 224, 208), 1)
-    y_off += 18
-    for reason, count in rejected_counts.items():
-        cv2.putText(frame, f"  {reason}: {count}",
-                    (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                    (60, 156, 220), 1)
-        y_off += 16
-    cv2.imwrite(str(path), frame)
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
+        ok, frame = cap.read()
+        if not ok:
+            return
+        Hf, Wf = frame.shape[:2]
+        corners = cal.get("pixel_corners", [])
+        if corners:
+            pts = np.array(corners, dtype=np.int32)
+            cv2.polylines(frame, [pts], True, (60, 220, 230), 2)
+            for x, y in corners:
+                cv2.circle(frame, (int(x), int(y)), 6, (60, 220, 230), -1)
+        # ROI de zona de juego (verde): todo punto de pie fuera de aquí se descarta.
+        if roi_poly is not None:
+            cv2.polylines(frame, [roi_poly.reshape(-1, 1, 2)], True,
+                          (90, 156, 122), 2, cv2.LINE_AA)
+        hor = cal.get("court_horizon_y")
+        if hor is not None:
+            cv2.line(frame, (0, int(hor)), (Wf, int(hor)),
+                     (60, 156, 220), 1, cv2.LINE_AA)
+        y_off = 30
+        cv2.putText(frame, "DIAGNOSTICO CLARA",
+                    (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (232, 224, 208), 1)
+        y_off += 24
+        cv2.putText(frame, f"Rechazos: {sum(rejected_counts.values())}",
+                    (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (232, 224, 208), 1)
+        y_off += 18
+        for reason, count in rejected_counts.items():
+            cv2.putText(frame, f"  {reason}: {count}",
+                        (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                        (60, 156, 220), 1)
+            y_off += 16
+        cv2.imwrite(str(path), frame)
+    finally:
+        cap.release()
 
 
 def save_pose_sample(video_path, filtered_tracks, path):
@@ -1877,21 +2092,23 @@ def save_pose_sample(video_path, filtered_tracks, path):
         return
 
     cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, best_frame_idx)
-    ok, frame = cap.read()
-    cap.release()
-    if not ok:
-        return
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, best_frame_idx)
+        ok, frame = cap.read()
+        if not ok:
+            return
 
-    for tid, samples in filtered_tracks.items():
-        for s in samples:
-            if s["frame"] == best_frame_idx and "pose" in s:
-                draw_pose(frame, s["pose"]["kp"], s["pose"]["sc"])
+        for tid, samples in filtered_tracks.items():
+            for s in samples:
+                if s["frame"] == best_frame_idx and "pose" in s:
+                    draw_pose(frame, s["pose"]["kp"], s["pose"]["sc"])
 
-    # Solo ASCII: cv2.putText no sabe UTF-8 (un '·' sale como '??').
-    cv2.putText(frame, f"CLARA pose sample - frame {best_frame_idx}",
-                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (232, 224, 208), 2)
-    cv2.imwrite(str(path), frame)
+        # Solo ASCII: cv2.putText no sabe UTF-8 (un '·' sale como '??').
+        cv2.putText(frame, f"CLARA pose sample - frame {best_frame_idx}",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (232, 224, 208), 2)
+        cv2.imwrite(str(path), frame)
+    finally:
+        cap.release()
 
 
 if __name__ == "__main__":
@@ -1939,6 +2156,9 @@ if __name__ == "__main__":
     p.add_argument("--judge-model", default=None,
                    help="Modelo del juez VLM de --court-consensus (default "
                         "segun host: gemma4:e2b local, qwen3-vl:235b cloud).")
+    p.add_argument("--locator-model", default="nvidia/LocateAnything-3B",
+                   help="Modelo de regresión de coordenadas (NVIDIA Locate Anything). "
+                        "Ruta local o ID de Hugging Face.")
     p.add_argument("--no-judge", action="store_true",
                    help="Desactiva el juez/validador VLM de --court-consensus "
                         "(el consenso decide solo por score). Escape si el "
@@ -2042,6 +2262,10 @@ if __name__ == "__main__":
                         "lado mayor del frame, cap 1280. Subirlo mejora el recall "
                         "de jugadoras LEJANAS/chicas (vista frontal); bajarlo "
                         "acelera en CPU a costa de recall lejano.")
+    p.add_argument("--industrial", action="store_true",
+                   help="Activa el Motor Industrial CLARA v2.0 (Multiprocessing "
+                        "+ Shared Memory). Zero-copy frame transfer y "
+                        "aislamiento de procesos para máxima fluidez.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro

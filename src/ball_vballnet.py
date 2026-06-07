@@ -20,7 +20,11 @@ Usage:
 """
 import cv2
 import numpy as np
+import csv
+import argparse
 from pathlib import Path
+
+import device_utils
 
 try:
     import onnxruntime as ort
@@ -78,6 +82,49 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
     return {"x": x, "y": y, "radius": radius, "confidence": float(heatmap.max())}
 
 
+class VballNetPredictor:
+    def __init__(self, model_path, threshold=HEATMAP_THRESHOLD, device=None):
+        """
+        Predictor de VballNet para procesamiento frame a frame.
+        Mantiene un buffer interno de 9 frames para capturar el contexto de movimiento.
+        """
+        import device_utils
+        self.session = device_utils.make_ort_session(model_path, prefer=device)
+        self.input_name = self.session.get_inputs()[0].name
+        self.threshold = threshold
+        self.buffer = []
+        self.buffer_indices = []
+        self.center = SEQ_LEN // 2
+
+    def update(self, frame, frame_idx):
+        """
+        Procesa un frame y devuelve la detección del frame central si el buffer está lleno.
+        frame: BGR numpy array.
+        frame_idx: índice del frame actual en el video original.
+        """
+        proc = _preprocess_frame(frame)
+        self.buffer.append(proc)
+        self.buffer_indices.append(frame_idx)
+
+        # Mantener solo los últimos SEQ_LEN frames
+        if len(self.buffer) > SEQ_LEN:
+            self.buffer.pop(0)
+            self.buffer_indices.pop(0)
+
+        if len(self.buffer) == SEQ_LEN:
+            # Stack en formato (1, SEQ_LEN, H, W) - channels-first
+            input_tensor = np.stack(self.buffer, axis=0)[np.newaxis, ...]
+            output = self.session.run(None, {self.input_name: input_tensor})[0]
+
+            # El frame central tiene contexto pasado y futuro balanceado
+            heatmap = output[0, self.center]
+            det = _postprocess_heatmap(heatmap, self.threshold, frame.shape[1], frame.shape[0])
+            if det is not None:
+                det["frame"] = self.buffer_indices[self.center]
+                return det
+        return None
+
+
 def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
                  stride=1, verbose=True, device=None):
     """
@@ -121,69 +168,70 @@ def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
     if not cap.isOpened():
         raise FileNotFoundError(f"No pude abrir video: {video_path}")
 
-    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    try:
+        orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    if verbose:
-        print(f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
-              f"(stride={stride})")
-        print(f"[VballNet] Modelo: {model_path.name}")
+        if verbose:
+            print(f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
+                  f"(stride={stride})")
+            print(f"[VballNet] Modelo: {model_path.name}")
 
-    detections = []
-    # Buffer circular de SEQ_LEN frames preprocesados + sus índices originales
-    # del video. Cuando stride > 1, los slots del buffer ya no son frames
-    # contiguos, así que necesitamos rastrear el frame_idx real de cada uno
-    # para reportar la detección en coords de tiempo correctas.
-    buffer = []
-    buffer_indices = []
-    frame_idx = 0
-    evaluated = 0  # nº de frames donde corrimos inferencia (denominador correcto del rate)
-    center = SEQ_LEN // 2
+        detections = []
+        # Buffer circular de SEQ_LEN frames preprocesados + sus índices originales
+        # del video. Cuando stride > 1, los slots del buffer ya no son frames
+        # contiguos, así que necesitamos rastrear el frame_idx real de cada uno
+        # para reportar la detección en coords de tiempo correctas.
+        buffer = []
+        buffer_indices = []
+        frame_idx = 0
+        evaluated = 0  # nº de frames donde corrimos inferencia (denominador correcto del rate)
+        center = SEQ_LEN // 2
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
 
-        # Submuestreo opcional: leer todos los frames pero alimentar el buffer
-        # sólo cada `stride`. Bajar el costo de inferencia y el footprint del
-        # session de ONNX, que es lo que revienta la RAM en clips largos.
-        if stride > 1 and frame_idx % stride != 0:
+            # Submuestreo opcional: leer todos los frames pero alimentar el buffer
+            # sólo cada `stride`. Bajar el costo de inferencia y el footprint del
+            # session de ONNX, que es lo que revienta la RAM en clips largos.
+            if stride > 1 and frame_idx % stride != 0:
+                frame_idx += 1
+                continue
+
+            proc = _preprocess_frame(frame)
+            buffer.append(proc)
+            buffer_indices.append(frame_idx)
+
+            # Mantener solo los últimos SEQ_LEN frames muestreados
+            if len(buffer) > SEQ_LEN:
+                buffer.pop(0)
+                buffer_indices.pop(0)
+
+            if len(buffer) == SEQ_LEN:
+                # Stack en formato (1, SEQ_LEN, H, W) - channels-first
+                input_tensor = np.stack(buffer, axis=0)[np.newaxis, ...]
+                output = session.run(None, {input_name: input_tensor})[0]
+                evaluated += 1
+
+                # output shape: (1, SEQ_LEN, H, W) — un heatmap por cada frame de la
+                # secuencia. El frame central tiene contexto pasado y futuro
+                # balanceado; los extremos sólo ven medio contexto y dan peor recall.
+                heatmap = output[0, center]
+
+                det = _postprocess_heatmap(heatmap, threshold, orig_w, orig_h)
+                if det is not None:
+                    det["frame"] = buffer_indices[center]
+                    detections.append(det)
+
             frame_idx += 1
-            continue
-
-        proc = _preprocess_frame(frame)
-        buffer.append(proc)
-        buffer_indices.append(frame_idx)
-
-        # Mantener solo los últimos SEQ_LEN frames muestreados
-        if len(buffer) > SEQ_LEN:
-            buffer.pop(0)
-            buffer_indices.pop(0)
-
-        if len(buffer) == SEQ_LEN:
-            # Stack en formato (1, SEQ_LEN, H, W) - channels-first
-            input_tensor = np.stack(buffer, axis=0)[np.newaxis, ...]
-            output = session.run(None, {input_name: input_tensor})[0]
-            evaluated += 1
-
-            # output shape: (1, SEQ_LEN, H, W) — un heatmap por cada frame de la
-            # secuencia. El frame central tiene contexto pasado y futuro
-            # balanceado; los extremos sólo ven medio contexto y dan peor recall.
-            heatmap = output[0, center]
-
-            det = _postprocess_heatmap(heatmap, threshold, orig_w, orig_h)
-            if det is not None:
-                det["frame"] = buffer_indices[center]
-                detections.append(det)
-
-        frame_idx += 1
-        if verbose and frame_idx % 500 == 0:
-            print(f"[VballNet] frame {frame_idx}/{total} | "
-                  f"detecciones: {len(detections)}")
-
-    cap.release()
+            if verbose and frame_idx % 500 == 0:
+                print(f"[VballNet] frame {frame_idx}/{total} | "
+                      f"detecciones: {len(detections)}")
+    finally:
+        cap.release()
 
     if verbose:
         rate = len(detections) / max(evaluated, 1) * 100
