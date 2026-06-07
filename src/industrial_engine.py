@@ -51,13 +51,14 @@ class SharedFrameManager:
 
 class VideoIngestor(mp.Process):
     """Proceso ultraligero dedicado exclusivamente a la decodificación de video."""
-    def __init__(self, video_path, frame_q, shm_config, target_shape=(1080, 1920), start_frame=0):
+    def __init__(self, video_path, frame_q, shm_config, target_shape=(1080, 1920), start_frame=0, max_frames=None):
         super().__init__()
         self.video_path = video_path
         self.frame_q = frame_q
         self.shm_config = shm_config
         self.target_shape = target_shape # (H, W)
         self.start_frame = start_frame
+        self.max_frames = max_frames
         self.stop_event = mp.Event()
 
     def run(self):
@@ -73,16 +74,20 @@ class VideoIngestor(mp.Process):
         shm_blocks = [shm.SharedMemory(name=n) for n in self.shm_config['names']]
         f_idx = self.start_frame
         count = self.shm_config['count']
+        processed = 0
         
         # Determinar si necesitamos redimensionar
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         needs_resize = (orig_h != self.target_shape[0] or orig_w != self.target_shape[1])
         
-        print(f"🚀 [ingestor] Ingesta activa. Resizing: {needs_resize} ({orig_w}x{orig_h} -> {self.target_shape[1]}x{self.target_shape[0]})")
+        print(f"🚀 [ingestor] Ingesta activa. Start: {self.start_frame} | Limit: {self.max_frames}")
         
         try:
             while not self.stop_event.is_set():
+                if self.max_frames and processed >= self.max_frames:
+                    break
+                    
                 ret, frame = cap.read()
                 if not ret: break
                 
@@ -105,11 +110,12 @@ class VideoIngestor(mp.Process):
                     pass
                 
                 f_idx += 1
+                processed += 1
         finally:
             self.frame_q.put("STOP")
             cap.release()
             for s in shm_blocks: s.close()
-            print(f"✓ [ingestor] Finalizado en frame {f_idx}.")
+            print(f"✓ [ingestor] Finalizado en frame {f_idx} (procesados {processed}).")
 
 # ... rest of the file stays same, but I need to update IndustrialEngine __init__ ...
 
@@ -274,19 +280,22 @@ class DataRelay(mp.Process):
 
 class IndustrialEngine:
     """Motor de producción de CLARA."""
-    def __init__(self, video_path, ai_config, judge_config=None, output_path="industrial_scouting.json"):
+    def __init__(self, video_path, ai_config, judge_config=None, output_path="industrial_scouting.json", start_frame=0, max_frames=None):
         self.video_path = video_path
         self.ai_config = ai_config
         self.judge_config = judge_config
         self.output_path = output_path
+        self.start_frame = start_frame
         
         # 1. Inspección inicial
         cap = cv2.VideoCapture(str(video_path))
         self.orig_W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.orig_H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        total_vid = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
 
+        self.max_frames = max_frames if max_frames else total_vid
+        
         # 2. Configuración de Target (Industrial 1080p standard)
         # Si el video es 4K, escalamos a 1080p para la IA.
         if self.orig_W > 1920:
@@ -302,14 +311,16 @@ class IndustrialEngine:
         # 4. Despliegue de Procesos
         # El Ingestor se encarga del Resize si es necesario
         self.ingestor = VideoIngestor(video_path, self.frame_q, self.shm_sys.get_config(), 
-                                      target_shape=(self.H, self.W))
+                                      target_shape=(self.H, self.W),
+                                      start_frame=self.start_frame,
+                                      max_frames=self.max_frames)
         self.brain = InferenceBrain(self.frame_q, self.res_q, self.shm_sys.get_config(), ai_config)
         self.relay = DataRelay(self.res_q, self.output_path, judge_config)
 
     def run(self):
         print(f"\n|--- CLARA v2.0 INDUSTRIAL ENGINE ---|")
         print(f"| Original: {self.orig_W}x{self.orig_H} | Inference: {self.W}x{self.H} |")
-        print(f"| Frames: {self.total} | Stride: {self.ai_config.get('stride', 1)} |")
+        print(f"| Start: {self.start_frame} | Max Frames: {self.max_frames} |")
         print(f"|-------------------------------------|\n")
         
         self.relay.start()
