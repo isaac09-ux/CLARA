@@ -131,10 +131,17 @@ class NVIDIALocator:
             # 3. Obtener tensores (esto genera los pixel_values necesarios)
             inputs = self.processor(
                 text=[full_text], images=images, videos=videos, return_tensors="pt"
-            ).to(self.device)
+            )
+            
+            # Fix: Only move tensors to device to avoid TypeError with numpy arrays in custom processors
+            for k, v in inputs.items():
+                if hasattr(v, "to"):
+                    inputs[k] = v.to(self.device)
             
             # Extraer componentes para generate()
-            pixel_values = inputs["pixel_values"].to(self.model.dtype)
+            pixel_values = inputs["pixel_values"]
+            if hasattr(pixel_values, "to"):
+                pixel_values = pixel_values.to(self.model.dtype)
             input_ids = inputs["input_ids"]
             image_grid_hws = inputs.get("image_grid_hws", None)
             with torch.no_grad():
@@ -307,17 +314,26 @@ def resolver_pesos_sam(weights=None):
 class HybridCalibrationOrchestrator:
     def __init__(self, locator_model="./LocateAnything-3B", segmenter_weights=None):
         import device_utils
-        loc_path = locator_model if locator_model is not None else "./LocateAnything-3B"
-        self.locator = NVIDIALocator(loc_path)
-        
-        weights = resolver_pesos_sam(segmenter_weights)
-        print(f"🧬 [sam] Cargando pesos: {weights}")
-        self.segmenter = CourtSegmenter(weights=weights, device=device_utils.pick_torch_device())
-        self.silo = SAMSiloProcessor(self.segmenter)
+        self.locator_model_path = locator_model if locator_model is not None else "./LocateAnything-3B"
+        self.segmenter_weights_path = segmenter_weights
+        self.locator = None
+        self.segmenter = None
+        self.silo = None
         self.math = ParametricMathEngine()
         self.judge = Gemma4Judge()
 
+    def _lazy_load(self):
+        if self.locator is None:
+            self.locator = NVIDIALocator(self.locator_model_path)
+        if self.segmenter is None:
+            import device_utils
+            weights = resolver_pesos_sam(self.segmenter_weights_path)
+            print(f"🧬 [sam] Cargando pesos: {weights}")
+            self.segmenter = CourtSegmenter(weights=weights, device=device_utils.pick_torch_device())
+            self.silo = SAMSiloProcessor(self.segmenter)
+
     def calibrate_industrial(self, frame, ppm=40):
+        self._lazy_load()
         # 1. NVIDIA Locate (Grounding)
         line_boxes = self.locator.get_line_boxes(frame)
         
@@ -346,7 +362,20 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
                              n_sample_frames=3, conf=0.25, qc_path=None,
                              min_score=MIN_SCORE_DEFAULT, usar_juez=True,
                              judge_model=None, judge_host=None, verbose=True,
-                             segmenter=None, locator_model=None):
+                             segmenter=None, locator_model=None, use_cache=True):
+    
+    video_path = Path(video_path)
+    cache_path = video_path.with_suffix(".cal_cache.json")
+    
+    if use_cache and cache_path.exists():
+        try:
+            with open(cache_path, 'r') as f:
+                cached_res = json.load(f)
+            if verbose: print(f"🚀 [cache] Cargando calibración persistida de {cache_path}")
+            return cached_res
+        except Exception as e:
+            if verbose: print(f"⚠ [cache] Error leyendo cache: {e}")
+
     orchestrator = HybridCalibrationOrchestrator(
         locator_model=locator_model, segmenter_weights=weights
     )
@@ -367,8 +396,8 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
     canon_px = (CANONICAL_CORNERS * ppm).astype(np.float32)
     H_clara = cv2.getPerspectiveTransform(corners, canon_px)
     
-    return {
-        "video_reference": Path(video_path).name,
+    output = {
+        "video_reference": video_path.name,
         "frame_shape": [Hf, W],
         "court_size_m": [float(COURT_W), float(COURT_L)],
         "pixels_per_meter": ppm,
@@ -380,6 +409,15 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
             "audit": res["audit"]
         }
     }
+    
+    if use_cache:
+        try:
+            with open(cache_path, 'w') as f:
+                json.dump(output, f, indent=2)
+            if verbose: print(f"✓ [cache] Calibración guardada en {cache_path}")
+        except: pass
+        
+    return output
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
