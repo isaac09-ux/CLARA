@@ -30,6 +30,23 @@ def split_massive_video(video_path, chunk_duration=120):
             
     output_pattern = str(temp_dir / "chunk_%03d.mp4")
     
+    # 1. PRE-CALIBRACIÓN MAESTRA (Evita recargas de modelos pesados en cada chunk)
+    print(f"🧬 [massive-ingestor] Calibrando video original para evitar redundancia...")
+    master_cal_path = None
+    try:
+        # Importación tardía para no penalizar si no se usa
+        from court_detector import auto_calibrate_consensus
+        master_cal = auto_calibrate_consensus(str(video_path), verbose=True)
+        if master_cal:
+            master_cal_path = temp_dir / "master_calibration.json"
+            with open(master_cal_path, "w") as f:
+                json.dump(master_cal, f, indent=2)
+            print(f"✓ [massive-ingestor] Calibración maestra fijada.")
+        else:
+            print("⚠ [massive-ingestor] No se pudo obtener calibración automática. Se usará fallback por chunk.")
+    except Exception as e:
+        print(f"⚠ [massive-ingestor] Error en pre-calibración: {e}")
+
     # Comando FFmpeg optimizado para splitting ultra-rápido
     command = [
         "ffmpeg", "-y",
@@ -46,11 +63,11 @@ def split_massive_video(video_path, chunk_duration=120):
     
     if process.returncode != 0:
         print(f"❌ [massive-ingestor] FFmpeg falló: {process.stderr}")
-        return []
+        return [], None
     
     chunks = sorted(list(temp_dir.glob("chunk_*.mp4")))
     print(f"✓ [massive-ingestor] Se generaron {len(chunks)} segmentos de ~{chunk_duration}s.")
-    return chunks
+    return chunks, master_cal_path
 
 def merge_json_reports(report_paths, output_master, chunk_duration):
     """
@@ -88,7 +105,6 @@ def merge_json_reports(report_paths, output_master, chunk_duration):
             # Ajustar metadatos para la línea de tiempo maestra
             entry['global_frame'] = entry.get('frame', 0) + frame_offset
             entry['video_ts_s'] = round((entry.get('frame', 0) / fps) + time_offset, 3)
-            # 'ts' original es wall-clock, lo mantenemos pero priorizamos los nuevos para analítica
             master_analytics.append(entry)
             
     with open(output_master, 'w') as f:
@@ -103,8 +119,8 @@ def process_match_batch(video_path, ai_config, chunk_duration=120, judge_config=
     out_dir = Path("out")
     out_dir.mkdir(parents=True, exist_ok=True)
     
-    # 1. Troceado
-    chunks = split_massive_video(video_path, chunk_duration)
+    # 1. Troceado y Calibración Maestra
+    chunks, master_cal_path = split_massive_video(video_path, chunk_duration)
     if not chunks:
         print("❌ [orchestrator] Abortando: No se pudieron generar chunks.")
         return
@@ -117,12 +133,18 @@ def process_match_batch(video_path, ai_config, chunk_duration=120, judge_config=
         print(f"\n🚀 [orchestrator] Procesando lote {i+1}/{len(chunks)}: {chunk.name}")
         
         try:
+            # Si tenemos calibración maestra, la inyectamos en la config para que el motor no recalibre
+            if master_cal_path and master_cal_path.exists():
+                ai_config['fixed_calibration'] = str(master_cal_path)
+
             # Inicializar el motor industrial (Multiprocessing) para este clip
+            # Habilitamos 'persistent=True' para no recargar YOLO/VballNet en cada chunk
             engine = IndustrialEngine(
                 video_path=str(chunk),
                 ai_config=ai_config,
                 judge_config=judge_config,
-                output_path=str(chunk_report)
+                output_path=str(chunk_report),
+                persistent=True
             )
             
             # Ejecución del pipeline completo
@@ -137,12 +159,13 @@ def process_match_batch(video_path, ai_config, chunk_duration=120, judge_config=
             with open("error.log", "a", encoding="utf-8") as log:
                 log.write(f"{time.ctime()}: Error en {chunk.name}: {str(e)}\n")
         finally:
-            # LIMPIEZA PROFUNDA:
-            # Forzamos al Garbage Collector para liberar RAM de los procesos terminados
+            # LIMPIEZA PROFUNDA de memoria compartida (el cerebro IA sigue vivo)
             gc.collect()
-            # Pequeña pausa para asegurar que los descriptores de SharedMemory se liberen en el OS
-            time.sleep(2)
+            time.sleep(1)
             
+    # Cerrar el cerebro IA persistente al finalizar todo el partido
+    IndustrialEngine.shutdown_persistent_brain()
+
     # 3. Fusión final
     master_report = out_dir / "master_match_analytics.json"
     merge_json_reports(report_paths, master_report, chunk_duration)

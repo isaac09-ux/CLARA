@@ -34,6 +34,43 @@ VETO_SCORE_UMBRAL = 0.60
 DEFAULT_JUDGE_MODEL_LOCAL = "gemma4:e2b"
 
 # ============================================================
+#  REGISTRO GLOBAL DE CALIBRACIÓN (Persistence Cache)
+# ============================================================
+
+class CalibrationRegistry:
+    """Maneja el cache maestro de homografías para evitar recalibraciones lentas."""
+    _instance = None
+    _registry_path = Path("data/master_calibration_registry.json")
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super(CalibrationRegistry, cls).__new__(cls)
+            cls._instance._load()
+        return cls._instance
+
+    def _load(self):
+        self.data = {}
+        if self._registry_path.exists():
+            try:
+                with open(self._registry_path, 'r') as f:
+                    self.data = json.load(f)
+            except: pass
+
+    def save(self):
+        self._registry_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self._registry_path, 'w') as f:
+            json.dump(self.data, f, indent=2)
+
+    def get(self, video_name, frame_shape):
+        key = f"{video_name}_{frame_shape[0]}x{frame_shape[1]}"
+        return self.data.get(key)
+
+    def register(self, video_name, frame_shape, cal_dict):
+        key = f"{video_name}_{frame_shape[0]}x{frame_shape[1]}"
+        self.data[key] = cal_dict
+        self.save()
+
+# ============================================================
 #  NVIDIA LOCATE ANYTHING (Grounding Local)
 # ============================================================
 
@@ -77,11 +114,16 @@ class NVIDIALocator:
             # Carga del triplete VLM: Tokenizer, Processor y Model
             self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
             self.processor = AutoProcessor.from_pretrained(self.model_id, trust_remote_code=True)
+            
+            # Optimización para CPU: Usar low_cpu_mem_usage=True evita duplicar RAM durante carga.
+            # device_map="auto" maneja inteligentemente la distribución de pesos.
             self.model = AutoModel.from_pretrained(
                 self.model_id, 
                 trust_remote_code=True,
-                torch_dtype=torch.float16 if self.device == "cuda" else torch.float32
-            ).to(self.device).eval()
+                torch_dtype=torch.float16 if self.device == "cuda" else "auto",
+                low_cpu_mem_usage=True,
+                device_map="auto"
+            ).eval()
             
             print(f"✓ [nvidia] Modelo de regresión listo en {self.device}.")
         except Exception as e:
@@ -365,23 +407,40 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
                              segmenter=None, locator_model=None, use_cache=True):
     
     video_path = Path(video_path)
-    cache_path = video_path.with_suffix(".cal_cache.json")
     
+    # 0. Inspección de metadatos para cache registry
+    cap = cv2.VideoCapture(str(video_path))
+    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    Hf = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+
+    # 1. Consultar Registro Maestro (Cache de alta velocidad)
+    registry = CalibrationRegistry()
+    master_cached = registry.get(video_path.name, (Hf, W))
+    if use_cache and master_cached:
+        if verbose: print(f"⚡ [registry] Reutilizando calibración maestra para {video_path.name}")
+        return master_cached
+
+    # 2. Consultar Cache local (.cal_cache.json)
+    cache_path = video_path.with_suffix(".cal_cache.json")
     if use_cache and cache_path.exists():
         try:
             with open(cache_path, 'r') as f:
                 cached_res = json.load(f)
             if verbose: print(f"🚀 [cache] Cargando calibración persistida de {cache_path}")
+            # Registrar en maestro para la próxima
+            registry.register(video_path.name, (Hf, W), cached_res)
             return cached_res
         except Exception as e:
             if verbose: print(f"⚠ [cache] Error leyendo cache: {e}")
 
+    # 3. Proceder a Calibración Pesada (NVIDIA + SAM)
     orchestrator = HybridCalibrationOrchestrator(
         locator_model=locator_model, segmenter_weights=weights
     )
     
     cap = cv2.VideoCapture(str(video_path))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
     ok, frame = cap.read()
     cap.release()
@@ -392,7 +451,6 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
     if res["pixel_corners"] is None: return None
     
     corners = np.array(res["pixel_corners"], dtype=np.float32)
-    Hf, W = frame.shape[:2]
     canon_px = (CANONICAL_CORNERS * ppm).astype(np.float32)
     H_clara = cv2.getPerspectiveTransform(corners, canon_px)
     
@@ -410,7 +468,9 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
         }
     }
     
+    # 4. Persistir en Registro Maestro y local
     if use_cache:
+        registry.register(video_path.name, (Hf, W), output)
         try:
             with open(cache_path, 'w') as f:
                 json.dump(output, f, indent=2)

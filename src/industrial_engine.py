@@ -280,12 +280,16 @@ class DataRelay(mp.Process):
 
 class IndustrialEngine:
     """Motor de producción de CLARA."""
-    def __init__(self, video_path, ai_config, judge_config=None, output_path="industrial_scouting.json", start_frame=0, max_frames=None):
+    _persistent_brain = None
+
+    def __init__(self, video_path, ai_config, judge_config=None, output_path="industrial_scouting.json", 
+                 start_frame=0, max_frames=None, persistent=False):
         self.video_path = video_path
         self.ai_config = ai_config
         self.judge_config = judge_config
         self.output_path = output_path
         self.start_frame = start_frame
+        self.persistent = persistent
         
         # 1. Inspección inicial
         cap = cv2.VideoCapture(str(video_path))
@@ -296,8 +300,7 @@ class IndustrialEngine:
 
         self.max_frames = max_frames if max_frames else total_vid
         
-        # 2. Configuración de Target (Industrial 1080p standard)
-        # Si el video es 4K, escalamos a 1080p para la IA.
+        # 2. Configuración de Target
         if self.orig_W > 1920:
             self.W, self.H = 1920, 1080
         else:
@@ -309,35 +312,62 @@ class IndustrialEngine:
         self.res_q = mp.Queue()
         
         # 4. Despliegue de Procesos
-        # El Ingestor se encarga del Resize si es necesario
         self.ingestor = VideoIngestor(video_path, self.frame_q, self.shm_sys.get_config(), 
                                       target_shape=(self.H, self.W),
                                       start_frame=self.start_frame,
                                       max_frames=self.max_frames)
-        self.brain = InferenceBrain(self.frame_q, self.res_q, self.shm_sys.get_config(), ai_config)
+        
+        # Brain Reutilizable
+        if persistent and IndustrialEngine._persistent_brain:
+            print("🧠 [engine] Reutilizando Cerebro IA persistente.")
+            self.brain = IndustrialEngine._persistent_brain
+            # Actualizar colas del cerebro existente
+            self.brain.frame_q = self.frame_q
+            self.brain.res_q = self.res_q
+            self.brain.shm_config = self.shm_sys.get_config()
+        else:
+            self.brain = InferenceBrain(self.frame_q, self.res_q, self.shm_sys.get_config(), ai_config)
+            if persistent:
+                IndustrialEngine._persistent_brain = self.brain
+
         self.relay = DataRelay(self.res_q, self.output_path, judge_config)
 
     def run(self):
         print(f"\n|--- CLARA v2.0 INDUSTRIAL ENGINE ---|")
         print(f"| Original: {self.orig_W}x{self.orig_H} | Inference: {self.W}x{self.H} |")
         print(f"| Start: {self.start_frame} | Max Frames: {self.max_frames} |")
+        print(f"| Persistent: {self.persistent} |")
         print(f"|-------------------------------------|\n")
         
         self.relay.start()
-        self.brain.start()
+        if not self.brain.is_alive():
+            self.brain.start()
         self.ingestor.start()
         
         try:
             self.ingestor.join()
-            # Una vez que el ingestor termina, el cerebro terminará al recibir STOP
-            self.brain.join()
-            self.res_q.put("STOP")
+            self.res_q.put("STOP") # Notificar al relay
             self.relay.join()
+            
+            # Si no es persistente, matamos al cerebro
+            if not self.persistent:
+                self.frame_q.put("STOP")
+                self.brain.join()
         except KeyboardInterrupt:
-            print("\n⚠ [clara-v2] Interrupción de usuario. Cerrando de forma segura...")
+            print("\n⚠ [clara-v2] Interrupción de usuario...")
             self.ingestor.stop_event.set()
             self.brain.stop_event.set()
             self.relay.stop_event.set()
         finally:
+            # NO matamos el brain si es persistente
             self.shm_sys.cleanup()
-            print("\n✓ [clara-v2] Recursos de hardware y RAM liberados.")
+            print("\n✓ [clara-v2] Recursos de hardware liberados (IA sigue en RAM si persistent=True).")
+
+    @classmethod
+    def shutdown_persistent_brain(cls):
+        if cls._persistent_brain and cls._persistent_brain.is_alive():
+            print("🧠 [engine] Apagando Cerebro persistente...")
+            # Tendríamos que inyectar el STOP en su cola actual
+            # Simplificamos matándolo
+            cls._persistent_brain.terminate()
+            cls._persistent_brain = None
