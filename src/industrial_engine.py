@@ -2,6 +2,7 @@ import multiprocessing as mp
 import multiprocessing.shared_memory as shm
 import numpy as np
 import time
+import atexit
 import cv2
 import json
 import queue
@@ -29,6 +30,9 @@ class SharedFrameManager:
             mem = shm.SharedMemory(name=name, create=True, size=self.item_size)
             self.blocks.append(mem)
             self.names.append(name)
+        # Garantizar cleanup incluso si el proceso muere abruptamente (Windows no
+        # limpia SharedMemory automáticamente como Linux).
+        atexit.register(self.cleanup)
             
     def get_config(self):
         return {
@@ -43,7 +47,8 @@ class SharedFrameManager:
             try:
                 m.close()
                 m.unlink()
-            except: pass
+            except Exception as e:
+                print(f"⚠ [shm] Error liberando bloque compartido: {e}")
 
 # ============================================================
 #  PROCESO A: VIDEO INGESTOR (Productor)

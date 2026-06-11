@@ -64,7 +64,8 @@ MAX_ATTRIBUTION_DIST_M = 3.0  # >3m del balón = no es tu toque. NO bajar a la
                               # allá de los pies de la jugadora — medido en
                               # video real lateral (val_test_10s), los toques
                               # buenos proyectan a 2.5-3m de los pies.
-PLAYER_INTERP_MAX_GAP = 30    # frames máx de interp para posición de jugadora
+PLAYER_INTERP_MAX_GAP_S = 1.0  # segundos máx de interp para posición de jugadora
+                               # (se convierte a frames con el fps real del video)
 BALL_COURT_MARGIN_M = 2.0     # coords de cancha del balón fuera de
                               # [−m, court+m] = proyección basura (balón
                               # aéreo cerca del horizonte) — se ignoran
@@ -150,13 +151,15 @@ def reconstruct_ball(ball_track, max_gap_interp, smooth_w):
 
     for d in bt:
         i = d["frame"] - f_min
-        # Si hay varias detecciones en el mismo frame, nos quedamos con la más confiada.
-        if not present[i] or d["conf"] > conf[i]:
+        # Usar la bandera de Kalman si existe (clara v0.8.2+)
+        is_interp = d.get("is_interpolated", False)
+        if not present[i] or d.get("conf", 0) > conf[i]:
             x[i] = d["img_x"]
             y[i] = d["img_y"]
-            conf[i] = d["conf"]
-            present[i] = True
-
+            conf[i] = d.get("conf", 1.0)
+            # Un frame está "presente" visualmente solo si no fue interpolado por Kalman
+            present[i] = not is_interp
+            
     # Interpolar huecos pequeños
     _interp_gaps(x, max_gap_interp)
     _interp_gaps(y, max_gap_interp)
@@ -236,12 +239,14 @@ def detect_touches(ball, fps):
     touches = []
     for pk in peaks:
         frame = int(accel_frames[pk])
+        is_interp = not ball["present"][pk + 1]
         touches.append({
             "frame": frame,
             "img_x": float(x[pk + 1]),
             "img_y": float(y[pk + 1]),
             "accel": float(accel[pk]),
             "accel_z": float(accel[pk] / (thresh + 1e-6)),
+            "is_interpolated": is_interp
         })
     return touches, accel, accel_frames
 
@@ -249,7 +254,7 @@ def detect_touches(ball, fps):
 # ─── 4. Atribución al jugador más cercano ──────────────────────────────
 
 def attribute_touches(touches, tracks, ball_track_by_frame,
-                      court_size=(9.0, 18.0)):
+                      court_size=(9.0, 18.0), fps=30.0):
     """Para cada toque, encuentra la jugadora más cercana en court coords.
 
     Usa el court_x/court_y del balón en ese frame (es fiable cerca del piso/
@@ -262,6 +267,7 @@ def attribute_touches(touches, tracks, ball_track_by_frame,
     """
     # Index de samples por jugadora ordenado por frame
     track_idx = {tid: sorted(ss, key=lambda s: s["frame"]) for tid, ss in tracks.items()}
+    player_max_gap_frames = max(3, int(round(PLAYER_INTERP_MAX_GAP_S * fps)))
 
     out = []
     for t in touches:
@@ -278,7 +284,7 @@ def attribute_touches(touches, tracks, ball_track_by_frame,
 
         best_tid, best_dist = None, float("inf")
         for tid, samples in track_idx.items():
-            pos = _player_pos_at_frame(frame, samples, PLAYER_INTERP_MAX_GAP)
+            pos = _player_pos_at_frame(frame, samples, player_max_gap_frames)
             if pos is None:
                 continue
             dx = pos[0] - bx
@@ -496,7 +502,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
             ball_by_frame[d["frame"]] = d
     court_size = tuple(data.get("court_size_m") or (9.0, 18.0))
     touches = attribute_touches(touches, tracks, ball_by_frame,
-                                court_size=court_size)
+                                court_size=court_size, fps=fps)
     attributed = sum(1 for t in touches if t["track_id"] is not None)
     print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
 

@@ -39,8 +39,9 @@ try:
         COURT_L,
         CANONICAL_CORNERS
     )
+    from geometric_validator import GeometricCourtValidator, CalibrationError
 except ImportError as e:
-    raise ImportError(f"Failed to import from sam_court_calibration.py: {e}")
+    raise ImportError(f"Failed to import from sam_court_calibration.py or geometric_court_validator.py: {e}")
 
 # STAGE 1 — LocateAnything bbox
 def get_locate_anything_bbox(frame: np.ndarray, device: str = "auto") -> Optional[np.ndarray]:
@@ -99,8 +100,22 @@ def get_locate_anything_bbox(frame: np.ndarray, device: str = "auto") -> Optiona
             
         try:
             resp = processor.decode(out[0], skip_special_tokens=True)
-            best_box = np.array([100, 100, frame.shape[1]-100, frame.shape[0]-100])
-        except:
+            # Parsear coordenadas de la respuesta del VLM.
+            # Formato esperado: "<bbox> x1 y1 x2 y2 </bbox>" o coordenadas sueltas.
+            coords = [int(s) for s in resp.replace("<", " ").replace(">", " ")
+                      .replace(",", " ").split() if s.lstrip('-').isdigit()]
+            h_img, w_img = frame.shape[:2]
+            if len(coords) >= 4:
+                # NVIDIA LocateAnything usa formato normalizado a 1000
+                ymin, xmin, ymax, xmax = coords[:4]
+                best_box = np.array([
+                    xmin * w_img / 1000, ymin * h_img / 1000,
+                    xmax * w_img / 1000, ymax * h_img / 1000
+                ])
+            else:
+                best_box = None
+        except Exception as e:
+            print(f"  [locate] parseo de respuesta fallo: {e}")
             best_box = None
             
         if best_box is not None:
@@ -108,14 +123,15 @@ def get_locate_anything_bbox(frame: np.ndarray, device: str = "auto") -> Optiona
 
     return best_box
 
-def detect_court_lines(mask: np.ndarray, frame_shape: tuple, config: dict = None) -> dict:
+def detect_court_lines(mask: np.ndarray, frame: np.ndarray, config: dict = None,
+                       side_view: bool = False) -> dict:
     if config is None:
         config = {
             'hough_rho': 1,
             'hough_theta': np.pi / 180,
-            'hough_threshold': 80,
-            'hough_min_length': 60,
-            'hough_max_gap': 20
+            'hough_threshold': 30,       # unificado con geometric_validator
+            'hough_min_length': 40,
+            'hough_max_gap': 100
         }
     
     gray = mask.copy()
@@ -144,19 +160,28 @@ def detect_court_lines(mask: np.ndarray, frame_shape: tuple, config: dict = None
         result['reason'] = 'no_lines_found'
         return result
         
-    lines = [l[0] for l in lines]
-    
+    # VALIDACION GEOMETRICA Y POR COLOR (usa geometric_validator con side_view)
+    validator = GeometricCourtValidator(frame, mask, side_view=side_view)
+    try:
+        lines, geo_conf = validator.validate(lines)
+    except CalibrationError as e:
+        result['reason'] = f'validation_failed: {str(e)}'
+        result['confidence'] = 0.05
+        return result
+
     horizontals = []
     verticals = []
+    # Banda H/V unificada con geometric_validator (40 normal, 55 side_view)
+    h_band = 55 if side_view else 40
     for x1, y1, x2, y2 in lines:
         angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
         angle = angle % 180
         if angle > 90:
             angle -= 180
         
-        if -15 <= angle <= 15:
+        if -h_band <= angle <= h_band:
             horizontals.append((x1, y1, x2, y2))
-        elif 75 <= angle <= 105 or -105 <= angle <= -75:
+        else:
             verticals.append((x1, y1, x2, y2))
             
     def merge_lines(line_list, is_horizontal):
@@ -313,7 +338,7 @@ def main():
         else:
             keypoints = None
     else:
-        res = detect_court_lines(mask, (H_f, W_f))
+        res = detect_court_lines(mask, frame)
         if len(res['keypoints']) >= 4:
             pts = np.array(res['keypoints'], dtype=np.float32)
             if len(pts) == 4:
@@ -329,6 +354,7 @@ def main():
                 keypoints = order_quad(pts[:4])
             method = "sam3_hough"
         else:
+            print(f"Line detection failed: {res['reason']}")
             keypoints = None
 
     if keypoints is None:

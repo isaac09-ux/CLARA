@@ -76,22 +76,78 @@ def calibrate(video_path, out_path, half_court=False, frame_idx=None,
     print(f"\nHaz clic en las 4 esquinas en orden:")
     for n in CORNER_NAMES:
         print(f"  - {n}")
-    print("\nPresiona 'r' para reiniciar, 'q' para terminar.")
+    print("\n[CONTROLES]")
+    print("  - Clic: Marcar punto")
+    print("  - 'f': Adelantar video (forward)")
+    print("  - 'b': Retroceder video (backward)")
+    print("  - 'r': Reiniciar puntos")
+    print("  - 'q': Terminar (solo con 4 puntos)")
+
+    curr_frame_idx = frame_idx or total // 2
+    
+    # Lógica de escalado para que el video quepa en pantalla (Anti-Zoom)
+    # Si el video es muy grande, lo mostramos escalado pero guardamos coords originales
+    screen_h = 800 # Altura máxima deseada para la UI
+    h, w = frame.shape[:2]
+    scale = screen_h / h if h > screen_h else 1.0
+    
+    print(f"-> Escala de visualización: {scale:.2f} (original: {w}x{h})")
+
+    def on_click(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and len(points) < 4:
+            # Convertir coord de UI a coord original de video
+            orig_x, orig_y = int(x / scale), int(y / scale)
+            points.append((orig_x, orig_y))
+            print(f"  {CORNER_NAMES[len(points)-1]}: ({orig_x}, {orig_y})")
+
+    cv2.namedWindow("Calibracion CLARA")
+    cv2.setMouseCallback("Calibracion CLARA", on_click)
 
     while True:
-        vis = frame.copy()
-        for i, (x, y) in enumerate(points):
+        # 1. Preparar visualización escalada
+        vis = cv2.resize(frame, (int(w * scale), int(h * scale)))
+        
+        cv2.putText(vis, f"Frame: {curr_frame_idx}/{total} | ESCALA UI: {scale:.2f}", (20, vis.shape[0]-20), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        
+        for i, (orig_x, orig_y) in enumerate(points):
+            # Dibujar en la imagen escalada
+            x, y = int(orig_x * scale), int(orig_y * scale)
             cv2.circle(vis, (x, y), 6, (40, 40, 255), -1)
             cv2.putText(vis, CORNER_NAMES[i][:4], (x+8, y),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (40, 40, 255), 1)
+        
         if len(points) > 1:
             for i in range(len(points)):
-                cv2.line(vis, points[i], points[(i+1) % len(points)],
-                        (0, 255, 255), 1)
+                p1 = (int(points[i][0] * scale), int(points[i][1] * scale))
+                p2 = (int(points[(i+1) % len(points)][0] * scale), int(points[(i+1) % len(points)][1] * scale))
+                cv2.line(vis, p1, p2, (0, 255, 255), 1)
+        
         cv2.imshow("Calibracion CLARA", vis)
         k = cv2.waitKey(20) & 0xFF
+        
         if k == ord('q') and len(points) == 4: break
-        if k == ord('r'): points.clear(); print("[reiniciado]")
+        if k == ord('r'): points.clear(); print("[puntos reiniciados]")
+        
+        # Seeking logic
+        if k == ord('f'):
+            curr_frame_idx = min(total - 1, curr_frame_idx + 30)
+            cap = cv2.VideoCapture(video_path)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, curr_frame_idx)
+            ok, frame = cap.read()
+            cap.release()
+            points.clear()
+            print(f"-> Movido a frame {curr_frame_idx}")
+            
+        if k == ord('b'):
+            curr_frame_idx = max(0, curr_frame_idx - 30)
+            cap = cv2.VideoCapture(video_path)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, curr_frame_idx)
+            ok, frame = cap.read()
+            cap.release()
+            points.clear()
+            print(f"-> Movido a frame {curr_frame_idx}")
+
     cv2.destroyAllWindows()
 
     cal = build_cal(points, video_path, frame.shape, half_court, net_side, ppm)

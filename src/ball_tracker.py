@@ -1,0 +1,180 @@
+"""
+ball_tracker.py
+===============
+
+Implementación de Filtro de Kalman para el seguimiento y optimización de la
+trayectoria del balón en CLARA. Maneja oclusiones y suaviza ruido.
+
+v0.8.1 — correcciones de auditoría:
+  - process_noise subido de 1e-2 → 5e-1 (el voleibol es alta aceleración;
+    ruido bajo borraba los picos que touch_machine necesita para detectar
+    toques).
+  - MAX_MISSED_FRAMES = 15: si el balón desaparece más de 15 frames (0.5 s
+    a 30 fps), se deja de interpolar. Evita trayectorias fantasma en gaps
+    grandes (lesión, cambio de set).
+  - conf interpolada proporcional al gap: un frame pegado a una detección
+    real recibe conf ~0.9; uno en el fondo del gap recibe ~0.3.
+  - Eliminado self.history (atributo muerto que sólo consumía RAM).
+"""
+
+import numpy as np
+import cv2
+
+# ─── Perillas del Kalman ─────────────────────────────────────────────
+MAX_MISSED_FRAMES = 15       # frames consecutivos sin detección antes de rendirse
+PROCESS_NOISE = 5e-1         # ruido de proceso (alto = reacciona rápido a quiebres)
+MEASUREMENT_NOISE = 1e-1     # ruido de medición (mismo que antes)
+INIT_ERROR = 1.0             # covarianza inicial
+
+
+class BallKalmanTracker:
+    def __init__(self, dt=1.0, process_noise=PROCESS_NOISE,
+                 measurement_noise=MEASUREMENT_NOISE, error_init=INIT_ERROR,
+                 max_missed=MAX_MISSED_FRAMES):
+        """
+        Filtro de Kalman 2D de velocidad constante.
+        Estado: [x, y, vx, vy]
+        """
+        self.kf = cv2.KalmanFilter(4, 2)
+
+        # Matriz de Transición de Estado (A)
+        self.kf.transitionMatrix = np.array([
+            [1, 0, dt, 0],
+            [0, 1, 0, dt],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1]
+        ], np.float32)
+
+        # Matriz de Medición (H)
+        self.kf.measurementMatrix = np.array([
+            [1, 0, 0, 0],
+            [0, 1, 0, 0]
+        ], np.float32)
+
+        # Ruido de Proceso (Q) — ALTO para reaccionar a quiebres de voleibol.
+        self.kf.processNoiseCov = np.eye(4, dtype=np.float32) * process_noise
+
+        # Ruido de Medición (R)
+        self.kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * measurement_noise
+
+        # Covarianza de Error Inicial (P)
+        self.kf.errorCovPost = np.eye(4, dtype=np.float32) * error_init
+
+        self.initialized = False
+        self.missed_frames = 0
+        self.max_missed = max_missed
+
+    def update(self, x, y):
+        """Actualiza el filtro con una nueva medición."""
+        measurement = np.array([[np.float32(x)], [np.float32(y)]])
+
+        if not self.initialized:
+            self.kf.statePost = np.array([[np.float32(x)], [np.float32(y)],
+                                          [0], [0]], np.float32)
+            self.initialized = True
+            return float(x), float(y)
+
+        self.kf.predict()
+        estimate = self.kf.correct(measurement)
+        self.missed_frames = 0
+        return float(estimate[0, 0]), float(estimate[1, 0])
+
+    def predict(self):
+        """Predice la posición cuando no hay medición (interpolación).
+        Retorna (None, None) si se excedió MAX_MISSED_FRAMES."""
+        if not self.initialized:
+            return None, None
+
+        self.missed_frames += 1
+        if self.missed_frames > self.max_missed:
+            return None, None
+
+        estimate = self.kf.predict()
+        self.kf.statePost = estimate
+        return float(estimate[0, 0]), float(estimate[1, 0])
+
+    @property
+    def gap_frames(self):
+        """Número de frames consecutivos sin detección real."""
+        return self.missed_frames
+
+
+class BallTrajectoryOptimizer:
+    """Orquestador de alto nivel para el tracking del balón."""
+
+    def __init__(self, fps=30):
+        self.tracker = BallKalmanTracker(dt=1.0 / fps)
+
+    def process(self, frame_idx, x, y):
+        """
+        Procesa una detección o ausencia de ella.
+        Si x/y son None, interpola (hasta MAX_MISSED_FRAMES).
+        """
+        if x is not None and y is not None:
+            nx, ny = self.tracker.update(x, y)
+            return {"frame": frame_idx, "x": nx, "y": ny,
+                    "is_interpolated": False, "gap_frames": 0}
+        else:
+            nx, ny = self.tracker.predict()
+            if nx is None:
+                return {"frame": frame_idx, "x": None, "y": None,
+                        "is_interpolated": True,
+                        "gap_frames": self.tracker.gap_frames}
+            return {"frame": frame_idx, "x": nx, "y": ny,
+                    "is_interpolated": True,
+                    "gap_frames": self.tracker.gap_frames}
+
+
+def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
+                              half_life=3.0):
+    """Confianza de un frame interpolado: decaimiento exponencial con el gap.
+
+    Un frame a 1 frame de distancia de una detección real → conf ~0.80.
+    Un frame a gap_frames=10 de distancia → conf ~0.25 (mínimo).
+    """
+    if gap_frames <= 0:
+        return 1.0
+    decay = 0.5 ** (gap_frames / half_life)
+    return round(max(min_conf, min(max_conf, decay)), 3)
+
+
+def filter_ball_detections(detections, fps=30, max_gap=10):
+    """
+    Toma una lista de detecciones crudas y devuelve la trayectoria suavizada/interpolada.
+    detections: list of dicts with 'frame', 'img_x', 'img_y'
+    """
+    if not detections:
+        return []
+
+    detections.sort(key=lambda d: d['frame'])
+    start_f = detections[0]['frame']
+    end_f = detections[-1]['frame']
+
+    det_map = {d['frame']: (d['img_x'], d['img_y'], d.get('conf', 1.0))
+               for d in detections}
+
+    optimizer = BallTrajectoryOptimizer(fps=fps)
+    smoothed = []
+
+    for f in range(start_f, end_f + 1):
+        if f in det_map:
+            x, y, conf = det_map[f]
+            res = optimizer.process(f, x, y)
+            res['conf'] = conf
+        else:
+            res = optimizer.process(f, None, None)
+            if res['x'] is None:
+                continue  # gap demasiado grande → no interpolamos
+            gap = res.get('gap_frames', 1)
+            res['conf'] = _interpolation_confidence(gap)
+
+        smoothed.append({
+            "frame": res['frame'],
+            "img_x": res['x'],
+            "img_y": res['y'],
+            "is_interpolated": res['is_interpolated'],
+            "conf": res['conf'],
+            "gap_frames": res.get('gap_frames', 0),
+        })
+
+    return smoothed

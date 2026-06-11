@@ -80,11 +80,12 @@ PAL_REJECT = (60, 60, 165)
 # (pixel_corners de MIRA) estirado hacia arriba para darle aire al balón.
 # Estas 3 constantes son las únicas perillas de criterio; se calibran mirando
 # los resultados sobre tu propio video.
-BALL_HEADROOM_FRAC = 0.50      # aire SOBRE la cancha que cuenta como válido,
-                               # fracción del alto del frame. Generoso a
-                               # propósito: un FP de más lo limpia
-                               # filter_ball_tracks; matar un balón aéreo
-                               # real reproduce justo el bug que arreglamos.
+BALL_HEADROOM_FRAC = 0.30      # aire SOBRE la cancha que cuenta como válido,
+                               # fracción del alto del frame. 30% cubre el ápice
+                               # de un remate potente (~3 m de altura visto desde
+                               # ángulo de TV) sin admitir público en gradas altas.
+                               # Un FP de más lo limpia filter_ball_tracks; matar
+                               # un balón aéreo real reproduce el bug que arreglamos.
 BALL_SIDE_MARGIN_FRAC = 0.03   # margen lateral, fracción del ancho del frame.
                                # Apretado: un balón muy fuera de banda es
                                # del público / otra cancha.
@@ -506,8 +507,8 @@ def _load_vballnet_cache(video_path, model_path, threshold, stride, cache_path=N
             cached = json.load(f)
         if cached.get("key") == key:
             return cached["detections"]
-    except:
-        pass
+    except Exception as e:
+        print(f"⚠ [vballnet-cache] Error leyendo cache ({cache_path}): {e}")
     return None
 
 
@@ -523,7 +524,8 @@ def _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
             json.dump({"key": key, "detections": raw}, f)
         tmp.replace(cache_path)
         return True
-    except:
+    except Exception as e:
+        print(f"⚠ [vballnet-cache] Error guardando cache ({cache_path}): {e}")
         return False
 
 
@@ -828,6 +830,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         judge_host=None,
         judge_model=None,
         usar_juez=True,
+        locator_model=None,
         save_diagnostic=True):
 
     out = Path(output_dir)
@@ -1107,7 +1110,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if yolo_device != "cpu":
             try:
                 ball_model.to(yolo_device)
-            except: pass
+            except Exception as e:
+                print(f"⚠ Ball model no pudo usar '{yolo_device}' ({e}); usando CPU.")
 
     # Fusión Fase 2: VballNet en tiempo real si no hay cache
     vballnet_predictor = None
@@ -1130,37 +1134,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if getattr(args, "industrial", False):
         from industrial_engine import IndustrialEngine
         
-        # Configuración para el motor industrial
-        ind_config = {
-            'person_model': person_model_path or "yolo11n.pt",
-            'vballnet_model': vballnet_model,
-            'vball_stride': vballnet_stride,
-            'yolo_device': yolo_device
-        }
-        
-        judge_config = None
-        if usar_juez:
-            judge_config = {
-                'model': judge_model,
-                'host': judge_host
-            }
-            
-        engine = IndustrialEngine(video_path, ind_config, judge_config)
-        engine.run()
-        
-        print("\n[info] Proceso industrial finalizado. Analíticas guardadas en industrial_results.json")
-        return
-
-    # --- MODO INDUSTRIAL (v2.0) ---
-    if getattr(args, "industrial", False):
-        from industrial_engine import IndustrialEngine
-        
-        # Configuración de IA para el cerebro de inferencia
+        # Configuración de IA para el cerebro de inferencia industrial.
+        # Usa el mismo YOLO26m que el pipeline principal para consistencia de recall.
         ai_config = {
-            'person_model': person_model_path or "yolo11n.pt", # YOLO26m en el script legacy es yolo11n o similar
+            'person_model': "yolo26m.pt",
             'vballnet_model': vballnet_model,
             'vball_threshold': ball_conf,
             'stride': vballnet_stride,
+            'yolo_device': yolo_device,
             'pose_mode': 'rtmlib' if not getattr(args, "no_pose", False) else None
         }
         
@@ -1423,7 +1404,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # Limpieza de recursos (Fase 3)
         reader.stop()
         executor.shutdown()
-        
+
         # Guardar cache de VballNet si se generó nuevo
         if vballnet_new_raw_dets and vballnet_cache:
             _save_vballnet_cache(video_path, vballnet_model,
@@ -1431,7 +1412,18 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                  vballnet_new_raw_dets)
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
-    # ─── Detección de balón (Legacy cleanup) ───
+    # ─── Filtrado de tracks del balón (Kalman) ───
+    if ball_detections:
+        from ball_tracker import filter_ball_detections
+        print(f"[•] Optimizando trayectoria del balón ({len(ball_detections)} pts crudos)...")
+        ball_detections = filter_ball_detections(ball_detections, fps=fps)
+        
+        # Proyectar las posiciones interpoladas/suavizadas a coordenadas de cancha
+        for d in ball_detections:
+            if d.get("is_interpolated") or True: # Reproyectar todos para suavidad
+                cx_m, cy_m = project(H, d["img_x"], d["img_y"])
+                d["court_x"] = float(cx_m) / ppm
+                d["court_y"] = float(cy_m) / ppm
 
     # ─── Track stitching: cose tracks fragmentados ───
     # ByteTrack parte una jugadora en varios IDs cuando hay oclusion.

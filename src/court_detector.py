@@ -26,6 +26,7 @@ import numpy as np
 from sam_court_calibration import (CANONICAL_CORNERS, COURT_L, COURT_W,
                                    CourtSegmenter, line_alignment,
                                    order_quad, quad_from_mask)
+from geometric_validator import GeometricCourtValidator, CalibrationError
 
 # Constants and Defaults
 ACUERDO_TOL_FRAC = 0.04
@@ -36,6 +37,33 @@ DEFAULT_JUDGE_MODEL_LOCAL = "gemma4:e2b"
 # ============================================================
 #  REGISTRO GLOBAL DE CALIBRACIÓN (Persistence Cache)
 # ============================================================
+
+class ClaraServiceClient:
+    """Cliente para comunicarse con el demonio de modelos en background."""
+    def __init__(self, port=6000, authkey=b'clara_secret'):
+        self.address = ('127.0.0.1', port)
+        self.authkey = authkey
+
+    def _send(self, msg):
+        from multiprocessing.connection import Client
+        try:
+            with Client(self.address, authkey=self.authkey) as conn:
+                conn.send(msg)
+                return conn.recv()
+        except Exception:
+            return None
+
+    def is_alive(self):
+        res = self._send({'cmd': 'ping'})
+        return res and res.get('status') == 'pong'
+
+    def locate(self, frame, prompts):
+        res = self._send({'cmd': 'locate', 'frame': frame, 'prompts': prompts})
+        return np.array(res['data']) if res and res.get('status') == 'ok' else None
+
+    def segment(self, frame, prompt):
+        res = self._send({'cmd': 'segment', 'frame': frame, 'prompt': prompt})
+        return np.array(res['data']) if res and res.get('status') == 'ok' else None
 
 class CalibrationRegistry:
     """Maneja el cache maestro de homografías para evitar recalibraciones lentas."""
@@ -54,7 +82,8 @@ class CalibrationRegistry:
             try:
                 with open(self._registry_path, 'r') as f:
                     self.data = json.load(f)
-            except: pass
+            except Exception as e:
+                print(f"⚠ [registry] Error leyendo cache maestro ({self._registry_path}): {e}")
 
     def save(self):
         self._registry_path.parent.mkdir(parents=True, exist_ok=True)
@@ -258,21 +287,36 @@ class ParametricMathEngine:
         return np.array([p[0]/p[2], p[1]/p[2]], dtype=np.float32)
 
     def solve(self, mask):
-        """Calcula las 4 esquinas mediante intersección de líneas de máscara."""
+        """Calcula las 4 esquinas mediante interseccion de lineas de mascara.
+        Usa clustering adaptativo en vez de recortes fijos (antes fallaba en
+        media cancha, vista lateral y angulos oblicuos)."""
         h, w = mask.shape[:2]
         pts = np.argwhere(mask > 0)[:, ::-1].astype(np.float32)
-        if len(pts) < 100: return None, 0.0
+        if len(pts) < 100:
+            return None, 0.0
 
-        y_mid, x_mid = h/2, w/2
-        l_fl = self.fit_line(pts[pts[:, 1] < y_mid * 0.7]) # fondo lejos
-        l_fc = self.fit_line(pts[pts[:, 1] > y_mid * 1.3]) # fondo cerca
-        l_li = self.fit_line(pts[pts[:, 0] < x_mid * 0.7]) # lateral izq
-        l_ld = self.fit_line(pts[pts[:, 0] > x_mid * 1.3]) # lateral der
+        # Ordenar por coordenada para seleccionar extremos adaptativos.
+        # Top 25% + bottom 25% en Y → candidatos a lineas horizontales.
+        # Left 25% + right 25% en X → candidatos a lineas verticales.
+        y_sorted = pts[pts[:, 1].argsort()]
+        x_sorted = pts[pts[:, 0].argsort()]
+        n = len(pts)
+        frac = 0.25  # fraccion de puntos en cada extremo
 
-        tl = self.intersect(l_fl, l_li)
-        tr = self.intersect(l_fl, l_ld)
-        br = self.intersect(l_fc, l_ld)
-        bl = self.intersect(l_fc, l_li)
+        top_pts = y_sorted[:max(10, int(n * frac))]
+        bot_pts = y_sorted[-max(10, int(n * frac)):]
+        left_pts = x_sorted[:max(10, int(n * frac))]
+        right_pts = x_sorted[-max(10, int(n * frac)):]
+
+        l_top = self.fit_line(top_pts)    # fondo lejos
+        l_bot = self.fit_line(bot_pts)    # fondo cerca
+        l_left = self.fit_line(left_pts)   # lateral izq
+        l_right = self.fit_line(right_pts) # lateral der
+
+        tl = self.intersect(l_top, l_left)
+        tr = self.intersect(l_top, l_right)
+        br = self.intersect(l_bot, l_right)
+        bl = self.intersect(l_bot, l_left)
 
         corners = [tl, tr, br, bl]
         if any(c is None for c in corners):
@@ -338,11 +382,12 @@ def resolver_pesos_sam(weights=None):
     """Localiza los pesos de SAM3 en el sistema."""
     candidatos = [
         weights,
-        "C:/Users/isaac/Downloads/sam3.pt",
-        "C:/Users/isaac/Downloads/clara/CLARA/sam3.pt",
-        str(Path.home() / "Downloads" / "sam3.pt"),
         os.environ.get("CLARA_SAM3_WEIGHTS"),
-        "./sam3.pt"
+        str(Path.home() / "Downloads" / "sam3.pt"),
+        str(Path.home() / "Downloads" / "sam3.1_multiplex.pt"),
+        str(Path(__file__).resolve().parent.parent / "sam3.1_multiplex.pt"),
+        str(Path(__file__).resolve().parent.parent / "sam3.pt"),
+        "./sam3.pt",
     ]
     for c in candidatos:
         if c and Path(c).exists():
@@ -363,8 +408,14 @@ class HybridCalibrationOrchestrator:
         self.silo = None
         self.math = ParametricMathEngine()
         self.judge = Gemma4Judge()
+        self.client = ClaraServiceClient() # Intento de conexión al daemon
 
     def _lazy_load(self):
+        # 0. Si el daemon está vivo, no cargamos nada local
+        if self.client.is_alive():
+            print("⚡ [orchestrator] Usando CLARA Service (IA persistente en background).")
+            return
+
         if self.locator is None:
             self.locator = NVIDIALocator(self.locator_model_path)
         if self.segmenter is None:
@@ -376,13 +427,44 @@ class HybridCalibrationOrchestrator:
 
     def calibrate_industrial(self, frame, ppm=40):
         self._lazy_load()
+        
         # 1. NVIDIA Locate (Grounding)
-        line_boxes = self.locator.get_line_boxes(frame)
+        if self.client.is_alive():
+            line_boxes = self.client.locate(frame, prompts=["volleyball court baseline", "volleyball court sideline", "net"])
+        else:
+            line_boxes = self.locator.get_line_boxes(frame)
         
         # 2. SAM Refinement (Mask)
-        clean_mask = self.silo.segment_from_boxes(frame, line_boxes)
+        if self.client.is_alive():
+            # El daemon devuelve la máscara ya procesada
+            clean_mask = self.client.segment(frame, prompt=line_boxes.tolist() if line_boxes is not None else "volleyball court")
+        else:
+            clean_mask = self.silo.segment_from_boxes(frame, line_boxes)
         
-        # 3. Matemática Paramétrica (Intersecciones teóricas)
+        # 3. VALIDACIÓN GEOMÉTRICA (Senior Computer Vision Logic)
+        try:
+            # HoughLinesP sobre la máscara limpia para extraer candidatos
+            edges = cv2.Canny(clean_mask, 50, 150)
+            lines = cv2.HoughLinesP(edges, 1, np.pi/180, 50, minLineLength=60, maxLineGap=30)
+            
+            validator = GeometricCourtValidator(frame, clean_mask)
+            winning_lines, geo_score = validator.validate(lines)
+            print(f"✓ [geo-val] Cancha validada (clúster de {len(winning_lines)} líneas, score={geo_score:.2f})")
+        except CalibrationError as e:
+            print(f"✗ [geo-val] RECHAZADO: {e}")
+            return {
+                "pixel_corners": None,
+                "score": 0.0,
+                "audit": {"status": "RED", "reason": f"Fallo de validación geométrica: {e}"}
+            }
+        except Exception as e:
+            # Error técnico inesperado en el procesamiento de líneas
+            import traceback
+            print(f"⚠ [geo-val] Error técnico inesperado: {e}")
+            traceback.print_exc()
+            raise CalibrationError(f"Error interno durante validación geométrica: {e}")
+
+        # 4. Matemática Paramétrica (Intersecciones teóricas)
         corners, score = self.math.solve(clean_mask)
         
         # 4. RANSAC & Fallback Rígido
@@ -475,7 +557,8 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
             with open(cache_path, 'w') as f:
                 json.dump(output, f, indent=2)
             if verbose: print(f"✓ [cache] Calibración guardada en {cache_path}")
-        except: pass
+        except Exception as e:
+            if verbose: print(f"⚠ [cache] Error guardando calibración en {cache_path}: {e}")
         
     return output
 

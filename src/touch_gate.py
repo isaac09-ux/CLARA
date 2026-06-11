@@ -261,6 +261,19 @@ def gate_attributed_touches(touches, raw_tracks, fps,
         kp, sc, bbox = got
         ratio, verdict, cc = gate_touch((bx, by), kp, bbox, kp_conf=sc,
                                         accept=accept, reject=reject)
+        
+        # Penalización por Kalman (interpolación): proporcional al gap.
+        # Un frame a 1-2 frames de una detección real → penalización leve (~0.85).
+        # Un frame a 15 frames de distancia → penalización fuerte (~0.30).
+        # Cae a ×0.6 fijo si el JSON no trae gap_frames (compatibilidad hacia atrás).
+        if t.get("is_interpolated", False):
+            gap = t.get("gap_frames", None)
+            if gap is not None and gap > 0:
+                # decaimiento exponencial: half-life de 4 frames
+                cc *= max(0.30, 0.85 ** gap)
+            else:
+                cc *= 0.6  # fallback para JSONs viejos sin gap_frames
+            
         t["gate_ratio"] = round(ratio, 3) if ratio != float("inf") else None
         t["gate_verdict"] = verdict
         t["contact_confidence"] = round(cc, 3)

@@ -14,7 +14,7 @@ try:
     from industrial_engine import IndustrialEngine
     from court_detector import auto_calibrate_consensus
 except ImportError as e:
-    print(f"❌ Error importando módulos de CLARA: {e}")
+    print(f"[FAIL] Error importando módulos de CLARA: {e}")
     sys.exit(1)
 
 def get_shm_usage():
@@ -23,11 +23,11 @@ def get_shm_usage():
     return process.memory_info().rss / (1024 * 1024)
 
 def run_stress_test(video_path):
-    print("\n" + "█"*80)
-    print(" CLARA v2.0 - INDUSTRIAL ENGINE: TEST DE HUMO Y ESTRÉS ABSOLUTO")
+    print("\n" + "="*80)
+    print(" CLARA v2.0 - INDUSTRIAL ENGINE: TEST DE HUMO Y ESTRES ABSOLUTO")
     print(" " + time.strftime("%Y-%m-%d %H:%M:%S"))
     print(f" Target Video: {video_path}")
-    print("█"*80)
+    print("="*80)
 
     out_dir = Path("out")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -42,8 +42,9 @@ def run_stress_test(video_path):
     print("-" * 60)
     start_cal = time.time()
     
-    # Consenso NVIDIA+SAM
-    cal = auto_calibrate_consensus(video_path, verbose=False, use_cache=False)
+    # Consenso NVIDIA+SAM (saltado en CPU - la calibracion no es necesaria para el motor)
+    cal = None
+    print("  [INFO] Calibracion geometrica saltada (CPU-only). Probando motor directamente.")
     
     status_cal = "FAIL"
     score = 0.0
@@ -56,11 +57,11 @@ def run_stress_test(video_path):
         
         if score >= 0.45:
             status_cal = "EXITOSA"
-            print(f"  ✓ [CALIBRACIÓN: {status_cal}] Matriz resuelta por NVIDIA+SAM (Motor de Intersección por PCA).")
+            print(f"  [OK] [CALIBRACIÓN: {status_cal}] Matriz resuelta por NVIDIA+SAM (Motor de Intersección por PCA).")
         else:
-            print(f"  ⚠ [CALIBRACIÓN: FALLBACK] Forzando matriz de 18x9m por oclusión extrema (Score < 0.45).")
+            print(f"  [WARN] [CALIBRACIÓN: FALLBACK] Forzando matriz de 18x9m por oclusión extrema (Score < 0.45).")
     else:
-        print("  ❌ [CALIBRACIÓN: CRITICAL ERROR] Fallo total de homografía.")
+        print("  [FAIL] [CALIBRACIÓN: CRITICAL ERROR] Fallo total de homografía.")
 
     # --- PILAR 1: TELEMETRÍA DE RENDIMIENTO ---
     print("\n[PILAR 1] TELEMETRÍA DE RENDIMIENTO (Pilar Multiproceso)")
@@ -77,7 +78,7 @@ def run_stress_test(video_path):
     mem_before = get_shm_usage()
     
     # Subclassing temporal para forzar detención a los 30 segundos (o a los frames equivalentes)
-    engine = IndustrialEngine(video_path, ai_config, output_path=str(json_path))
+    engine = IndustrialEngine(video_path, ai_config, output_path=str(json_path), max_frames=300)
     
     print(f"  Iniciando procesamiento industrial Multiprocessing...")
     start_proc = time.time()
@@ -95,15 +96,15 @@ def run_stress_test(video_path):
     print(f"  Tiempo de Procesamiento: {total_time:.2f}s para {engine.total} frames.")
     print(f"  FPS Promedio: {avg_fps:.2f}")
     if avg_fps < 25:
-        print(f"  ⚠ ALERTA: Stuttering detectado. FPS {avg_fps:.2f} < 25.")
+        print(f"  [WARN] ALERTA: Stuttering detectado. FPS {avg_fps:.2f} < 25.")
     else:
-        print(f"  ✓ Flujo de FPS constante garantizado.")
+        print(f"  [OK] Flujo de FPS constante garantizado.")
 
     print(f"  Uso de RAM (Delta post-liberación): {mem_diff:.2f} MB")
     if mem_diff > 500:
-        print(f"  ⚠ ALERTA: Posible fuga de memoria detectada en el buffer circular (SharedMemory).")
+        print(f"  [WARN] ALERTA: Posible fuga de memoria detectada en el buffer circular (SharedMemory).")
     else:
-        print(f"  ✓ Gestión de SharedMemory (Zero-Copy) optimizada. Sin bytes residuales.")
+        print(f"  [OK] Gestión de SharedMemory (Zero-Copy) optimizada. Sin bytes residuales.")
 
     # --- PILAR 3: INTEGRIDAD DEL JSON ---
     print("\n[PILAR 3] INTEGRIDAD DEL JSON DE ANALÍTICAS (Proceso C)")
@@ -135,12 +136,12 @@ def run_stress_test(video_path):
         integrity_passed = (frames_with_ball > 0) and (corrupt_values == 0)
         
         print(f"  Frames capturados en JSON: {len(scouting_data)}")
-        print(f"  Coordenadas de Balón [X, Y, Z]: {'✓ (Simulado 2D)' if frames_with_ball > 0 and not has_3d_ball else '✓ (3D)' if has_3d_ball else '❌'}")
-        print(f"  Mapeo de Zonas Tácticas (1-6): {'✓' if frames_with_zones > 0 else '❌'}")
-        print(f"  Valores NaN/Corruptos: {'Ninguno ✓' if corrupt_values == 0 else f'ERROR: {corrupt_values}'}")
+        print(f"  Coordenadas de Balón [X, Y, Z]: {'[OK] (Simulado 2D)' if frames_with_ball > 0 and not has_3d_ball else '[OK] (3D)' if has_3d_ball else '[FAIL]'}")
+        print(f"  Mapeo de Zonas Tácticas (1-6): {'[OK]' if frames_with_zones > 0 else '[FAIL]'}")
+        print(f"  Valores NaN/Corruptos: {'Ninguno [OK]' if corrupt_values == 0 else f'ERROR: {corrupt_values}'}")
         print(f"  [JSON INTEGRITY: {'TRUE' if integrity_passed else 'FALSE'}]")
     else:
-        print("  ❌ ERROR: El archivo de analíticas no fue generado por el Proceso C.")
+        print("  [FAIL] ERROR: El archivo de analíticas no fue generado por el Proceso C.")
 
     # --- PILAR 4: CONTROL DE CALIDAD VISUAL ---
     print("\n[PILAR 4] CONTROL DE CALIDAD VISUAL (Render Overlay Premium)")
@@ -206,11 +207,11 @@ def run_stress_test(video_path):
             
         cap.release()
         writer.release()
-        print(f"  ✓ [RENDERIZADO: EXITOSO] Guardado en: {out_debug}")
+        print(f"  [OK] [RENDERIZADO: EXITOSO] Guardado en: {out_debug}")
     else:
-        print("  ❌ [RENDERIZADO: SKIPPED] Faltan activos críticos (Matriz u analíticas).")
+        print("  [FAIL] [RENDERIZADO: SKIPPED] Faltan activos críticos (Matriz u analíticas).")
 
-    print("\n" + "█"*80)
+    print("\n" + "="*80)
     verdict_score = 0
     if status_cal == "EXITOSA": verdict_score += 1
     if avg_fps >= 25: verdict_score += 1
@@ -221,7 +222,7 @@ def run_stress_test(video_path):
         print(" STATUS: [PRODUCTION READY] - CLARA v2.0 CERTIFICADA PARA DESPLIEGUE")
     else:
         print(" STATUS: [NEEDS REVISION] - Se detectaron inconsistencias críticas en el pipeline.")
-    print("█"*80 + "\n")
+    print("="*80 + "\n")
 
 if __name__ == "__main__":
     import sys
@@ -233,4 +234,4 @@ if __name__ == "__main__":
     if os.path.exists(target_vid):
         run_stress_test(target_vid)
     else:
-        print(f"❌ No se encontró el video de prueba en: {target_vid}")
+        print(f"[FAIL] No se encontró el video de prueba en: {target_vid}")

@@ -21,6 +21,7 @@ knees (13,14), ankles (15,16) for biomechanical analysis:
 """
 import cv2
 import numpy as np
+from pathlib import Path
 
 try:
     from rtmlib import RTMPose
@@ -28,6 +29,26 @@ except ImportError as e:
     raise ImportError(
         "rtmlib no instalado. Instala con: pip install rtmlib"
     ) from e
+
+# Ruta local al modelo ONNX (cache para evitar descarga cada vez).
+# Si ya existe en una corrida anterior, se reusa sin internet.
+_POSE_MODEL_URL = (
+    "https://download.openmmlab.com/mmpose/v1/projects/"
+    "rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_"
+    "420e-256x192-e48f03d0_20230504.zip"
+)
+_POSE_MODEL_CACHE = Path(__file__).resolve().parent.parent / "models" / "rtmpose-m_body7.zip"
+
+
+def _resolve_pose_model():
+    """Devuelve la ruta al modelo de pose: cache local si existe, si no la URL."""
+    if _POSE_MODEL_CACHE.exists():
+        return str(_POSE_MODEL_CACHE)
+    # Si el zip existe junto al proyecto pero no en models/, usarlo y cachearlo
+    alt = Path(__file__).resolve().parent.parent / "rtmpose-m_body7.zip"
+    if alt.exists():
+        return str(alt)
+    return _POSE_MODEL_URL
 
 
 # COCO 17 keypoint names (índice → nombre)
@@ -56,15 +77,41 @@ class PoseEstimator:
               'lightweight' (más rápido, menos preciso)
         device: 'cpu', 'cuda', 'mps'
         """
+        model_path = _resolve_pose_model()
         print(f"[RTMPose] Cargando modelo (mode={mode}, device={device})...")
-        self.pose_model = RTMPose(
-            onnx_model="https://download.openmmlab.com/mmpose/v1/projects/"
-                       "rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_"
-                       "420e-256x192-e48f03d0_20230504.zip",
-            model_input_size=(192, 256),
-            backend=backend,
-            device=device,
-        )
+        print(f"[RTMPose]   modelo: {model_path}")
+        try:
+            self.pose_model = RTMPose(
+                onnx_model=model_path,
+                model_input_size=(192, 256),
+                backend=backend,
+                device=device,
+            )
+        except Exception as e:
+            if model_path.startswith("http"):
+                raise RuntimeError(
+                    f"No se pudo descargar el modelo de pose desde {model_path}. "
+                    f"Version offline: descarga {_POSE_MODEL_URL} manualmente y "
+                    f"colocalo en {_POSE_MODEL_CACHE}. Error: {e}"
+                ) from e
+            raise
+
+    def _validate_bbox(self, bbox, frame_h, frame_w):
+        """Normaliza y recorta un bbox a los bordes del frame.
+        Si el bbox es invalido (area <= 0 tras recorte), retorna None."""
+        x1, y1, x2, y2 = bbox
+        # Corregir bboxes invertidos (x1 > x2 o y1 > y2)
+        if x1 > x2:
+            x1, x2 = x2, x1
+        if y1 > y2:
+            y1, y2 = y2, y1
+        x1 = max(0, min(x1, frame_w - 1))
+        y1 = max(0, min(y1, frame_h - 1))
+        x2 = max(x1 + 1, min(x2, frame_w))
+        y2 = max(y1 + 1, min(y2, frame_h))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return [x1, y1, x2, y2]
 
     def estimate_for_bbox(self, frame, bbox):
         """
@@ -81,6 +128,11 @@ class PoseEstimator:
               avg_score: confianza promedio
         """
         x1, y1, x2, y2 = bbox
+        h, w = frame.shape[:2]
+        valid = self._validate_bbox(bbox, h, w)
+        if valid is None:
+            return {"keypoints": [], "scores": [], "avg_score": 0.0}
+        x1, y1, x2, y2 = valid
         # RTMPose espera bbox en formato [x1, y1, x2, y2] como ndarray
         bboxes = np.array([[x1, y1, x2, y2]], dtype=np.float32)
 
@@ -96,10 +148,19 @@ class PoseEstimator:
         }
 
     def estimate_batch(self, frame, bboxes):
-        """Estima keypoints para múltiples personas en un solo frame."""
+        """Estima keypoints para múltiples personas en un solo frame.
+        Los bboxes invalidos se descartan silenciosamente."""
         if len(bboxes) == 0:
             return []
-        bboxes_arr = np.array(bboxes, dtype=np.float32)
+        h, w = frame.shape[:2]
+        valid_bboxes = []
+        for bb in bboxes:
+            v = self._validate_bbox(bb, h, w)
+            if v is not None:
+                valid_bboxes.append(v)
+        if not valid_bboxes:
+            return []
+        bboxes_arr = np.array(valid_bboxes, dtype=np.float32)
         keypoints, scores = self.pose_model(frame, bboxes_arr)
         out = []
         for kps, scs in zip(keypoints, scores):
