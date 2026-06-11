@@ -65,7 +65,10 @@ def get_inference_session(model_path, provider="cpu", prefer=None):
         return ort.InferenceSession(model_path, sess_options=opts, providers=['CPUExecutionProvider'])
 
 def make_ort_session(model_path, prefer=None):
-    """Alias de compatibilidad legacy para CLARA v0.8."""
+    """Alias de compatibilidad legacy para CLARA v0.8.
+    Auto-detecta DirectML/iGPU cuando no hay preferencia explicita."""
+    if prefer is None and 'DmlExecutionProvider' in ort.get_available_providers():
+        prefer = 'dml'
     return get_inference_session(model_path, prefer=prefer)
 
 def pick_torch_device():

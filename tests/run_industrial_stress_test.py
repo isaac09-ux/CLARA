@@ -42,9 +42,8 @@ def run_stress_test(video_path):
     print("-" * 60)
     start_cal = time.time()
     
-    # Consenso NVIDIA+SAM (saltado en CPU - la calibracion no es necesaria para el motor)
-    cal = None
-    print("  [INFO] Calibracion geometrica saltada (CPU-only). Probando motor directamente.")
+    # Consenso NVIDIA+SAM (usa cache pre-computado para CPU)
+    cal = auto_calibrate_consensus(video_path, verbose=False, use_cache=True)
     
     status_cal = "FAIL"
     score = 0.0
@@ -72,13 +71,13 @@ def run_stress_test(video_path):
         'vballnet_model': 'data/court_weights/vballnet.onnx',
         'stride': 1,
         'yolo_stride': 2,
-        'pose_mode': None 
+        'pose_mode': 'rtmlib'
     }
     
     mem_before = get_shm_usage()
     
     # Subclassing temporal para forzar detención a los 30 segundos (o a los frames equivalentes)
-    engine = IndustrialEngine(video_path, ai_config, output_path=str(json_path), max_frames=300)
+    engine = IndustrialEngine(video_path, ai_config, output_path=str(json_path))
     
     print(f"  Iniciando procesamiento industrial Multiprocessing...")
     start_proc = time.time()

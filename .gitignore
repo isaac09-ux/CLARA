@@ -67,3 +67,13 @@ LocateAnything-3B/
 
 # Logs
 *.log
+.env
+test_frames/
+cal_check.jpg
+qc_test.jpg
+diagnostic_geometric.jpg
+validation_result.jpg
+debug_thumbs/
+mock_scouting_*.json
+colab_training/
+cal_log.txt

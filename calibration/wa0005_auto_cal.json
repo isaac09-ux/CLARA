@@ -1,0 +1,61 @@
+{
+  "_comment": "Generado automaticamente con YOLO court model (headless)",
+  "video_reference": "VID-20260517-WA0005.mp4",
+  "frame_shape": [
+    0,
+    848
+  ],
+  "court_size_m": [
+    9.0,
+    18.0
+  ],
+  "pixels_per_meter": 40,
+  "homography_matrix": [
+    [
+      0.5598755832037325,
+      1.714124713347339e-17,
+      -1.936960926082493e-15
+    ],
+    [
+      4.4201725397206854e-17,
+      2.0168067226890756,
+      -227.89915966386556
+    ],
+    [
+      1.8417385582169522e-19,
+      4.7614575370759425e-20,
+      1.0
+    ]
+  ],
+  "pixel_corners": [
+    [
+      0,
+      113
+    ],
+    [
+      643,
+      113
+    ],
+    [
+      643,
+      470
+    ],
+    [
+      0,
+      470
+    ]
+  ],
+  "half_court": false,
+  "net_y": 9.0,
+  "court_horizon_y": null,
+  "max_person_height_ratio": 0.55,
+  "max_person_width_ratio": 0.4,
+  "auto_calibration": {
+    "method": "yolo_court_model_headless",
+    "interior_score": 0.686,
+    "audit": {
+      "status": "GREEN",
+      "reason": "YOLO court model auto-detect (score=0.686)"
+    }
+  }
+}
