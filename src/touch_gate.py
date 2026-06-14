@@ -49,7 +49,7 @@ import json
 import math
 from pathlib import Path
 
-VERSION = "0.1"
+VERSION = "0.2"
 
 # ─── Perillas a calibrar contra tu video real ──────────────────────────
 # Umbrales del cociente distancia/estatura (en "estaturas"):
@@ -66,6 +66,14 @@ MATCH_WINDOW_S = 0.30 # ventana temporal para casar el frame del toque con una
                       # superviviente POST-cosido — su muestra puede caer en un
                       # frame vecino. Fuera de la ventana → "unknown" (se conserva,
                       # nunca se tira por falta de dato).
+
+# ─── Señal de alerta a calibración ─────────────────────────────────────
+# Fracción de toques ATRIBUIDOS rechazados espacialmente que dispara una
+# advertencia de posible mala calibración (homografía desplazada, cancha mal
+# orientada, pixel_corners erróneos). Se calcula sobre la base de toques que
+# TENÍAN track_id (excluye unattributed), para no diluir la señal con toques
+# que nunca pasaron por atribución.
+REJECTION_RATE_WARN_THRESHOLD = 0.50  # >50% de atribuciones caídas → warning
 
 # Esqueleto COCO-17 (mismos índices que pose_rtmlib.py). Segmentos para medir
 # contacto en antebrazo/muslo, no sólo en las articulaciones; incluye piernas
@@ -229,7 +237,8 @@ def match_window_frames(fps):
 
 def gate_attributed_touches(touches, raw_tracks, fps,
                             accept=ACCEPT_RATIO, reject=REJECT_RATIO,
-                            match_window=None):
+                            match_window=None,
+                            rejection_rate_warn=REJECTION_RATE_WARN_THRESHOLD):
     """Aplica la guarda espacial a una lista de toques YA atribuidos (in-place).
 
     Para cada toque con `track_id`:
@@ -241,7 +250,15 @@ def gate_attributed_touches(touches, raw_tracks, fps,
         pone `track_id=None` (el toque sigue ahí — algo le pasó al balón — pero
         ya no se le cuelga falsamente a una jugadora).
 
-    Devuelve un dict-resumen (counts por veredicto, atribuciones caídas, etc.).
+    Devuelve un dict-resumen con:
+      - counts por veredicto
+      - rejected_attributions: total de atribuciones caídas
+      - rejection_rate: fracción de toques atribuidos que fueron rechazados
+        (0.0–1.0). Solo considera toques que TENÍAN track_id (excluye
+        unattributed), para no diluir la señal.
+      - rejection_warning: True si rejection_rate > rejection_rate_warn.
+        Umbral alto (>50%) sugiere mala calibración (homografía desplazada,
+        cancha mal orientada, pixel_corners erróneos).
     """
     win = match_window if match_window is not None else match_window_frames(fps)
     counts = {"real": 0, "suspect": 0, "reject": 0,
@@ -282,10 +299,21 @@ def gate_attributed_touches(touches, raw_tracks, fps,
             t["gate_rejected_track_id"] = tid
             t["track_id"] = None
             rejected += 1
+
+    # ── rejection_rate: fracción de atribuciones caídas sobre la base de
+    #     toques que TENÍAN track_id (excluye unattributed). Una tasa alta
+    #     (>50%) es una señal fuerte de mala calibración.
+    attributed_touches = (counts["real"] + counts["suspect"]
+                          + counts["reject"] + counts["unknown"])
+    rejection_rate = (rejected / attributed_touches) if attributed_touches > 0 else 0.0
+
     return {
         "version": VERSION,
         "counts": counts,
         "rejected_attributions": rejected,
+        "rejection_rate": round(rejection_rate, 4),
+        "rejection_warning": rejection_rate > rejection_rate_warn,
+        "rejection_rate_warn_threshold": rejection_rate_warn,
         "match_window_frames": win,
         "accept_ratio": accept,
         "reject_ratio": reject,
@@ -313,7 +341,8 @@ def _resolve_paths(target, raw_tracks_arg):
 
 
 def run(target, raw_tracks_arg=None, out_path=None,
-        accept=ACCEPT_RATIO, reject=REJECT_RATIO):
+        accept=ACCEPT_RATIO, reject=REJECT_RATIO,
+        rejection_rate_warn=REJECTION_RATE_WARN_THRESHOLD):
     import device_utils
     device_utils.enable_utf8_stdout()
 
@@ -335,7 +364,8 @@ def run(target, raw_tracks_arg=None, out_path=None,
     print(f"▸ toques:      {len(touches)}")
     print(f"▸ tracks (raw): {len(raw_tracks)}  | fps {fps:.1f}")
 
-    stats = gate_attributed_touches(touches, raw_tracks, fps, accept, reject)
+    stats = gate_attributed_touches(touches, raw_tracks, fps, accept, reject,
+                                    rejection_rate_warn=rejection_rate_warn)
 
     print(f"\n{'toque':<18}{'ratio':>7}  {'verdict':<9}{'conf':>6}")
     print("-" * 44)
@@ -351,6 +381,20 @@ def run(target, raw_tracks_arg=None, out_path=None,
     print("-" * 44)
     print(f"resumen: {stats['counts']}  |  {stats['rejected_attributions']} "
           f"atribuciones caídas (reject)")
+    print(f"rejection rate: {stats['rejection_rate']:.2%} "
+          f"(umbral warning: {stats['rejection_rate_warn_threshold']:.0%})")
+    if stats["rejection_warning"]:
+        print(
+            f"\n⚠⚠  ALERTA DE CALIBRACIÓN: {stats['rejection_rate']:.0%} de las "
+            f"atribuciones fueron rechazadas espacialmente "
+            f"(>{stats['rejection_rate_warn_threshold']:.0%}).\n"
+            f"    Posibles causas:\n"
+            f"      - Homografía desplazada o mal orientada\n"
+            f"      - pixel_corners incorrectos en cal.json\n"
+            f"      - Cámara en movimiento sin --track-court\n"
+            f"      - Cancha mal dimensionada (court_size_m)\n"
+            f"    Revisa la calibración y re-corre."
+        )
 
     data["touch_gate_version"] = VERSION
     data["touch_gate_summary"] = stats
@@ -377,8 +421,13 @@ def main():
                     help=f"umbral 'real' en estaturas (default {ACCEPT_RATIO})")
     ap.add_argument("--reject", type=float, default=REJECT_RATIO,
                     help=f"umbral 'reject' en estaturas (default {REJECT_RATIO})")
+    ap.add_argument("--rejection-rate-warn", type=float,
+                    default=REJECTION_RATE_WARN_THRESHOLD,
+                    help=f"umbral de rejection rate que dispara warning de "
+                         f"calibración (default {REJECTION_RATE_WARN_THRESHOLD})")
     a = ap.parse_args()
-    run(a.target, a.raw_tracks, a.out, a.accept, a.reject)
+    run(a.target, a.raw_tracks, a.out, a.accept, a.reject,
+        rejection_rate_warn=a.rejection_rate_warn)
 
 
 if __name__ == "__main__":

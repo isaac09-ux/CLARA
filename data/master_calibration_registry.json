@@ -1,0 +1,57 @@
+{
+  "VID-20260517-WA0005.mp4_478x848": {
+    "video_reference": "VID-20260517-WA0005.mp4",
+    "frame_shape": [
+      478,
+      848
+    ],
+    "court_size_m": [
+      9.0,
+      18.0
+    ],
+    "pixels_per_meter": 40,
+    "homography_matrix": [
+      [
+        0.964108121619872,
+        0.41588977795367077,
+        -236.67909181727072
+      ],
+      [
+        -0.11039812697550541,
+        -4.029531634605947,
+        1739.3224904990873
+      ],
+      [
+        -7.476659865577787e-05,
+        0.002416969877243471,
+        1.0
+      ]
+    ],
+    "pixel_corners": [
+      [
+        60,
+        430
+      ],
+      [
+        790,
+        410
+      ],
+      [
+        680,
+        170
+      ],
+      [
+        170,
+        175
+      ]
+    ],
+    "auto_calibration": {
+      "method": "precomputed_cache",
+      "interior_score": 0.75,
+      "audit": {
+        "status": "GREEN",
+        "reason": "Pre-computed calibration for CPU testing"
+      }
+    }
+  }
+}

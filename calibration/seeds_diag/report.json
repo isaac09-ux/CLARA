@@ -1,0 +1,16 @@
+{
+  "prompts": [
+    "volleyball court",
+    "court floor"
+  ],
+  "weights": "sam3.pt",
+  "frames": [
+    {
+      "frame": "data/val_test_10s.mp4",
+      "success": false,
+      "diag": {
+        "reason": "unreadable"
+      }
+    }
+  ]
+}

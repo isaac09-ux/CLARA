@@ -1,0 +1,52 @@
+{
+  "_comment": "Precise NO-GPU: YOLO mask ROI + OpenCV Canny/Hough + GeoValidator + line intersection",
+  "video_reference": "VID-20260517-WA0005.mp4",
+  "frame_shape": [
+    478,
+    848
+  ],
+  "court_size_m": [
+    9.0,
+    18.0
+  ],
+  "pixels_per_meter": 40,
+  "homography_matrix": [
+    [
+      1.6497049135555168,
+      0.021058664204049792,
+      -374.69904294557233
+    ],
+    [
+      6.56027053761483e-17,
+      1.6066696703133159,
+      -181.55367274540473
+    ],
+    [
+      -1.2373650976386196e-18,
+      -0.00043268004638932035,
+      1.0
+    ]
+  ],
+  "pixel_corners": [
+    [
+      225,
+      113
+    ],
+    [
+      433,
+      113
+    ],
+    [
+      394,
+      470
+    ],
+    [
+      221,
+      470
+    ]
+  ],
+  "auto_calibration": {
+    "method": "nogpu_precise",
+    "interior_score": 1.0
+  }
+}

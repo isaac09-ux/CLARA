@@ -523,10 +523,21 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
                 gate_summary = touch_gate.gate_attributed_touches(
                     touches, rt, fps)
                 c = gate_summary["counts"]
+                rr = gate_summary.get("rejection_rate", 0)
                 print(f"▸ guarda espacial ({rt_path.name}): real {c['real']} · "
                       f"suspect {c['suspect']} · reject {c['reject']} · "
                       f"unknown {c['unknown']} → "
-                      f"{gate_summary['rejected_attributions']} atribuciones caídas")
+                      f"{gate_summary['rejected_attributions']} atribuciones caídas "
+                      f"(tasa: {rr:.1%})")
+                if gate_summary.get("rejection_warning"):
+                    print(
+                        f"⚠⚠  ALERTA DE CALIBRACIÓN: {rr:.0%} de atribuciones "
+                        f"rechazadas espacialmente "
+                        f"(>{gate_summary.get('rejection_rate_warn_threshold', 0.5):.0%}).\n"
+                        f"    Posible homografía desplazada, pixel_corners erróneos "
+                        f"o cámara en movimiento sin --track-court.\n"
+                        f"    Revisa cal.json y re-corre."
+                    )
             except Exception as e:
                 print(f"⚠ touch_gate no pudo correr ({e}); sigo sin guarda espacial")
         else:
