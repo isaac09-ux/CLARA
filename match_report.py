@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""
+match_report.py — Generador de reportes de voleibol CLARA.
+Toma el JSON de salida de lucia_pipeline.py (o clara.py) y genera un reporte HTML limpio.
+
+Dos modos:
+  1. NORMAL: Enfocado en "Las Chispas" (métricas de jugadoras, saltos, toques).
+  2. SCOUTING: Comparativa Team A vs Team B (métricas por lado, flags tácticos).
+
+Paleta: Negro profundo (#0a0a0a), Hueso (#e8e0d0), Oxblood (#a52828).
+"""
+
+import json
+import argparse
+import sys
+import base64
+import io
+from pathlib import Path
+from datetime import datetime
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+import matplotlib.colors as mcolors
+from scipy.stats import gaussian_kde
+
+import plotly.graph_objects as go
+import plotly.express as px
+
+# Consolas Windows (cp1252) revientan al imprimir ✓ con UnicodeEncodeError
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def img_to_base64(img_path):
+    """Convierte una imagen en disco a base64 para embeber en HTML."""
+    if not img_path or not Path(img_path).exists():
+        return ""
+    with open(img_path, "rb") as image_file:
+        encoded_string = base64.b64encode(image_file.read()).decode('utf-8')
+        return f"data:image/png;base64,{encoded_string}"
+
+def _identity_label(track_entry: dict) -> str:
+    """Extrae etiqueta legible de identidad: '#10 Maria', '#10', o '#track_id'.
+
+    La identidad que produce jersey_id.resolve() es un dict {number, name, ...},
+    NO un string. Esta helper lo normaliza a un string comparable y legible.
+    """
+    identity = track_entry.get("identity")
+    if isinstance(identity, dict):
+        num = identity.get("number")
+        name = identity.get("name")
+        if num and name:
+            return f"#{num} {name}"
+        if num:
+            return f"#{num}"
+    if identity and isinstance(identity, str):
+        return identity
+    tid = track_entry.get("id")
+    return f"#{tid}" if tid is not None else "?"
+
+
+def generate_player_bars(tracks, categoria_hex):
+    """Genera gráfico de barras horizontales con Plotly."""
+    players = []
+    jump_indices = []
+    distances = []
+    speeds = []
+    
+    for t in sorted(tracks, key=lambda x: _identity_label(x)):
+        dorsal = _identity_label(t)
+        players.append(dorsal)
+        
+        pose_stats = t.get("pose_stats") or {}
+        lean_max = pose_stats.get("torso_lean_deg_max", 0)
+        jump_indices.append(lean_max / 100.0 if lean_max else 0)
+        distances.append(t.get("distance_m", 0))
+        speeds.append(t.get("avg_speed_m_per_s", 0))
+
+    fig = go.Figure()
+    # Normalizar para visualización conjunta o usar subplots? Hagamos 3 trazas
+    fig.add_trace(go.Bar(y=players, x=distances, name='Distancia (m)', 
+                         orientation='h', marker_color=categoria_hex))
+    fig.add_trace(go.Bar(y=players, x=speeds, name='Vel. Media (m/s)', 
+                         orientation='h', marker_color='#F0EDE3'))
+    fig.add_trace(go.Bar(y=players, x=jump_indices, name='Jump Index', 
+                         orientation='h', marker_color='#666'))
+
+    fig.update_layout(
+        barmode='group',
+        paper_bgcolor='#0A0A0F',
+        plot_bgcolor='#0A0A0F',
+        font=dict(color='#F0EDE3', family='Barlow Condensed, sans-serif'),
+        margin=dict(l=20, r=20, t=40, b=20),
+        height=len(players) * 40 + 100,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+    )
+    
+    return fig.to_html(include_plotlyjs=True, full_html=False)
+
+def generate_rally_timeline(touches, tracks, categoria_hex):
+    """Scatter plot de toques: Tiempo vs Jugadora usando Graph Objects (sin pandas)."""
+    # Filtrar toques sin jugadora asignada
+    valid_touches = [t for t in touches if t.get("track_id") is not None]
+    
+    if not valid_touches:
+        return "<p style='padding:20px; color:var(--bone-dim);'>No hay datos de toques atribuidos para el timeline.</p>"
+        
+    # Mapeo id -> dorsal
+    id_map = {t.get("id"): _identity_label(t) for t in tracks}
+    
+    fig = go.Figure()
+    
+    # Agrupar por tipo de toque para leyenda y símbolos
+    labels = sorted(list(set([t.get("label", "touch") for t in valid_touches])))
+    symbols = ['circle', 'square', 'diamond', 'cross', 'x', 'triangle-up', 'star']
+    
+    for i, label in enumerate(labels):
+        label_touches = [t for t in valid_touches if t.get("label", "touch") == label]
+        x = [t.get("frame", 0) for t in label_touches]
+        y = [id_map.get(t.get("track_id"), f"#{t.get('track_id')}") for t in label_touches]
+        
+        es_label = FIVB_ES.get(label, label)
+        
+        fig.add_trace(go.Scatter(
+            x=x, y=y, name=es_label,
+            mode='markers',
+            marker=dict(size=14, symbol=symbols[i % len(symbols)], line=dict(width=1, color='white')),
+            text=[f"Frame: {f}" for f in x],
+            hoverinfo='text+name+y'
+        ))
+
+    fig.update_layout(
+        paper_bgcolor='#0A0A0F',
+        plot_bgcolor='#0A0A0F',
+        title=dict(text="Timeline de Toques en Rallies", font=dict(size=20)),
+        font=dict(color='#F0EDE3', family='Barlow Condensed, sans-serif'),
+        xaxis=dict(title="Frame / Tiempo", gridcolor='#2A2A2F', zeroline=False),
+        yaxis=dict(title="Jugadora", gridcolor='#2A2A2F', zeroline=False),
+        margin=dict(l=20, r=20, t=60, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+    )
+    
+    return fig.to_html(include_plotlyjs=False, full_html=False)
+
+# Traducciones FIVB
+FIVB_ES = {
+    "serve": "Saque",
+    "reception": "Recepción",
+    "set": "Colocada",
+    "attack": "Ataque",
+    "block": "Bloqueo",
+    "dig": "Defensa",
+    "freeball": "Freeball"
+}
+
+CATEGORIAS = {
+    "centellas":  {"externo": None,              "hex": "#E9A60C", "logo": "#0A0A0F"},
+    "minis":      {"externo": "Minis",           "hex": "#11A4D4", "logo": "#F0EDE3"},
+    "chispitas":  {"externo": "Chispitas",       "hex": "#E24312", "logo": "#F0EDE3"},
+    "ambicion":   {"externo": "Chispas Verdes",  "hex": "#12BA45", "logo": "#0A0A0F"},
+    "filo":       {"externo": "Chispas Moradas", "hex": "#7620DF", "logo": "#F0EDE3"},
+    "guia":       {"externo": "Chispas Rosas",   "hex": "#F0006C", "logo": "#F0EDE3"},
+}
+
+def draw_court(ax, categoria_hex="#C9A84C"):
+    """
+    Dibuja una cancha de voleibol FIVB (18x9m) en un objeto Axes de Matplotlib.
+    Fondo oscuro, líneas hueso, borde exterior del color de la categoría.
+    """
+    # Configuración de colores
+    bg_color = "#0A0A0F"
+    line_color = "#F0EDE3"
+    
+    ax.set_facecolor(bg_color)
+    ax.set_xlim(-1, 10)
+    ax.set_ylim(-1, 19)
+    ax.set_aspect('equal')
+    ax.axis('off')
+
+    # Rectángulo exterior (borde de categoría)
+    border = patches.Rectangle((-0.5, -0.5), 10, 19, linewidth=2, edgecolor=categoria_hex, facecolor='none', zorder=1)
+    ax.add_patch(border)
+
+    # Cancha principal (18x9m)
+    court = patches.Rectangle((0, 0), 9, 18, linewidth=2, edgecolor=line_color, facecolor='none', zorder=2)
+    ax.add_patch(court)
+
+    # Línea central (Net)
+    ax.plot([0, 9], [9, 9], color=line_color, linewidth=2, zorder=3)
+
+    # Líneas de ataque (3m desde el centro)
+    ax.plot([0, 9], [6, 6], color=line_color, linewidth=1, linestyle='--', alpha=0.7, zorder=3) # Side A
+    ax.plot([0, 9], [12, 12], color=line_color, linewidth=1, linestyle='--', alpha=0.7, zorder=3) # Side B
+
+    # Labels de zonas FIVB (1-6)
+    # Side A (0-9m)
+    zones_a = {
+        "A4": (1.5, 7.5), "A3": (4.5, 7.5), "A2": (7.5, 7.5),
+        "A5": (1.5, 3.0), "A6": (4.5, 3.0), "A1": (7.5, 3.0)
+    }
+    # Side B (9-18m)
+    zones_b = {
+        "B2": (1.5, 10.5), "B3": (4.5, 10.5), "B4": (7.5, 10.5),
+        "B1": (1.5, 15.0), "B6": (4.5, 15.0), "B5": (7.5, 15.0)
+    }
+
+    for label, pos in {**zones_a, **zones_b}.items():
+        ax.text(pos[0], pos[1], label, color=line_color, alpha=0.4,
+                fontsize=8, ha='center', va='center', fontfamily='monospace')
+
+    return ax
+
+def generate_heatmap(player_data, categoria_hex="#C9A84C", player_id="unknown"):
+    """
+    Genera un heatmap de densidad de una jugadora sobre la cancha.
+    player_data: lista de dicts con {'court_x', 'court_y'}.
+    """
+    xs = [p['court_x'] for p in player_data if 'court_x' in p]
+    ys = [p['court_y'] for p in player_data if 'court_y' in p]
+
+    if len(xs) < 3:
+        print(f"Aviso: Datos insuficientes para heatmap de jugadora {player_id} "
+              f"({len(xs)} muestras, se necesitan ≥3)")
+        return None
+
+    # Crear figura
+    fig, ax = plt.subplots(figsize=(6, 10), facecolor='#0A0A0F')
+    draw_court(ax, categoria_hex)
+
+    # Calcular KDE
+    try:
+        data = np.vstack([xs, ys])
+        kde = gaussian_kde(data)
+        
+        # Crear grid
+        xi, yi = np.mgrid[0:9:100j, 0:18:200j]
+        zi = kde(np.vstack([xi.flatten(), yi.flatten()]))
+        
+        # Colormap personalizado: Transparente -> Categoria
+        rgb = mcolors.hex2color(categoria_hex)
+        cmap = mcolors.LinearSegmentedColormap.from_list(
+            'custom_cmap', 
+            [(rgb[0], rgb[1], rgb[2], 0), (rgb[0], rgb[1], rgb[2], 0.8)]
+        )
+
+        # Plotear heatmap
+        ax.imshow(zi.reshape(xi.shape).T, origin='lower', extent=[0, 9, 0, 18],
+                  aspect='equal', cmap=cmap, zorder=1.5, interpolation='gaussian')
+        
+    except Exception as e:
+        print(f"Error generando KDE para {player_id}: {e}")
+
+    # Guardar
+    output_path = f"heatmap_{player_id}.png"
+    plt.savefig(output_path, dpi=100, bbox_inches='tight', facecolor='#0A0A0F')
+    plt.close(fig)
+    return output_path
+
+
+
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CLARA Match Report — {match_title}</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@900&display=swap');
+        
+        :root {{
+            --bg: #0A0A0F;
+            --bg-card: #14141A;
+            --bone: #F0EDE3;
+            --bone-dim: #A8A6A0;
+            --accent: {accent_color};
+            --line: #2A2A2F;
+            --data-font: "SF Mono", "Monaco", "Inconsolata", monospace;
+            --header-font: 'Barlow Condensed', sans-serif;
+        }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            background-color: var(--bg);
+            color: var(--bone);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            line-height: 1.6;
+            padding: 40px 20px;
+        }}
+        .container {{
+            max-width: 1000px;
+            margin: 0 auto;
+        }}
+        header {{
+            border-bottom: 2px solid var(--accent);
+            padding-bottom: 20px;
+            margin-bottom: 40px;
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+        }}
+        .header-main h1 {{
+            font-family: var(--header-font);
+            font-size: 48px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: var(--bone);
+            line-height: 0.9;
+        }}
+        .header-main .mode-badge {{
+            display: inline-block;
+            background: var(--accent);
+            color: {logo_color};
+            font-family: var(--header-font);
+            font-size: 14px;
+            padding: 2px 10px;
+            border-radius: 0;
+            vertical-align: middle;
+            margin-left: 15px;
+            letter-spacing: 1px;
+        }}
+        .header-meta {{
+            text-align: right;
+            font-family: var(--data-font);
+            font-size: 12px;
+            color: var(--bone-dim);
+        }}
+        
+        .section-title {{
+            font-family: var(--header-font);
+            font-size: 24px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: var(--accent);
+            margin: 40px 0 20px;
+            border-bottom: 1px solid var(--line);
+            padding-bottom: 5px;
+        }}
+
+        /* Grid Layouts */
+        .summary-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }}
+        .card {{
+            background: var(--bg-card);
+            border: 1px solid var(--line);
+            padding: 20px;
+            position: relative;
+        }}
+        .card .label {{
+            font-family: var(--header-font);
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: var(--bone-dim);
+            margin-bottom: 5px;
+        }}
+        .card .value {{
+            font-family: var(--header-font);
+            font-size: 42px;
+            color: var(--bone);
+            line-height: 1;
+        }}
+        .card .sub {{
+            font-family: var(--data-font);
+            font-size: 11px;
+            color: var(--accent);
+            margin-top: 5px;
+        }}
+
+        /* Visualizations */
+        .chart-container {{
+            background: var(--bg-card);
+            border: 1px solid var(--line);
+            margin-bottom: 20px;
+            padding: 10px;
+        }}
+        .heatmap-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+            gap: 20px;
+            margin-top: 20px;
+        }}
+        .heatmap-card {{
+            text-align: center;
+            background: var(--bg-card);
+            padding: 15px;
+            border: 1px solid var(--line);
+        }}
+        .heatmap-card img {{
+            max-width: 100%;
+            height: auto;
+            border: 1px solid var(--line);
+        }}
+        .heatmap-card .player-id {{
+            font-family: var(--header-font);
+            margin-top: 10px;
+            color: var(--accent);
+            font-size: 18px;
+        }}
+
+        /* Tables */
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 30px;
+            font-family: var(--data-font);
+            font-size: 13px;
+        }}
+        th {{
+            text-align: left;
+            color: var(--bone-dim);
+            font-weight: normal;
+            text-transform: uppercase;
+            font-size: 11px;
+            padding: 10px;
+            border-bottom: 1px solid var(--line);
+        }}
+        td {{
+            padding: 12px 10px;
+            border-bottom: 1px solid var(--line);
+        }}
+        tr:hover {{ background: #1A1A25; }}
+        .text-right {{ text-align: right; }}
+        .highlight {{ color: var(--accent); font-weight: bold; }}
+
+        /* Scouting Comparison */
+        .comparison-container {{
+            display: flex;
+            gap: 40px;
+            margin-bottom: 40px;
+        }}
+        .team-column {{
+            flex: 1;
+        }}
+        .team-header {{
+            background: var(--accent);
+            color: {logo_color};
+            font-family: var(--header-font);
+            padding: 15px;
+            text-align: center;
+            font-weight: bold;
+            font-size: 20px;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+            margin-bottom: 20px;
+        }}
+
+        /* Observations */
+        .observations {{
+            background: var(--bg-card);
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin-top: 30px;
+            font-style: italic;
+            color: var(--bone);
+        }}
+        .tag-list {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-top: 15px;
+        }}
+        .tag {{
+            background: #1A1A25;
+            color: var(--bone);
+            font-family: var(--data-font);
+            font-size: 11px;
+            padding: 4px 10px;
+            border: 1px solid var(--line);
+        }}
+
+        /* Print optimization */
+        @media print {{
+            body {{ background: white; color: black; padding: 0; }}
+            .container {{ max-width: 100%; }}
+            .card {{ border: 1px solid #ccc; background: white; }}
+            .card .value, td, .header-meta {{ color: black; }}
+            .section-title {{ border-bottom: 2px solid black; color: black; }}
+            .accent-bg {{ background: #888 !important; color: white !important; }}
+            .bg-card {{ background: white !important; }}
+            .observations {{ border: 1px solid #ccc; background: #f9f9f9 !important; color: black; }}
+            .tag {{ border: 1px solid #ccc; background: white; color: black; }}
+            .chart-container, .heatmap-card {{ border: 1px solid #ccc; }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="header-main">
+                <div class="brand" style="font-family: var(--header-font); font-size: 14px; letter-spacing: 2px; color: var(--bone-dim); margin-bottom: 5px;">CLARA v2.0 // INDUSTRIAL ENGINE</div>
+                <h1>{match_title}<span class="mode-badge">{mode_label}</span></h1>
+            </div>
+            <div class="header-meta">
+                <div>VIDEO: {video_name}</div>
+                <div>GENERADO: {timestamp}</div>
+            </div>
+        </header>
+
+        {content}
+
+        <footer>
+            <div style="margin-top: 80px; font-family: var(--header-font); font-size: 14px; color: var(--bone-dim); text-align: center; letter-spacing: 1px; text-transform: uppercase;">
+                CLARA v2.0 // PROYECTO AURORA — Pequeñas. Totales.
+            </div>
+        </footer>
+    </div>
+</body>
+</html>
+"""
+
+def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatmap_images=None):
+    """Contenido para modo NORMAL (Las Chispas)"""
+    tracks = data.get("tracks", [])
+    play_summary = data.get("play_summary", {})
+    touches = data.get("touches", [])
+    
+    # Resumen superior
+    summary_html = f'''
+    <div class="summary-grid">
+        <div class="card">
+            <div class="label">Rallies Totales</div>
+            <div class="value">{play_summary.get("n_rallies", 0)}</div>
+        </div>
+        <div class="card">
+            <div class="label">Duración Play</div>
+            <div class="value">{play_summary.get("total_play_s", 0):.1f}s</div>
+        </div>
+        <div class="card">
+            <div class="label">Calidad CV</div>
+            <div class="value">{data.get("quality_score", 0)}%</div>
+            <div class="sub">{data.get("quality_breakdown", {}).get("tracks", "")}</div>
+        </div>
+    </div>
+    '''
+
+    # Plotly Visuals
+    bars_html = f'''
+    <h2 class="section-title">Comparativa de Rendimiento</h2>
+    <div class="chart-container">
+        {generate_player_bars(tracks, categoria_hex)}
+    </div>
+    '''
+    
+    timeline_html = f'''
+    <h2 class="section-title">Análisis de Rallies</h2>
+    <div class="chart-container">
+        {generate_rally_timeline(touches, tracks, categoria_hex)}
+    </div>
+    '''
+
+    # Heatmaps base64
+    heatmaps_html = ""
+    if heatmap_images:
+        heatmap_cards = []
+        for pid, img_path in heatmap_images.items():
+            b64 = img_to_base64(img_path)
+            if b64:
+                dorsal = next((_identity_label(t) for t in tracks if str(t.get("id")) == pid), f"#{pid}")
+                heatmap_cards.append(f'''
+                <div class="heatmap-card">
+                    <img src="{b64}" alt="Heatmap {dorsal}">
+                    <div class="player-id">{dorsal}</div>
+                </div>
+                ''')
+        
+        if heatmap_cards:
+            heatmaps_html = f'''
+            <h2 class="section-title">Posicionamiento Espacial (Heatmaps)</h2>
+            <div class="heatmap-grid">
+                {"".join(heatmap_cards)}
+            </div>
+            '''
+
+    # Tabla de jugadoras
+    player_touches = {}
+    if touches:
+        for t in touches:
+            tid = t.get("track_id")
+            if tid is not None:
+                player_touches[tid] = player_touches.get(tid, 0) + 1
+
+    rows = []
+    for t in tracks:
+        tid = t.get("id")
+        dorsal = _identity_label(t)
+        dist = t.get("distance_m", 0)
+        speed = t.get("avg_speed_m_per_s", 0)
+        zone = t.get("dominant_zone", "N/A")
+        n_touches = player_touches.get(tid, 0)
+        
+        pose_stats = t.get("pose_stats") or {}
+        lean_max = pose_stats.get("torso_lean_deg_max", 0)
+        jump_idx = f"{lean_max/100:.2f}" if lean_max else "---"
+        
+        rows.append(f"""
+        <tr>
+            <td><span class="highlight">{dorsal}</span></td>
+            <td class="text-right">{dist:.1f}m</td>
+            <td class="text-right">{speed:.2f}m/s</td>
+            <td class="text-right">{n_touches}</td>
+            <td class="text-right">{jump_idx}</td>
+            <td class="text-right">{zone}</td>
+            <td class="text-right">{t.get("reliability", "---")}</td>
+        </tr>
+        """)
+    
+    table_html = f'''
+    <h2 class="section-title">Métricas Individuales</h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Jugadora</th>
+                <th class="text-right">Distancia</th>
+                <th class="text-right">Vel. Media</th>
+                <th class="text-right">Toques</th>
+                <th class="text-right">Jump Index</th>
+                <th class="text-right">Zona Dom.</th>
+                <th class="text-right">Confianza</th>
+            </tr>
+        </thead>
+        <tbody>
+            {"".join(rows)}
+        </tbody>
+    </table>
+    '''
+
+    # Acciones FIVB
+    actions_html = ""
+    if touches:
+        counts = {}
+        for t in touches:
+            label = t.get("label", "freeball")
+            es_label = FIVB_ES.get(label, label)
+            counts[es_label] = counts.get(es_label, 0) + 1
+        
+        action_cards = "".join([f'''
+            <div class="card">
+                <div class="label">{label}</div>
+                <div class="value">{count}</div>
+            </div>
+        ''' for label, count in counts.items()])
+        
+        actions_html = f'''
+            <h2 class="section-title">Distribución de Acciones (FIVB)</h2>
+            <div class="summary-grid">
+                {action_cards}
+            </div>
+        '''
+
+    # Observaciones
+    obs_html = ""
+    if reason_data:
+        obs_html = f'''
+        <h2 class="section-title">Observaciones Tácticas</h2>
+        <div class="observations">
+            <p><strong>Resumen:</strong> {reason_data.get("resumen_general", "Sin datos.")}</p>
+            <p style="margin-top:10px;"><strong>Tendencias de balón:</strong> {reason_data.get("balon", {}).get("tendencias", "N/A")}</p>
+        </div>
+        '''
+    else:
+        tags = []
+        if play_summary.get("avg_rally_s", 0) > 10: tags.append("Rallies Largos")
+        if data.get("ball_detection_rate", 0) > 0.7: tags.append("Alta Visibilidad Balón")
+        tag_html = "".join([f'<span class="tag">{tag}</span>' for tag in tags])
+        obs_html = f'''
+        <h2 class="section-title">Flags del Set</h2>
+        <div class="tag-list">{tag_html}</div>
+        '''
+
+    return summary_html + bars_html + timeline_html + heatmaps_html + table_html + actions_html + obs_html
+
+def main():
+    parser = argparse.ArgumentParser(description="Generador de reportes CLARA")
+    parser.add_argument("input", help="JSON de entrada (scouting_data.json o scouting_rival.json)")
+    parser.add_argument("--mode", choices=["normal", "scouting"], default="normal", help="Modo del reporte")
+    parser.add_argument("--team-a", default="TEAM A", help="Nombre equipo A (izquierda)")
+    parser.add_argument("--team-b", default="TEAM B", help="Nombre equipo B (derecha)")
+    parser.add_argument("--categoria", choices=list(CATEGORIAS.keys()), default=None, help="Categoría de Las Chispas")
+    parser.add_argument("--output", help="Ruta de salida del HTML")
+    args = parser.parse_args()
+
+    input_path = Path(args.input)
+    if not input_path.exists():
+        print(f"Error: No se encuentra {args.input}")
+        sys.exit(1)
+
+    with open(input_path, encoding="utf-8") as f:
+        data = json.load(f)
+
+    # Identidad Visual Dinámica
+    accent_color = "#C9A84C"  # Oro viejo fallback
+    logo_color = "#0A0A0F"
+    
+    if args.categoria and args.categoria in CATEGORIAS:
+        cat = CATEGORIAS[args.categoria]
+        accent_color = cat["hex"]
+        logo_color = cat["logo"]
+        if args.mode == "normal":
+            nombre_display = cat.get("externo") or args.categoria.capitalize()
+            args.team_a = nombre_display
+
+    # Heatmaps (solo modo normal)
+    heatmap_images = {}
+    if args.mode == "normal":
+        tracks = data.get("tracks", [])
+        # track_samples es array TOP-LEVEL en scouting_data.json:
+        #   [{"id": tid, "samples": [{"court_x":..., "court_y":...}, ...]}, ...]
+        # NO está anidado dentro de cada track individual.
+        track_samples_list = data.get("track_samples", [])
+        samples_by_track: dict = {}
+        for ts in track_samples_list:
+            tid = ts.get("id")
+            if tid is not None:
+                samples_by_track[tid] = ts.get("samples", [])
+
+        for t in tracks:
+            tid = t.get("id")
+            if tid is None:
+                continue
+            player_samples = samples_by_track.get(tid, [])
+            # Mínimo 3 posiciones con court_x/court_y registradas
+            valid = [s for s in player_samples
+                     if s.get("court_x") is not None and s.get("court_y") is not None]
+            if len(valid) >= 3:
+                img_path = generate_heatmap(valid, accent_color, str(tid))
+                if img_path:
+                    heatmap_images[str(tid)] = img_path
+
+    # Intentar cargar scouting_reason.json
+    reason_path = input_path.parent / "scouting_reason.json"
+    reason_data = None
+    if reason_path.exists():
+        try:
+            with open(reason_path, encoding="utf-8") as f:
+                reason_data = json.load(f)
+        except: pass
+
+    # Metadata
+    video_name = data.get("video", input_path.name)
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    
+    if args.mode == "normal":
+        match_title = f"REPORTE DE PARTIDO: {args.team_a}"
+        content = generate_normal_mode(data, reason_data, accent_color, heatmap_images)
+        mode_label = "NORMAL / LAS CHISPAS"
+    else:
+        match_title = f"SCOUTING: {args.team_a} vs {args.team_b}"
+        content = generate_scouting_mode(data, args.team_a, args.team_b)
+        mode_label = "SCOUTING RIVAL"
+
+    # Generar HTML final
+    html = HTML_TEMPLATE.format(
+        match_title=match_title,
+        mode_label=mode_label,
+        video_name=video_name,
+        timestamp=timestamp,
+        content=content,
+        accent_color=accent_color,
+        logo_color=logo_color
+    )
+
+    if not args.output:
+        date_str = datetime.now().strftime("%Y%m%d")
+        output_name = f"{date_str}_{args.mode}_report.html"
+        output_path = input_path.parent / output_name
+    else:
+        output_path = Path(args.output)
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html)
+
+    # Cleanup heatmaps
+    for img_path in heatmap_images.values():
+        try: Path(img_path).unlink()
+        except: pass
+
+    print(f"✓ Reporte generado: {output_path}")

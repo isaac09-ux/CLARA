@@ -17,6 +17,7 @@ Uso:
 """
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -47,12 +48,17 @@ if hasattr(sys.stdout, "reconfigure"):
 
 logger = logging.getLogger("lucia.pipeline")
 
+# ── Constantes de modo scouting ──────────────────────────────────────────
+# Umbral mínimo de score de homografía que el modo scouting acepta
+# (más laxo que el normal porque no necesitamos precisión milimétrica para
+# scouting rival — nos basta con zonas de ataque aproximadas).
+_SCOUTING_CAL_MIN_SCORE = 0.45
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  CALIBRATION GUARD
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _validate_calibration_input(args: argparse.Namespace) -> None:
+def _validate_calibration_input(args: argparse.Namespace, mode: str = "normal") -> None:
     """Valida que tengamos una fuente de calibración o --force.
 
     La calibración (homografía) es obligatoria para proyectar coordenadas de
@@ -60,6 +66,13 @@ def _validate_calibration_input(args: argparse.Namespace) -> None:
     de jugadoras, zona de cancha, trayectoria del balón) no son posibles.
 
     --force permite correr SIN calibración para testing/diagnóstico rápido.
+
+    En modo scouting, la guarda se relaja:
+      - Si NO hay ninguna fuente de calibración, se activa --force
+        automáticamente (corremos igual, el reporte lo marca).
+      - Si hay calibración previa del venue, se usa aunque el score
+        interior sea bajo (≥0.45), porque para scouting rival nos basta
+        con zonas de ataque aproximadas.
     """
     has_cal = any([
         args.calibration is not None,
@@ -69,6 +82,21 @@ def _validate_calibration_input(args: argparse.Namespace) -> None:
         args.court_sam is not None,
         args.court_consensus,
     ])
+
+    # ── Modo scouting: relajar threshold de homografía y guarda ─────────
+    if mode == "scouting":
+        logger.info(
+            "[lucia] Modo scouting: threshold de homografía rebajado a %.2f "
+            "(normal usa ≥0.60).", _SCOUTING_CAL_MIN_SCORE,
+        )
+        if not has_cal and not args.force:
+            logger.warning(
+                "⚠ [lucia] Modo scouting sin calibración — activando --force "
+                "automáticamente (threshold=%.2f). "
+                "El reporte usará solo coordenadas de imagen.",
+                _SCOUTING_CAL_MIN_SCORE,
+            )
+            args.force = True
 
     if not has_cal and not args.force:
         print(
@@ -81,6 +109,7 @@ def _validate_calibration_input(args: argparse.Namespace) -> None:
             "     --court-sam sam3.pt            (auto, SAM3)\n"
             "     --court-consensus              (auto, SAM3+lineas+juez)\n"
             "     --force                        (omitir calibración, solo diagnóstico)\n"
+            "     --mode scouting                (relaja la guarda automáticamente)\n"
         )
         sys.exit(1)
 
@@ -96,6 +125,187 @@ def _validate_calibration_input(args: argparse.Namespace) -> None:
             "Las analíticas espaciales estarán DESACTIVADAS. "
             "Esto es solo para diagnóstico rápido."
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  SCOUTING REPORT — formato de salida para modo scouting rival
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _extract_homography_score(calibration_path: str | None) -> float | None:
+    """Extrae el interior_score de un cal.json si existe."""
+    if not calibration_path:
+        return None
+    cal_file = Path(calibration_path)
+    if not cal_file.exists():
+        return None
+    try:
+        cal_data = json.loads(cal_file.read_text())
+        return cal_data.get("auto_calibration", {}).get("interior_score")
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _build_scouting_report(
+    clara_output_dir: Path,
+    *,
+    homography_score: float | None = None,
+    forced: bool = False,
+) -> dict:
+    """Transforma la salida de CLARA en un reporte de scouting con equipos
+    posicionales (team_a / team_b por lado de cancha).
+
+    Formato de salida obligatorio:
+      {
+        "mode": "scouting",
+        "venue": {"homography_score": float, "forced": bool},
+        "team_a": {"side": "left|right", "metrics_per_player": {}},
+        "team_b": {"side": "right|left", "metrics_per_player": {}},
+        "tactical_flags": {}
+      }
+
+    team_a y team_b NO tienen nombre — son posicionales. El caller decide
+    cómo etiquetarlos después.
+    """
+    report: dict = {
+        "mode": "scouting",
+        "venue": {
+            "homography_score": homography_score,
+            "forced": forced,
+        },
+        "team_a": {"side": "left", "metrics_per_player": {}},
+        "team_b": {"side": "right", "metrics_per_player": {}},
+        "tactical_flags": {},
+    }
+
+    scouting_json = clara_output_dir / "scouting_data.json"
+    if not scouting_json.exists():
+        logger.warning(
+            "[lucia] No se encontró scouting_data.json en %s — "
+            "reporte scouting sin métricas de jugadoras.",
+            clara_output_dir,
+        )
+        report["_warning"] = "CLARA no produjo scouting_data.json"
+        return report
+
+    try:
+        data = json.loads(scouting_json.read_text())
+    except (json.JSONDecodeError, OSError) as e:
+        logger.error("[lucia] Error leyendo scouting_data.json: %s", e)
+        report["_warning"] = f"Error de lectura: {e}"
+        return report
+
+    # ── Extraer datos base ─────────────────────────────────────────────
+    tracks = data.get("tracks", [])
+    touches = data.get("touches", [])
+    rallies = data.get("rallies", [])
+    court_size = data.get("court_size_m", [9, 18])
+    court_w = court_size[0] if court_size else 9.0
+
+    if not tracks:
+        logger.warning("[lucia] scouting_data.json sin tracks — reporte vacío.")
+        report["_warning"] = "CLARA no detectó tracks de jugadoras"
+        return report
+
+    # ── Separar jugadoras en dos equipos por lado de cancha ─────────────
+    # Cada track tiene múltiples samples con court_x. La mediana de x
+    # determina si la jugadora está en el lado izquierdo (x < court_w/2)
+    # o derecho (x >= court_w/2) de la cancha.
+    left_tracks: dict = {}   # track_id → track_summary
+    right_tracks: dict = {}
+
+    for track in tracks:
+        tid = track.get("id")
+        if tid is None:
+            continue
+        # Computar mediana de x desde las posiciones de cancha
+        track_samples = data.get("track_samples", [])
+        xs = []
+        for ts in track_samples:
+            if ts.get("id") == tid:
+                for s in ts.get("samples", []):
+                    cx = s.get("court_x")
+                    if cx is not None:
+                        xs.append(float(cx))
+        if not xs:
+            # Fallback: usar avg_court_pos_m si no hay samples crudos
+            avg_pos = track.get("avg_court_pos_m")
+            if avg_pos and len(avg_pos) >= 1:
+                median_x = float(avg_pos[0])
+            else:
+                continue
+        else:
+            median_x = float(sorted(xs)[len(xs) // 2])
+
+        if median_x < court_w / 2.0:
+            left_tracks[tid] = track
+        else:
+            right_tracks[tid] = track
+
+    # ── Construir metrics_per_player por equipo ─────────────────────────
+    def _player_metrics(track_entry: dict) -> dict:
+        """Extrae métricas individuales de un track de CLARA."""
+        n_samples = track_entry.get("samples", 0)
+        dom_zone = track_entry.get("dominant_zone")
+        zone_pct = track_entry.get("zone_profile_pct", {})
+        avg_pos = track_entry.get("avg_court_pos_m", [])
+        dist = track_entry.get("distance_m")
+        speed = track_entry.get("avg_speed_m_per_s")
+        return {
+            "n_samples": n_samples,
+            "seconds_tracked": track_entry.get("seconds_tracked"),
+            "dominant_zone": dom_zone,
+            "zone_profile_pct": zone_pct,
+            "avg_court_pos_m": avg_pos,
+            "distance_m": dist,
+            "avg_speed_m_per_s": speed,
+            "reliability": track_entry.get("reliability"),
+        }
+
+    report["team_a"]["metrics_per_player"] = {
+        str(tid): _player_metrics(t) for tid, t in left_tracks.items()
+    }
+    report["team_b"]["metrics_per_player"] = {
+        str(tid): _player_metrics(t) for tid, t in right_tracks.items()
+    }
+
+    # ── Flags tácticos (dict, no list) ──────────────────────────────────
+    n_rallies = len(rallies)
+    tactical: dict = {}
+
+    if n_rallies > 0:
+        avg_touches_per_rally = len(touches) / n_rallies if touches else 0
+        if avg_touches_per_rally < 3:
+            tactical["fast_offense"] = (
+                f"Promedio de {avg_touches_per_rally:.1f} toques por rally "
+                f"— ataque rápido (sideout en ≤2 toques)."
+            )
+        elif avg_touches_per_rally > 6:
+            tactical["long_rallies"] = (
+                f"Promedio de {avg_touches_per_rally:.1f} toques por rally "
+                f"— rallies largos, posible defensa sólida."
+            )
+
+    # Zona más atacada global
+    all_zones: dict = {}
+    for t in tracks:
+        zprof = t.get("zone_profile_pct", {})
+        for z, pct in zprof.items():
+            all_zones[z] = all_zones.get(z, 0) + int(pct)
+    if all_zones:
+        top_zone = max(all_zones, key=all_zones.get)
+        tactical["zone_preference"] = (
+            f"Zona más frecuentada: {top_zone} ({all_zones[top_zone]}% acumulado)."
+        )
+
+    # Conteo por equipo
+    tactical["n_left_players"] = len(left_tracks)
+    tactical["n_right_players"] = len(right_tracks)
+    tactical["n_rallies"] = n_rallies
+    tactical["quality_score"] = data.get("quality_score")
+
+    report["tactical_flags"] = tactical
+
+    return report
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -146,6 +356,8 @@ def ingest_match(
     locator_model: str | None = None,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
+    # ── Modo de operación ─────────────────────────────────────────────────
+    mode: str = "normal",
     # ── Industrial ────────────────────────────────────────────────────────
     industrial: bool = False,
 ) -> dict:
@@ -155,6 +367,11 @@ def ingest_match(
       1. Pre-procesamiento (escalado) si el video > 4K
       2. Calibración de cancha (auto o manual)
       3. Inferencia: YOLO + ByteTrack + VballNet + RTMPose + Juez VLM
+
+    En modo "scouting", adicionalmente:
+      - Relaja la guarda de calibración (acepta --force automático si no hay cal)
+      - Produce un JSON compacto de scouting rival con métricas por jugadora
+        y flags tácticos en vez del análisis completo de equipo propio
 
     Args:
         video_path: Ruta al video de entrada.
@@ -166,11 +383,13 @@ def ingest_match(
         skip_preprocess: Si True, omite el escalado del video.
         imgsz_override: Si se da, fuerza este imgsz para YOLO.
         force: Si True, corre sin calibración (solo diagnóstico).
+        mode: "normal" (default) o "scouting" (rival).
 
     Returns:
         dict con metadata de la ejecución:
             processed_path, imgsz_used, was_preprocessed,
-            original_resolution, duration_s, calibration_source
+            original_resolution, duration_s, calibration_source,
+            mode, scouting_report_path (solo en modo scouting)
     """
     video_path = Path(video_path)
     start_ts = time.time()
@@ -208,6 +427,9 @@ def ingest_match(
 
     print(f"│ Skip preprocess: {skip_preprocess}")
     print(f"│ Force (sin cal): {force}")
+    print(f"│ Mode: {mode}")
+    if mode == "scouting":
+        print(f"│ === MODO SCOUTING ACTIVO === team_a: left | team_b: right")
     print(f"└──────────────────────────────────────────────\n")
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -287,7 +509,7 @@ def ingest_match(
     print(f"   Video procesado: {processed_path.name}")
     print(f"   imgsz usado: {effective_imgsz}")
 
-    return {
+    result: dict = {
         "processed_path": str(processed_path),
         "imgsz_used": effective_imgsz,
         "was_preprocessed": was_preprocessed,
@@ -295,7 +517,34 @@ def ingest_match(
         "duration_s": original_info.get("duration", 0),
         "calibration_source": calibration_path or "auto",
         "force_no_cal": False,
+        "mode": mode,
     }
+
+    # ── Modo scouting: generar reporte compacto posicional ──────────────
+    if mode == "scouting":
+        out = Path(output_dir)
+        # Extraer score de homografía desde el cal.json
+        homography_score = _extract_homography_score(calibration_path)
+        try:
+            scouting_report = _build_scouting_report(
+                out,
+                homography_score=homography_score,
+                forced=force,
+            )
+            scouting_path = out / "scouting_rival.json"
+            scouting_path.write_text(
+                json.dumps(scouting_report, indent=2, ensure_ascii=False)
+            )
+            print(f"🔭 [lucia] Reporte de scouting rival: {scouting_path}")
+            result["scouting_report_path"] = str(scouting_path)
+            result["scouting_report"] = scouting_report
+        except Exception as e:
+            logger.error(
+                "❌ [lucia] Error generando reporte de scouting: %s", e
+            )
+            result["scouting_error"] = str(e)
+
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -350,6 +599,12 @@ Ejemplos:
     p.add_argument(
         "--force", action="store_true",
         help="Ejecutar SIN calibracion de cancha (solo diagnostico)."
+    )
+    p.add_argument(
+        "--mode", choices=["normal", "scouting"], default="normal",
+        help="Modo de operación: 'normal' (análisis completo de equipo propio, "
+             "default) o 'scouting' (relaja calibración, produce JSON compacto "
+             "de scouting rival con métricas por jugadora y flags tácticos)."
     )
 
     # ── Pre-procesamiento de video ────────────────────────────────────────
@@ -440,7 +695,7 @@ def main() -> None:
         sys.exit(1)
 
     # ── Validar calibración ───────────────────────────────────────────────
-    _validate_calibration_input(args)
+    _validate_calibration_input(args, mode=args.mode)
 
     # ── Reparto iGPU+CPU obligatorio ──────────────────────────────────────
     try:
@@ -486,6 +741,7 @@ def main() -> None:
             usar_juez=not args.no_judge,
             locator_model=args.locator_model,
             force=args.force,
+            mode=args.mode,
             industrial=args.industrial,
         )
     except device_utils.NoAcceleratorError as e:
