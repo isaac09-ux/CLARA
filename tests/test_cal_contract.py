@@ -90,17 +90,27 @@ class TestPixelCornersContract(unittest.TestCase):
         self.assertEqual(len(region), 4)
 
     def test_backends_auto_emiten_pixel_corners(self):
-        """Candado de código: el cal de seg/keypoints DEBE incluir la clave.
+        """Candado de código: el cal de seg/keypoints DEBE emitir pixel_corners,
+        directo o vía build_calibration_core (el SoT que lo emite).
 
         (auto_calibrate necesita un modelo YOLO real para ejecutarse, así que
         aquí se inspecciona la fuente — si alguien quita la emisión de
         pixel_corners, este test lo delata.)
         """
         import court_keypoints as ckp
-        self.assertIn('"pixel_corners"',
-                      inspect.getsource(cseg.auto_calibrate_seg))
-        self.assertIn('"pixel_corners"',
-                      inspect.getsource(ckp.auto_calibrate))
+        import court_constants as cc
+        for fn in (cseg.auto_calibrate_seg, ckp.auto_calibrate):
+            src = inspect.getsource(fn)
+            self.assertTrue(
+                '"pixel_corners"' in src or "build_calibration_core" in src,
+                f"{fn.__name__} ya no emite pixel_corners")
+        # El SoT compartido SÍ emite la clave (garantía de comportamiento).
+        core = cc.build_calibration_core(
+            [[300, 200], [500, 200], [640, 460], [160, 460]],
+            (720, 1280), 40, court_size="full")
+        self.assertIsNotNone(core)
+        self.assertIn("pixel_corners", core)
+        self.assertEqual(len(core["pixel_corners"]), 4)
 
     def test_cal_sin_pixel_corners_cae_a_none(self):
         cal = _cal_ok()

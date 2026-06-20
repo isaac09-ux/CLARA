@@ -42,6 +42,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from court_constants import build_calibration_core
+
 # ultralytics se importa de forma perezosa dentro de auto_calibrate_seg, para
 # que las utilidades de geometría (esquinas/homografía/QC) sean usables y
 # testeables sin tener YOLO instalado.
@@ -191,7 +193,8 @@ def draw_qc_overlay(frame, H, ppm=40, court_size=(9, 18), net_y=None):
 # ============================================================
 def auto_calibrate_seg(video_path, model_path, conf=DEFAULT_CONF, ppm=40,
                        court_size_m=(9, 18), n_sample_frames=20,
-                       flip_vertical=False, qc_path=None, verbose=True):
+                       flip_vertical=False, qc_path=None, verbose=True,
+                       court_size="auto", net_side="auto"):
     """
     Muestrea frames, segmenta la cancha en cada uno, se queda con la máscara
     de mejor calidad (grande + convexa) y construye la homografía.
@@ -237,18 +240,26 @@ def auto_calibrate_seg(video_path, model_path, conf=DEFAULT_CONF, ppm=40,
         return None
 
     best_fi, corners, best_frame = best
-    H = homography_from_corners(corners, ppm, flip_vertical)
-    if H is None:
+    # Núcleo de cal consistente (tamaño media/completa, H, red, reproyección)
+    # desde el SoT — el MISMO que usan los otros backends. Detecta media cancha.
+    core = build_calibration_core(corners, (Hf, W), ppm, frame=best_frame,
+                                  court_size=court_size, net_side=net_side,
+                                  verbose=verbose)
+    if core is None:
         if verbose:
-            print("[seg-cal] ✗ No se pudo calcular homografía.")
+            print("[seg-cal] ✗ Esquinas degeneradas (H singular).")
         return None
 
     if verbose:
-        print(f"[seg-cal] ✓ Calibrado con frame {best_fi} (score {best_score:.3f})")
-        print(f"[seg-cal]   Esquinas (px): {corners.astype(int).tolist()}")
+        print(f"[seg-cal] ✓ Calibrado con frame {best_fi} (score {best_score:.3f}, "
+              f"{'HALF' if core['half_court'] else 'FULL'}, "
+              f"reproj={core['reprojection_error_px']}px)")
+        print(f"[seg-cal]   Esquinas (px): {core['pixel_corners']}")
 
     if qc_path is not None:
-        cv2.imwrite(str(qc_path), draw_qc_overlay(best_frame, H, ppm, court_size_m))
+        H_qc = np.array(core["homography_matrix"], dtype=np.float64)
+        cv2.imwrite(str(qc_path), draw_qc_overlay(
+            best_frame, H_qc, ppm, tuple(core["court_size_m"]), core["net_y"]))
         if verbose:
             print(f"[seg-cal]   QC overlay guardado en {qc_path} — REVÍSALO.")
 
@@ -256,15 +267,7 @@ def auto_calibrate_seg(video_path, model_path, conf=DEFAULT_CONF, ppm=40,
         "_comment": "Generado por court_segmentation.py (auto-cal por segmentacion, sin entrenar)",
         "video_reference": Path(video_path).name,
         "frame_shape": [Hf, W],
-        "court_size_m": list(court_size_m),
-        "pixels_per_meter": ppm,
-        "homography_matrix": H,
-        # pixel_corners a nivel raíz (orden TL,TR,BR,BL): activa el filtro del
-        # balón EN PÍXELES de clara.py (ball_valid_region → pixel_polygon).
-        # Sin esta clave clara cae al filtro por proyección y pierde la mayoría
-        # de las detecciones aéreas del balón.
-        "pixel_corners": corners.astype(int).tolist(),
-        "half_court": False,
+        **core,
         "court_horizon_y": None,
         "max_person_height_ratio": 0.55,
         "max_person_width_ratio": 0.40,
@@ -272,8 +275,8 @@ def auto_calibrate_seg(video_path, model_path, conf=DEFAULT_CONF, ppm=40,
             "method": "segmentation",
             "source_frame": best_fi,
             "quality_score": round(best_score, 3),
-            "corners_px": corners.astype(int).tolist(),
-            "flip_vertical": flip_vertical,
+            "corners_px": core["pixel_corners"],
+            "reprojection_error_px": core["reprojection_error_px"],
         },
     }
 
@@ -294,11 +297,16 @@ if __name__ == "__main__":
     p.add_argument("--flip-vertical", action="store_true",
                    help="usa si la zona cercana queda ARRIBA en tu imagen")
     p.add_argument("--frames", type=int, default=20)
+    p.add_argument("--court-size", choices=["auto", "full", "half"], default="auto",
+                   help="auto=detecta media/completa por aspecto; full/half fuerzan")
+    p.add_argument("--net-side", choices=["auto", "far", "near"], default="auto",
+                   help="MEDIA cancha: extremo de la red (auto=línea de ataque)")
     a = p.parse_args()
 
     cal = auto_calibrate_seg(a.video, a.model, conf=a.conf, ppm=a.ppm,
                              n_sample_frames=a.frames,
-                             flip_vertical=a.flip_vertical, qc_path=a.qc)
+                             flip_vertical=a.flip_vertical, qc_path=a.qc,
+                             court_size=a.court_size, net_side=a.net_side)
     if cal is None:
         print("\n✗ Auto-calibración falló. Usa calibración manual.")
         raise SystemExit(1)

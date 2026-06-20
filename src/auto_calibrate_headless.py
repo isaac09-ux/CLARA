@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, 'src')
 from court_segmentation import court_mask_from_result, mask_quality
+from court_constants import build_calibration_core
 from ultralytics import YOLO
 
 VIDEO = sys.argv[1] if len(sys.argv) > 1 else "C:/Users/isaac/Downloads/tests/VID-20260517-WA0005.mp4"
@@ -58,47 +59,32 @@ if best_corners is None:
 print(f"\n  Mejor frame: score={best_score:.3f}")
 print(f"  Esquinas detectadas: {best_corners.tolist()}")
 
-# Construir homografia
+# Construir homografia (núcleo consistente desde el SoT: detecta media/completa,
+# red y reproyección; arregla el bug previo de frame_shape=primer elem de H).
 print("[3/3] Construyendo calibracion...")
-corners = np.array(best_corners, dtype=np.float32)
-
-# Orden TL,TR,BR,BL para homografia (convencion calibrate_assisted)
-# mask_quality devuelve [TL, TR, BR, BL]
-canon = np.array([
-    [0, 0],                    # TL
-    [COURT_W * PPM, 0],        # TR  
-    [COURT_W * PPM, COURT_L * PPM],  # BR
-    [0, COURT_L * PPM]         # BL
-], dtype=np.float32)
-
-H = cv2.getPerspectiveTransform(corners, canon)
-
-# Convertir todo a tipos Python nativos
-import numpy as np
-H_n = int(np.asarray(H).flat[0])
-W_n = int(np.asarray(W).flat[0])
+core = build_calibration_core(np.array(best_corners, dtype=np.float32),
+                              (int(H), int(W)), PPM, frame=best_frame,
+                              court_size="auto")
+if core is None:
+    print("[FAIL] Esquinas degeneradas (H singular). Usa calibrate_assisted.py.")
+    sys.exit(1)
 best_score_f = float(np.asarray(best_score).flat[0])
-corners_list = [[int(x), int(y)] for x, y in np.asarray(corners)]
-H_list = [[float(v) for v in row] for row in np.asarray(H)]
+corners = np.array(core["pixel_corners"], dtype=np.int32)
 
 cal = {
     "_comment": "Generado automaticamente con YOLO court model (headless)",
     "video_reference": Path(VIDEO).name,
-    "frame_shape": [H_n, W_n],
-    "court_size_m": [float(COURT_W), float(COURT_L)],
-    "pixels_per_meter": int(PPM),
-    "homography_matrix": H_list,
-    "pixel_corners": corners_list,
-    "half_court": False,
-    "net_y": float(COURT_L / 2.0),
+    "frame_shape": [int(H), int(W)],
+    **core,
     "court_horizon_y": None,
     "max_person_height_ratio": 0.55,
     "max_person_width_ratio": 0.40,
     "auto_calibration": {
         "method": "yolo_court_model_headless",
         "interior_score": round(best_score_f, 3),
-        "audit": {"status": "GREEN" if best_score_f > 0.5 else "YELLOW", 
-                  "reason": f"YOLO court model auto-detect (score={best_score_f:.3f})"}
+        "reprojection_error_px": core["reprojection_error_px"],
+        "audit": {"status": "GREEN" if best_score_f > 0.5 else "YELLOW",
+                  "reason": f"YOLO court ({'HALF' if core['half_court'] else 'FULL'}, score={best_score_f:.3f})"}
     }
 }
 

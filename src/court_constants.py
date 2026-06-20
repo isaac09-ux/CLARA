@@ -422,3 +422,70 @@ def detect_court_size(corners, frame_shape, court_size="auto", verbose=True):
         print(f"[court-size] aspecto largo/corto={aspect:.2f} "
               f"-> {'FULL 9x18' if is_full else 'HALF 9x9'}")
     return (COURT_W, FULL_COURT_L, False) if is_full else (COURT_W, HALF_COURT_L, True)
+
+
+# ===========================================================================
+#  CONSTRUCTOR ÚNICO DE CALIBRACIÓN  (todos los backends lo usan -> consistencia)
+# ===========================================================================
+def build_calibration_core(corners, frame_shape, ppm, frame=None,
+                           court_size="auto", net_side="auto", verbose=True):
+    """Construye el NÚCLEO de cal.json consistente desde 4 esquinas de imagen.
+
+    Es el punto único donde TODOS los backends (keypoints/segmentation/sam/
+    consensus/headless) derivan tamaño, homografía, red y reproyección, así
+    emiten exactamente la misma convención y pasan validate_geometry:
+
+      1. Normaliza las esquinas a [TL,TR,BR,BL] (lejana-izq, lejana-der,
+         cercana-der, cercana-izq) con to_clara_corners.
+      2. Detecta media (9×9) vs completa (9×18) por aspecto (detect_court_size).
+      3. Construye H (imagen → topdown px = metros·ppm) con la canónica del
+         tamaño DETECTADO — clave: si el tamaño es media, la H usa L=9, no 18.
+      4. Fija net_y: completa → centro; media → net_side (far/near) o
+         detect_net_side (con frame). Sin frame y auto → 0.0 (avisa).
+      5. Mide measure_reprojection_error (consistencia/sanidad).
+
+    Devuelve el dict-núcleo (court_size_m/pixels_per_meter/pixel_corners/
+    homography_matrix/half_court/net_y/reprojection_error_px) o None si las
+    esquinas son degeneradas (H singular).
+    """
+    try:
+        pc = to_clara_corners(corners)
+    except Exception:  # noqa: BLE001
+        return None
+    if not np.all(np.isfinite(pc)):
+        return None
+    cw, ch, half = detect_court_size(pc, frame_shape, court_size, verbose)
+    canon_px = (canonical_corners(ch) * float(ppm)).astype(np.float32)
+    try:
+        H = cv2.getPerspectiveTransform(pc.astype(np.float32), canon_px)
+    except cv2.error:
+        return None
+    if H is None or not np.all(np.isfinite(H)) or abs(np.linalg.det(H)) < 1e-9:
+        return None
+
+    if not half:
+        net_y = ch / 2.0
+    elif net_side == "far":
+        net_y = 0.0
+    elif net_side == "near":
+        net_y = float(ch)
+    else:                                  # auto (media cancha)
+        net_y = (detect_net_side(frame, H, cw, ch, ppm, verbose)
+                 if frame is not None else None)
+        if net_y is None:
+            net_y = 0.0
+            if verbose:
+                print("[court-cal] red no detectable -> net_y=0.0 (verifica el QC "
+                      "o pasa --net-side {far,near}).")
+
+    err = measure_reprojection_error(H, pc, [cw, ch], ppm)
+    return {
+        "court_size_m": [cw, ch],
+        "pixels_per_meter": ppm,
+        "pixel_corners": pc.astype(int).tolist(),
+        "homography_matrix": H.tolist(),
+        "half_court": half,
+        "net_y": net_y,
+        "reprojection_error_px": (round(float(err), 2)
+                                  if np.isfinite(err) else None),
+    }

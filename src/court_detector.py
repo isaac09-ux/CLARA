@@ -27,6 +27,7 @@ from sam_court_calibration import (CANONICAL_CORNERS, COURT_L, COURT_W,
                                    CourtSegmenter, line_alignment,
                                    order_quad, quad_from_mask)
 from geometric_validator import GeometricCourtValidator, CalibrationError
+from court_constants import build_calibration_core
 
 # Constants and Defaults
 ACUERDO_TOL_FRAC = 0.04
@@ -486,7 +487,8 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
                              n_sample_frames=3, conf=0.25, qc_path=None,
                              min_score=MIN_SCORE_DEFAULT, usar_juez=True,
                              judge_model=None, judge_host=None, verbose=True,
-                             segmenter=None, locator_model=None, use_cache=True):
+                             segmenter=None, locator_model=None, use_cache=True,
+                             court_size="auto", net_side="auto"):
     
     video_path = Path(video_path)
     
@@ -531,22 +533,27 @@ def auto_calibrate_consensus(video_path, weights=None, ppm=40,
     
     res = orchestrator.calibrate_industrial(frame, ppm=ppm)
     if res["pixel_corners"] is None: return None
-    
-    corners = np.array(res["pixel_corners"], dtype=np.float32)
-    canon_px = (CANONICAL_CORNERS * ppm).astype(np.float32)
-    H_clara = cv2.getPerspectiveTransform(corners, canon_px)
-    
+
+    # Núcleo consistente desde el SoT: detecta media/completa (antes hardcodeaba
+    # 9x18 y omitía half_court/net_y), construye H con la canónica del tamaño
+    # detectado, fija la red y mide la reproyección.
+    core = build_calibration_core(
+        np.array(res["pixel_corners"], dtype=np.float32), (Hf, W), ppm,
+        frame=frame, court_size=court_size, net_side=net_side, verbose=verbose)
+    if core is None:
+        if verbose:
+            print("[consensus] ✗ esquinas degeneradas (H singular).")
+        return None
+
     output = {
         "video_reference": video_path.name,
         "frame_shape": [Hf, W],
-        "court_size_m": [float(COURT_W), float(COURT_L)],
-        "pixels_per_meter": ppm,
-        "homography_matrix": H_clara.tolist(),
-        "pixel_corners": corners.astype(int).tolist(),
+        **core,
         "auto_calibration": {
             "method": "hybrid_v2_parametric",
             "interior_score": round(res["score"], 3),
-            "audit": res["audit"]
+            "reprojection_error_px": core["reprojection_error_px"],
+            "audit": res["audit"],
         }
     }
     
