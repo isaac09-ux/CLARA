@@ -417,9 +417,18 @@ def generate_report(json_path, topdown_path=None, output_path=None):
     # tiempo en cancha, zona principal + reparto, distancia, velocidad.
     tracks_html = []
     for t in data.get("tracks", [])[:10]:
-        ident = t.get("identity")
-        name = ident.get("name") if isinstance(ident, dict) else None
-        player = name or f"#{t['id']}"
+        ident = t.get("identity") if isinstance(t.get("identity"), dict) else {}
+        num = ident.get("number")
+        nm = ident.get("name")
+        # Mostrar el nombre real si lo hay; suprimir SOLO el placeholder
+        # "desconocida" (el bug: lo imprimía como nombre). Sin nombre pero con
+        # dorsal -> #dorsal; sin nada -> #track_id (defensivo ante track sin id).
+        if nm and str(nm).lower() != "desconocida":
+            player = str(nm)
+        elif num is not None:
+            player = f"#{num}"
+        else:
+            player = f"#{t.get('id', '?')}"
         rel = t.get("reliability", "-")
         prof = t.get("zone_profile_pct", {}) or {}
         prof_str = " · ".join(f"{z} {p}%" for z, p in list(prof.items())[:3]) or "—"
