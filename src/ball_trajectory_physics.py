@@ -1,0 +1,269 @@
+"""
+ball_trajectory_physics.py
+
+Physics-informed ball trajectory model for CLARA (volleyball CV pipeline).
+
+Two roles:
+  1. Single-camera (current CLARA): kinematic prior over VballNet pixel
+     detections — outlier gating + occlusion gap-filling. NO metric claims.
+  2. Metric 3D (multi-cam / calibrated, future): full inverse fit of a
+     drag+Magnus flight model to recover launch velocity, spin, and
+     scouting metrics (serve speed, apex, landing, time-of-flight, range).
+
+Flight model adapted from the drag+Magnus formulation in
+Cook, B.G. & Goff, J.E. (2006), "Parameter space for successful soccer
+kicks", Eur. J. Phys. 27(4), 865 — re-parameterized with volleyball
+constants. Equations reimplemented from the published reference (not the
+original MATLAB code).
+
+LIMITATION: constant-coefficient model. Float-serve aerodynamics
+(drag crisis / knuckle effect at ~10-14 m/s) are NOT modeled. Valid for
+TOPSPIN serves & attacks; the prior will be unreliable for float serves.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+import numpy as np
+from scipy.integrate import solve_ivp
+from scipy.optimize import least_squares
+
+
+@dataclass
+class VolleyballPhysics:
+    # All constants are TUNABLE. Defaults: FIVB ball, Chihuahua altitude (~1430 m).
+    mass: float = 0.270      # kg    (FIVB ball 260-280 g)
+    radius: float = 0.105    # m     (circumference 65-67 cm)
+    rho: float = 1.06        # kg/m^3  air density, altitude-adjusted (~1430 m)
+    g: float = 9.81          # m/s^2
+    Cd: float = 0.22         # drag coeff (topspin regime; velocity-dependent IRL)
+    Cm: float = 0.20         # Magnus coeff
+    area: float = field(init=False)
+    C1: float = field(init=False)   # lumped drag   = 1/2 Cd rho A
+    C2: float = field(init=False)   # lumped Magnus = 1/2 Cm rho A r
+
+    def __post_init__(self):
+        self.area = np.pi * self.radius ** 2
+        self.C1 = 0.5 * self.Cd * self.rho * self.area
+        self.C2 = 0.5 * self.Cm * self.rho * self.area * self.radius
+
+
+def ball_acceleration(vel, spin, phys):
+    """3D acceleration: gravity + drag + Magnus. spin = [wx, wy, wz] rad/s."""
+    vx, vy, vz = vel
+    wx, wy, wz = spin
+    v = np.sqrt(vx * vx + vy * vy + vz * vz) + 1e-12
+    C1, C2, m, g = phys.C1, phys.C2, phys.mass, phys.g
+    ax = (-C1 * v * vx + C2 * (wy * vz - wz * vy)) / m
+    ay = (-C1 * v * vy + C2 * (wz * vx - wx * vz)) / m
+    az = (-C1 * v * vz + C2 * (wx * vy - wy * vx) - m * g) / m
+    return np.array([ax, ay, az])
+
+
+def simulate_trajectory(p0, v0, spin=(0, 0, 0), phys=None, fps=120.0,
+                        max_t=4.0, stop_at_floor=True, net_x=None):
+    """Forward-integrate flight. Returns (t, pos[N,3], vel[N,3]). z up, floor z=0."""
+    phys = phys or VolleyballPhysics()
+    spin = np.asarray(spin, float)
+    y0 = np.concatenate([np.asarray(p0, float), np.asarray(v0, float)])
+
+    def rhs(t, y):
+        a = ball_acceleration(y[3:], spin, phys)
+        return [y[3], y[4], y[5], a[0], a[1], a[2]]
+
+    events = []
+    if stop_at_floor:
+        def hit_floor(t, y):
+            return y[2]
+        hit_floor.terminal = True
+        hit_floor.direction = -1
+        events.append(hit_floor)
+    if net_x is not None:
+        def cross_net(t, y):
+            return y[0] - net_x
+        cross_net.terminal = False
+        cross_net.direction = 0
+        events.append(cross_net)
+
+    t_eval = np.arange(0, max_t, 1.0 / fps)
+    sol = solve_ivp(rhs, (0, max_t), y0, t_eval=t_eval,
+                    events=events or None, rtol=1e-7, atol=1e-9,
+                    max_step=1.0 / fps)
+    return sol.t, sol.y[:3].T, sol.y[3:].T
+
+
+def trajectory_metrics(t, pos, vel):
+    """Scouting metrics from a (fitted or simulated) metric-3D trajectory."""
+    speed0 = float(np.linalg.norm(vel[0]))
+    apex = float(np.max(pos[:, 2]))
+    apex_t = float(t[int(np.argmax(pos[:, 2]))])
+    tof = float(t[-1] - t[0])
+    horiz_range = float(np.linalg.norm(pos[-1, :2] - pos[0, :2]))
+    return {
+        "launch_speed_ms": round(speed0, 2),
+        "launch_speed_kmh": round(speed0 * 3.6, 1),
+        "apex_height_m": round(apex, 2),
+        "apex_time_s": round(apex_t, 3),
+        "landing_xyz_m": [round(c, 2) for c in pos[-1].tolist()],
+        "time_of_flight_s": round(tof, 3),
+        "horizontal_range_m": round(horiz_range, 2),
+    }
+
+
+def fit_trajectory_3d(times, points_xyz, phys=None, fit_spin=False,
+                      v0_guess=None, spin_guess=(0, 0, 0)):
+    """
+    Recover launch velocity (and optionally spin) by fitting the flight model
+    to METRIC 3D detections. Requires calibrated/multi-cam points in meters.
+    Returns dict: launch state, fit RMSE, and predicted scouting metrics.
+    Do NOT feed raw pixel coordinates here.
+    """
+    phys = phys or VolleyballPhysics()
+    times = np.asarray(times, float)
+    pts = np.asarray(points_xyz, float)
+    times = times - times[0]
+    p0 = pts[0].copy()
+
+    if v0_guess is None:
+        dt = max(times[1] - times[0], 1e-3)
+        v0_guess = (pts[1] - pts[0]) / dt
+
+    def residual(theta):
+        v0 = theta[:3]
+        spin = theta[3:6] if fit_spin else np.asarray(spin_guess, float)
+        y0 = np.concatenate([p0, v0])
+
+        def rhs(t, y):
+            a = ball_acceleration(y[3:], spin, phys)
+            return [y[3], y[4], y[5], a[0], a[1], a[2]]
+
+        sol = solve_ivp(rhs, (0, times[-1] + 1e-3), y0, t_eval=times,
+                        rtol=1e-7, atol=1e-9, max_step=1.0 / 240)
+        if sol.y.shape[1] != len(times):
+            return np.full(pts.size, 1e3)
+        return (sol.y[:3].T - pts).ravel()
+
+    theta0 = np.asarray(v0_guess, float)
+    if fit_spin:
+        theta0 = np.concatenate([theta0, np.asarray(spin_guess, float)])
+    res = least_squares(residual, theta0, method="lm", max_nfev=200)
+
+    v0 = res.x[:3]
+    spin = res.x[3:6] if fit_spin else np.asarray(spin_guess, float)
+    rmse = float(np.sqrt(np.mean(res.fun ** 2)))
+
+    out = {
+        "launch_position_m": [round(c, 3) for c in p0],
+        "launch_velocity_ms": [round(c, 3) for c in v0],
+        "spin_rad_s": [round(c, 2) for c in spin],
+        "fit_rmse_m": round(rmse, 4),
+    }
+    # Predicted landing/apex/ToF from a full flight using the recovered state.
+    t_l, pos_l, vel_l = simulate_trajectory(p0, v0, spin, phys, fps=240.0,
+                                            max_t=6.0, stop_at_floor=True)
+    out.update(trajectory_metrics(t_l, pos_l, vel_l))
+    return out
+
+
+# --------------------------------------------------------------------------
+# IMAGE-SPACE prior (single-camera, usable TODAY on VballNet pixel output).
+# These use a local constant-acceleration (deg-2) fit per axis. This is a
+# KINEMATIC GATE, not the 3D flight model — perspective makes the true 3D
+# model inapplicable directly in pixels.
+# --------------------------------------------------------------------------
+
+def gate_outliers(points_px, window=9, max_resid_px=None, poly_deg=2):
+    """
+    Flag implausible VballNet detections in IMAGE SPACE. Returns boolean mask
+    `keep` (True = plausible). Rows with NaN are missing -> keep=False.
+    Threshold: robust 4*MAD on local fit residuals if max_resid_px is None.
+    """
+    pts = np.asarray(points_px, float)
+    n = len(pts)
+    keep = np.ones(n, bool)
+    valid = np.isfinite(pts).all(axis=1)
+    keep[~valid] = False
+    half = window // 2
+    resid = np.full(n, np.nan)
+    for i in range(n):
+        if not valid[i]:
+            continue
+        lo, hi = max(0, i - half), min(n, i + half + 1)
+        sel = np.arange(lo, hi)[valid[lo:hi]]
+        if len(sel) < poly_deg + 2:
+            continue
+        tt = sel.astype(float) - i  # center for conditioning; eval at 0
+        rx = np.polyval(np.polyfit(tt, pts[sel, 0], poly_deg), 0.0)
+        ry = np.polyval(np.polyfit(tt, pts[sel, 1], poly_deg), 0.0)
+        resid[i] = np.hypot(pts[i, 0] - rx, pts[i, 1] - ry)
+    if max_resid_px is None:
+        r = resid[np.isfinite(resid)]
+        if len(r):
+            med = np.median(r)
+            mad = np.median(np.abs(r - med)) + 1e-6
+            max_resid_px = med + 4.0 * 1.4826 * mad
+        else:
+            max_resid_px = np.inf
+    keep[np.isfinite(resid) & (resid > max_resid_px)] = False
+    return keep
+
+
+def interpolate_gaps(points_px, max_gap=12, poly_deg=2, window=15):
+    """
+    Fill short occlusion gaps in VballNet pixel detections via a local deg-2
+    fit on surrounding valid points. Gaps longer than `max_gap` frames stay
+    NaN. Returns (filled[N,2], was_filled[N] bool).
+    """
+    pts = np.asarray(points_px, float).copy()
+    n = len(pts)
+    valid = np.isfinite(pts).all(axis=1)
+    filled = np.zeros(n, bool)
+    i = 0
+    while i < n:
+        if valid[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not valid[j]:
+            j += 1
+        gap_len = j - i
+        if 0 < gap_len <= max_gap and i > 0 and j < n:
+            lo, hi = max(0, i - window), min(n, j + window)
+            sel = np.arange(lo, hi)[valid[lo:hi]]
+            if len(sel) >= poly_deg + 2:
+                origin = sel[0]
+                cx = np.polyfit(sel.astype(float) - origin, pts[sel, 0], poly_deg)
+                cy = np.polyfit(sel.astype(float) - origin, pts[sel, 1], poly_deg)
+                for k in range(i, j):
+                    pts[k, 0] = np.polyval(cx, k - origin)
+                    pts[k, 1] = np.polyval(cy, k - origin)
+                    filled[k] = True
+        i = j
+    return pts, filled
+
+
+if __name__ == "__main__":
+    phys = VolleyballPhysics()
+    # Topspin jump serve sanity check
+    p0 = np.array([0.0, 0.0, 2.6])
+    v0 = np.array([16.0, 0.5, 4.0])
+    spin = np.array([0.0, -60.0, 0.0])  # topspin about lateral axis
+    t, pos, vel = simulate_trajectory(p0, v0, spin, phys, fps=120, net_x=9.0)
+    print(f"[sim]  frames={len(t)} landing={pos[-1].round(2)} tof={t[-1]:.3f}s")
+
+    rng = np.random.default_rng(0)
+    s = slice(0, len(t), 4)
+    noisy = pos[s] + rng.normal(0, 0.02, pos[s].shape)
+    fit = fit_trajectory_3d(t[s], noisy, phys, fit_spin=False)
+    print(f"[fit]  launch={fit['launch_speed_kmh']} km/h  rmse={fit['fit_rmse_m']} m "
+          f"apex={fit['apex_height_m']} m  landing={fit['landing_xyz_m']}")
+    assert abs(fit["launch_speed_ms"] - np.linalg.norm(v0)) < 0.5, "fit off"
+
+    # Image-space gate + gap-fill demo (fake pixels)
+    px = np.stack([pos[:, 0] * 40 + 320, 720 - pos[:, 2] * 40], axis=1)
+    px[30] += [60, -40]      # outlier
+    px[50:58] = np.nan       # occlusion
+    keep = gate_outliers(px, window=9)
+    filled, was = interpolate_gaps(px, max_gap=12)
+    print(f"[gate] flagged={int((~keep).sum())}  [fill] filled={int(was.sum())} frames")
+    assert not keep[30] and was[50], "gate/fill failed"
+    print("OK")
