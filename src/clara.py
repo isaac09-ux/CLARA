@@ -1130,33 +1130,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                                    threshold=vballnet_threshold)
             print(f"[VballNet] Iniciando predictor para fusión en tiempo real...")
 
-    # --- MODO INDUSTRIAL (v2.0) ---
-    if getattr(args, "industrial", False):
-        from industrial_engine import IndustrialEngine
-        
-        # Configuración de IA para el cerebro de inferencia industrial.
-        # Usa el mismo YOLO26m que el pipeline principal para consistencia de recall.
-        ai_config = {
-            'person_model': "yolo26m.pt",
-            'vballnet_model': vballnet_model,
-            'vball_threshold': ball_conf,
-            'stride': vballnet_stride,
-            'yolo_device': yolo_device,
-            'pose_mode': 'rtmlib' if not getattr(args, "no_pose", False) else None
-        }
-        
-        judge_config = None
-        if usar_juez:
-            judge_config = {
-                'model': judge_model,
-                'host': judge_host
-            }
-            
-        engine = IndustrialEngine(video_path, ai_config, judge_config)
-        engine.run()
-        
-        print("\n[info] Proceso industrial finalizado. Analíticas guardadas en industrial_scouting.json")
-        return
+    # (Modo industrial v2.0 retirado de clara.py: la rama estaba rota —referenciaba
+    #  un `args` inexistente en el scope de run()— y sin tests. Para el motor
+    #  multiproceso usa industrial_engine.py directamente; aquí sigue el pipeline
+    #  estándar, que es la ruta de producción.)
 
     # Inicialización del pipeline asíncrono y paralelo (Fase 3 - Legacy/Async)
     reader = AsyncFrameReader(video_path).start()
@@ -1211,7 +1188,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     print(f"\n✗ [BREACH] Gemma 4 rechazó la calibración: {razon}")
                     # Bloqueo industrial: detenemos el proceso para evitar datos basura
                     break
-                elif status == "YELLOW" and verbose:
+                elif status == "YELLOW":
                     print(f"\n⚠ [ALERTA] Gemma 4 advierte: {razon}")
                 current_audit_future = None
 
@@ -1226,7 +1203,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
             # 2. Fusión Fase 2: VballNet (si no hay cache)
             if future_vball:
-                det = future_yolo.result() # Wait for vball if needed
                 det = future_vball.result()
                 if det:
                     vballnet_new_raw_dets.append(det)
@@ -1420,10 +1396,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         
         # Proyectar las posiciones interpoladas/suavizadas a coordenadas de cancha
         for d in ball_detections:
-            if d.get("is_interpolated") or True: # Reproyectar todos para suavidad
-                cx_m, cy_m = project(H, d["img_x"], d["img_y"])
-                d["court_x"] = float(cx_m) / ppm
-                d["court_y"] = float(cy_m) / ppm
+            # Reproyectar TODOS a coords de cancha para suavidad (incluye interpolados;
+            # el flag is_interpolated se conserva aguas abajo — ver F7).
+            cx_m, cy_m = project(H, d["img_x"], d["img_y"])
+            d["court_x"] = float(cx_m) / ppm
+            d["court_y"] = float(cy_m) / ppm
 
     # ─── Track stitching: cose tracks fragmentados ───
     # ByteTrack parte una jugadora en varios IDs cuando hay oclusion.
@@ -2280,10 +2257,6 @@ if __name__ == "__main__":
                         "lado mayor del frame, cap 1280. Subirlo mejora el recall "
                         "de jugadoras LEJANAS/chicas (vista frontal); bajarlo "
                         "acelera en CPU a costa de recall lejano.")
-    p.add_argument("--industrial", action="store_true",
-                   help="Activa el Motor Industrial CLARA v2.0 (Multiprocessing "
-                        "+ Shared Memory). Zero-copy frame transfer y "
-                        "aislamiento de procesos para máxima fluidez.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
