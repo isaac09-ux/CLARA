@@ -46,25 +46,46 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import court_constants as cc  # noqa: E402
 
 
-def _landmarks_metric(court_w, court_h, net_y):
-    """Landmarks en METROS, convención de PRODUCCIÓN (lejana→y=0, cercana→y=court_h).
-    Solo se ofrecen los que existen para el tamaño/red dados (en media cancha hay
-    1 línea de ataque, no 2)."""
-    a_far = net_y - cc.ATTACK_OFFSET    # ataque del lado lejano (hacia y=0)
-    a_near = net_y + cc.ATTACK_OFFSET   # ataque del lado cercano (hacia y=court_h)
+def _landmarks_metric(court_w, court_h, net_y, view="endline"):
+    """Landmarks en METROS para clicar. Etiquetas RELATIVAS A LA IMAGEN para que
+    no haya que razonar perspectiva — el usuario clica 'arriba-izquierda', etc.
+
+    view='endline'  → cámara detrás del fondo (red HORIZONTAL al medio): el ancho
+        (9 m) va izq-der en imagen, el largo (18 m) va arriba-abajo.
+    view='sideline' → cámara de COSTADO (red VERTICAL al medio): el LARGO (18 m)
+        va izq-der en imagen, el ANCHO (9 m) va arriba-abajo. (Coords rotadas 90°.)
+    """
+    a_lo = net_y - cc.ATTACK_OFFSET
+    a_hi = net_y + cc.ATTACK_OFFSET
+    if view == "sideline":
+        # imagen-x = largo (court_h, 0→18) ; imagen-y = ancho (court_w, 0→9)
+        cand = [
+            ("esquina ARRIBA-IZQUIERDA",  (0.0, 0.0)),
+            ("esquina ARRIBA-DERECHA",    (0.0, court_h)),
+            ("esquina ABAJO-DERECHA",     (court_w, court_h)),
+            ("esquina ABAJO-IZQUIERDA",   (court_w, 0.0)),
+            ("RED arriba (red x lateral de ARRIBA)",  (0.0, net_y)),
+            ("RED abajo (red x lateral de ABAJO)",    (court_w, net_y)),
+            ("ATAQUE izquierdo - ARRIBA", (0.0, a_lo)),
+            ("ATAQUE izquierdo - ABAJO",  (court_w, a_lo)),
+            ("ATAQUE derecho - ARRIBA",   (0.0, a_hi)),
+            ("ATAQUE derecho - ABAJO",    (court_w, a_hi)),
+        ]
+        return [(n, xy) for n, xy in cand if 0.0 <= xy[1] <= court_h]
+    # endline (default)
     cand = [
-        ("esquina LEJANA-IZQUIERDA",  (0.0, 0.0)),
-        ("esquina LEJANA-DERECHA",    (court_w, 0.0)),
-        ("esquina CERCANA-DERECHA",   (court_w, court_h)),
-        ("esquina CERCANA-IZQUIERDA", (0.0, court_h)),
+        ("esquina ARRIBA-IZQUIERDA (lejana-izq)",  (0.0, 0.0)),
+        ("esquina ARRIBA-DERECHA (lejana-der)",    (court_w, 0.0)),
+        ("esquina ABAJO-DERECHA (cercana-der)",    (court_w, court_h)),
+        ("esquina ABAJO-IZQUIERDA (cercana-izq)",  (0.0, court_h)),
         ("POSTE de red IZQUIERDO",    (0.0, net_y)),
         ("POSTE de red DERECHO",      (court_w, net_y)),
-        ("ATAQUE lejano - IZQUIERDA", (0.0, a_far)),
-        ("ATAQUE lejano - DERECHA",   (court_w, a_far)),
-        ("ATAQUE cercano - IZQUIERDA", (0.0, a_near)),
-        ("ATAQUE cercano - DERECHA",  (court_w, a_near)),
+        ("ATAQUE de ARRIBA - IZQUIERDA", (0.0, a_lo)),
+        ("ATAQUE de ARRIBA - DERECHA",   (court_w, a_lo)),
+        ("ATAQUE de ABAJO - IZQUIERDA",  (0.0, a_hi)),
+        ("ATAQUE de ABAJO - DERECHA",    (court_w, a_hi)),
     ]
-    return [(name, xy) for name, xy in cand if 0.0 <= xy[1] <= court_h]
+    return [(n, xy) for n, xy in cand if 0.0 <= xy[1] <= court_h]
 
 
 def _draw_overlay(frame, H, ppm, court_w, court_h, net_y):
@@ -210,12 +231,13 @@ def build_cal(clicked_named, frame_shape, court_w, court_h, net_y, half_court,
 
     Hf, W = frame_shape[:2]
     # pixel_corners solo si se clicaron las 4 esquinas (activa el filtro de balón)
-    corner_names = ["esquina LEJANA-IZQUIERDA", "esquina LEJANA-DERECHA",
-                    "esquina CERCANA-DERECHA", "esquina CERCANA-IZQUIERDA"]
+    # pixel_corners (activa el filtro de balón) solo si se clicaron las 4 esquinas;
+    # se ordenan a [TL,TR,BR,BL] por POSICIÓN en imagen (robusto a la vista).
+    corner_clicks = [clicked_named[n] for n in names if n.startswith("esquina")]
     pixel_corners = None
-    if all(n in clicked_named for n in corner_names):
-        pixel_corners = [[int(round(clicked_named[n][0])),
-                          int(round(clicked_named[n][1]))] for n in corner_names]
+    if len(corner_clicks) == 4:
+        ordered = cc.to_clara_corners(np.array(corner_clicks, float))
+        pixel_corners = [[int(round(x)), int(round(y))] for x, y in ordered]
 
     cal = {
         "_comment": f"Calibracion asistida (tools/click_landmarks.py) — camara {camera_id}",
@@ -272,6 +294,10 @@ def main():
                     help="dónde está la red: center (cancha completa), far (y=0) o near (y=court_h) en media")
     ap.add_argument("--hfov", type=float, default=None,
                     help="FOV horizontal aprox (grados) para guardar pose de cámara (balón 3D). Ej: 67")
+    ap.add_argument("--camera-view", choices=["endline", "sideline"], default="endline",
+                    help="endline = cámara detrás del fondo (red HORIZONTAL al medio); "
+                         "sideline = cámara de COSTADO (red VERTICAL al medio). Cambia "
+                         "las etiquetas/coords para que clicar sea sin ambigüedad.")
     a = ap.parse_args()
 
     court_w = cc.COURT_W
@@ -283,7 +309,7 @@ def main():
         net_y = 0.0 if a.net_side == "far" else float(court_h)
 
     frame = _grab_frame(a.video, a.time, a.frame_idx)
-    lm = _landmarks_metric(court_w, court_h, net_y)
+    lm = _landmarks_metric(court_w, court_h, net_y, view=a.camera_view)
     print(f"[click] Clic los landmarks visibles (>=4). Cancha {court_w}x{court_h}m, "
           f"red en y={net_y:.0f}.")
     clicked = _click_loop(frame, lm)
