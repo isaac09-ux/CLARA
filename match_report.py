@@ -867,3 +867,7 @@ def main():
         except: pass
 
     print(f"✓ Reporte generado: {output_path}")
+
+
+if __name__ == "__main__":
+    main()
