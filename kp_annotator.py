@@ -1,543 +1,480 @@
+#!/usr/bin/env python3
 """
-kp_annotator.py — Anotador de KEYPOINTS de cancha (formato COCO) para CLARA.
+kp_annotator.py - Anotador de keypoints local (OpenCV) -> COCO keypoints.
 
-Construye el dataset de keypoints para el detector de cancha por REGRESIÓN
-NEURONAL (YOLO-pose) descrito en RESEARCH_COURT_DETECTION.md: en vez de
-SAM+Hough+homografía-de-4-puntos (frágil con líneas de basket superpuestas y
-esquinas ocluidas), una red aprende a localizar 6 puntos de control con contexto
-global. Este tool genera las ETIQUETAS de entrenamiento.
+ADITIVO: produce el MISMO formato COCO que exporta Roboflow, asi que alimenta
+directo el pipeline de RF-DETR (infer_coco_keypoint_schema -> RFDETRKeypointPreview).
+No reemplaza nada: es una opcion local para no subir footage de menores a terceros.
 
-Esquema de 6 keypoints (consistente con data/court_kp_dataset/court_kp.yaml,
-kpt_shape [6,3], flip_idx [1,0,3,2,5,4] -> pares espejo 0<->1, 2<->3, 4<->5):
+ESQUEMA-AGNOSTICO: el "skeleton" se define en config (--schema archivo.json).
+El default es red/antenas/postes, pero le cambias el JSON y etiquetas lo que sea
+(cancha, otra disciplina, otra categoria). El deporte NO se hardcodea.
 
-    0 corner_far_left    1 corner_far_right      (esquinas LEJANAS)
-    2 corner_near_left   3 corner_near_right     (esquinas CERCANAS)
-    4 net_post_left      5 net_post_right        (POSTES de la RED)
-
-Visibilidad COCO por punto:  2 = visible, 1 = anotado pero ocluido, 0 = ausente.
-
-Uso (tal cual el recetario):
+Uso:
     pip install opencv-python numpy
-    python kp_annotator.py --video VIDEO.mp4 --stride 15 --out red_coco.json   # extrae frames y abre
-    python kp_annotator.py --images ./frames --out red_coco.json               # o sobre una carpeta
+    # desde una carpeta de frames:
+    python kp_annotator.py --images ./frames --out red_coco.json
+    # o extrayendo frames de un video (cada N cuadros):
+    python kp_annotator.py --video VID-20260517-WA0005.mp4 --stride 15 --out red_coco.json
+    # con tu propio esquema:
+    python kp_annotator.py --images ./frames --schema mi_esquema.json --out salida.json
 
-Headless (sin ventana, lo que corre el pipeline en lote — extrae y REGISTRA los
-frames en el COCO con annotations vacías, listas para anotar/corregir luego):
-    python kp_annotator.py --video VIDEO.mp4 --stride 15 --out red_coco.json --extract-only
-
-Otros:
-    --frames-dir DIR     dónde escribir los frames extraídos (default frames/<video>)
-    --max-frames N       muestrea N frames repartidos (cámara fija => no necesitas miles)
-    --prefill CAL.json   pre-coloca los 6 keypoints proyectando la cancha canónica
-                         por la homografía de un cal.json (anotar = corregir)
-    --self-test          prueba headless del esquema/IO COCO (no toca video)
-
-Controles en la ventana:
-    click izq   = coloca el keypoint actual (visible, v=2)
-    o           = el actual está OCLUIDO pero lo ubicas igual (v=1)  [luego clic]
-    n / clic der= el actual NO existe / no se ve -> saltar (v=0)
-    u           = deshacer el último
-    . / ,       = imagen siguiente / anterior  (guarda lo anotado)
-    g           = ir a la primera imagen sin anotar
-    s           = guardar el COCO ahora
-    ENTER       = guardar imagen y avanzar
-    q / ESC     = guardar y salir
+Controles (overlay con tecla h):
+    click izq            colocar keypoint actual (VISIBLE) y avanzar
+    SHIFT + click izq    colocar keypoint actual (OCLUIDO: tu mejor estimacion)
+    a                    marcar keypoint actual como AUSENTE (fuera de cuadro) y avanzar
+    u                    deshacer / regresar un keypoint
+    TAB                  cambiar de keypoint objetivo sin colocar
+    rueda                zoom centrado en el cursor
+    click der + arrastrar  paneo
+    + / - / f            zoom in / zoom out / encuadrar
+    n  o  ESPACIO        siguiente frame
+    p                    frame anterior
+    r                    borrar anotaciones de este frame
+    s                    guardar COCO
+    q  o  ESC            guardar y salir
 """
-from __future__ import annotations
-import os
-import sys
-import json
+
 import argparse
+import json
 from pathlib import Path
 
-import numpy as np
 import cv2
+import numpy as np
 
-# Consolas Windows (cp1252) revientan con acentos/símbolos — forzar utf-8.
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+# ---------------------------------------------------------------------------
+# Esquema por defecto (editable / override con --schema archivo.json).
+# Anclamos al EQUIPO normado (red/antenas/postes), no a las lineas del piso.
+# ---------------------------------------------------------------------------
+DEFAULT_SCHEMA = {
+    "class_name": "net",
+    "keypoints": [
+        "post_left_base", "post_right_base",
+        "net_top_left", "net_top_right",
+        "net_bottom_left", "net_bottom_right",
+        "antenna_left_top", "antenna_left_bottom",
+        "antenna_right_top", "antenna_right_bottom",
+    ],
+    "skeleton": [
+        ["net_top_left", "net_top_right"],
+        ["net_bottom_left", "net_bottom_right"],
+        ["net_top_left", "net_bottom_left"],
+        ["net_top_right", "net_bottom_right"],
+        ["post_left_base", "net_bottom_left"],
+        ["post_right_base", "net_bottom_right"],
+        ["antenna_left_bottom", "antenna_left_top"],
+        ["antenna_right_bottom", "antenna_right_top"],
+        ["net_bottom_left", "antenna_left_bottom"],
+        ["net_bottom_right", "antenna_right_bottom"],
+    ],
+}
 
-# ── Esquema de keypoints (alineado con court_kp.yaml) ───────────────────────
-KP_NAMES = [
-    "corner_far_left", "corner_far_right",
-    "corner_near_left", "corner_near_right",
-    "net_post_left", "net_post_right",
-]
-NUM_KP = len(KP_NAMES)
-FLIP_IDX = [1, 0, 3, 2, 5, 4]                 # espejo horizontal (augmentación)
-# Esqueleto COCO (1-indexado): rectángulo de cancha + línea de red.
-SKELETON = [[1, 2], [2, 4], [4, 3], [3, 1], [5, 6]]
-KP_SHORT = ["FL", "FR", "NL", "NR", "PL", "PR"]   # etiqueta corta en pantalla
-IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
+VIS_COLORS = {2: (0, 255, 0), 1: (0, 215, 255), 0: (120, 120, 120)}  # BGR
+VIS_MARK = {2: "V", 1: "~", 0: "x"}
+IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp")
 
 
-# ── COCO IO ─────────────────────────────────────────────────────────────────
-def empty_coco():
-    return {
-        "info": {"description": "CLARA court keypoints", "version": "1.0"},
-        "licenses": [],
-        "images": [],
-        "annotations": [],
-        "categories": [{
-            "id": 1, "name": "court", "supercategory": "court",
-            "keypoints": KP_NAMES, "skeleton": SKELETON,
-        }],
-    }
+def ipt(p):
+    return (int(round(p[0])), int(round(p[1])))
 
 
-def load_coco(path):
-    p = Path(path)
+# ---------------------------------------------------------------------------
+# Transformacion de vista: zoom/paneo con mapeo pantalla <-> imagen.
+# screen = (img - offset) * scale ;  img = screen/scale + offset
+# ---------------------------------------------------------------------------
+class View:
+    def __init__(self, img_w, img_h, win_w, win_h):
+        self.iw, self.ih = float(img_w), float(img_h)
+        self.ww, self.wh = int(win_w), int(win_h)
+        self.fit()
+
+    def fit(self):
+        self.scale = min(self.ww / self.iw, self.wh / self.ih)
+        self.ox = self.iw / 2 - self.ww / (2 * self.scale)
+        self.oy = self.ih / 2 - self.wh / (2 * self.scale)
+
+    def s2i(self, sx, sy):
+        return sx / self.scale + self.ox, sy / self.scale + self.oy
+
+    def i2s(self, ix, iy):
+        return (ix - self.ox) * self.scale, (iy - self.oy) * self.scale
+
+    def matrix(self):
+        s = self.scale
+        return np.float32([[s, 0, -self.ox * s], [0, s, -self.oy * s]])
+
+    def zoom_at(self, sx, sy, factor):
+        ix, iy = self.s2i(sx, sy)
+        self.scale = float(np.clip(self.scale * factor, 0.05, 80.0))
+        self.ox = ix - sx / self.scale
+        self.oy = iy - sy / self.scale
+
+    def pan(self, dx_screen, dy_screen):
+        self.ox += dx_screen / self.scale
+        self.oy += dy_screen / self.scale
+
+
+# ---------------------------------------------------------------------------
+# Conversion a COCO keypoints (formato identico al export de Roboflow).
+# ---------------------------------------------------------------------------
+def build_categories(schema):
+    names = schema["keypoints"]
+    idx = {n: i for i, n in enumerate(names)}
+    skel = [[idx[a] + 1, idx[b] + 1] for a, b in schema.get("skeleton", [])
+            if a in idx and b in idx]
+    return [{
+        "id": 1,
+        "name": schema["class_name"],
+        "supercategory": schema["class_name"],
+        "keypoints": names,
+        "skeleton": skel,
+    }]
+
+
+def annotations_to_coco(images_meta, anns_by_image, schema):
+    names = schema["keypoints"]
+    coco = {"images": [], "annotations": [], "categories": build_categories(schema)}
+    ann_id = 1
+    for img_id in sorted(images_meta):
+        meta = images_meta[img_id]
+        coco["images"].append({
+            "id": img_id, "file_name": meta["file_name"],
+            "width": meta["width"], "height": meta["height"],
+        })
+        ann = anns_by_image.get(img_id)
+        if not ann:
+            continue
+        flat, xs, ys, nk = [], [], [], 0
+        for n in names:
+            x, y, v = ann.get(n, (0.0, 0.0, 0))
+            flat += [round(float(x), 2), round(float(y), 2), int(v)]
+            if v > 0:
+                nk += 1
+                xs.append(x)
+                ys.append(y)
+        if nk == 0:
+            continue
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        pad = 8.0
+        bx, by = max(0.0, x0 - pad), max(0.0, y0 - pad)
+        bw, bh = (x1 - x0) + 2 * pad, (y1 - y0) + 2 * pad
+        coco["annotations"].append({
+            "id": ann_id, "image_id": img_id, "category_id": 1,
+            "keypoints": flat, "num_keypoints": nk,
+            "bbox": [round(bx, 2), round(by, 2), round(bw, 2), round(bh, 2)],
+            "area": round(bw * bh, 2), "iscrowd": 0,
+        })
+        ann_id += 1
+    return coco
+
+
+def load_existing(out_path, schema):
+    """Devuelve {file_name: {kp_name: (x, y, v)}} para reanudar."""
+    p = Path(out_path)
     if not p.exists():
-        return empty_coco()
+        return {}
     try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except Exception as e:
-        raise SystemExit(f"[X] {path} ilegible ({e}). Muévelo o bórralo y reintenta.")
-    for k in ("images", "annotations", "categories"):
-        d.setdefault(k, [])
-    if not d["categories"]:
-        d["categories"] = empty_coco()["categories"]
-    return d
+        data = json.loads(p.read_text())
+    except Exception:
+        return {}
+    id2file = {im["id"]: im["file_name"] for im in data.get("images", [])}
+    names = schema["keypoints"]
+    res = {}
+    for a in data.get("annotations", []):
+        f = id2file.get(a["image_id"])
+        if not f:
+            continue
+        kp = a.get("keypoints", [])
+        d = {}
+        for i, n in enumerate(names):
+            if 3 * i + 2 < len(kp):
+                d[n] = (kp[3 * i], kp[3 * i + 1], int(kp[3 * i + 2]))
+        res[f] = d
+    return res
 
 
-def save_coco(coco, path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(coco, indent=2, ensure_ascii=False),
-                          encoding="utf-8")
-
-
-def _next_id(items):
-    return (max((it["id"] for it in items), default=0) + 1)
-
-
-def register_image(coco, file_name, w, h):
-    """Añade (o reusa) una entrada de imagen por file_name. Devuelve su id."""
-    fn = str(file_name).replace("\\", "/")
-    for im in coco["images"]:
-        if im["file_name"] == fn:
-            return im["id"]
-    img_id = _next_id(coco["images"])
-    coco["images"].append({"id": img_id, "file_name": fn,
-                           "width": int(w), "height": int(h)})
-    return img_id
-
-
-def ann_for_image(coco, image_id):
-    for a in coco["annotations"]:
-        if a["image_id"] == image_id:
-            return a
-    return None
-
-
-def _bbox_area(kps):
-    """bbox/area COCO desde los keypoints anotados (v>0)."""
-    pts = [(kps[i * 3], kps[i * 3 + 1]) for i in range(NUM_KP) if kps[i * 3 + 2] > 0]
-    if not pts:
-        return [0, 0, 0, 0], 0.0
-    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
-    w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
-    return [round(x0, 1), round(y0, 1), round(w, 1), round(h, 1)], round(w * h, 1)
-
-
-def upsert_annotation(coco, image_id, kps):
-    """Crea/actualiza la annotation de una imagen con la lista plana de kps."""
-    num = sum(1 for i in range(NUM_KP) if kps[i * 3 + 2] > 0)
-    bbox, area = _bbox_area(kps)
-    a = ann_for_image(coco, image_id)
-    if a is None:
-        a = {"id": _next_id(coco["annotations"]), "image_id": image_id,
-             "category_id": 1, "iscrowd": 0}
-        coco["annotations"].append(a)
-    a.update({"keypoints": [round(float(v), 2) for v in kps],
-              "num_keypoints": num, "bbox": bbox, "area": area})
-    return a
-
-
-# ── Extracción de frames (solo cv2, como pide el recetario) ─────────────────
-def extract_frames(video, stride, frames_dir, max_frames=None):
-    """Lee el video y escribe 1 de cada `stride` frames como JPG. Resumible
-    (salta los que ya existen). Devuelve [(file_name, w, h), ...]."""
+def extract_frames(video, out_dir, stride):
+    out_dir.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
-        raise SystemExit(f"[X] No pude abrir el video: {video}")
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    stem = Path(video).stem
-    out_dir = Path(frames_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # índices objetivo (stride), opcionalmente submuestreados a max_frames
-    targets = list(range(0, max(total, 1), max(1, stride)))
-    if max_frames and len(targets) > max_frames:
-        sel = np.linspace(0, len(targets) - 1, max_frames).round().astype(int)
-        targets = [targets[i] for i in sorted(set(sel.tolist()))]
-    target_set = set(targets)
-
-    records, idx, kept = [], 0, 0
-    print(f"[extract] {stem}: {total} frames, stride {stride} -> {len(targets)} "
-          f"objetivo{' (submuestreado)' if max_frames else ''}")
-    ok = True
-    while ok:
-        if idx > (max(target_set) if target_set else -1):
-            break
-        ok = cap.grab()
+        raise SystemExit(f"No pude abrir el video: {video}")
+    i = saved = 0
+    while True:
+        ok, frame = cap.read()
         if not ok:
             break
-        if idx in target_set:
-            fn = out_dir / f"{stem}_f{idx:06d}.jpg"
-            if fn.exists():
-                im = cv2.imread(str(fn))
-                if im is not None:
-                    h, w = im.shape[:2]
-                    records.append((fn.as_posix(), w, h)); kept += 1
-                    idx += 1
-                    continue
-            ret, frame = cap.retrieve()
-            if ret and frame is not None:
-                cv2.imwrite(str(fn), frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
-                h, w = frame.shape[:2]
-                records.append((fn.as_posix(), w, h)); kept += 1
-                if kept % 100 == 0:
-                    print(f"    ...{kept}/{len(targets)}")
-        idx += 1
+        if i % stride == 0:
+            cv2.imwrite(str(out_dir / f"f{i:06d}.jpg"), frame)
+            saved += 1
+        i += 1
     cap.release()
-    print(f"[extract] {stem}: {kept} frames en {out_dir}")
-    return records
+    return saved
 
 
-def list_image_dir(images_dir):
-    """Lista imágenes de una carpeta -> [(file_name, w, h), ...]."""
-    recs = []
-    for p in sorted(Path(images_dir).iterdir()):
-        if p.suffix.lower() in IMG_EXTS:
-            im = cv2.imread(str(p))
-            if im is not None:
+# ---------------------------------------------------------------------------
+# Aplicacion de anotacion.
+# ---------------------------------------------------------------------------
+class Annotator:
+    def __init__(self, image_dir, files, out_path, schema, win_w, win_h):
+        self.dir = Path(image_dir)
+        self.files = files
+        self.out = out_path
+        self.schema = schema
+        self.names = schema["keypoints"]
+        self.win = "kp_annotator"
+        self.win_w, self.win_h = win_w, win_h
+        self.idx = 0
+        self.cur = 0
+        self.cursor = (0, 0)
+        self._pan = None
+        self.show_help = False
+        self.toast = ""
+        self.sizes = {}
+        self.ann = load_existing(out_path, schema)  # {file: {name:(x,y,v)}}
+        self.img = None
+        self.view = None
+
+    # --- estado del frame actual ---
+    def frame_ann(self):
+        return self.ann.setdefault(self.files[self.idx], {})
+
+    def first_pending(self):
+        a = self.frame_ann()
+        for i, n in enumerate(self.names):
+            if n not in a:
+                return i
+        return 0
+
+    def load_frame(self):
+        f = self.files[self.idx]
+        img = cv2.imread(str(self.dir / f))
+        if img is None:
+            self.img = np.zeros((self.win_h, self.win_w, 3), np.uint8)
+            cv2.putText(self.img, f"No pude leer {f}", (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            self.view = View(self.win_w, self.win_h, self.win_w, self.win_h)
+            return
+        self.img = img
+        h, w = img.shape[:2]
+        self.sizes[f] = (w, h)
+        self.view = View(w, h, self.win_w, self.win_h)
+        self.cur = self.first_pending()
+
+    def goto(self, new_idx):
+        self.idx = int(np.clip(new_idx, 0, len(self.files) - 1))
+        self.load_frame()
+        self.save(quiet=True)
+
+    # --- edicion ---
+    def place(self, ix, iy, v):
+        self.frame_ann()[self.names[self.cur]] = (float(ix), float(iy), int(v))
+        self.advance()
+
+    def mark_absent(self):
+        self.frame_ann()[self.names[self.cur]] = (0.0, 0.0, 0)
+        self.advance()
+
+    def advance(self):
+        a, n = self.frame_ann(), len(self.names)
+        for k in range(1, n + 1):
+            j = (self.cur + k) % n
+            if self.names[j] not in a:
+                self.cur = j
+                return
+        self.cur = (self.cur + 1) % n
+
+    def undo(self):
+        self.cur = (self.cur - 1) % len(self.names)
+        self.frame_ann().pop(self.names[self.cur], None)
+
+    # --- mouse ---
+    def on_mouse(self, event, x, y, flags, _):
+        self.cursor = (x, y)
+        if event == cv2.EVENT_MOUSEWHEEL:
+            try:
+                delta = cv2.getMouseWheelDelta(flags)
+            except Exception:
+                delta = flags
+            self.view.zoom_at(x, y, 1.2 if delta > 0 else 1 / 1.2)
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            self._pan = (x, y)
+        elif event == cv2.EVENT_MOUSEMOVE and (flags & cv2.EVENT_FLAG_RBUTTON):
+            if self._pan:
+                self.view.pan(self._pan[0] - x, self._pan[1] - y)
+                self._pan = (x, y)
+        elif event == cv2.EVENT_RBUTTONUP:
+            self._pan = None
+        elif event == cv2.EVENT_LBUTTONDOWN:
+            ix, iy = self.view.s2i(x, y)
+            v = 1 if (flags & cv2.EVENT_FLAG_SHIFTKEY) else 2
+            self.place(ix, iy, v)
+
+    # --- render ---
+    def render(self):
+        disp = cv2.warpAffine(self.img, self.view.matrix(), (self.win_w, self.win_h))
+        a = self.frame_ann()
+        for n1, n2 in self.schema.get("skeleton", []):
+            if n1 in a and n2 in a and a[n1][2] > 0 and a[n2][2] > 0:
+                cv2.line(disp, ipt(self.view.i2s(*a[n1][:2])),
+                         ipt(self.view.i2s(*a[n2][:2])), (200, 200, 200), 1, cv2.LINE_AA)
+        for n, (x, y, v) in a.items():
+            if v == 0:
+                continue
+            s = ipt(self.view.i2s(x, y))
+            cv2.circle(disp, s, 4, VIS_COLORS[v], -1, cv2.LINE_AA)
+            cv2.circle(disp, s, 4, (0, 0, 0), 1, cv2.LINE_AA)
+        cx, cy = self.cursor
+        cv2.line(disp, (cx - 14, cy), (cx + 14, cy), (255, 255, 255), 1)
+        cv2.line(disp, (cx, cy - 14), (cx, cy + 14), (255, 255, 255), 1)
+        self.draw_hud(disp)
+        if self.show_help:
+            self.draw_help(disp)
+        return disp
+
+    def _panel(self, disp, x0, y0, x1, y1, alpha=0.5):
+        ov = disp.copy()
+        cv2.rectangle(ov, (x0, y0), (x1, y1), (0, 0, 0), -1)
+        cv2.addWeighted(ov, alpha, disp, 1 - alpha, 0, disp)
+
+    def draw_hud(self, disp):
+        w = self.win_w
+        self._panel(disp, 0, 0, w, 30, 0.55)
+        f = self.files[self.idx]
+        txt = (f"[{self.idx + 1}/{len(self.files)}] {f}   objetivo: "
+               f"{self.names[self.cur]} ({self.cur + 1}/{len(self.names)})   "
+               f"zoom {self.view.scale:.2f}x   h=ayuda")
+        cv2.putText(disp, txt, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+
+        a = self.frame_ann()
+        x0 = w - 232
+        self._panel(disp, x0, 38, w, 38 + 18 * len(self.names) + 12)
+        for i, n in enumerate(self.names):
+            if n in a:
+                v = a[n][2]
+                mark, col = VIS_MARK[v], (VIS_COLORS[v] if v > 0 else (130, 130, 130))
+            else:
+                mark, col = ".", (170, 170, 170)
+            pre = ">" if i == self.cur else " "
+            cv2.putText(disp, f"{pre}{mark} {n}", (x0 + 8, 58 + 18 * i),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
+
+        if self.toast:
+            self._panel(disp, 0, self.win_h - 28, w, self.win_h, 0.55)
+            cv2.putText(disp, self.toast, (8, self.win_h - 9),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 255, 180), 1, cv2.LINE_AA)
+
+    def draw_help(self, disp):
+        lines = [
+            "click izq        colocar (VISIBLE) y avanzar",
+            "SHIFT+click izq  colocar (OCLUIDO) y avanzar",
+            "a                ausente (fuera de cuadro) y avanzar",
+            "u                deshacer / regresar uno",
+            "TAB              cambiar objetivo sin colocar",
+            "rueda            zoom en el cursor",
+            "click der+arr.   paneo",
+            "+ / - / f        zoom in / out / encuadrar",
+            "n / ESPACIO      siguiente frame",
+            "p                frame anterior",
+            "r                borrar este frame",
+            "s                guardar    |    q / ESC  guardar y salir",
+        ]
+        self._panel(disp, 30, 50, 560, 50 + 22 * len(lines) + 16, 0.78)
+        for i, ln in enumerate(lines):
+            cv2.putText(disp, ln, (44, 78 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5, (235, 235, 235), 1, cv2.LINE_AA)
+
+    # --- persistencia ---
+    def save(self, quiet=False):
+        images_meta, anns = {}, {}
+        for i, f in enumerate(self.files):
+            d = self.ann.get(f)
+            if not d or not any(v[2] > 0 for v in d.values()):
+                continue
+            w, h = self.sizes.get(f, (0, 0))
+            if w == 0:
+                im = cv2.imread(str(self.dir / f))
+                if im is None:
+                    continue
                 h, w = im.shape[:2]
-                recs.append((p.as_posix(), w, h))
-    if not recs:
-        raise SystemExit(f"[X] Sin imágenes en {images_dir}")
-    return recs
+                self.sizes[f] = (w, h)
+            img_id = i + 1
+            images_meta[img_id] = {"file_name": f, "width": w, "height": h}
+            anns[img_id] = d
+        coco = annotations_to_coco(images_meta, anns, self.schema)
+        Path(self.out).write_text(json.dumps(coco, indent=2))
+        if not quiet:
+            self.toast = f"guardado: {len(coco['annotations'])} anotaciones -> {self.out}"
 
-
-# ── Prefill por homografía (anotar = corregir) ──────────────────────────────
-def _canonical_metric(cal):
-    """Los 6 keypoints en METROS según la convención de producción de CLARA
-    (esquinas [TL,TR,BR,BL] = [lejana-izq, lejana-der, cercana-der, cercana-izq];
-    postes de red en (0,net_y) y (court_w,net_y)). Orden = KP_NAMES."""
-    cw, ch = cal.get("court_size_m", [9.0, 18.0])
-    net_y = cal.get("net_y", ch / 2.0)
-    if net_y is None:
-        net_y = ch / 2.0
-    return np.array([
-        [0.0, 0.0],        # corner_far_left   (TL)
-        [cw, 0.0],         # corner_far_right  (TR)
-        [0.0, ch],         # corner_near_left  (BL)
-        [cw, ch],          # corner_near_right (BR)
-        [0.0, net_y],      # net_post_left
-        [cw, net_y],       # net_post_right
-    ], np.float32)
-
-
-def prefill_kps(cal, w, h):
-    """Proyecta los 6 puntos canónicos (metros) a píxeles vía inv(H) y devuelve
-    la lista plana COCO. v=2 si cae dentro del frame, v=1 si fuera (ocluido)."""
-    H = np.array(cal["homography_matrix"], float)
-    ppm = cal.get("pixels_per_meter", 40)
-    metric = _canonical_metric(cal)
-    dst = (metric * ppm).astype(np.float32).reshape(-1, 1, 2)
-    img = cv2.perspectiveTransform(dst, np.linalg.inv(H)).reshape(-1, 2)
-    flat = []
-    for (x, y) in img:
-        inside = (0 <= x < w) and (0 <= y < h)
-        flat += [float(x), float(y), 2 if inside else 1]
-    return flat
-
-
-# ── Lupa (zoom full-res que sigue el cursor) ────────────────────────────────
-def _magnifier(frame, ox, oy, R=42, Z=6):
-    Hf, W = frame.shape[:2]
-    x0, y0 = int(round(ox)) - R, int(round(oy)) - R
-    canvas = np.zeros((2 * R, 2 * R, 3), np.uint8)
-    sx0, sy0 = max(0, x0), max(0, y0)
-    sx1, sy1 = min(W, x0 + 2 * R), min(Hf, y0 + 2 * R)
-    if sx1 > sx0 and sy1 > sy0:
-        canvas[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = frame[sy0:sy1, sx0:sx1]
-    mag = cv2.resize(canvas, (2 * R * Z, 2 * R * Z), interpolation=cv2.INTER_NEAREST)
-    c = R * Z
-    cv2.line(mag, (c, 0), (c, 2 * R * Z), (0, 255, 0), 1)
-    cv2.line(mag, (0, c), (2 * R * Z, c), (0, 255, 0), 1)
-    cv2.rectangle(mag, (0, 0), (2 * R * Z - 1, 2 * R * Z - 1), (0, 255, 0), 2)
-    return mag
-
-
-def _resolve_image(file_name, coco_path):
-    """Resuelve la ruta de la imagen: tal cual, o relativa al cwd / al COCO."""
-    cands = [Path(file_name), Path.cwd() / file_name,
-             Path(coco_path).resolve().parent / file_name]
-    for c in cands:
-        if c.exists():
-            return str(c)
-    return str(file_name)
-
-
-# ── GUI de anotación COCO (multi-imagen, lupa, resumible) ────────────────────
-WIN = "CLARA - anotador de keypoints (COCO)"
-
-
-def annotate_gui(coco, coco_path, start_unlabeled=True):
-    imgs = coco["images"]
-    if not imgs:
-        raise SystemExit("[X] El COCO no tiene imágenes. Extrae frames primero.")
-
-    def has_ann(im):
-        a = ann_for_image(coco, im["id"])
-        return a is not None and a.get("num_keypoints", 0) > 0
-
-    pos = 0
-    if start_unlabeled:
-        for i, im in enumerate(imgs):
-            if not has_ann(im):
-                pos = i; break
-
-    cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
-    state = {"quit": False}
-
-    while not state["quit"] and 0 <= pos < len(imgs):
-        im = imgs[pos]
-        path = _resolve_image(im["file_name"], coco_path)
-        frame = cv2.imread(path)
-        if frame is None:
-            print(f"[!] No pude abrir {path}, salto.")
-            pos += 1
-            continue
-        Hf, W = frame.shape[:2]
-        scale = min(1.0, 1280.0 / W)
-
-        # estado de keypoints de ESTA imagen (lista plana de 18)
-        a = ann_for_image(coco, im["id"])
-        kps = list(a["keypoints"]) if a and len(a.get("keypoints", [])) == NUM_KP * 3 \
-            else [0.0] * (NUM_KP * 3)
-        cur = [0]
-        # primer keypoint sin poner
-        for i in range(NUM_KP):
-            if kps[i * 3 + 2] == 0:
-                cur[0] = i; break
-        else:
-            cur[0] = NUM_KP
-        cursor = [int(W * scale) // 2, int(Hf * scale) // 2]
-        occlude = [False]
-        action = {"go": None}   # 'next','prev','quit','goto_unlab'
-
-        def redraw():
-            d = (cv2.resize(frame, None, fx=scale, fy=scale) if scale < 1.0
-                 else frame.copy())
-            for i in range(NUM_KP):
-                x, y, v = kps[i * 3:i * 3 + 3]
-                if v > 0:
-                    col = (60, 220, 60) if v == 2 else (40, 170, 255)
-                    cv2.circle(d, (int(x * scale), int(y * scale)), 5, col, -1)
-                    cv2.putText(d, KP_SHORT[i], (int(x * scale) + 6, int(y * scale)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
-            mag = _magnifier(frame, cursor[0] / scale, cursor[1] / scale)
-            mh, mw = mag.shape[:2]
-            mx, my = d.shape[1] - mw - 8, 32
-            if mx > 0 and my + mh < d.shape[0]:
-                d[my:my + mh, mx:mx + mw] = mag
-                cv2.putText(d, "LUPA 6x", (mx + 4, my + 16),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
-            done = sum(1 for i in range(NUM_KP) if kps[i * 3 + 2] > 0)
-            nm = KP_NAMES[cur[0]] if cur[0] < NUM_KP else "(completo)"
-            tag = " [OCLUIDO: clic igual]" if occlude[0] else ""
-            cv2.rectangle(d, (0, 0), (d.shape[1], 26), (20, 20, 20), -1)
-            cv2.putText(d, f"[{pos + 1}/{len(imgs)}] kp {done}/{NUM_KP}  ->{nm}{tag}",
-                        (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                        (230, 230, 230), 1, cv2.LINE_AA)
-            cv2.putText(d, "izq=poner  o=ocluido  n/der=saltar  u=deshacer  "
-                        ".=sig ,=ant  g=sig.sin-anotar  s=guardar  q=salir",
-                        (8, d.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
-                        (180, 180, 180), 1, cv2.LINE_AA)
-            cv2.imshow(WIN, d)
-
-        def _advance():
-            while cur[0] < NUM_KP and kps[cur[0] * 3 + 2] > 0:
-                cur[0] += 1
-
-        def on_mouse(event, x, y, flags, _):
-            if event == cv2.EVENT_MOUSEMOVE:
-                cursor[0], cursor[1] = x, y
-                redraw()
-            elif event == cv2.EVENT_LBUTTONDOWN and cur[0] < NUM_KP:
-                i = cur[0]
-                kps[i * 3:i * 3 + 3] = [x / scale, y / scale, 1 if occlude[0] else 2]
-                occlude[0] = False
-                cur[0] += 1; _advance(); redraw()
-            elif event == cv2.EVENT_RBUTTONDOWN and cur[0] < NUM_KP:
-                kps[cur[0] * 3:cur[0] * 3 + 3] = [0.0, 0.0, 0]
-                cur[0] += 1; _advance(); redraw()
-
-        cv2.setMouseCallback(WIN, on_mouse)
-        redraw()
-        while action["go"] is None:
+    def run(self):
+        cv2.namedWindow(self.win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.win, self.win_w, self.win_h)
+        cv2.setMouseCallback(self.win, self.on_mouse)
+        self.load_frame()
+        while True:
+            cv2.imshow(self.win, self.render())
             k = cv2.waitKey(20) & 0xFF
             if k == 255:
                 continue
-            if k in (ord("."), 13, 10):
-                action["go"] = "next"
-            elif k == ord(","):
-                action["go"] = "prev"
-            elif k in (ord("q"), 27):
-                action["go"] = "quit"
-            elif k == ord("g"):
-                action["go"] = "goto_unlab"
-            elif k == ord("s"):
-                upsert_annotation(coco, im["id"], kps); save_coco(coco, coco_path)
-                print(f"[guardado] {coco_path}")
-            elif k == ord("o"):
-                occlude[0] = not occlude[0]; redraw()
-            elif k == ord("n") and cur[0] < NUM_KP:
-                kps[cur[0] * 3:cur[0] * 3 + 3] = [0.0, 0.0, 0]
-                cur[0] += 1; _advance(); redraw()
-            elif k == ord("u"):
-                # deshacer el último puesto
-                placed = [i for i in range(NUM_KP) if kps[i * 3 + 2] > 0]
-                if placed:
-                    i = placed[-1]
-                    kps[i * 3:i * 3 + 3] = [0.0, 0.0, 0]
-                    cur[0] = i; redraw()
-
-        # persistir lo anotado de esta imagen antes de movernos
-        upsert_annotation(coco, im["id"], kps)
-        save_coco(coco, coco_path)
-        go = action["go"]
-        if go == "next":
-            pos += 1
-        elif go == "prev":
-            pos = max(0, pos - 1)
-        elif go == "quit":
-            state["quit"] = True
-        elif go == "goto_unlab":
-            nxt = next((i for i in range(len(imgs)) if not has_ann(imgs[i])), None)
-            pos = nxt if nxt is not None else min(pos + 1, len(imgs) - 1)
-            if nxt is None:
-                print("[i] No quedan imágenes sin anotar.")
-
-    cv2.destroyAllWindows()
-    n_done = sum(1 for im in imgs if has_ann(im))
-    print(f"[fin] {n_done}/{len(imgs)} imágenes con keypoints. COCO: {coco_path}")
+            self.toast = ""
+            if k in (ord('q'), 27):
+                self.save()
+                break
+            elif k in (ord('n'), ord(' ')):
+                self.goto(self.idx + 1)
+            elif k == ord('p'):
+                self.goto(self.idx - 1)
+            elif k == ord('a'):
+                self.mark_absent()
+            elif k == ord('u'):
+                self.undo()
+            elif k == 9:  # TAB
+                self.cur = (self.cur + 1) % len(self.names)
+            elif k == ord('r'):
+                self.ann[self.files[self.idx]] = {}
+                self.cur = 0
+            elif k in (ord('+'), ord('=')):
+                self.view.zoom_at(self.win_w // 2, self.win_h // 2, 1.2)
+            elif k == ord('-'):
+                self.view.zoom_at(self.win_w // 2, self.win_h // 2, 1 / 1.2)
+            elif k == ord('f'):
+                self.view.fit()
+            elif k == ord('s'):
+                self.save()
+            elif k == ord('h'):
+                self.show_help = not self.show_help
+        cv2.destroyAllWindows()
 
 
-# ── Self-test (headless) ────────────────────────────────────────────────────
-def self_test():
-    import tempfile
-    print("[self-test] esquema + IO COCO ...")
-    tmp = Path(tempfile.mkdtemp())
-    out = tmp / "red_coco.json"
-    coco = empty_coco()
-    # 2 imágenes sintéticas
-    for k in range(2):
-        img = np.zeros((480, 640, 3), np.uint8)
-        p = tmp / f"syn_{k}.jpg"
-        cv2.imwrite(str(p), img)
-        iid = register_image(coco, p.as_posix(), 640, 480)
-        # keypoints sintéticos válidos
-        kps = []
-        for i in range(NUM_KP):
-            kps += [100 + 20 * i, 200 + 10 * i, 2]
-        upsert_annotation(coco, iid, kps)
-    save_coco(coco, out)
-    assert out.exists()
-
-    # idempotencia de register_image
-    again = register_image(coco, coco["images"][0]["file_name"], 640, 480)
-    assert again == coco["images"][0]["id"], "register_image debe ser idempotente"
-
-    # recarga y validación estructural
-    d = load_coco(out)
-    assert len(d["images"]) == 2 and len(d["annotations"]) == 2
-    cat = d["categories"][0]
-    assert cat["keypoints"] == KP_NAMES and len(cat["keypoints"]) == NUM_KP
-    for a in d["annotations"]:
-        assert len(a["keypoints"]) == NUM_KP * 3
-        assert a["num_keypoints"] == NUM_KP
-        assert a["bbox"][2] > 0 and a["bbox"][3] > 0
-
-    # validación con pycocotools si está
-    try:
-        from pycocotools.coco import COCO
-        c = COCO(str(out))
-        assert len(c.getImgIds()) == 2
-        assert len(c.getAnnIds()) == 2
-        print("[self-test] pycocotools cargó el COCO OK")
-    except ImportError:
-        print("[self-test] (pycocotools no instalado; salto su validación)")
-
-    # prefill por homografía: identidad-escala simple
-    cal = {"court_size_m": [9.0, 18.0], "net_y": 9.0, "pixels_per_meter": 40,
-           "homography_matrix": np.eye(3).tolist()}
-    flat = prefill_kps(cal, 2000, 2000)
-    assert len(flat) == NUM_KP * 3
-    # con H=identidad, metros*ppm = px directos; (0,0)->(0,0) dentro -> v=2
-    assert flat[2] == 2 and abs(flat[0]) < 1e-6 and abs(flat[1]) < 1e-6
-    print("[self-test] OK")
-
-
-# ── CLI ─────────────────────────────────────────────────────────────────────
 def main():
-    ap = argparse.ArgumentParser(
-        description="Anotador de keypoints de cancha en formato COCO (CLARA).")
-    src = ap.add_mutually_exclusive_group()
-    src.add_argument("--video", help="video a extraer + anotar")
-    src.add_argument("--images", help="carpeta de imágenes ya extraídas")
-    ap.add_argument("--out", default="red_coco.json", help="COCO de salida (acumula)")
-    ap.add_argument("--stride", type=int, default=15, help="1 de cada N frames")
-    ap.add_argument("--frames-dir", default=None,
-                    help="dónde escribir los frames (default frames/<video>)")
-    ap.add_argument("--max-frames", type=int, default=None,
-                    help="submuestrea a N frames repartidos (cámara fija)")
-    ap.add_argument("--prefill", default=None,
-                    help="cal.json para pre-colocar los 6 keypoints por homografía")
-    ap.add_argument("--extract-only", action="store_true",
-                    help="solo extrae y registra en el COCO; NO abre ventana")
-    ap.add_argument("--self-test", action="store_true")
-    a = ap.parse_args()
+    ap = argparse.ArgumentParser(description="Anotador de keypoints local -> COCO")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--images", help="carpeta de frames a anotar")
+    src.add_argument("--video", help="video del que extraer frames")
+    ap.add_argument("--stride", type=int, default=15, help="extraer 1 de cada N frames (modo --video)")
+    ap.add_argument("--out", default="keypoints_coco.json", help="archivo COCO de salida")
+    ap.add_argument("--schema", default=None, help="JSON con {class_name, keypoints, skeleton}")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=720)
+    args = ap.parse_args()
 
-    if a.self_test:
-        self_test(); return
-    if not a.video and not a.images:
-        ap.error("da --video o --images (o --self-test)")
+    schema = json.loads(Path(args.schema).read_text()) if args.schema else DEFAULT_SCHEMA
 
-    coco = load_coco(a.out)
-
-    # 1) reunir imágenes (extraer del video o listar carpeta) y registrarlas
-    if a.video:
-        fdir = a.frames_dir or (Path("frames") / Path(a.video).stem).as_posix()
-        records = extract_frames(a.video, a.stride, fdir, a.max_frames)
+    if args.video:
+        image_dir = Path(Path(args.video).stem + "_frames")
+        n = extract_frames(Path(args.video), image_dir, args.stride)
+        print(f"extraidos {n} frames (cada {args.stride}) -> {image_dir}")
     else:
-        records = list_image_dir(a.images)
+        image_dir = Path(args.images)
 
-    cal = None
-    if a.prefill:
-        cal = json.loads(Path(a.prefill).read_text(encoding="utf-8"))
-        print(f"[prefill] usando homografía de {a.prefill}")
+    files = sorted(p.name for p in Path(image_dir).iterdir()
+                   if p.suffix.lower() in IMG_EXT)
+    if not files:
+        raise SystemExit(f"No encontre imagenes en {image_dir}")
 
-    new_imgs = 0
-    for (fn, w, h) in records:
-        existed = any(im["file_name"] == fn.replace("\\", "/") for im in coco["images"])
-        iid = register_image(coco, fn, w, h)
-        if not existed:
-            new_imgs += 1
-        if cal is not None and ann_for_image(coco, iid) is None:
-            upsert_annotation(coco, iid, prefill_kps(cal, w, h))
-    save_coco(coco, a.out)
-    print(f"[coco] {len(coco['images'])} imágenes ({new_imgs} nuevas), "
-          f"{len(coco['annotations'])} annotations -> {a.out}")
-
-    if a.extract_only:
-        print("[extract-only] frames extraídos y registrados. Para anotar:")
-        print(f"    python kp_annotator.py --images {records and Path(records[0][0]).parent.as_posix()} --out {a.out}")
-        return
-
-    annotate_gui(coco, a.out)
+    print(f"{len(files)} frames | esquema '{schema['class_name']}' con "
+          f"{len(schema['keypoints'])} keypoints | salida {args.out}")
+    Annotator(image_dir, files, args.out, schema, args.width, args.height).run()
 
 
 if __name__ == "__main__":
