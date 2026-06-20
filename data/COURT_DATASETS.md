@@ -1,65 +1,56 @@
-# Datasets de cancha (court) — qué es cada uno y qué entrena
+# Datasets de cancha (court)
 
-Tres recursos para detección de cancha. **NO son fusionables**: distintas tareas y
-esquemas. Cada uno entrena un modelo distinto. Elige según el enfoque.
+## `data/court_keypoints/` — KEYPOINTS de cancha (FUSIONADO, 10-pt)
 
-| Carpeta / archivo | Tarea | Esquema | Imgs | Fuente / licencia |
-|---|---|---|---|---|
-| `data/court_keypoints/` | Keypoints | **10 pts** (Lu,Ld,Ad,Au,Mu,Md,Su,Sd,Rd,Ru) | 255 (178/52/25) | Roboflow, **CC BY 4.0** |
-| `data/court_segmentation/` | Segmentación | máscara polígono "Court" | 1245 (train) | Roboflow, **CC BY 4.0** |
-| `../court_coco.json` + `../schema_court.json` | Keypoints | **8 pts** (atk/base × L/R × front/back) | 80 (auto, escaso) | propio (CLARA) |
+Dataset **único** de keypoints de cancha, formato COCO / RF-DETR (train/valid/test):
 
-> Los 10 keypoints de `court_keypoints` = 5 líneas transversales × 2 extremos
-> (L=fondo izq, A=ataque cerca, M=línea central/red, S=ataque lejos, R=fondo der;
-> u/d = intersección con cada lateral). Es un esquema **distinto** al nuestro de 8
-> (atk/base). No se pueden meter en el mismo COCO.
+| Split | Imgs | de Roboflow | nuestros (remapeados) |
+|---|---|---|---|
+| train | 242 | 178 | 64 |
+| valid | 68 | 52 | 16 |
+| test | 25 | 25 | 0 |
+| **total** | **335** | **255** | **80** |
 
-## Atribución (requerida por CC BY 4.0)
+Esquema de **10 keypoints**: `Lu, Ld, Ad, Au, Mu, Md, Su, Sd, Rd, Ru`
+= 5 líneas transversales × 2 laterales (R y L = líneas de fondo; S y A = de
+ataque; M = línea central/red; u=lateral cercano, d=lateral lejano).
 
-- **court_keypoints** — "Volleykeypoint" v2, workspace `alitmz20`.
-  https://universe.roboflow.com/alitmz20/volleykeypoint — CC BY 4.0.
-- **court_segmentation** — "court-segmentation" v2, workspace `players-oly33`.
-  https://universe.roboflow.com/players-oly33/court-segmentation-qh52o/dataset/2 — CC BY 4.0.
+### Cómo se fusionó
+- **Roboflow (255, etiquetas humanas reales)** — base limpia del dataset.
+- **Nuestros 80 frames** (de `court_coco.json`, auto-etiquetados de los videos de
+  scouting, esquema 8-pt) **remapeados** a los slots de 10-pt:
+  `base_*→L/R (fondo)`, `atk_*→A/S (ataque)`; `M` sin equivalente (queda v=0).
+  - ⚠️ Nuestros 80 son **auto/aproximados y escasos** (2 cámaras, 2 pts c/u) y el
+    remapeo de convención (L/R, u/d) es **best-effort**, no garantizado idéntico al
+    de Roboflow. Son el 24% del set; la mayoría limpia (255) domina. Si notas ruido
+    en el modelo, entrena solo con los 255 (filtra por `file_name` que NO empiece
+    con `20260520_` / `20260619_`).
 
-Re-descargar (no requiere commitear nada; la API key va por entorno):
-```
-set ROBOFLOW_API_KEY=...           # NO la pongas en código
-python - <<'PY'
-import os, dotenv, dotenv.main
-dotenv.load_dotenv = dotenv.main.load_dotenv = lambda *a, **k: False  # .env UTF-16 rompe a dotenv
-from roboflow import Roboflow
-rf = Roboflow(api_key=os.environ["ROBOFLOW_API_KEY"])
-rf.workspace("alitmz20").project("volleykeypoint").version(2).download("coco", location="data/court_keypoints")
-rf.workspace("players-oly33").project("court-segmentation-qh52o").version(2).download("yolo26", location="data/court_segmentation")
-PY
-```
-
-## Cómo entrenar cada uno (en la nube / GPU)
-
-**1) Court KEYPOINTS (10-pt, real) — el que vale para Motor A de `net_calibration`.**
-`train_net_keypoints.py` es esquema-agnóstico (lee el esquema del COCO con
-`infer_coco_keypoint_schema`), y el layout de Roboflow ya es el de RF-DETR:
+### Entrenar (GPU/nube) — `train_net_keypoints.py` es esquema-agnóstico
 ```
 pip install "rfdetr[train,visual]==1.8.0"
-python -c "import train_net_keypoints as T; T.train('data/court_keypoints','runs/court_kp', __import__('argparse').Namespace(epochs=50,batch_size=8,grad_accum=2,num_workers=8,lr=2e-5,use_ema=False,no_flip_pairs=False,seed=7,resume=None))"
+python -c "import train_net_keypoints as T, argparse; T.train('data/court_keypoints','runs/court_kp', argparse.Namespace(epochs=50,batch_size=8,grad_accum=2,num_workers=8,lr=2e-5,use_ema=False,no_flip_pairs=True,seed=7,resume=None))"
 ```
-(o adapta `main()`; el dataset ya trae train/valid/test con `_annotations.coco.json`.)
+(el layout ya es RF-DETR; `infer_coco_keypoint_schema` lee los 10 nombres del COCO.)
 
-**2) Court SEGMENTATION (máscara) — modelo aparte (YOLO-seg), complementa a SAM.**
+## `data/court_segmentation/` — SEGMENTACIÓN (tarea distinta, NO fusionable)
+
+Máscara poligonal de cancha (YOLO-seg), 1245 imgs (solo `train/` poblado).
+Entrena un modelo **diferente** (no keypoints): no se puede meter en el COCO de
+arriba. Complementa al backend `court_segmentation` de CLARA / a SAM.
 ```
 pip install ultralytics
 yolo segment train data=data/court_segmentation/data.yaml model=yolo11n-seg.pt epochs=100 imgsz=640
 ```
-Nota: el export solo trae `train/` poblado (1245); `valid/`/`test/` vienen vacíos
-— haz un split antes, o usa `val` sobre un subconjunto.
+(Haz un split antes: `valid/`/`test/` vienen vacíos.)
 
-**3) Nuestro 8-pt (`court_coco.json`)** — auto-etiquetado escaso (80, 2 cámaras).
-Esquema distinto al de Roboflow; quedó como experimento. Para keypoints usa el (1).
+## Atribución (CC BY 4.0 — requerida)
+- Keypoints (parte Roboflow): "Volleykeypoint" v2, `alitmz20` —
+  https://universe.roboflow.com/alitmz20/volleykeypoint — CC BY 4.0.
+- Segmentación: "court-segmentation" v2, `players-oly33` —
+  https://universe.roboflow.com/players-oly33/court-segmentation-qh52o/dataset/2 — CC BY 4.0.
+- Parte propia (80): frames de scouting de CLARA, auto-etiquetados (`court_coco.json`).
 
-## Recomendación
-
-- **Keypoints de cancha**: entrena con `data/court_keypoints` (real, 10-pt). Nuestro
-  8-pt no alcanza y es otro esquema.
-- **Segmentación**: `data/court_segmentation` (1245 img) es el dataset más grande;
-  un YOLO-seg de cancha es robusto y encaja con el backend `court_segmentation` de CLARA.
-- **La RED sigue siendo el modelo principal** (`red_coco.json`); cancha es bonus/apoyo.
+> `../court_coco.json` (8-pt) queda como **fuente** de nuestra parte; el dataset
+> entrenable ya es el fusionado de arriba. La **RED** (`red_coco.json`) sigue
+> siendo el modelo principal; cancha es bonus/apoyo.
