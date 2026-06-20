@@ -63,6 +63,40 @@ def _landmarks_metric(court_w, court_h, net_y):
     return [(name, xy) for name, xy in cand if 0.0 <= xy[1] <= court_h]
 
 
+def _draw_overlay(frame, H, ppm, court_w, court_h, net_y):
+    """Dibuja la cancha recuperada (contorno + red + ataque) proyectando los
+    metros canónicos a imagen vía inv(H). Para confirmar a ojo antes de guardar."""
+    Hinv = np.linalg.inv(np.array(H, float)).astype(np.float32)
+
+    def to_img(mx, my):
+        p = cv2.perspectiveTransform(
+            np.array([[[mx * ppm, my * ppm]]], np.float32), Hinv)[0][0]
+        return (int(round(p[0])), int(round(p[1])))
+
+    out = frame.copy()
+    poly = [to_img(0, 0), to_img(court_w, 0), to_img(court_w, court_h), to_img(0, court_h)]
+    cv2.polylines(out, [np.array(poly, np.int32)], True, (0, 255, 0), 2, cv2.LINE_AA)
+    cv2.line(out, to_img(0, net_y), to_img(court_w, net_y), (0, 160, 255), 2, cv2.LINE_AA)
+    for ay in (net_y - cc.ATTACK_OFFSET, net_y + cc.ATTACK_OFFSET):
+        if 0 < ay < court_h:
+            cv2.line(out, to_img(0, ay), to_img(court_w, ay), (0, 255, 255), 1, cv2.LINE_AA)
+    return out
+
+
+def _confirm_overlay(frame, cal, ppm, court_w, court_h, net_y):
+    """Muestra el overlay; ENTER = guardar, otra tecla = descartar. True si confirma."""
+    ov = _draw_overlay(frame, cal["homography_matrix"], ppm, court_w, court_h, net_y)
+    sc = min(1.0, 1280.0 / ov.shape[1])
+    disp = cv2.resize(ov, None, fx=sc, fy=sc) if sc < 1.0 else ov
+    cv2.rectangle(disp, (0, 0), (disp.shape[1], 26), (20, 20, 20), -1)
+    cv2.putText(disp, "Verde=cancha recuperada. ENTER=GUARDAR si pega; otra tecla=descartar",
+                (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+    cv2.imshow("CLARA - confirmar calibracion", disp)
+    k = cv2.waitKey(0) & 0xFF
+    cv2.destroyAllWindows()
+    return k in (13, 10)
+
+
 def _grab_frame(video, time_s=None, frame_idx=None):
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
@@ -162,7 +196,9 @@ def build_cal(clicked_named, frame_shape, court_w, court_h, net_y, half_court,
     # y compara con lo clicado. Alto = clics inconsistentes (mal ubicados).
     proj = cv2.perspectiveTransform(dst.reshape(-1, 1, 2),
                                     np.linalg.inv(H)).reshape(-1, 2)
-    click_rmse = float(np.sqrt(np.mean(np.sum((proj - img_pts) ** 2, axis=1))))
+    resid = np.linalg.norm(proj - img_pts, axis=1)
+    click_rmse = float(np.sqrt(np.mean(resid ** 2)))
+    per_point = {names[i]: round(float(resid[i]), 1) for i in range(len(names))}
 
     Hf, W = frame_shape[:2]
     # pixel_corners solo si se clicaron las 4 esquinas (activa el filtro de balón)
@@ -191,6 +227,7 @@ def build_cal(clicked_named, frame_shape, court_w, court_h, net_y, half_court,
             "landmarks_used": names,
             "n_landmarks": len(names),
             "click_reprojection_error_px": round(click_rmse, 2),
+            "per_point_px": per_point,
         },
     }
     if pixel_corners is not None:
@@ -248,12 +285,34 @@ def main():
     cal = build_cal(clicked, frame.shape, court_w, court_h, net_y, half_court,
                     a.ppm, lm, Path(a.video).name, a.camera_id, hfov_deg=a.hfov)
 
+    # Gate de CONSISTENCIA de clics: si los puntos no forman una cancha coherente
+    # (reproyección alta), casi siempre es un punto mal etiquetado (izq/der o
+    # lejano/cercano confundidos en vista de costado). No guardar basura.
+    ac = cal["auto_calibration"]
+    rmse = ac["click_reprojection_error_px"]
+    thr = max(15.0, cc.reproj_threshold_px(frame.shape))
+    if rmse > thr:
+        print(f"\n✗ CLICS INCONSISTENTES: reproyección {rmse}px > {thr:.0f}px.")
+        print("  Los puntos no forman una cancha coherente — probablemente "
+              "confundiste izquierda/derecha o lejano/cercano.")
+        print("  Residual por punto (el más alto es el sospechoso):")
+        for n, r in sorted(ac["per_point_px"].items(), key=lambda kv: -kv[1]):
+            print(f"      {r:7.1f}px   {n}")
+        print("\n  NO guardé la cal. Reintenta: clic los 2 POSTES DE RED (lo más "
+              "fácil de ubicar) + 2 esquinas + ataque, cuidando izq/der.")
+        raise SystemExit(1)
+
     ok, reason, m = cc.validate_geometry(cal, frame=frame,
                                          max_reproj_px=cc.reproj_threshold_px(frame.shape))
     print(f"[gate] ok={ok} reason='{reason}' reproj={m.get('reprojection_error_px')}px "
           f"interior={m.get('interior')}")
     if not ok:
         print("⚠ La cal NO pasó el gate geométrico — revisa los clics (¿bien ubicados?).")
+
+    # Confirmación VISUAL: el contorno verde debe caer sobre la cancha real.
+    if not _confirm_overlay(frame, cal, a.ppm, court_w, court_h, net_y):
+        print("✗ Descartada (el contorno no caía sobre la cancha real). Reintenta.")
+        raise SystemExit(1)
 
     out = a.out or f"calibration/{a.camera_id}.json"
     Path(out).parent.mkdir(parents=True, exist_ok=True)
