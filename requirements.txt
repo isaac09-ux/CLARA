@@ -1,6 +1,6 @@
 ultralytics>=8.4.0   # >=8.4.0 incluye los modelos YOLO26 (yolo26m.pt)
 opencv-python>=4.8.0
-numpy>=1.24.0
+numpy>=1.26,<2   # sam3 exige numpy<2; supervision/torch/scipy/cv2 funcionan en 1.26
 
 # Optional: VballNet ball detector (motion-based, no training needed)
 onnxruntime>=1.16.0
@@ -33,6 +33,9 @@ torchao>=0.9.0
 # touch_machine.py (picos de aceleración del balón) y jump_index.py (despegues
 # en la y de cadera, índice de salto relativo).
 scipy>=1.10.0
+# Fase 1 (arquitectura objetivo): sustrato de detecciones sv.Detections + zonas
+# FIVB / suavizado / annotators. Lo usa detections_adapter.py.
+supervision>=0.29
 
 # ViT appearance embeddings (--vit) y GLM-OCR (--identify).
 # GLM-OCR se añadió en transformers 5.1.0, así que ese es el piso para usar

@@ -862,6 +862,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_size="auto",
         net_side="auto",
         category=None,
+        ball_physics_gate=True,
         save_diagnostic=True):
 
     out = Path(output_dir)
@@ -1443,6 +1444,24 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                  vballnet_threshold, vballnet_stride,
                                  vballnet_new_raw_dets)
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
+
+    # ─── Prior FÍSICO de píxeles (gate de outliers) ANTES del Kalman ───
+    # ball_trajectory_physics.gate_outliers descarta detecciones físicamente
+    # imposibles (saltos incoherentes con un vuelo) que el Kalman, al solo
+    # SUAVIZAR, integraría como ruido. interpolate_gaps NO se usa aquí: el relleno
+    # de huecos cortos ya lo hace el Kalman (filter_ball_detections) — no duplicar.
+    # Activo por defecto (prompt de física, "prior activo hoy"); --no-ball-gate apaga.
+    if ball_detections and ball_physics_gate:
+        from ball_trajectory_physics import gate_outliers
+        ball_detections.sort(key=lambda d: d["frame"])
+        _pts = np.array([[d["img_x"], d["img_y"]] for d in ball_detections], float)
+        _keep = gate_outliers(_pts)
+        _ndrop = int((~_keep).sum())
+        if _ndrop:
+            rejected_counts["ball_physics_outlier"] = _ndrop
+            ball_detections = [d for d, k in zip(ball_detections, _keep) if k]
+            print(f"[•] Prior físico de balón: {_ndrop} outliers descartados "
+                  f"(gate cinemático drag+Magnus).")
 
     # ─── Filtrado de tracks del balón (Kalman) ───
     if ball_detections:
@@ -2352,6 +2371,10 @@ if __name__ == "__main__":
     p.add_argument("--net-side", choices=["auto", "far", "near"], default="auto",
                    help="MEDIA cancha: extremo donde está la red. auto=línea de "
                         "ataque; far=lejana (y=0); near=cercana (y=court_h).")
+    p.add_argument("--no-ball-gate", action="store_true",
+                   help="Desactiva el prior FÍSICO de píxeles (gate de outliers "
+                        "drag+Magnus, ball_trajectory_physics) que corre antes del "
+                        "Kalman del balón. Por defecto está ACTIVO.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -2418,7 +2441,8 @@ if __name__ == "__main__":
             sides_in_frame=sides_in_frame,
             court_size=court_size_sel,
             net_side=a.net_side,
-            category=category)
+            category=category,
+            ball_physics_gate=not a.no_ball_gate)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.
