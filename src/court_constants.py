@@ -19,6 +19,7 @@ OJO — DOS SISTEMAS DE COORDENADAS A PROPÓSITO:
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 import cv2
 
@@ -271,6 +272,77 @@ def reproj_threshold_px(frame_shape, frac=0.02, floor=8.0):
     frame_shape: (H, W[, C]). frac=2% del diagonal por defecto; piso `floor` px."""
     h, w = frame_shape[0], frame_shape[1]
     return max(float(floor), frac * float(np.hypot(w, h)))
+
+
+# ===========================================================================
+#  CATEGORÍAS (ruleset) — 3 ejes ortogonales: court_size / players_per_side /
+#  sides_in_frame. NO derivar el conteo de jugadoras de la geometría de cancha.
+# ===========================================================================
+_DEFAULT_CATEGORIES = {
+    "centellas": {"court": "half", "players_per_side": 3},
+    "minis":     {"court": "half", "players_per_side": 4},
+    "chispitas": {"court": "full", "players_per_side": 6},
+    "verdes":    {"court": "full", "players_per_side": 6},
+    "moradas":   {"court": "full", "players_per_side": 6},
+    "rosas":     {"court": "full", "players_per_side": 6},
+}
+_DEFAULT_FALLBACK = {"court": "full", "players_per_side": 6}
+
+
+def load_categories():
+    """Lee categories.yaml (junto a este módulo) -> (categories, default).
+    Degradación con gracia: sin PyYAML o sin archivo usa la tabla embebida."""
+    path = os.path.join(os.path.dirname(__file__), "categories.yaml")
+    try:
+        import yaml
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        cats = {str(k).lower(): v
+                for k, v in (data.get("categories") or {}).items()}
+        return (cats or dict(_DEFAULT_CATEGORIES),
+                data.get("default") or dict(_DEFAULT_FALLBACK))
+    except Exception:
+        return dict(_DEFAULT_CATEGORIES), dict(_DEFAULT_FALLBACK)
+
+
+def resolve_axes(category=None, players_per_side=None, court_size=None,
+                 sides_in_frame=None, default_sides=2):
+    """Resuelve los 3 ejes con precedencia ESTRICTA flag > categoría > default.
+
+    Devuelve (players_per_side:int, court_size:str∈{auto,full,half},
+    sides_in_frame:int, category:str|None). Falla ruidoso (ValueError) si la
+    categoría no existe (Riesgo #10: nunca caer en silencio a 6/12 equivocado).
+
+    Defaults sin categoría ni flags: players=6, court='auto', sides=2 ->
+    expected_tracks=12 (retrocompat con el 6v6 completo). Para minivoleibol usa
+    --category (centellas=3/half, minis=4/half) o los flags.
+    """
+    cats, fallback = load_categories()
+    catrow = None
+    if category is not None:
+        key = str(category).strip().lower()
+        if key not in cats:
+            raise ValueError(
+                f"--category '{category}' desconocida. Opciones: "
+                f"{sorted(cats)} (o edita src/categories.yaml).")
+        catrow, category = cats[key], key
+
+    if players_per_side:
+        pps = int(players_per_side)
+    elif catrow:
+        pps = int(catrow["players_per_side"])
+    else:
+        pps = int(fallback.get("players_per_side", 6))
+
+    if court_size:
+        cs = court_size
+    elif catrow:
+        cs = catrow.get("court", "auto")
+    else:
+        cs = "auto"
+
+    sif = int(sides_in_frame) if sides_in_frame else int(default_sides)
+    return pps, cs, sif, category
 
 
 # ===========================================================================
