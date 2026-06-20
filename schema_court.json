@@ -1,0 +1,19 @@
+{
+  "class_name": "court",
+  "keypoints": [
+    "atk_left_front", "atk_right_front",
+    "atk_left_back",  "atk_right_back",
+    "base_left_front", "base_right_front",
+    "base_left_back",  "base_right_back"
+  ],
+  "skeleton": [
+    ["base_left_front", "base_right_front"],
+    ["base_left_back",  "base_right_back"],
+    ["atk_left_front",  "atk_right_front"],
+    ["atk_left_back",   "atk_right_back"],
+    ["base_left_front", "atk_left_front"],
+    ["base_right_front","atk_right_front"],
+    ["base_left_back",  "atk_left_back"],
+    ["base_right_back", "atk_right_back"]
+  ]
+}
