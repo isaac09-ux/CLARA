@@ -1,22 +1,54 @@
 {
   "_comment": "Ejemplo half-court para cuando solo se ve media cancha. Cercana = línea de la red, lejana = endline del fondo.",
   "video_reference": "ejemplo_half_court.mp4",
-  "frame_shape": [720, 1280],
-  "court_size_m": [9, 9],
+  "frame_shape": [
+    720,
+    1280
+  ],
+  "court_size_m": [
+    9.0,
+    9.0
+  ],
   "pixels_per_meter": 40,
   "pixel_corners": [
-    [245, 320],
-    [1015, 320],
-    [1070, 250],
-    [200, 250]
+    [
+      200,
+      250
+    ],
+    [
+      1070,
+      250
+    ],
+    [
+      1015,
+      320
+    ],
+    [
+      245,
+      320
+    ]
   ],
   "homography_matrix": [
-    [0.47, 0.0, -114.4],
-    [0.0, -5.14, 1646.0],
-    [0.0, 0.0, 1.0]
+    [
+      0.29336437718277064,
+      -0.18859138533178085,
+      -11.525029103608935
+    ],
+    [
+      0.0,
+      3.2270081490104787,
+      -806.7520372526196
+    ],
+    [
+      -2.267866084668724e-19,
+      -0.0011641443538998827,
+      1.0
+    ]
   ],
   "half_court": true,
   "court_horizon_y": null,
-  "max_person_height_ratio": 0.50,
-  "max_person_width_ratio": 0.35
+  "max_person_height_ratio": 0.5,
+  "max_person_width_ratio": 0.35,
+  "net_y": 0.0,
+  "reprojection_error_px": 0.0
 }

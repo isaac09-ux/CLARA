@@ -48,6 +48,7 @@ from collections import defaultdict, Counter
 from ultralytics import YOLO
 
 import device_utils
+import court_constants
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
 # vuelo, en espacio de imagen). Módulo propio, sólo depende de numpy.
@@ -97,7 +98,7 @@ BALL_MAX_JUMP_PX_PER_FRAME = 0.09  # salto máximo del balón entre frames,
 # ============================================================
 #  GEOMETRÍA
 # ============================================================
-def validate_calibration(cal, source="cal.json"):
+def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None):
     """Valida que el dict de calibración traiga lo que clara necesita.
 
     Lo escriben 6 generadores distintos (setup_calibration, calibrate_assisted,
@@ -134,6 +135,31 @@ def validate_calibration(cal, source="cal.json"):
             cal["pixels_per_meter"] <= 0:
         raise RuntimeError(
             f"Calibración inválida ({source}): pixels_per_meter debe ser > 0.")
+
+    # Gate GEOMÉTRICO (no solo la forma del JSON): homografía invertible y bien
+    # condicionada, court_size_m consistente con half_court, net_y en rango y
+    # —si hay pixel_corners— error de reproyección bajo. Con `frame` además mide
+    # la alineación de líneas interiores (A3: en media cancha una cal rotada 90°
+    # proyecta la línea de ataque sobre una banda equivocada → interior baja).
+    ok, reason, m = court_constants.validate_geometry(
+        cal, frame=frame, max_reproj_px=max_reproj_px)
+    if not ok:
+        raise RuntimeError(
+            f"Calibración inválida ({source}): {reason}. Regenera la cal "
+            "(auto-cal / MIRA) o corrige el cal.json.")
+    if m.get("reprojection_error_px") is not None:
+        extra = f", interior={m['interior']}" if "interior" in m else ""
+        print(f"[cal] gate geométrico OK — reproyección "
+              f"{m['reprojection_error_px']}px{extra}")
+    if m.get("interior_warn"):
+        if cal.get("half_court", False):
+            print("⚠ [cal] alineación de líneas interiores BAJA en MEDIA cancha — "
+                  "posible orientación/rotación 90° equivocada. Verifica el QC o "
+                  "pasa --net-side {far,near}.")
+        else:
+            print("⚠ [cal] alineación de líneas interiores BAJA — verifica el QC "
+                  "(la cancha proyectada debe pegar con las líneas reales).")
+    return m
 
 
 def project(H, x, y):
@@ -927,9 +953,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
         cal = json.loads(Path(calibration_path).read_text())
         cal_src = str(calibration_path)
-    # Falla claro y temprano si al cal le falta una clave requerida (typo,
-    # cal viejo, JSON editado a mano) — antes esto era un KeyError críptico.
-    validate_calibration(cal, source=cal_src)
+    # Frame representativo para el gate geométrico (alineación de líneas + umbral
+    # de reproyección escalado al frame). Si no se puede leer, el gate corre en
+    # modo shape+reproyección, sin alineación de líneas.
+    gate_frame, max_reproj = None, None
+    try:
+        _gc = cv2.VideoCapture(video_path)
+        _gc.set(cv2.CAP_PROP_POS_FRAMES,
+                max(0, int(_gc.get(cv2.CAP_PROP_FRAME_COUNT)) // 2))
+        _ok, gate_frame = _gc.read()
+        _gc.release()
+        if not _ok:
+            gate_frame = None
+        else:
+            max_reproj = court_constants.reproj_threshold_px(gate_frame.shape)
+    except Exception:
+        gate_frame = None
+    # Falla claro y temprano si la cal es inválida (clave faltante, homografía
+    # singular/mal condicionada, court_size↔half_court inconsistente, esquinas
+    # que no reproyectan) — antes esto era un KeyError críptico o, peor, datos
+    # basura silenciosos en el marco de coordenadas equivocado.
+    validate_calibration(cal, source=cal_src, frame=gate_frame,
+                         max_reproj_px=max_reproj)
     H = np.array(cal["homography_matrix"])
     # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
     # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
