@@ -1563,8 +1563,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if ball_isolated_dropped > 0:
         rejected_counts["ball_isolated"] = ball_isolated_dropped
 
-    # Frames únicos con al menos una detección de balón limpia.
-    ball_frames_oncourt = len({b["frame"] for b in ball_clean})
+    # Frames únicos con detección de balón limpia. ball_frames_oncourt cuenta
+    # SOLO detecciones REALES (no interpoladas por Kalman): el recall y el score
+    # se miden sobre lo REALMENTE detectado, no sobre la trayectoria rellenada.
+    # Los frames interpolados van aparte (ball_interpolated_frames) para explicar
+    # la densidad de la trayectoria sin inflar la tasa.
+    ball_frames_oncourt = len({b["frame"] for b in ball_clean
+                               if not b.get("is_interpolated", False)})
+    ball_interpolated_frames = len({b["frame"] for b in ball_clean
+                                    if b.get("is_interpolated", False)})
     # Denominador honesto: frames que el detector de balón REALMENTE evaluó.
     # vballnet corre sobre el video completo / vballnet_stride; yolo va en el
     # loop de personas, con su stride. (El bug previo dividía frames de balón
@@ -1642,14 +1649,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         except ImportError:
             pass
 
-    # Trayectoria del balón — DETECCIONES REALES (para la máquina de toques).
-    # img_x/img_y es la verdad principal; court_x/court_y es fiable sólo con
-    # el balón cerca del piso.
+    # Trayectoria del balón para la máquina de toques: detecciones reales +
+    # frames interpolados por Kalman, MARCADOS con is_interpolated. touch_machine
+    # usa ese flag para NO atribuir toques sobre frames interpolados (toques
+    # fantasma). img_x/img_y es la verdad principal; court_x/court_y es fiable
+    # sólo con el balón cerca del piso.
     ball_track = sorted(
         ({"frame": b["frame"],
           "img_x": round(b["img_x"], 1), "img_y": round(b["img_y"], 1),
           "court_x": round(b["court_x"], 2), "court_y": round(b["court_y"], 2),
-          "conf": round(float(b["conf"]), 3)}
+          "conf": round(float(b["conf"]), 3),
+          "is_interpolated": bool(b.get("is_interpolated", False))}
          for b in ball_clean),
         key=lambda b: b["frame"])
 
@@ -1679,6 +1689,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "rejected_detections": dict(rejected_counts),
         "ball_detections_oncourt": len(ball_clean),
         "ball_frames_oncourt": ball_frames_oncourt,
+        "ball_interpolated_frames": ball_interpolated_frames,
         "ball_frames_evaluated": ball_frames_evaluated,
         "ball_detection_rate": round(
             ball_frames_oncourt / max(ball_frames_evaluated, 1), 3),
