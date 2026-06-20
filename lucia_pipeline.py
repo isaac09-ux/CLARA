@@ -206,40 +206,42 @@ def _build_scouting_report(
         report["_warning"] = "CLARA no detectó tracks de jugadoras"
         return report
 
-    # ── Separar jugadoras en dos equipos por lado de cancha ─────────────
-    # Cada track tiene múltiples samples con court_x. La mediana de x
-    # determina si la jugadora está en el lado izquierdo (x < court_w/2)
-    # o derecho (x >= court_w/2) de la cancha.
-    left_tracks: dict = {}   # track_id → track_summary
-    right_tracks: dict = {}
+    # ── Separar jugadoras en dos equipos por LADO DE LA RED ─────────────
+    # Los equipos se separan por el eje Y respecto a la RED (no por el ancho X:
+    # ambos equipos abarcan todo el ancho). Se usa el campo `side` (A/B) que
+    # clara ya calcula (mediana de court_y vs court_h/2); fallback a la mediana
+    # de Y vs net_y. En MEDIA cancha sólo hay UN equipo en cuadro -> todo va a
+    # team_a y team_b queda vacío (no se fabrica un rival inexistente).
+    half = bool(data.get("half_court", False))
+    court_l = float(court_size[1]) if len(court_size) > 1 else 18.0
+    net_y = data.get("net_y")
+    ref_y = float(net_y) if net_y is not None else court_l / 2.0
+    samples_by_track: dict = {}
+    for ts in data.get("track_samples", []):
+        tid = ts.get("id")
+        if tid is not None:
+            samples_by_track[tid] = ts.get("samples", [])
 
+    left_tracks: dict = {}   # lado A
+    right_tracks: dict = {}  # lado B (vacío en media cancha)
     for track in tracks:
         tid = track.get("id")
         if tid is None:
             continue
-        # Computar mediana de x desde las posiciones de cancha
-        track_samples = data.get("track_samples", [])
-        xs = []
-        for ts in track_samples:
-            if ts.get("id") == tid:
-                for s in ts.get("samples", []):
-                    cx = s.get("court_x")
-                    if cx is not None:
-                        xs.append(float(cx))
-        if not xs:
-            # Fallback: usar avg_court_pos_m si no hay samples crudos
-            avg_pos = track.get("avg_court_pos_m")
-            if avg_pos and len(avg_pos) >= 1:
-                median_x = float(avg_pos[0])
+        side = track.get("side")
+        if side not in ("A", "B"):
+            ys = [float(s["court_y"]) for s in samples_by_track.get(tid, [])
+                  if s.get("court_y") is not None]
+            if not ys:
+                avg = track.get("avg_court_pos_m")
+                ys = [float(avg[1])] if avg and len(avg) >= 2 else []
+            if ys:
+                side = "A" if sorted(ys)[len(ys) // 2] <= ref_y else "B"
             else:
-                continue
-        else:
-            median_x = float(sorted(xs)[len(xs) // 2])
-
-        if median_x < court_w / 2.0:
-            left_tracks[tid] = track
-        else:
-            right_tracks[tid] = track
+                side = "A"          # sin datos -> equipo analizado
+        if half:
+            side = "A"              # media cancha: un solo equipo en cuadro
+        (left_tracks if side == "A" else right_tracks)[tid] = track
 
     # ── Construir metrics_per_player por equipo ─────────────────────────
     def _player_metrics(track_entry: dict) -> dict:
@@ -288,9 +290,12 @@ def _build_scouting_report(
     # Zona más atacada global
     all_zones: dict = {}
     for t in tracks:
-        zprof = t.get("zone_profile_pct", {})
+        zprof = t.get("zone_profile_pct", {}) or {}
         for z, pct in zprof.items():
-            all_zones[z] = all_zones.get(z, 0) + int(pct)
+            try:
+                all_zones[z] = all_zones.get(z, 0) + int(pct)
+            except (TypeError, ValueError):
+                pass   # pct nulo/no numérico -> ignorar (no romper el reporte)
     if all_zones:
         top_zone = max(all_zones, key=all_zones.get)
         tactical["zone_preference"] = (

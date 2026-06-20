@@ -37,6 +37,8 @@ try:
 except ImportError as e:
     raise ImportError("ultralytics no instalado. pip install ultralytics") from e
 
+from court_constants import build_calibration_core
+
 
 # ============================================================
 #  ESQUEMA DE PUNTOS
@@ -148,7 +150,7 @@ def homography_from_points(points, ppm=40):
 # ============================================================
 def auto_calibrate(video_path, model_path, kp_conf=DEFAULT_KP_CONF,
                    ppm=40, court_size_m=(9, 18), n_sample_frames=15,
-                   verbose=True):
+                   verbose=True, court_size="auto", net_side="auto"):
     """
     Auto-calibra un video. Muestrea varios frames, detecta la cancha en
     cada uno, y se queda con la mejor deteccion (mas puntos + mas conf).
@@ -190,7 +192,7 @@ def auto_calibrate(video_path, model_path, kp_conf=DEFAULT_KP_CONF,
         score = len(points) + avg_cf
         if score > best_score:
             best_score = score
-            best = (int(fi), points)
+            best = (int(fi), points, frame.copy())
 
     cap.release()
 
@@ -201,7 +203,7 @@ def auto_calibrate(video_path, model_path, kp_conf=DEFAULT_KP_CONF,
             print(f"[auto-cal]   Usa calibracion manual (MIRA).")
         return None
 
-    best_fi, best_points = best
+    best_fi, best_points, best_frame = best
     homo = homography_from_points(best_points, ppm)
     if homo is None:
         if verbose:
@@ -217,34 +219,55 @@ def auto_calibrate(video_path, model_path, kp_conf=DEFAULT_KP_CONF,
     # filtro del balón EN PÍXELES de clara.py (ball_valid_region). Solo se
     # emite si las 4 esquinas se detectaron; con esquinas parciales se omite y
     # clara cae al filtro por proyección (igual que antes).
-    corner_names = ("P3", "P2", "P1", "P0")
-    pixel_corners = None
+    corner_names = ("P3", "P2", "P1", "P0")   # = [TL, TR, BR, BL]
+    core = None
     if all(n in best_points for n in corner_names):
-        pixel_corners = [[int(round(best_points[n][0])),
-                          int(round(best_points[n][1]))]
-                         for n in corner_names]
+        pix = [[float(best_points[n][0]), float(best_points[n][1])]
+               for n in corner_names]
+        core = build_calibration_core(pix, [H_frame, W], ppm, frame=best_frame,
+                                      court_size=court_size, net_side=net_side,
+                                      verbose=verbose)
 
-    # Armar cal.json compatible con CLARA
-    cal = {
-        "_comment": "Generado por court_keypoints.py (auto-calibracion CLARA)",
-        "video_reference": Path(video_path).name,
-        "frame_shape": [H_frame, W],
-        "court_size_m": list(court_size_m),
-        "pixels_per_meter": ppm,
-        "homography_matrix": homo["homography_matrix"],
-        "half_court": False,
-        "court_horizon_y": None,
-        "max_person_height_ratio": 0.55,
-        "max_person_width_ratio": 0.40,
-        "auto_calibration": {
-            "source_frame": best_fi,
-            "points_used": homo["points_used"],
-            "n_points": homo["n_points"],
-            "avg_confidence": homo["avg_confidence"],
-        },
+    meta = {
+        "source_frame": best_fi,
+        "points_used": homo["points_used"],
+        "n_points": homo["n_points"],
+        "avg_confidence": homo["avg_confidence"],
     }
-    if pixel_corners is not None:
-        cal["pixel_corners"] = pixel_corners
+    if core is not None:
+        # 4 esquinas: núcleo consistente (tamaño/red/reproyección) del SoT.
+        meta["reprojection_error_px"] = core["reprojection_error_px"]
+        cal = {
+            "_comment": "Generado por court_keypoints.py (auto-calibracion CLARA)",
+            "video_reference": Path(video_path).name,
+            "frame_shape": [H_frame, W],
+            **core,
+            "court_horizon_y": None,
+            "max_person_height_ratio": 0.55,
+            "max_person_width_ratio": 0.40,
+            "auto_calibration": meta,
+        }
+    else:
+        # Esquinas parciales (5-6 pts sin las 4 esquinas): H robusta por
+        # keypoints, pero sin detección de tamaño/red -> se asume FULL y se omite
+        # pixel_corners (clara cae al filtro de balón por proyección). Avisar.
+        if verbose:
+            print("[auto-cal] ⚠ sin las 4 esquinas: no detecto tamaño/red; asumo "
+                  "FULL 9x18 y omito pixel_corners. Pasa --court-size si es media.")
+        cal = {
+            "_comment": "Generado por court_keypoints.py (auto-calibracion CLARA)",
+            "video_reference": Path(video_path).name,
+            "frame_shape": [H_frame, W],
+            "court_size_m": list(court_size_m),
+            "pixels_per_meter": ppm,
+            "homography_matrix": homo["homography_matrix"],
+            "half_court": False,
+            "net_y": float(court_size_m[1]) / 2.0,
+            "court_horizon_y": None,
+            "max_person_height_ratio": 0.55,
+            "max_person_width_ratio": 0.40,
+            "auto_calibration": meta,
+        }
     return cal
 
 
@@ -263,9 +286,14 @@ if __name__ == "__main__":
     p.add_argument("--kp-conf", type=float, default=DEFAULT_KP_CONF,
                    help="Confianza minima por keypoint (default 0.5)")
     p.add_argument("--ppm", type=int, default=40)
+    p.add_argument("--court-size", choices=["auto", "full", "half"], default="auto",
+                   help="auto=detecta media/completa por aspecto; full/half fuerzan")
+    p.add_argument("--net-side", choices=["auto", "far", "near"], default="auto",
+                   help="MEDIA cancha: extremo de la red (auto=línea de ataque)")
     a = p.parse_args()
 
-    cal = auto_calibrate(a.video, a.model, kp_conf=a.kp_conf, ppm=a.ppm)
+    cal = auto_calibrate(a.video, a.model, kp_conf=a.kp_conf, ppm=a.ppm,
+                         court_size=a.court_size, net_side=a.net_side)
     if cal is None:
         print("\n✗ Auto-calibracion fallo. Usa MIRA para calibrar manual.")
         raise SystemExit(1)

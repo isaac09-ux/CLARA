@@ -1,0 +1,21 @@
+# Tabla de categorías de Las Chispas (editable: categoría nueva = añadir fila,
+# cero código). La resuelve clara.py / lucia_pipeline.py en runtime.
+#
+#   court            : half (9×9, minivoleibol) | full (9×18, indoor 6v6)
+#   players_per_side : jugadoras por lado según el RULESET de la liga (NO sale
+#                      del tamaño de cancha). expected_tracks = sides_in_frame ×
+#                      players_per_side; sides_in_frame ∈ {1 scouting, 2 propio}.
+#
+# Precedencia al resolver: flag explícito (--players-per-side/--court-size) >
+# --category (esta tabla) > default. Confirma players_per_side / court de cada
+# categoría con el ruleset real de tu liga.
+categories:
+  centellas: { court: half, players_per_side: 3 }   # 7-8 años, minivoley
+  minis:     { court: half, players_per_side: 4 }   # 9-10 años, minivoley
+  chispitas: { court: full, players_per_side: 6 }   # 11-12 — corte a confirmar
+  verdes:    { court: full, players_per_side: 6 }   # 13+
+  moradas:   { court: full, players_per_side: 6 }   # competitivo
+  rosas:     { court: full, players_per_side: 6 }   # élite
+
+# Default cuando no se pasa --category ni flags (reproduce el 6/12 histórico).
+default:     { court: full, players_per_side: 6 }

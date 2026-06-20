@@ -19,6 +19,7 @@ OJO — DOS SISTEMAS DE COORDENADAS A PROPÓSITO:
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 import cv2
 
@@ -274,6 +275,77 @@ def reproj_threshold_px(frame_shape, frac=0.02, floor=8.0):
 
 
 # ===========================================================================
+#  CATEGORÍAS (ruleset) — 3 ejes ortogonales: court_size / players_per_side /
+#  sides_in_frame. NO derivar el conteo de jugadoras de la geometría de cancha.
+# ===========================================================================
+_DEFAULT_CATEGORIES = {
+    "centellas": {"court": "half", "players_per_side": 3},
+    "minis":     {"court": "half", "players_per_side": 4},
+    "chispitas": {"court": "full", "players_per_side": 6},
+    "verdes":    {"court": "full", "players_per_side": 6},
+    "moradas":   {"court": "full", "players_per_side": 6},
+    "rosas":     {"court": "full", "players_per_side": 6},
+}
+_DEFAULT_FALLBACK = {"court": "full", "players_per_side": 6}
+
+
+def load_categories():
+    """Lee categories.yaml (junto a este módulo) -> (categories, default).
+    Degradación con gracia: sin PyYAML o sin archivo usa la tabla embebida."""
+    path = os.path.join(os.path.dirname(__file__), "categories.yaml")
+    try:
+        import yaml
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        cats = {str(k).lower(): v
+                for k, v in (data.get("categories") or {}).items()}
+        return (cats or dict(_DEFAULT_CATEGORIES),
+                data.get("default") or dict(_DEFAULT_FALLBACK))
+    except Exception:
+        return dict(_DEFAULT_CATEGORIES), dict(_DEFAULT_FALLBACK)
+
+
+def resolve_axes(category=None, players_per_side=None, court_size=None,
+                 sides_in_frame=None, default_sides=2):
+    """Resuelve los 3 ejes con precedencia ESTRICTA flag > categoría > default.
+
+    Devuelve (players_per_side:int, court_size:str∈{auto,full,half},
+    sides_in_frame:int, category:str|None). Falla ruidoso (ValueError) si la
+    categoría no existe (Riesgo #10: nunca caer en silencio a 6/12 equivocado).
+
+    Defaults sin categoría ni flags: players=6, court='auto', sides=2 ->
+    expected_tracks=12 (retrocompat con el 6v6 completo). Para minivoleibol usa
+    --category (centellas=3/half, minis=4/half) o los flags.
+    """
+    cats, fallback = load_categories()
+    catrow = None
+    if category is not None:
+        key = str(category).strip().lower()
+        if key not in cats:
+            raise ValueError(
+                f"--category '{category}' desconocida. Opciones: "
+                f"{sorted(cats)} (o edita src/categories.yaml).")
+        catrow, category = cats[key], key
+
+    if players_per_side:
+        pps = int(players_per_side)
+    elif catrow:
+        pps = int(catrow["players_per_side"])
+    else:
+        pps = int(fallback.get("players_per_side", 6))
+
+    if court_size:
+        cs = court_size
+    elif catrow:
+        cs = catrow.get("court", "auto")
+    else:
+        cs = "auto"
+
+    sif = int(sides_in_frame) if sides_in_frame else int(default_sides)
+    return pps, cs, sif, category
+
+
+# ===========================================================================
 #  DETECTORES DE TAMAÑO/ORIENTACIÓN/RED  (compartidos por TODOS los backends)
 #  Movidos desde court_motion_calibration.py para que keypoints/segmentation/
 #  sam/consensus/headless detecten media cancha sin ciclos de import (este
@@ -422,3 +494,70 @@ def detect_court_size(corners, frame_shape, court_size="auto", verbose=True):
         print(f"[court-size] aspecto largo/corto={aspect:.2f} "
               f"-> {'FULL 9x18' if is_full else 'HALF 9x9'}")
     return (COURT_W, FULL_COURT_L, False) if is_full else (COURT_W, HALF_COURT_L, True)
+
+
+# ===========================================================================
+#  CONSTRUCTOR ÚNICO DE CALIBRACIÓN  (todos los backends lo usan -> consistencia)
+# ===========================================================================
+def build_calibration_core(corners, frame_shape, ppm, frame=None,
+                           court_size="auto", net_side="auto", verbose=True):
+    """Construye el NÚCLEO de cal.json consistente desde 4 esquinas de imagen.
+
+    Es el punto único donde TODOS los backends (keypoints/segmentation/sam/
+    consensus/headless) derivan tamaño, homografía, red y reproyección, así
+    emiten exactamente la misma convención y pasan validate_geometry:
+
+      1. Normaliza las esquinas a [TL,TR,BR,BL] (lejana-izq, lejana-der,
+         cercana-der, cercana-izq) con to_clara_corners.
+      2. Detecta media (9×9) vs completa (9×18) por aspecto (detect_court_size).
+      3. Construye H (imagen → topdown px = metros·ppm) con la canónica del
+         tamaño DETECTADO — clave: si el tamaño es media, la H usa L=9, no 18.
+      4. Fija net_y: completa → centro; media → net_side (far/near) o
+         detect_net_side (con frame). Sin frame y auto → 0.0 (avisa).
+      5. Mide measure_reprojection_error (consistencia/sanidad).
+
+    Devuelve el dict-núcleo (court_size_m/pixels_per_meter/pixel_corners/
+    homography_matrix/half_court/net_y/reprojection_error_px) o None si las
+    esquinas son degeneradas (H singular).
+    """
+    try:
+        pc = to_clara_corners(corners)
+    except Exception:  # noqa: BLE001
+        return None
+    if not np.all(np.isfinite(pc)):
+        return None
+    cw, ch, half = detect_court_size(pc, frame_shape, court_size, verbose)
+    canon_px = (canonical_corners(ch) * float(ppm)).astype(np.float32)
+    try:
+        H = cv2.getPerspectiveTransform(pc.astype(np.float32), canon_px)
+    except cv2.error:
+        return None
+    if H is None or not np.all(np.isfinite(H)) or abs(np.linalg.det(H)) < 1e-9:
+        return None
+
+    if not half:
+        net_y = ch / 2.0
+    elif net_side == "far":
+        net_y = 0.0
+    elif net_side == "near":
+        net_y = float(ch)
+    else:                                  # auto (media cancha)
+        net_y = (detect_net_side(frame, H, cw, ch, ppm, verbose)
+                 if frame is not None else None)
+        if net_y is None:
+            net_y = 0.0
+            if verbose:
+                print("[court-cal] red no detectable -> net_y=0.0 (verifica el QC "
+                      "o pasa --net-side {far,near}).")
+
+    err = measure_reprojection_error(H, pc, [cw, ch], ppm)
+    return {
+        "court_size_m": [cw, ch],
+        "pixels_per_meter": ppm,
+        "pixel_corners": pc.astype(int).tolist(),
+        "homography_matrix": H.tolist(),
+        "half_court": half,
+        "net_y": net_y,
+        "reprojection_error_px": (round(float(err), 2)
+                                  if np.isfinite(err) else None),
+    }

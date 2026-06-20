@@ -150,8 +150,15 @@ def filter_ball_detections(detections, fps=30, max_gap=10):
     start_f = detections[0]['frame']
     end_f = detections[-1]['frame']
 
-    det_map = {d['frame']: (d['img_x'], d['img_y'], d.get('conf', 1.0))
-               for d in detections}
+    # Una detección por frame: si hay varias (balón real + globo/luz), gana la de
+    # MAYOR confianza (determinista) — antes el dict se quedaba con la última,
+    # perdiendo silenciosamente la mejor.
+    det_map = {}
+    for d in detections:
+        f = d['frame']
+        c = d.get('conf', 1.0)
+        if f not in det_map or c > det_map[f][2]:
+            det_map[f] = (d['img_x'], d['img_y'], c)
 
     optimizer = BallTrajectoryOptimizer(fps=fps)
     smoothed = []

@@ -48,6 +48,7 @@ from collections import defaultdict, Counter
 from ultralytics import YOLO
 
 import device_utils
+import court_constants
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
 # vuelo, en espacio de imagen). Módulo propio, sólo depende de numpy.
@@ -97,7 +98,7 @@ BALL_MAX_JUMP_PX_PER_FRAME = 0.09  # salto máximo del balón entre frames,
 # ============================================================
 #  GEOMETRÍA
 # ============================================================
-def validate_calibration(cal, source="cal.json"):
+def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None):
     """Valida que el dict de calibración traiga lo que clara necesita.
 
     Lo escriben 6 generadores distintos (setup_calibration, calibrate_assisted,
@@ -134,6 +135,31 @@ def validate_calibration(cal, source="cal.json"):
             cal["pixels_per_meter"] <= 0:
         raise RuntimeError(
             f"Calibración inválida ({source}): pixels_per_meter debe ser > 0.")
+
+    # Gate GEOMÉTRICO (no solo la forma del JSON): homografía invertible y bien
+    # condicionada, court_size_m consistente con half_court, net_y en rango y
+    # —si hay pixel_corners— error de reproyección bajo. Con `frame` además mide
+    # la alineación de líneas interiores (A3: en media cancha una cal rotada 90°
+    # proyecta la línea de ataque sobre una banda equivocada → interior baja).
+    ok, reason, m = court_constants.validate_geometry(
+        cal, frame=frame, max_reproj_px=max_reproj_px)
+    if not ok:
+        raise RuntimeError(
+            f"Calibración inválida ({source}): {reason}. Regenera la cal "
+            "(auto-cal / MIRA) o corrige el cal.json.")
+    if m.get("reprojection_error_px") is not None:
+        extra = f", interior={m['interior']}" if "interior" in m else ""
+        print(f"[cal] gate geométrico OK — reproyección "
+              f"{m['reprojection_error_px']}px{extra}")
+    if m.get("interior_warn"):
+        if cal.get("half_court", False):
+            print("⚠ [cal] alineación de líneas interiores BAJA en MEDIA cancha — "
+                  "posible orientación/rotación 90° equivocada. Verifica el QC o "
+                  "pasa --net-side {far,near}.")
+        else:
+            print("⚠ [cal] alineación de líneas interiores BAJA — verifica el QC "
+                  "(la cancha proyectada debe pegar con las líneas reales).")
+    return m
 
 
 def project(H, x, y):
@@ -831,6 +857,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         judge_model=None,
         usar_juez=True,
         locator_model=None,
+        players_per_side=6,
+        sides_in_frame=2,
+        court_size="auto",
+        net_side="auto",
+        category=None,
         save_diagnostic=True):
 
     out = Path(output_dir)
@@ -847,7 +878,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if court_model is not None:
             from court_keypoints import auto_calibrate
             print("[•] Intentando auto-calibracion con modelo de cancha (keypoints)...")
-            auto_cal = auto_calibrate(video_path, court_model)
+            auto_cal = auto_calibrate(video_path, court_model,
+                                      court_size=court_size, net_side=net_side)
 
         # Fallback sin entrenar: segmentacion de cancha pre-entrenada. Produce
         # el mismo cal.json y la misma convencion de coordenadas que
@@ -856,7 +888,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             from court_segmentation import auto_calibrate_seg
             print("[•] Intentando auto-calibracion por segmentacion (sin entrenar)...")
             auto_cal = auto_calibrate_seg(video_path, court_seg_model,
-                                          qc_path=str(out / "cal_check.jpg"))
+                                          qc_path=str(out / "cal_check.jpg"),
+                                          court_size=court_size, net_side=net_side)
 
         # Fallback por MOVIMIENTO: deduce la cancha de donde se mueven las
         # jugadoras. Robusto en gimnasios multiuso/oblicuos donde la
@@ -866,7 +899,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print("[•] Intentando auto-calibracion por movimiento (sin entrenar)...")
             auto_cal = auto_calibrate_motion(video_path,
                                              vballnet_model=vballnet_model,
-                                             qc_path=str(out / "cal_check.jpg"))
+                                             qc_path=str(out / "cal_check.jpg"),
+                                             court_size=court_size,
+                                             net_side=net_side)
 
         # CONSENSO de 3 etapas (SAM3 + lineas + juez QwenVL): los detectores se
         # vigilan entre si y el juez VLM arbitra desacuerdos viendo la semilla
@@ -883,7 +918,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 judge_host=judge_host, judge_model=judge_model,
                 usar_juez=usar_juez,
                 qc_path=str(out / "cal_check.jpg"),
-                locator_model=locator_model)
+                locator_model=locator_model,
+                court_size=court_size, net_side=net_side)
 
         # Fallback por SAM3 SOLO: segmenta el PISO con prompt de texto (ignora
         # las lineas de basket que envenenan a los otros metodos). Lento en
@@ -894,7 +930,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
             auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
                                           device=device_utils.pick_torch_device(),
-                                          qc_path=str(out / "cal_check.jpg"))
+                                          qc_path=str(out / "cal_check.jpg"),
+                                          court_size=court_size, net_side=net_side)
 
         if auto_cal is not None:
             cal = auto_cal
@@ -927,9 +964,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
         cal = json.loads(Path(calibration_path).read_text())
         cal_src = str(calibration_path)
-    # Falla claro y temprano si al cal le falta una clave requerida (typo,
-    # cal viejo, JSON editado a mano) — antes esto era un KeyError críptico.
-    validate_calibration(cal, source=cal_src)
+    # Frame representativo para el gate geométrico (alineación de líneas + umbral
+    # de reproyección escalado al frame). Si no se puede leer, el gate corre en
+    # modo shape+reproyección, sin alineación de líneas.
+    gate_frame, max_reproj = None, None
+    try:
+        _gc = cv2.VideoCapture(video_path)
+        _gc.set(cv2.CAP_PROP_POS_FRAMES,
+                max(0, int(_gc.get(cv2.CAP_PROP_FRAME_COUNT)) // 2))
+        _ok, gate_frame = _gc.read()
+        _gc.release()
+        if not _ok:
+            gate_frame = None
+        else:
+            max_reproj = court_constants.reproj_threshold_px(gate_frame.shape)
+    except Exception:
+        gate_frame = None
+    # Falla claro y temprano si la cal es inválida (clave faltante, homografía
+    # singular/mal condicionada, court_size↔half_court inconsistente, esquinas
+    # que no reproyectan) — antes esto era un KeyError críptico o, peor, datos
+    # basura silenciosos en el marco de coordenadas equivocado.
+    validate_calibration(cal, source=cal_src, frame=gate_frame,
+                         max_reproj_px=max_reproj)
     H = np.array(cal["homography_matrix"])
     # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
     # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
@@ -1518,8 +1574,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if ball_isolated_dropped > 0:
         rejected_counts["ball_isolated"] = ball_isolated_dropped
 
-    # Frames únicos con al menos una detección de balón limpia.
-    ball_frames_oncourt = len({b["frame"] for b in ball_clean})
+    # Frames únicos con detección de balón limpia. ball_frames_oncourt cuenta
+    # SOLO detecciones REALES (no interpoladas por Kalman): el recall y el score
+    # se miden sobre lo REALMENTE detectado, no sobre la trayectoria rellenada.
+    # Los frames interpolados van aparte (ball_interpolated_frames) para explicar
+    # la densidad de la trayectoria sin inflar la tasa.
+    ball_frames_oncourt = len({b["frame"] for b in ball_clean
+                               if not b.get("is_interpolated", False)})
+    ball_interpolated_frames = len({b["frame"] for b in ball_clean
+                                    if b.get("is_interpolated", False)})
     # Denominador honesto: frames que el detector de balón REALMENTE evaluó.
     # vballnet corre sobre el video completo / vballnet_stride; yolo va en el
     # loop de personas, con su stride. (El bug previo dividía frames de balón
@@ -1544,7 +1607,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         ball_clean, fps, court_h=court_h, half_court=half_court)
 
     # ─── Score de calidad ───
-    expected_tracks = 6 if half_court else 12
+    # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
+    # (RULESET, no geometría). NO sale de half_court: un 3v3 en media cancha con
+    # ambas triadas en cuadro espera 6, no 3. Default (2 × 6) = 12 (retrocompat).
+    expected_tracks = max(1, int(sides_in_frame) * int(players_per_side))
     score, score_breakdown = compute_quality_score(
         filtered, zone_visits, ball_frames_oncourt, rejected_counts,
         samples_processed, expected_tracks, half_court,
@@ -1597,14 +1663,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         except ImportError:
             pass
 
-    # Trayectoria del balón — DETECCIONES REALES (para la máquina de toques).
-    # img_x/img_y es la verdad principal; court_x/court_y es fiable sólo con
-    # el balón cerca del piso.
+    # Trayectoria del balón para la máquina de toques: detecciones reales +
+    # frames interpolados por Kalman, MARCADOS con is_interpolated. touch_machine
+    # usa ese flag para NO atribuir toques sobre frames interpolados (toques
+    # fantasma). img_x/img_y es la verdad principal; court_x/court_y es fiable
+    # sólo con el balón cerca del piso.
     ball_track = sorted(
         ({"frame": b["frame"],
           "img_x": round(b["img_x"], 1), "img_y": round(b["img_y"], 1),
           "court_x": round(b["court_x"], 2), "court_y": round(b["court_y"], 2),
-          "conf": round(float(b["conf"]), 3)}
+          "conf": round(float(b["conf"]), 3),
+          "is_interpolated": bool(b.get("is_interpolated", False))}
          for b in ball_clean),
         key=lambda b: b["frame"])
 
@@ -1622,6 +1691,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "samples_processed": samples_processed,
         "court_size_m": [court_w, court_h],
         "half_court": half_court,
+        # 3 ejes ortogonales (ruleset/encuadre, NO geometría) — auto-descriptivo
+        # para reportes y trazabilidad: qué categoría/conteo se usó.
+        "category": category,
+        "players_per_side": players_per_side,
+        "sides_in_frame": sides_in_frame,
+        "expected_tracks": expected_tracks,
         "ball_detector": ball_detector,
         "pose_mode": pose_mode,
         "identify": bool(identifier),
@@ -1634,6 +1709,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "rejected_detections": dict(rejected_counts),
         "ball_detections_oncourt": len(ball_clean),
         "ball_frames_oncourt": ball_frames_oncourt,
+        "ball_interpolated_frames": ball_interpolated_frames,
         "ball_frames_evaluated": ball_frames_evaluated,
         "ball_detection_rate": round(
             ball_frames_oncourt / max(ball_frames_evaluated, 1), 3),
@@ -2257,6 +2333,25 @@ if __name__ == "__main__":
                         "lado mayor del frame, cap 1280. Subirlo mejora el recall "
                         "de jugadoras LEJANAS/chicas (vista frontal); bajarlo "
                         "acelera en CPU a costa de recall lejano.")
+    # --- Categoría / ruleset (3 ejes ortogonales) ---
+    p.add_argument("--category", default=None,
+                   help="Categoría de categories.yaml (centellas/minis/chispitas/"
+                        "verdes/moradas/rosas): fija court_size + players_per_side. "
+                        "Precedencia: flags explícitos > --category > default.")
+    p.add_argument("--players-per-side", type=int, default=None,
+                   help="Jugadoras por lado (ruleset, NO geometría): 2/3/4/6. "
+                        "expected_tracks = sides_in_frame × players_per_side. "
+                        "Default 6 (override de --category).")
+    p.add_argument("--court-size", choices=["auto", "full", "half"], default=None,
+                   help="Tamaño de cancha para la AUTO-cal: auto detecta media/"
+                        "completa por aspecto; full/half fuerzan. Default auto "
+                        "(o el de --category).")
+    p.add_argument("--sides-in-frame", type=int, choices=[1, 2], default=None,
+                   help="Lados de la red en cuadro: 2=análisis propio (default), "
+                        "1=scouting de rival (un solo lado).")
+    p.add_argument("--net-side", choices=["auto", "far", "near"], default="auto",
+                   help="MEDIA cancha: extremo donde está la red. auto=línea de "
+                        "ataque; far=lejana (y=0); near=cercana (y=court_h).")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -2279,6 +2374,18 @@ if __name__ == "__main__":
         p.error("Se requiere --calibration cal.json, --court-model, "
                 "--court-seg-model, --court-motion, --court-sam o "
                 "--court-consensus")
+    # Resolver los 3 ejes (ruleset/encuadre) con precedencia flag > categoría >
+    # default. Falla ruidoso si --category no existe (no caer en 6/12 erróneo).
+    try:
+        players_per_side, court_size_sel, sides_in_frame, category = \
+            court_constants.resolve_axes(
+                category=a.category, players_per_side=a.players_per_side,
+                court_size=a.court_size, sides_in_frame=a.sides_in_frame)
+    except ValueError as e:
+        p.error(str(e))
+    print(f"[•] Categoría={category or '(default)'} · court_size={court_size_sel} "
+          f"· players_per_side={players_per_side} · sides_in_frame={sides_in_frame} "
+          f"· expected_tracks={sides_in_frame * players_per_side}")
     try:
         run(a.video, a.calibration, a.out, a.stride,
             a.person_conf, a.ball_conf,
@@ -2306,7 +2413,12 @@ if __name__ == "__main__":
             court_consensus=a.court_consensus,
             judge_host=a.judge_host,
             judge_model=a.judge_model,
-            usar_juez=not a.no_judge)
+            usar_juez=not a.no_judge,
+            players_per_side=players_per_side,
+            sides_in_frame=sides_in_frame,
+            court_size=court_size_sel,
+            net_side=a.net_side,
+            category=category)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

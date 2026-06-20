@@ -162,58 +162,61 @@ CATEGORIAS = {
     "guia":       {"externo": "Chispas Rosas",   "hex": "#F0006C", "logo": "#F0EDE3"},
 }
 
-def draw_court(ax, categoria_hex="#C9A84C"):
+def draw_court(ax, categoria_hex="#C9A84C", court_l=18.0, net_y=None,
+               half_court=False):
     """
-    Dibuja una cancha de voleibol FIVB (18x9m) en un objeto Axes de Matplotlib.
-    Fondo oscuro, líneas hueso, borde exterior del color de la categoría.
+    Dibuja una cancha de voleibol FIVB en METROS (9 × court_l) en un Axes.
+    Soporta MEDIA cancha (9×9, red en un borde) y COMPLETA (9×18, red al centro);
+    antes hardcodeaba 18 m y los datos de minivoleibol colapsaban en el fondo.
     """
-    # Configuración de colores
     bg_color = "#0A0A0F"
     line_color = "#F0EDE3"
-    
+
     ax.set_facecolor(bg_color)
     ax.set_xlim(-1, 10)
-    ax.set_ylim(-1, 19)
+    ax.set_ylim(-1, court_l + 1)
     ax.set_aspect('equal')
     ax.axis('off')
 
-    # Rectángulo exterior (borde de categoría)
-    border = patches.Rectangle((-0.5, -0.5), 10, 19, linewidth=2, edgecolor=categoria_hex, facecolor='none', zorder=1)
+    border = patches.Rectangle((-0.5, -0.5), 10, court_l + 1, linewidth=2,
+                               edgecolor=categoria_hex, facecolor='none', zorder=1)
     ax.add_patch(border)
-
-    # Cancha principal (18x9m)
-    court = patches.Rectangle((0, 0), 9, 18, linewidth=2, edgecolor=line_color, facecolor='none', zorder=2)
+    court = patches.Rectangle((0, 0), 9, court_l, linewidth=2,
+                              edgecolor=line_color, facecolor='none', zorder=2)
     ax.add_patch(court)
 
-    # Línea central (Net)
-    ax.plot([0, 9], [9, 9], color=line_color, linewidth=2, zorder=3)
+    # Red: completa al centro; media en el borde indicado por net_y.
+    ny = float(net_y) if net_y is not None else court_l / 2.0
+    ax.plot([0, 9], [ny, ny], color=line_color, linewidth=2, zorder=3)
+    # Líneas de ataque a ±3 m de la red (clipeadas a la cancha).
+    for ay in (ny - 3.0, ny + 3.0):
+        if 0 < ay < court_l:
+            ax.plot([0, 9], [ay, ay], color=line_color, linewidth=1,
+                    linestyle='--', alpha=0.7, zorder=3)
 
-    # Líneas de ataque (3m desde el centro)
-    ax.plot([0, 9], [6, 6], color=line_color, linewidth=1, linestyle='--', alpha=0.7, zorder=3) # Side A
-    ax.plot([0, 9], [12, 12], color=line_color, linewidth=1, linestyle='--', alpha=0.7, zorder=3) # Side B
-
-    # Labels de zonas FIVB (1-6)
-    # Side A (0-9m)
-    zones_a = {
-        "A4": (1.5, 7.5), "A3": (4.5, 7.5), "A2": (7.5, 7.5),
-        "A5": (1.5, 3.0), "A6": (4.5, 3.0), "A1": (7.5, 3.0)
-    }
-    # Side B (9-18m)
-    zones_b = {
-        "B2": (1.5, 10.5), "B3": (4.5, 10.5), "B4": (7.5, 10.5),
-        "B1": (1.5, 15.0), "B6": (4.5, 15.0), "B5": (7.5, 15.0)
-    }
-
-    for label, pos in {**zones_a, **zones_b}.items():
+    # Labels de zona (cosméticos). Completa: A (y<9) + B (y>9). Media: solo A.
+    if not half_court:
+        zones = {"A4": (1.5, 7.5), "A3": (4.5, 7.5), "A2": (7.5, 7.5),
+                 "A5": (1.5, 3.0), "A6": (4.5, 3.0), "A1": (7.5, 3.0),
+                 "B2": (1.5, 10.5), "B3": (4.5, 10.5), "B4": (7.5, 10.5),
+                 "B1": (1.5, 15.0), "B6": (4.5, 15.0), "B5": (7.5, 15.0)}
+    else:
+        front = ny < court_l / 2.0
+        fy, by = ((court_l * 0.25, court_l * 0.75) if front
+                  else (court_l * 0.75, court_l * 0.25))
+        zones = {"A4": (1.5, fy), "A3": (4.5, fy), "A2": (7.5, fy),
+                 "A5": (1.5, by), "A6": (4.5, by), "A1": (7.5, by)}
+    for label, pos in zones.items():
         ax.text(pos[0], pos[1], label, color=line_color, alpha=0.4,
                 fontsize=8, ha='center', va='center', fontfamily='monospace')
-
     return ax
 
-def generate_heatmap(player_data, categoria_hex="#C9A84C", player_id="unknown"):
+def generate_heatmap(player_data, categoria_hex="#C9A84C", player_id="unknown",
+                     court_l=18.0, net_y=None, half_court=False):
     """
     Genera un heatmap de densidad de una jugadora sobre la cancha.
     player_data: lista de dicts con {'court_x', 'court_y'}.
+    court_l/net_y/half_court: dimensionan la cancha (media vs completa).
     """
     xs = [p['court_x'] for p in player_data if 'court_x' in p]
     ys = [p['court_y'] for p in player_data if 'court_y' in p]
@@ -225,15 +228,16 @@ def generate_heatmap(player_data, categoria_hex="#C9A84C", player_id="unknown"):
 
     # Crear figura
     fig, ax = plt.subplots(figsize=(6, 10), facecolor='#0A0A0F')
-    draw_court(ax, categoria_hex)
+    draw_court(ax, categoria_hex, court_l=court_l, net_y=net_y,
+               half_court=half_court)
 
     # Calcular KDE
     try:
         data = np.vstack([xs, ys])
         kde = gaussian_kde(data)
         
-        # Crear grid
-        xi, yi = np.mgrid[0:9:100j, 0:18:200j]
+        # Crear grid (alto = court_l real: 9 media, 18 completa)
+        xi, yi = np.mgrid[0:9:100j, 0:court_l:200j]
         zi = kde(np.vstack([xi.flatten(), yi.flatten()]))
         
         # Colormap personalizado: Transparente -> Categoria
@@ -244,7 +248,8 @@ def generate_heatmap(player_data, categoria_hex="#C9A84C", player_id="unknown"):
         )
 
         # Plotear heatmap
-        ax.imshow(zi.reshape(xi.shape).T, origin='lower', extent=[0, 9, 0, 18],
+        ax.imshow(zi.reshape(xi.shape).T, origin='lower',
+                  extent=[0, 9, 0, court_l],
                   aspect='equal', cmap=cmap, zorder=1.5, interpolation='gaussian')
         
     except Exception as e:
@@ -653,11 +658,16 @@ def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatma
     # Observaciones
     obs_html = ""
     if reason_data:
+        # clara_reason anida TODO el razonamiento bajo ["scouting"] — leer ahí
+        # (antes se leía a nivel raíz y el reporte salía siempre "Sin datos").
+        rb = (reason_data.get("scouting", reason_data)
+              if isinstance(reason_data, dict) else {})
+        balon = rb.get("balon") if isinstance(rb.get("balon"), dict) else {}
         obs_html = f'''
         <h2 class="section-title">Observaciones Tácticas</h2>
         <div class="observations">
-            <p><strong>Resumen:</strong> {reason_data.get("resumen_general", "Sin datos.")}</p>
-            <p style="margin-top:10px;"><strong>Tendencias de balón:</strong> {reason_data.get("balon", {}).get("tendencias", "N/A")}</p>
+            <p><strong>Resumen:</strong> {rb.get("resumen_general", "Sin datos.")}</p>
+            <p style="margin-top:10px;"><strong>Tendencias de balón:</strong> {balon.get("tendencias", "N/A")}</p>
         </div>
         '''
     else:
@@ -671,6 +681,62 @@ def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatma
         '''
 
     return summary_html + bars_html + timeline_html + heatmaps_html + table_html + actions_html + obs_html
+
+def generate_scouting_mode(data, team_a_name="TEAM A", team_b_name="TEAM B"):
+    """Reporte comparativo de SCOUTING (consume scouting_rival.json de
+    lucia_pipeline._build_scouting_report). Defensivo ante campos faltantes —
+    antes esta función no existía y --mode scouting reventaba con NameError.
+    """
+    warn = data.get("_warning")
+    ta = data.get("team_a", {}) or {}
+    tb = data.get("team_b", {}) or {}
+    flags = data.get("tactical_flags", {}) or {}
+    ta_players = ta.get("metrics_per_player", {}) or {}
+    tb_players = tb.get("metrics_per_player", {}) or {}
+
+    warn_html = (f'<div class="observations"><p><strong>⚠ Aviso:</strong> '
+                 f'{warn}</p></div>' if warn else "")
+
+    def _fmt(v, nd=2):
+        return f"{v:.{nd}f}" if isinstance(v, (int, float)) else "—"
+
+    def team_card(name, players):
+        rows = "".join(
+            f"<tr><td>#{tid}</td><td>{m.get('dominant_zone') or '—'}</td>"
+            f"<td>{_fmt(m.get('avg_speed_m_per_s'))}</td>"
+            f"<td>{_fmt(m.get('distance_m'), 1)}</td>"
+            f"<td>{m.get('reliability') or '—'}</td></tr>"
+            for tid, m in sorted(players.items())
+        ) or '<tr><td colspan="5">Sin jugadoras detectadas</td></tr>'
+        return f'''
+        <div class="card" style="flex:1; min-width:280px;">
+            <div class="label">{name} · {len(players)} jugadoras</div>
+            <table style="width:100%; border-collapse:collapse; margin-top:8px;
+                          font-size:13px; color:var(--bone, #F0EDE3);">
+              <thead><tr style="text-align:left; opacity:0.6;">
+                <th>ID</th><th>Zona dom.</th><th>Vel m/s</th><th>Dist m</th>
+                <th>Fiab.</th></tr></thead>
+              <tbody>{rows}</tbody>
+            </table>
+        </div>'''
+
+    flags_items = "".join(
+        f'<div class="card"><div class="label">{k}</div>'
+        f'<div class="sub">{v}</div></div>'
+        for k, v in flags.items()
+    ) or '<div class="card"><div class="sub">Sin flags tácticos.</div></div>'
+
+    return f'''
+    {warn_html}
+    <h2 class="section-title">Comparativa de Equipos</h2>
+    <div class="summary-grid" style="display:flex; gap:16px; flex-wrap:wrap;">
+        {team_card(team_a_name, ta_players)}
+        {team_card(team_b_name, tb_players)}
+    </div>
+    <h2 class="section-title">Flags Tácticos</h2>
+    <div class="summary-grid">{flags_items}</div>
+    '''
+
 
 def main():
     parser = argparse.ArgumentParser(description="Generador de reportes CLARA")
@@ -689,6 +755,27 @@ def main():
 
     with open(input_path, encoding="utf-8") as f:
         data = json.load(f)
+
+    # Preferir el JSON ENRIQUECIDO (touch_machine) si existe junto al base: trae
+    # 'touches' para el timeline y la distribución de acciones FIVB. El
+    # scouting_data.json base de clara NO los lleva (antes salían vacíos).
+    enriched = input_path.with_name(
+        input_path.stem + "_enriched" + input_path.suffix)
+    if enriched.exists() and not input_path.stem.endswith("_enriched"):
+        try:
+            with open(enriched, encoding="utf-8") as f:
+                data = json.load(f)
+            print(f"[report] usando JSON enriquecido (con toques): {enriched.name}")
+        except Exception:
+            pass
+
+    # Geometría de cancha para los dibujos (media vs completa). Antes draw_court/
+    # heatmap hardcodeaban 18 m y los datos de minivoleibol (y∈[0,9]) colapsaban
+    # en el tercio inferior.
+    _cs = data.get("court_size_m") or [9, 18]
+    court_l = float(_cs[1]) if len(_cs) > 1 else 18.0
+    net_y = data.get("net_y")
+    half_court = bool(data.get("half_court", False))
 
     # Identidad Visual Dinámica
     accent_color = "#C9A84C"  # Oro viejo fallback
@@ -725,7 +812,9 @@ def main():
             valid = [s for s in player_samples
                      if s.get("court_x") is not None and s.get("court_y") is not None]
             if len(valid) >= 3:
-                img_path = generate_heatmap(valid, accent_color, str(tid))
+                img_path = generate_heatmap(valid, accent_color, str(tid),
+                                            court_l=court_l, net_y=net_y,
+                                            half_court=half_court)
                 if img_path:
                     heatmap_images[str(tid)] = img_path
 
@@ -778,3 +867,7 @@ def main():
         except: pass
 
     print(f"✓ Reporte generado: {output_path}")
+
+
+if __name__ == "__main__":
+    main()

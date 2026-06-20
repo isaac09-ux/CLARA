@@ -72,15 +72,17 @@ import cv2
 import numpy as np
 
 # --- FIVB court model (canonical frame) -------------------------------------
-COURT_W = 9.0    # width  (endline length), metres -> x axis
-COURT_L = 18.0   # length (sideline length), metres -> y axis
-ATTACK_FROM_CENTER = 3.0  # attack line offset from the center line, metres
-
-# Canonical corners in TL, TR, BR, BL order of the *canonical* rectangle.
-# (0,0)->(9,0) is a 9 m endline; (9,0)->(9,18) is an 18 m sideline.
-CANONICAL_CORNERS = np.array(
-    [[0.0, 0.0], [COURT_W, 0.0], [COURT_W, COURT_L], [0.0, COURT_L]], dtype=np.float64
+# Constantes desde el SoT compartido (court_constants). COURT_W/COURT_L se
+# re-exportan porque court_detector las importa desde aquí.
+from court_constants import (  # noqa: E402
+    COURT_W, FULL_COURT_L as COURT_L, ATTACK_OFFSET as ATTACK_FROM_CENTER,
+    canonical_corners, build_calibration_core,
 )
+
+# Canónica de cancha COMPLETA. La selección de frame por line_alignment de SAM
+# opera en marco completo; el TAMAÑO final (media/completa) lo detecta
+# build_calibration_core en el emit.
+CANONICAL_CORNERS = canonical_corners(COURT_L)
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +557,7 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
                                 "wooden indoor sports floor", "playing court"),
                        device="cpu", ppm=40, n_sample_frames=3,
                        conf=0.25, qc_path=None, verbose=True,
-                       min_score=0.45):
+                       min_score=0.45, court_size="auto", net_side="auto"):
     """Auto-calibración por SAM3 para CLARA (puente sobre calibrate_frame).
 
     Segmenta el PISO con SAM3, fitea un cuadrilátero y arma la homografía
@@ -660,24 +662,28 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
             {"interior": round(score, 3), "boundary": "-", "k": 0}))
         if verbose:
             print(f"[sam-cal]   QC overlay en {qc_path} — REVÍSALO.")
+    # Núcleo consistente desde el SoT: detecta media/completa, red y reproyección
+    # (mismo que los demás backends). Reusa las esquinas seleccionadas por SAM.
+    core = build_calibration_core(ordered, (Hf, W), ppm, frame=frame,
+                                  court_size=court_size, net_side=net_side,
+                                  verbose=verbose)
+    if core is None:
+        if verbose:
+            print("[sam-cal] ✗ Esquinas degeneradas (H singular).")
+        return None
     return {
         "_comment": "Generado por sam_court_calibration.auto_calibrate_sam (SAM3, sin entrenar)",
         "video_reference": Path(video_path).name,
         "frame_shape": [Hf, W],
-        "court_size_m": [float(COURT_W), float(COURT_L)],
-        "pixels_per_meter": ppm,
-        "homography_matrix": H_clara.tolist(),
-        "half_court": False,
-        # Red al medio (cancha completa) — consistencia con los demás backends.
-        "net_y": float(COURT_L) / 2.0,
+        **core,
         "court_horizon_y": None,
-        "pixel_corners": ordered.astype(int).tolist(),
         "max_person_height_ratio": 0.55,
         "max_person_width_ratio": 0.40,
         "auto_calibration": {
             "method": "sam3",
             "interior_score": round(score, 3),
-            "corners_px": ordered.astype(int).tolist(),
+            "corners_px": core["pixel_corners"],
+            "reprojection_error_px": core["reprojection_error_px"],
         },
     }
 
