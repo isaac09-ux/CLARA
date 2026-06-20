@@ -271,3 +271,154 @@ def reproj_threshold_px(frame_shape, frac=0.02, floor=8.0):
     frame_shape: (H, W[, C]). frac=2% del diagonal por defecto; piso `floor` px."""
     h, w = frame_shape[0], frame_shape[1]
     return max(float(floor), frac * float(np.hypot(w, h)))
+
+
+# ===========================================================================
+#  DETECTORES DE TAMAÑO/ORIENTACIÓN/RED  (compartidos por TODOS los backends)
+#  Movidos desde court_motion_calibration.py para que keypoints/segmentation/
+#  sam/consensus/headless detecten media cancha sin ciclos de import (este
+#  módulo es hoja: solo numpy/cv2). court_motion los re-importa por retrocompat.
+# ===========================================================================
+def detect_orientation(points, heights, frame_shape):
+    """flip_vertical: True si la zona CERCANA (jugadoras más grandes) está ARRIBA.
+
+    Las jugadoras cercanas a la cámara tienen bbox más alto. Si la mitad
+    superior de la imagen concentra bboxes más altos que la inferior, la cámara
+    está invertida respecto a la convención (cercana abajo)."""
+    if len(points) < 4:
+        return False
+    Hf = frame_shape[0]
+    top = heights[points[:, 1] < Hf / 2]
+    bot = heights[points[:, 1] >= Hf / 2]
+    if len(top) == 0 or len(bot) == 0:
+        return False
+    return float(top.mean()) > float(bot.mean())
+
+
+def detect_net_side(frame, H, court_w, court_h, ppm, verbose=True):
+    """Borde donde está la RED en MEDIA cancha, por la LÍNEA DE ATAQUE.
+
+    Rectifica el frame a vista cenital (warpPerspective con H) y mide la
+    respuesta a línea horizontal (|gradiente vertical|) en las dos bandas donde
+    podría estar la línea de ataque (court_h/3 y 2·court_h/3). El extremo con
+    línea fuerte a 3 m (=court_h/3 de su borde) es la red.
+
+    Conservador: solo decide con un ganador claro; si es ambigua devuelve None y
+    el llamador usa el default avisando. Devuelve net_y ∈ {0.0, court_h} o None.
+    """
+    if frame is None:
+        return None
+    cw, ch = int(round(court_w * ppm)), int(round(court_h * ppm))
+    if cw < 2 or ch < 6:
+        return None
+    top = cv2.warpPerspective(frame, np.array(H, np.float64), (cw, ch))
+    gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY)
+    row_resp = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)).mean(axis=1)
+    band = max(2, int(round(0.5 * ppm)))        # ±0.5 m alrededor de lo esperado
+    a = int(round(court_h / 3 * ppm))           # ataque si la red está en y=0
+    b = int(round(court_h * 2 / 3 * ppm))       # ataque si la red está en y=ch
+    s_a = float(row_resp[max(0, a - band):a + band].max()) if a < ch else 0.0
+    s_b = float(row_resp[max(0, b - band):b + band].max()) if b < ch else 0.0
+    hi, lo = max(s_a, s_b), min(s_a, s_b)
+    if hi < 1e-3 or lo / (hi + 1e-9) > 0.8:     # sin línea o empate -> no decide
+        if verbose:
+            print("[court-cal] red: línea de ataque ambigua "
+                  f"(resp {s_a:.3f} vs {s_b:.3f}) -> sin decisión. "
+                  "Verifica el QC o pasa --net-side {far,near}.")
+        return None
+    net_y = 0.0 if s_a > s_b else float(court_h)
+    if verbose:
+        edge = "cerca/y=0" if net_y == 0.0 else "lejos/y=court_h"
+        print(f"[court-cal] red: línea de ataque -> red en {edge} "
+              f"(resp {s_a:.3f} vs {s_b:.3f})")
+    return net_y
+
+
+def _line(p, q):
+    """Recta homogénea por dos puntos (cross product)."""
+    return np.cross([p[0], p[1], 1.0], [q[0], q[1], 1.0])
+
+
+def _intersect(l1, l2):
+    """Punto de fuga (intersección) de dos rectas homogéneas, o None si ~paralelas."""
+    p = np.cross(l1, l2)
+    if abs(p[2]) < 1e-6:
+        return None                      # se cruzan en el infinito (fronto-paralelo)
+    return np.array([p[0] / p[2], p[1] / p[2]], np.float64)
+
+
+def _aspect_pixels(TL, TR, BR, BL):
+    """Aspecto SÓLO en píxeles (no métrico). Para el caso no-confiable."""
+    width = 0.5 * (np.linalg.norm(TR - TL) + np.linalg.norm(BR - BL))
+    length = 0.5 * (np.linalg.norm(BL - TL) + np.linalg.norm(BR - TR))
+    lo = min(width, length)
+    return float(max(width, length) / lo) if lo > 1e-6 else None
+
+
+def rectangle_aspect(corners, frame_shape):
+    """Aspecto métrico (lado largo / lado corto) de un rectángulo desde su imagen.
+
+    Rectificación métrica con dos puntos de fuga ortogonales: fija la focal vía
+    (v1-p0)·(v2-p0)+f²=0, reconstruye los 4 vértices 3D salvo escala resolviendo
+    el paralelogramo, y devuelve el cociente de lados adyacentes. Solo las 4
+    esquinas (orden cíclico). Devuelve (aspect, reliable): reliable=True solo si
+    ambos puntos de fuga son finitos y f²>0 (cámara OBLICUA); reliable=False
+    cuando una dirección es fronto-paralela (cámara centrada): aspecto solo en
+    píxeles, no usar para decidir tamaño. (None, False) si degenerado.
+    """
+    if corners is None or len(corners) != 4:
+        return None, False
+    TL, TR, BR, BL = [np.asarray(corners[i], np.float64) for i in range(4)]
+    Hf, W = frame_shape[:2]
+    cx, cy = W / 2.0, Hf / 2.0
+
+    v1 = _intersect(_line(TL, TR), _line(BL, BR))   # fuga dir. lados top/bottom
+    v2 = _intersect(_line(TL, BL), _line(TR, BR))   # fuga dir. lados left/right
+    if v1 is None or v2 is None:                    # alguna dir. fronto-paralela
+        return _aspect_pixels(TL, TR, BR, BL), False
+    f2 = -((v1[0] - cx) * (v2[0] - cx) + (v1[1] - cy) * (v2[1] - cy))
+    if f2 <= 1e-6:
+        return _aspect_pixels(TL, TR, BR, BL), False
+    f = float(np.sqrt(f2))
+
+    Kinv = np.array([[1 / f, 0, -cx / f], [0, 1 / f, -cy / f], [0, 0, 1.0]])
+    r = {k: Kinv @ np.array([p[0], p[1], 1.0])
+         for k, p in (("TL", TL), ("TR", TR), ("BR", BR), ("BL", BL))}
+    M = np.column_stack([r["TR"], -r["BR"], r["BL"]])
+    try:
+        lam = np.linalg.solve(M, r["TL"])
+    except np.linalg.LinAlgError:
+        return _aspect_pixels(TL, TR, BR, BL), False
+    P_TL, P_TR, P_BL = r["TL"], lam[0] * r["TR"], lam[2] * r["BL"]
+    side_w = np.linalg.norm(P_TR - P_TL)
+    side_l = np.linalg.norm(P_BL - P_TL)
+    if min(side_w, side_l) < 1e-6:
+        return None, False
+    return float(max(side_w, side_l) / min(side_w, side_l)), True
+
+
+def detect_court_size(corners, frame_shape, court_size="auto", verbose=True):
+    """Decide media (9×9) vs completa (9×18) por el ASPECTO métrico del quad.
+
+    El ancho es 9 m en ambos casos; solo cambia el largo (9 vs 18) -> el aspecto
+    largo/ancho discrimina (~1 media, ~2 completa). Cámara OBLICUA: exacto; cámara
+    centrada (fronto-paralela): indeterminado -> asume FULL avisando.
+    'full'/'half' fuerzan. Devuelve (court_w, court_h, half_court).
+    """
+    if court_size == "full":
+        return COURT_W, FULL_COURT_L, False
+    if court_size == "half":
+        return COURT_W, HALF_COURT_L, True
+
+    aspect, reliable = rectangle_aspect(corners, frame_shape)
+    if not reliable or aspect is None:
+        if verbose:
+            print("[court-size] aspecto indeterminado (cámara centrada/"
+                  "fronto-paralela) -> asumo FULL 9x18. Si es media cancha, pasa "
+                  "--court-size half.")
+        return COURT_W, FULL_COURT_L, False
+    is_full = aspect >= 1.5      # umbral entre ~1 (media) y ~2 (completa)
+    if verbose:
+        print(f"[court-size] aspecto largo/corto={aspect:.2f} "
+              f"-> {'FULL 9x18' if is_full else 'HALF 9x9'}")
+    return (COURT_W, FULL_COURT_L, False) if is_full else (COURT_W, HALF_COURT_L, True)
