@@ -143,14 +143,34 @@ def _grab_frame(video, time_s=None, frame_idx=None):
     return frame
 
 
+def _magnifier_inset(frame, ox, oy, R=42, Z=6):
+    """Recorte (2R x 2R) del frame ORIGINAL (full-res) alrededor de (ox,oy),
+    ampliado Z× con NEAREST + cruz central. Revela el detalle que se pierde en la
+    vista reducida, para clicar puntos lejanos/pequeños con precisión."""
+    Hf, W = frame.shape[:2]
+    x0, y0 = int(round(ox)) - R, int(round(oy)) - R
+    canvas = np.zeros((2 * R, 2 * R, 3), np.uint8)
+    sx0, sy0 = max(0, x0), max(0, y0)
+    sx1, sy1 = min(W, x0 + 2 * R), min(Hf, y0 + 2 * R)
+    if sx1 > sx0 and sy1 > sy0:
+        canvas[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = frame[sy0:sy1, sx0:sx1]
+    mag = cv2.resize(canvas, (2 * R * Z, 2 * R * Z), interpolation=cv2.INTER_NEAREST)
+    c = R * Z
+    cv2.line(mag, (c, 0), (c, 2 * R * Z), (0, 255, 0), 1)
+    cv2.line(mag, (0, c), (2 * R * Z, c), (0, 255, 0), 1)
+    cv2.rectangle(mag, (0, 0), (2 * R * Z - 1, 2 * R * Z - 1), (0, 255, 0), 2)
+    return mag
+
+
 def _click_loop(frame, landmarks):
-    """Ventana interactiva. Devuelve {name: (px,py)} de los que el usuario clicó."""
+    """Ventana interactiva con LUPA que sigue el cursor. Devuelve {name:(px,py)}."""
     Hf, W = frame.shape[:2]
     scale = min(1.0, 1280.0 / W)
     disp0 = cv2.resize(frame, None, fx=scale, fy=scale) if scale < 1.0 else frame.copy()
     clicked: dict[str, tuple] = {}
     idx = [0]
-    state = {"done": False, "cancel": False}
+    cursor = [disp0.shape[1] // 2, disp0.shape[0] // 2]
+    state = {"cancel": False}
 
     def redraw():
         d = disp0.copy()
@@ -158,11 +178,18 @@ def _click_loop(frame, landmarks):
             cv2.circle(d, (int(px * scale), int(py * scale)), 5, (60, 220, 60), -1)
             cv2.putText(d, nm.split()[0], (int(px * scale) + 6, int(py * scale)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, (60, 220, 60), 1, cv2.LINE_AA)
-        cur = landmarks[idx[0]][0] if idx[0] < len(landmarks) else "(todos)"
-        bar = f"[{len(clicked)} puestos] Clic: {cur}"
+        # LUPA: zoom de la zona del cursor (px full-res) arriba-derecha
+        mag = _magnifier_inset(frame, cursor[0] / scale, cursor[1] / scale)
+        mh, mw = mag.shape[:2]
+        mx, my = d.shape[1] - mw - 8, 32
+        if mx > 0 and my + mh < d.shape[0]:
+            d[my:my + mh, mx:mx + mw] = mag
+            cv2.putText(d, "LUPA 6x", (mx + 4, my + 16), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, (0, 255, 0), 1, cv2.LINE_AA)
+        cur = landmarks[idx[0]][0] if idx[0] < len(landmarks) else "(todos puestos)"
         cv2.rectangle(d, (0, 0), (d.shape[1], 26), (20, 20, 20), -1)
-        cv2.putText(d, bar, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                    (230, 230, 230), 1, cv2.LINE_AA)
+        cv2.putText(d, f"[{len(clicked)}] Clic: {cur}", (8, 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1, cv2.LINE_AA)
         cv2.putText(d, "izq=poner  n/der=saltar  u=deshacer  ENTER=fin  q=cancelar",
                     (8, d.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
                     (180, 180, 180), 1, cv2.LINE_AA)
@@ -173,7 +200,10 @@ def _click_loop(frame, landmarks):
             idx[0] += 1
 
     def on_mouse(event, x, y, flags, _):
-        if event == cv2.EVENT_LBUTTONDOWN and idx[0] < len(landmarks):
+        if event == cv2.EVENT_MOUSEMOVE:
+            cursor[0], cursor[1] = x, y
+            redraw()
+        elif event == cv2.EVENT_LBUTTONDOWN and idx[0] < len(landmarks):
             clicked[landmarks[idx[0]][0]] = (x / scale, y / scale)
             idx[0] += 1
             _advance()
