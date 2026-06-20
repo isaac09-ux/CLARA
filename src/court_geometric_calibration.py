@@ -136,6 +136,11 @@ def homography_from_correspondences(img_pts, court_pts, image_size,
         raise ValueError("Need >=4 correspondences")
     H, _ = cv2.findHomography(img_pts, court_pts, _ROBUST, ransac_thresh)
     if H is None:
+        # MAGSAC/RANSAC necesitan más de 4 puntos para estimar robusto; con el
+        # conjunto mínimo (las 4 esquinas auto-detectadas, el caso común) cae a
+        # mínimos cuadrados directos.
+        H, _ = cv2.findHomography(img_pts, court_pts, 0)
+    if H is None:
         raise RuntimeError("Homography estimation failed")
     rmse = reprojection_error_px(H, img_pts, court_pts)
     return CalibrationResult(
