@@ -38,6 +38,10 @@ from pathlib import Path
 import numpy as np
 import cv2
 
+# Consolas Windows (cp1252) revientan con ✓/✗/⚠ — forzar utf-8 como en clara.py.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import court_constants as cc  # noqa: E402
 
@@ -83,18 +87,22 @@ def _draw_overlay(frame, H, ppm, court_w, court_h, net_y):
     return out
 
 
-def _confirm_overlay(frame, cal, ppm, court_w, court_h, net_y):
-    """Muestra el overlay; ENTER = guardar, otra tecla = descartar. True si confirma."""
+def _confirm_overlay(frame, cal, ppm, court_w, court_h, net_y, rmse=0.0, thr=15.0):
+    """Muestra SIEMPRE el overlay (banner rojo si la cal está mal). Devuelve True
+    solo si está consistente Y el usuario confirma con ENTER."""
     ov = _draw_overlay(frame, cal["homography_matrix"], ppm, court_w, court_h, net_y)
     sc = min(1.0, 1280.0 / ov.shape[1])
     disp = cv2.resize(ov, None, fx=sc, fy=sc) if sc < 1.0 else ov
+    bad = rmse > thr
+    col = (0, 0, 255) if bad else (0, 255, 0)
+    msg = (f"MAL: reproj {rmse:.0f}px (>{thr:.0f}) - revisa tus clics, no se guarda"
+           if bad else "Verde=cancha. ENTER=GUARDAR si pega; otra tecla=descartar")
     cv2.rectangle(disp, (0, 0), (disp.shape[1], 26), (20, 20, 20), -1)
-    cv2.putText(disp, "Verde=cancha recuperada. ENTER=GUARDAR si pega; otra tecla=descartar",
-                (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+    cv2.putText(disp, msg, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
     cv2.imshow("CLARA - confirmar calibracion", disp)
     k = cv2.waitKey(0) & 0xFF
     cv2.destroyAllWindows()
-    return k in (13, 10)
+    return (k in (13, 10)) and not bad
 
 
 def _grab_frame(video, time_s=None, frame_idx=None):
@@ -285,33 +293,22 @@ def main():
     cal = build_cal(clicked, frame.shape, court_w, court_h, net_y, half_court,
                     a.ppm, lm, Path(a.video).name, a.camera_id, hfov_deg=a.hfov)
 
-    # Gate de CONSISTENCIA de clics: si los puntos no forman una cancha coherente
-    # (reproyección alta), casi siempre es un punto mal etiquetado (izq/der o
-    # lejano/cercano confundidos en vista de costado). No guardar basura.
+    # Consistencia de clics + confirmación visual SIEMPRE (banner rojo si está mal).
     ac = cal["auto_calibration"]
     rmse = ac["click_reprojection_error_px"]
     thr = max(15.0, cc.reproj_threshold_px(frame.shape))
+    print(f"[clics] reproyeccion={rmse}px (umbral {thr:.0f}px). Residual por punto:")
+    for n, r in sorted(ac["per_point_px"].items(), key=lambda kv: -kv[1]):
+        print(f"      {r:7.1f}px   {n}")
+
+    confirmed = _confirm_overlay(frame, cal, a.ppm, court_w, court_h, net_y, rmse, thr)
     if rmse > thr:
-        print(f"\n✗ CLICS INCONSISTENTES: reproyección {rmse}px > {thr:.0f}px.")
-        print("  Los puntos no forman una cancha coherente — probablemente "
-              "confundiste izquierda/derecha o lejano/cercano.")
-        print("  Residual por punto (el más alto es el sospechoso):")
-        for n, r in sorted(ac["per_point_px"].items(), key=lambda kv: -kv[1]):
-            print(f"      {r:7.1f}px   {n}")
-        print("\n  NO guardé la cal. Reintenta: clic los 2 POSTES DE RED (lo más "
-              "fácil de ubicar) + 2 esquinas + ataque, cuidando izq/der.")
+        print("[X] Clics INCONSISTENTES. El punto de MAYOR residual (arriba) es el "
+              "que ubicaste mal: tipico intercambiar lejano/cercano o izq/der, o "
+              "clicar una linea de basket. NO guarde -- reintenta.")
         raise SystemExit(1)
-
-    ok, reason, m = cc.validate_geometry(cal, frame=frame,
-                                         max_reproj_px=cc.reproj_threshold_px(frame.shape))
-    print(f"[gate] ok={ok} reason='{reason}' reproj={m.get('reprojection_error_px')}px "
-          f"interior={m.get('interior')}")
-    if not ok:
-        print("⚠ La cal NO pasó el gate geométrico — revisa los clics (¿bien ubicados?).")
-
-    # Confirmación VISUAL: el contorno verde debe caer sobre la cancha real.
-    if not _confirm_overlay(frame, cal, a.ppm, court_w, court_h, net_y):
-        print("✗ Descartada (el contorno no caía sobre la cancha real). Reintenta.")
+    if not confirmed:
+        print("[X] Descartada (el verde no caia sobre la cancha o no diste ENTER).")
         raise SystemExit(1)
 
     out = a.out or f"calibration/{a.camera_id}.json"
