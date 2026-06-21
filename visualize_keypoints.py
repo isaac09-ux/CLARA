@@ -105,10 +105,13 @@ def draw(frame, instances, names, edges0, kp_thr=0.3):
 
 def load_model(ckpt):
     from rfdetr import RFDETRKeypointPreview
-    print(f"[modelo] cargando {ckpt} ...")
+    import torch
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[modelo] cargando {ckpt} (device={device}) ...")
     loaders = (
+        lambda: RFDETRKeypointPreview.from_checkpoint(ckpt, device=device),
+        lambda: RFDETRKeypointPreview(pretrain_weights=ckpt, device=device),
         lambda: RFDETRKeypointPreview.from_checkpoint(ckpt),
-        lambda: RFDETRKeypointPreview(pretrain_weights=ckpt),
     )
     last = None
     for loader in loaders:
@@ -149,6 +152,9 @@ def main():
     ap.add_argument("--coco", default=None, help="COCO de entreno (nombres+esqueleto)")
     ap.add_argument("--threshold", type=float, default=0.5, help="umbral de instancia")
     ap.add_argument("--kp-threshold", type=float, default=0.3, help="umbral por keypoint")
+    ap.add_argument("--top-k", type=int, default=0,
+                    help="dibujar solo las K instancias más confiables (0=todas). "
+                         "Para 1 red en cuadro, usa 1.")
     ap.add_argument("--max", type=int, default=0, help="máximo de frames (0=todos)")
     ap.add_argument("--stride", type=int, default=1, help="1 de cada N frames (video)")
     ap.add_argument("--debug", action="store_true")
@@ -165,6 +171,8 @@ def main():
     def process(bgr):
         pred = predict_frame(model, bgr, a.threshold, a.debug)
         insts = to_arrays(pred)
+        if a.top_k and len(insts) > a.top_k:               # quedarse con las K mejores
+            insts = sorted(insts, key=lambda x: -float(np.mean(x[:, 2])))[:a.top_k]
         return draw(bgr, insts, names, edges0, a.kp_threshold), len(insts)
 
     if is_video:

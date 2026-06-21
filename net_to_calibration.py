@@ -48,11 +48,14 @@ KP_NAMES = [
 class NetKeypointDetector:
     def __init__(self, checkpoint, threshold=0.5, names=None):
         from rfdetr import RFDETRKeypointPreview
+        import torch
         self.names = names or KP_NAMES
         self.threshold = threshold
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         last = None
-        for loader in (lambda: RFDETRKeypointPreview.from_checkpoint(checkpoint),
-                       lambda: RFDETRKeypointPreview(pretrain_weights=checkpoint)):
+        for loader in (lambda: RFDETRKeypointPreview.from_checkpoint(checkpoint, device=device),
+                       lambda: RFDETRKeypointPreview(pretrain_weights=checkpoint, device=device),
+                       lambda: RFDETRKeypointPreview.from_checkpoint(checkpoint)):
             try:
                 self.model = loader(); break
             except Exception as e:
