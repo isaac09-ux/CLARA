@@ -139,6 +139,23 @@ def calibrate_video(video, detector, template, n_frames=60, kp_thr=0.3):
     cap.release()
     print(f"[net->cal] {len(frames)}/{len(idxs)} frames con red detectada")
     res = nc.calibrate(frames, template, (w, h))
+    if not res.get("ok") and frames:                  # diagnóstico de por qué falló
+        pooled = nc.pool_landmarks(frames, template)
+        print("[diag] landmarks pooled (px):")
+        for n, v in pooled.items():
+            print(f"    {n:20} ({v['xy'][0]:.0f}, {v['xy'][1]:.0f})")
+        cables = nc.collect_cable_lines(pooled)
+        verts = nc.collect_vertical_lines(pooled)
+        print(f"[diag] cables(horizontal)={len(cables)}  verticales={len(verts)} "
+              f"(Motor B exige >=2 y >=2)")
+        if len(cables) >= 2 and len(verts) >= 2:
+            vx = nc.intersect_lines_lsq(cables)
+            vz = nc.intersect_lines_lsq(verts)
+            p0 = np.array([w / 2.0, h / 2.0])
+            val = -float(np.dot(vx - p0, vz - p0))
+            print(f"[diag] vx(fuga horiz)={np.round(vx,0)} vz(fuga vert)={np.round(vz,0)}")
+            print(f"[diag] val=focal^2={val:.0f}  (<=0 => fugas degeneradas, sin focal "
+                  "valida -> Motor B aborta)")
     return res, (h, w), rep
 
 
