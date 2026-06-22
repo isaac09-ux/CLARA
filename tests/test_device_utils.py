@@ -214,6 +214,28 @@ class TestRtmlibBackend(unittest.TestCase):
             self.assertEqual(device_utils.rtmlib_device_backend("auto"),
                              ("cpu", "onnxruntime"))
 
+    def test_rocm_torch_not_routed_to_fake_cuda(self):
+        # ROCm: torch reporta cuda (HIP) pero rtmlib NO puede usar la GPU AMD
+        # (no hay CUDAExecutionProvider) -> 'cpu' honesto, no un 'cuda' falso
+        # que degradaría en silencio. Solo está DML (no lo usa rtmlib).
+        with hardware(torch_mod=_fake_torch(cuda=True),
+                      ort_providers=["DmlExecutionProvider",
+                                     "CPUExecutionProvider"]):
+            with mock.patch.object(device_utils, "_torch_is_rocm",
+                                   lambda: True):
+                self.assertEqual(device_utils.rtmlib_device_backend("auto"),
+                                 ("cpu", "onnxruntime"))
+
+    def test_real_nvidia_cuda_still_routes_to_cuda(self):
+        # Control: CUDA real (no ROCm) sí va a 'cuda'.
+        with hardware(torch_mod=_fake_torch(cuda=True),
+                      ort_providers=["CUDAExecutionProvider",
+                                     "CPUExecutionProvider"]):
+            with mock.patch.object(device_utils, "_torch_is_rocm",
+                                   lambda: False):
+                self.assertEqual(device_utils.rtmlib_device_backend("auto"),
+                                 ("cuda", "onnxruntime"))
+
 
 _INTEL_GPU = {"vendor": "intel", "name": "Intel iGPU", "kind": "igpu"}
 

@@ -27,6 +27,13 @@
     CPU y el estado de zentorch.
   - README, requirements.txt y docs/architecture.md actualizados a AMD-first.
     +21 tests (RDNA4/iGPU/Vega, HSA override, CPU AMD, zentorch) — 64 en total.
+  - **Auditoría de compatibilidad AMD por recurso** (`docs/amd_compatibility.md`):
+    matriz YOLO/ViT/SAM3/VballNet/RTMPose/OCR/torchao × RDNA4/iGPU/CPU AMD,
+    estática + por docs (no en hardware todavía). Hallazgos: `numpy<2` ya
+    pineado casa con los wheels ROCm; ultralytics/SAM3/torchao tienen ruta AMD.
+  - **Fix RTMPose/ROCm:** `rtmlib_device_backend` ya no anuncia `cuda` cuando el
+    torch es ROCm (no existe CUDAExecutionProvider en ROCm → ORT caía a CPU en
+    silencio); ahora devuelve `cpu` honesto. +2 tests (66 en total).
 
 - **touch_gate: guarda espacial contra los toques fantasma de la atribución.**
   `touch_machine` atribuye cada toque a la jugadora más cercana **en metros**, con

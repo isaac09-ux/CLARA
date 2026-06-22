@@ -425,6 +425,12 @@ def rtmlib_device_backend(prefer=None):
     rtmlib soporta backend 'onnxruntime' | 'openvino' | 'opencv' y device
     'cpu' | 'cuda' | 'mps'. Mapea la iGPU al backend que la sabe usar:
     Intel -> openvino, Apple -> onnxruntime+mps, NVIDIA -> onnxruntime+cuda.
+
+    AMD/ROCm: rtmlib mapea device='cuda' a CUDAExecutionProvider EXPLÍCITO, que
+    NO existe bajo ROCm (Linux expone ROCMExecutionProvider; Windows, DML). Como
+    rtmlib no tiene un device 'rocm'/'dml', pedir 'cuda' caería en silencio a
+    CPU; así que en ROCm devolvemos 'cpu' honestamente (RTMPose no alcanza la GPU
+    AMD por esta vía — VballNet sí, vía make_ort_session/DML).
     """
     normalize_prefer(prefer)
     accel = torch_accelerators()
@@ -435,7 +441,10 @@ def rtmlib_device_backend(prefer=None):
     if ("OpenVINOExecutionProvider" in eps and
             "cuda" not in accel and "mps" not in accel):
         return ("cpu", "openvino")
-    if "cuda" in accel or "CUDAExecutionProvider" in eps:
+    # CUDA real (NVIDIA): EP CUDA presente, o un torch-cuda que NO sea ROCm.
+    cuda_real = ("CUDAExecutionProvider" in eps or
+                 ("cuda" in accel and not _torch_is_rocm()))
+    if cuda_real:
         return ("cuda", "onnxruntime")
     if "mps" in accel:
         return ("mps", "onnxruntime")

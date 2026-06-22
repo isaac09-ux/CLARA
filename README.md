@@ -401,6 +401,9 @@ Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
 **mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver
 las notas en `requirements.txt`.
 
+**Compatibilidad AMD por recurso** (YOLO/ViT/SAM3/VballNet/RTMPose/OCR, con
+estado verificado y caveats): [docs/amd_compatibility.md](docs/amd_compatibility.md).
+
 ## Project structure
 
 ```
