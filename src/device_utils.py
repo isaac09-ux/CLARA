@@ -2,10 +2,23 @@
 Selección de dispositivo vendor-agnóstica para CLARA.
 
 Objetivo: REPARTIR el trabajo entre la GPU integrada (la que sea: Apple MPS,
-Intel iGPU vía OpenVINO/XPU, AMD/Windows vía DirectML, o NVIDIA CUDA) y la CPU,
-sin que el usuario tenga que saber qué hardware tiene NI pueda elegir: el reparto
-iGPU+CPU es la ÚNICA política. Se detecta el acelerador en runtime; si no hay
-ninguno utilizable, CLARA NO corre en solo-CPU a escondidas — exige el runtime.
+Intel iGPU vía OpenVINO/XPU, AMD vía ROCm —RDNA4 discreta tipo RX 9070— o
+DirectML —iGPU tipo 780M en Windows—, o NVIDIA CUDA) y la CPU, sin que el
+usuario tenga que saber qué hardware tiene NI pueda elegir: el reparto iGPU+CPU
+es la ÚNICA política. Se detecta el acelerador en runtime; si no hay ninguno
+utilizable, CLARA NO corre en solo-CPU a escondidas — exige el runtime.
+
+AMD es el objetivo principal de CLARA (AMD-first); el resto de fabricantes sigue
+soportado por autodetección. Rutas AMD:
+  • GPU discreta RDNA4 (RX 9070/9060, gfx1201/gfx1200) → ROCm. En Windows YA hay
+    wheels de PyTorch ROCm (torch.cuda vía HIP), así que YOLO/ViT/SAM corren en
+    la GPU; el balón (ONNX) se acelera aparte con DirectML.
+  • iGPU (Radeon 780M, Vega 8/11 y similares, gfx1103/gfx90c) → DirectML en
+    Windows: ROCm no las soporta ahí (no están en la allowlist y HSA_OVERRIDE
+    no aplica en Windows). DirectML acelera VballNet/RTMPose/OCR; YOLO/ViT en CPU.
+  • Linux → ROCm para todo el torch path (+ onnxruntime-rocm para ONNX). Las
+    iGPU (Vega/780M) corren con HSA_OVERRIDE_GFX_VERSION (9.0.0 Vega, 11.0.0
+    RDNA3) por no estar en la allowlist.
 
 Dos familias de modelos en CLARA, dos rutas:
 
@@ -34,6 +47,12 @@ POLÍTICA FIJA — sin elección de dispositivo:
   `require_acceleration` lanza NoAcceleratorError con qué instalar para tu
   hardware, en vez de correr todo en CPU a escondidas. Diagnóstico sin procesar
   video: `python src/device_utils.py` (o `clara.py --device-check`).
+
+  EXCEPCIÓN AMD (AMD-first): una CPU AMD (Ryzen/EPYC) es un objetivo de cómputo
+  válido POR SÍ SOLA. En una máquina AMD sin GPU utilizable CLARA NO aborta:
+  corre en la CPU AMD (acelerada con ZenDNN/zentorch si está) y solo-CPU está
+  permitido. Si hay una GPU AMD sin runtime, avisa para que lo instales pero no
+  bloquea. En hardware no-AMD el veto al solo-CPU sigue vigente.
 """
 import os
 import platform
@@ -59,9 +78,9 @@ def enable_utf8_stdout():
 # preferencia. CPUExecutionProvider se añade SIEMPRE aparte, al final.
 _GPU_EP_PRIORITY = [
     "CUDAExecutionProvider",      # NVIDIA (discreta + Jetson integrada)
-    "ROCMExecutionProvider",      # AMD (Linux)
+    "ROCMExecutionProvider",      # AMD ROCm (onnxruntime-rocm; Linux)
     "OpenVINOExecutionProvider",  # Intel iGPU (UHD/Iris) + CPU
-    "DmlExecutionProvider",       # DirectML: cualquier GPU DX12 en Windows (Intel/AMD iGPU)
+    "DmlExecutionProvider",       # DirectML: AMD iGPU (780M) y cualquier GPU DX12 en Windows
     "CoreMLExecutionProvider",    # Apple Silicon (GPU/ANE)
 ]
 
@@ -94,6 +113,76 @@ _VENDOR_GPU_NAME = {
     "apple": "Apple Silicon GPU",
 }
 
+# ── Clasificación de GPUs AMD por nombre (para la ruta correcta en Windows) ──
+# RDNA4 discreta (RX 9000) → ROCm; el índice de wheels ROCm va por arquitectura
+# gfx, así que mapeamos el modelo a su gfx. RX 9070/9070 XT = gfx1201;
+# RX 9060 XT = gfx1200.
+def _amd_gfx_arch(name):
+    """gfx target ROCm para una GPU AMD discreta soportada en Windows, o None.
+
+    Devuelve None para iGPU (780M y cía.) y modelos que ROCm-Windows no lista:
+    esos NO van por ROCm sino por DirectML.
+    """
+    low = (name or "").lower()
+    if "9070" in low:
+        return "gfx1201"
+    if "9060" in low or "9050" in low:
+        return "gfx1200"
+    # Otras RDNA4 discretas (RX 9xxx / Radeon AI PRO R9x00) → gfx1201 por defecto.
+    if "rx 90" in low or "ai pro r9" in low:
+        return "gfx1201"
+    return None
+
+
+# Substrings que delatan una iGPU AMD (APU). ROCm NO las soporta en Windows
+# (no están en la allowlist y HSA_OVERRIDE no aplica) → su ruta es DirectML.
+_AMD_IGPU_HINTS = (
+    # RDNA3/3.5 (Phoenix/Hawk Point/Strix): Radeon 700M / 800M
+    "780m", "760m", "740m", "880m", "890m", "860m", "840m", "820m",
+    # RDNA2 (Rembrandt/Mendocino): Radeon 600M
+    "680m", "660m", "610m",
+    # GCN5 "Vega" (Raven Ridge/Picasso/Renoir/Cezanne, y Vega discreta antigua)
+    "vega",
+    # APU sin número de modelo en el nombre ("AMD Radeon(TM) Graphics")
+    "radeon(tm) graphics", "radeon (tm) graphics", "radeon graphics",
+)
+
+
+def _amd_is_igpu(name):
+    """True si el nombre es una iGPU AMD (Radeon 780M, Vega 8, etc.)."""
+    low = (name or "").lower()
+    return any(s in low for s in _AMD_IGPU_HINTS)
+
+
+def _amd_igpu_hsa_override(name):
+    """HSA_OVERRIDE_GFX_VERSION sugerido para una iGPU AMD bajo ROCm/Linux, o ''.
+
+    Las iGPU no están en la allowlist oficial de ROCm; en Linux suelen
+    funcionar spoofeando una arquitectura gfx soportada vía esta variable
+    (en Windows NO aplica → allí van por DirectML). Best-effort por familia.
+    """
+    low = (name or "").lower()
+    if "vega" in low:
+        return "9.0.0"      # GCN5 Vega (gfx900 / gfx90c en APU)
+    if any(s in low for s in ("680m", "660m", "610m")):
+        return "10.3.0"     # RDNA2 (gfx1031 / gfx1035)
+    if any(s in low for s in ("780m", "760m", "740m", "880m", "890m",
+                              "860m", "840m", "820m")):
+        return "11.0.0"     # RDNA3/3.5 (gfx1103 / gfx115x)
+    return ""
+
+
+def _amd_windows_runtime(name):
+    """('rocm', gfx) si la GPU AMD va por ROCm en Windows; ('dml', None) si no.
+
+    RDNA4 discreta → ROCm (torch.cuda vía HIP). iGPU y modelos no listados →
+    DirectML (acelera ONNX/OCR; YOLO/ViT quedan en CPU).
+    """
+    arch = _amd_gfx_arch(name)
+    if arch:
+        return ("rocm", arch)
+    return ("dml", None)
+
 # Prefers que SIGNIFICAN "quiero GPU": si se piden y ningún motor alcanza una
 # GPU, es un error (no caer a CPU en silencio). 'auto' y 'cpu' NO fuerzan.
 _FORCE_PREFERS = {"gpu", "cuda", "rocm", "mps", "xpu",
@@ -116,11 +205,14 @@ _CPU_ONLY_REQUESTS = {"cpu", "no-gpu", "nogpu", "no_gpu", "none"}
 def reject_cpu_only(prefer=None):
     """Aborta si se pidió correr SOLO en CPU (--device cpu / --no-gpu / env).
 
-    CLARA EXIGE repartir entre la GPU integrada y la CPU a la par: no existe el
-    modo solo-CPU. Esto valida la PETICIÓN CRUDA del usuario (antes de
-    normalizarla, que la ignora) para fallar con un mensaje claro en vez de
-    arrancar degradado. Mira el argumento dado y también CLARA_DEVICE.
+    EXCEPCIÓN AMD: una CPU AMD (Ryzen/EPYC) es un objetivo de cómputo válido por
+    sí sola, así que en AMD SÍ se permite el modo solo-CPU (acelerado con
+    zentorch si está). En el resto de hardware sigue vetado: CLARA exige repartir
+    entre la GPU integrada y la CPU. Esto valida la PETICIÓN CRUDA del usuario
+    (antes de normalizarla, que la ignora). Mira el argumento dado y CLARA_DEVICE.
     """
+    if cpu_is_amd():
+        return   # CPU AMD: solo-CPU permitido (AMD-first)
     candidates = []
     if prefer is not None:
         candidates.append(str(prefer))
@@ -146,6 +238,21 @@ def _torch():
         return torch
     except Exception:
         return None
+
+
+def _torch_is_rocm():
+    """True si el torch instalado es un build ROCm (HIP).
+
+    Un torch-ROCm anuncia su GPU AMD como device 'cuda' (HIP se expone como
+    cuda), pero `torch.version.hip` está seteado. Sirve para reportar con
+    precisión en el banner que ese 'cuda' es en realidad una GPU AMD/ROCm.
+    Best-effort, nunca lanza.
+    """
+    torch = _torch()
+    try:
+        return bool(torch is not None and getattr(torch.version, "hip", None))
+    except Exception:
+        return False
 
 
 def _ort():
@@ -227,10 +334,12 @@ def pick_torch_device(prefer=None):
     es simplemente: el mejor acelerador torch disponible, o 'cpu'. El argumento
     `prefer` se acepta por compatibilidad pero se ignora.
 
-    NOTA torch-directml: no se detecta aquí a propósito — expone un device
-    'privateuseone' que ultralytics/YOLO no maneja de forma fiable. En AMD/
-    Windows la aceleración real viene por ONNX Runtime (DirectML); ver
-    install_hint(). TODO: revisar cuando ultralytics soporte DML estable.
+    NOTA AMD: una GPU discreta RDNA4 (RX 9070, gfx1201) con los wheels de
+    PyTorch ROCm de Windows expone torch.cuda (HIP se anuncia como 'cuda'), así
+    que cae por la rama 'cuda' de arriba y YOLO/ViT/SAM corren en la GPU. Las
+    iGPU AMD (tipo 780M) NO: torch-directml expone un device 'privateuseone' que
+    ultralytics/YOLO no maneja de forma fiable, así que ahí el torch path queda
+    en CPU y la aceleración llega por ONNX Runtime (DirectML); ver install_hint().
     """
     normalize_prefer(prefer)
     accel = torch_accelerators()
@@ -316,6 +425,12 @@ def rtmlib_device_backend(prefer=None):
     rtmlib soporta backend 'onnxruntime' | 'openvino' | 'opencv' y device
     'cpu' | 'cuda' | 'mps'. Mapea la iGPU al backend que la sabe usar:
     Intel -> openvino, Apple -> onnxruntime+mps, NVIDIA -> onnxruntime+cuda.
+
+    AMD/ROCm: rtmlib mapea device='cuda' a CUDAExecutionProvider EXPLÍCITO, que
+    NO existe bajo ROCm (Linux expone ROCMExecutionProvider; Windows, DML). Como
+    rtmlib no tiene un device 'rocm'/'dml', pedir 'cuda' caería en silencio a
+    CPU; así que en ROCm devolvemos 'cpu' honestamente (RTMPose no alcanza la GPU
+    AMD por esta vía — VballNet sí, vía make_ort_session/DML).
     """
     normalize_prefer(prefer)
     accel = torch_accelerators()
@@ -326,7 +441,10 @@ def rtmlib_device_backend(prefer=None):
     if ("OpenVINOExecutionProvider" in eps and
             "cuda" not in accel and "mps" not in accel):
         return ("cpu", "openvino")
-    if "cuda" in accel or "CUDAExecutionProvider" in eps:
+    # CUDA real (NVIDIA): EP CUDA presente, o un torch-cuda que NO sea ROCm.
+    cuda_real = ("CUDAExecutionProvider" in eps or
+                 ("cuda" in accel and not _torch_is_rocm()))
+    if cuda_real:
         return ("cuda", "onnxruntime")
     if "mps" in accel:
         return ("mps", "onnxruntime")
@@ -416,12 +534,14 @@ def detect_gpus():
                 vendor = next((v for sub, v in _WIN_NAME_TO_VENDOR
                                if sub in low), None)
                 if vendor and vendor not in found:
-                    # iGPU heurístico: las integradas Intel/AMD se anuncian como
-                    # "Intel(R) UHD/Iris" / "AMD Radeon(TM) Graphics".
-                    kind = ("igpu" if any(s in low for s in
-                                          ("uhd", "iris", "radeon(tm) graphics",
-                                           "radeon (tm) graphics", "vega"))
-                            else {"nvidia": "dgpu"}.get(vendor, "gpu"))
+                    # AMD: RDNA4 discreta (RX 9000) → dgpu (ruta ROCm); iGPU tipo
+                    # 780M → igpu (ruta DirectML). Resto Intel/NVIDIA por nombre.
+                    if vendor == "amd":
+                        kind = ("dgpu" if _amd_gfx_arch(name)
+                                else "igpu" if _amd_is_igpu(name) else "gpu")
+                    else:
+                        kind = ("igpu" if any(s in low for s in ("uhd", "iris"))
+                                else {"nvidia": "dgpu"}.get(vendor, "gpu"))
                     found[vendor] = {"vendor": vendor, "name": name,
                                      "kind": kind}
     except Exception:
@@ -430,10 +550,13 @@ def detect_gpus():
     return list(_detect_gpus_cache)
 
 
-def install_hint(vendor):
+def install_hint(vendor, name=None):
     """(etiqueta, comando_pip) para HABILITAR la GPU de `vendor`. cmd='' si nada.
 
-    OS-aware donde importa: AMD usa DirectML en Windows y ROCm en Linux.
+    OS-aware y, para AMD (el foco de CLARA), sensible al modelo (`name`): una
+    RDNA4 discreta (RX 9070, gfx1201) va por ROCm —en Windows ya hay wheels de
+    PyTorch ROCm, así que YOLO/ViT/SAM corren en GPU— mientras que una iGPU
+    (Radeon 780M) va por DirectML (acelera ONNX/OCR; YOLO/ViT quedan en CPU).
     """
     sysname = platform.system()
     if vendor == "intel":
@@ -444,19 +567,137 @@ def install_hint(vendor):
         return ("NVIDIA", "pip install onnxruntime-gpu   (+ torch con CUDA)")
     if vendor == "amd":
         if sysname == "Windows":
-            # Honesto: con DirectML se acelera la ruta ONNX (VballNet/RTMPose);
-            # YOLO/ViT (torch) quedan en CPU — torch-directml expone un device
-            # 'privateuseone' que ultralytics no maneja fiable, así que
-            # pick_torch_device no lo usa. TODO: revisar soporte DML de torch.
-            return ("AMD (Windows/DirectML)",
-                    "pip install onnxruntime-directml   "
-                    "(acelera VballNet/RTMPose; YOLO/ViT siguen en CPU)")
+            runtime, arch = _amd_windows_runtime(name)
+            if runtime == "rocm":
+                # RDNA4 discreta (RX 9000): los wheels ROCm de Windows dan
+                # torch.cuda (HIP) → YOLO/ViT/SAM en GPU. El balón/pose (ONNX)
+                # se acelera aparte con DirectML.
+                return ("AMD RDNA4 (Windows/ROCm)",
+                        "pip install --index-url "
+                        f"https://rocm.nightlies.amd.com/v2/{arch}/ --pre "
+                        "torch torchvision   "
+                        "(YOLO/ViT/SAM en GPU; + ONNX: pip install "
+                        "onnxruntime-directml)")
+            if name:
+                # iGPU AMD (780M y cía.): ROCm no la soporta en Windows
+                # (no está en la allowlist, HSA_OVERRIDE no aplica) → DirectML
+                # acelera VballNet/RTMPose/OCR; YOLO/ViT quedan en CPU.
+                return ("AMD iGPU (Windows/DirectML)",
+                        "pip install onnxruntime-directml   "
+                        "(acelera VballNet/RTMPose/OCR; YOLO/ViT en CPU — ROCm "
+                        "no soporta esta iGPU en Windows)")
+            # Sin modelo concreto: ofrece ambas rutas AMD/Windows.
+            return ("AMD (Windows)",
+                    "RDNA4/RX 9000 → ROCm: pip install --index-url "
+                    "https://rocm.nightlies.amd.com/v2/gfx1201/ --pre torch "
+                    "torchvision  |  iGPU (780M/Vega)/otras → pip install "
+                    "onnxruntime-directml")
+        # Linux: ROCm para el torch path + onnxruntime-rocm para ONNX. Las iGPU
+        # (Vega, 780M…) no están en la allowlist pero corren spoofeando una gfx
+        # soportada con HSA_OVERRIDE_GFX_VERSION (solo Linux).
+        ovr = _amd_igpu_hsa_override(name)
+        extra = (f"   [iGPU: exporta HSA_OVERRIDE_GFX_VERSION={ovr} para que "
+                 f"ROCm la acepte]") if ovr else ""
         return ("AMD (Linux/ROCm)",
-                "pip install onnxruntime-rocm"
-                "   (+ torch ROCm: https://pytorch.org)")
+                "torch ROCm: elige tu versión en https://pytorch.org"
+                "   (+ ONNX: pip install onnxruntime-rocm)" + extra)
     if vendor == "apple":
         return ("Apple Silicon", "")   # mps/CoreML vienen out-of-the-box
     return (vendor, "")
+
+
+# ============================================================
+#  CPU AMD (Ryzen/EPYC) + ZenDNN/zentorch
+# ============================================================
+_detect_cpu_cache = None
+
+
+def detect_cpu():
+    """Fabricante y modelo del CPU. Best-effort, nunca lanza, memoizado.
+
+    Devuelve {"vendor": "amd"|"intel"|"arm"|"unknown", "brand": str}. CLARA usa
+    el CPU para la otra mitad del reparto; en AMD (Ryzen/EPYC) ese trabajo se
+    acelera con ZenDNN/zentorch y, además, una CPU AMD es un objetivo válido por
+    sí sola: permite correr sin GPU (ver require_acceleration / reject_cpu_only).
+    """
+    global _detect_cpu_cache
+    if _detect_cpu_cache is not None:
+        return dict(_detect_cpu_cache)
+    vendor, brand = "unknown", ""
+    try:
+        if platform.system() == "Linux":
+            try:
+                with open("/proc/cpuinfo") as fh:
+                    for line in fh:
+                        if not brand and line.lower().startswith("model name"):
+                            brand = line.split(":", 1)[1].strip()
+                        if vendor == "unknown" and line.startswith("vendor_id"):
+                            vid = line.split(":", 1)[1].strip()
+                            vendor = {"AuthenticAMD": "amd",
+                                      "GenuineIntel": "intel"}.get(vid, vendor)
+            except OSError:
+                pass
+        else:
+            brand = platform.processor() or ""
+        blob = f"{brand} {platform.processor()}".lower()
+        if vendor == "unknown":
+            if any(s in blob for s in ("authenticamd", "ryzen", "epyc",
+                                       "threadripper")):
+                vendor = "amd"
+            elif "genuineintel" in blob or "intel" in blob:
+                vendor = "intel"
+            elif platform.machine().lower() in ("arm64", "aarch64"):
+                vendor = "arm"
+    except Exception:
+        pass
+    if not brand:
+        try:
+            brand = platform.processor() or platform.machine()
+        except Exception:
+            brand = ""
+    _detect_cpu_cache = {"vendor": vendor, "brand": brand}
+    return dict(_detect_cpu_cache)
+
+
+def cpu_is_amd():
+    """True si el CPU es AMD (Ryzen/EPYC/Threadripper)."""
+    return detect_cpu().get("vendor") == "amd"
+
+
+def zentorch_available():
+    """True si el plugin zentorch (ZenDNN para PyTorch) está instalado."""
+    try:
+        import zentorch  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def maybe_zentorch_compile(model):
+    """Acelera un modelo torch en CPU AMD con zentorch (best-effort).
+
+    Solo actúa si el CPU es AMD y zentorch está instalado; ante CUALQUIER fallo
+    devuelve el modelo intacto (nunca rompe el pipeline). Pensado para cuando el
+    torch path cae a CPU: YOLO/ViT en una caja con iGPU Vega/780M, o una CPU AMD
+    sin GPU. Uso: `model = device_utils.maybe_zentorch_compile(model)`.
+    """
+    if not (cpu_is_amd() and zentorch_available()):
+        return model
+    try:
+        import torch
+        import zentorch  # noqa: F401
+        return torch.compile(model, backend="zentorch")
+    except Exception:
+        return model
+
+
+def cpu_install_hint():
+    """(etiqueta, comando) para acelerar la mitad-CPU en AMD, o ('','')."""
+    if cpu_is_amd() and not zentorch_available():
+        return ("AMD CPU (ZenDNN)",
+                "pip install zentorch   (acelera el torch path cuando corre en "
+                "CPU AMD; ZenDNN está afinado sobre todo para EPYC)")
+    return ("", "")
 
 
 def is_force(prefer=None):
@@ -486,6 +727,7 @@ def acceleration_plan(prefer=None):
     any_gpu = torch_on_gpu or onnx_on_gpu or rtmlib_on_gpu
 
     gpus = detect_gpus()
+    cpu = detect_cpu()
     return {
         "prefer": prefer,
         "force": is_force(prefer),
@@ -501,6 +743,10 @@ def acceleration_plan(prefer=None):
         "any_gpu": any_gpu,
         "physical_gpus": gpus,
         "missing_runtime": bool(gpus) and not any_gpu,
+        "cpu_vendor": cpu.get("vendor"),
+        "cpu_brand": cpu.get("brand"),
+        "cpu_is_amd": cpu.get("vendor") == "amd",
+        "zentorch": zentorch_available(),
     }
 
 
@@ -511,7 +757,7 @@ def _gpu_hint_lines(plan):
         return ["  No se detectó GPU física (¿VM/contenedor/headless?)."]
     out = []
     for g in gpus:
-        _, cmd = install_hint(g["vendor"])
+        _, cmd = install_hint(g["vendor"], g.get("name"))
         if cmd:
             out.append(f"  • {g['name']} detectada → {cmd}")
         else:
@@ -530,6 +776,24 @@ def require_acceleration(prefer=None):
     plan = acceleration_plan(prefer)
     if not plan["force"] or plan["any_gpu"]:
         return plan
+    # Ningún motor alcanzó una GPU. EXCEPCIÓN AMD: una CPU AMD es objetivo válido
+    # por sí sola, así que CLARA corre en ella en vez de abortar. Si encima hay
+    # una GPU FÍSICA sin runtime, avisamos fuerte (sería un desperdicio no usarla),
+    # pero NO bloqueamos.
+    if plan["cpu_is_amd"]:
+        if plan["missing_runtime"]:
+            print("\n" + "=" * 62)
+            print("⚠ GPU AMD detectada pero SIN su runtime — CLARA correrá en la "
+                  "CPU AMD.")
+            print("   Para usar la GPU, instala:")
+            for ln in _gpu_hint_lines(plan):
+                print(ln)
+        ch, cc = cpu_install_hint()
+        if cc:
+            print(f"  • {ch} → {cc}")
+        print("✓ CPU AMD: objetivo válido — CLARA corre sin GPU"
+              + (" (zentorch ACTIVO)" if plan["zentorch"] else "") + ".")
+        return plan
     lines = [
         "✖ CLARA reparte SIEMPRE entre la GPU integrada y la CPU, pero NINGÚN "
         "motor encontró una GPU utilizable: falta el runtime de tu hardware.",
@@ -537,7 +801,7 @@ def require_acceleration(prefer=None):
     lines += _gpu_hint_lines(plan)
     lines += [
         "Instala el runtime de tu GPU (arriba) y reintenta. El reparto iGPU+CPU "
-        "es obligatorio: no hay modo solo-CPU.",
+        "es obligatorio (salvo en CPU AMD, que es objetivo válido por sí sola).",
     ]
     raise NoAcceleratorError("\n".join(lines))
 
@@ -550,15 +814,35 @@ def describe(prefer=None):
     plan = acceleration_plan(prefer)
     torch_note = "" if plan["torch_installed"] else "   [torch no instalado]"
     ort_note = "" if plan["onnx_installed"] else "   [onnxruntime no instalado]"
+    # Un torch-ROCm anuncia la GPU AMD como 'cuda'; acláralo en el banner.
+    torch_dev = plan["torch_device"]
+    if torch_dev == "cuda" and _torch_is_rocm():
+        torch_dev = "cuda (ROCm/AMD)"
+    cpu_brand = plan["cpu_brand"] or plan["cpu_vendor"] or "?"
+    if plan["cpu_is_amd"]:
+        zt = ("zentorch ACTIVO" if plan["zentorch"]
+              else "zentorch disponible: pip install zentorch")
+        cpu_line = f"  CPU (resto + fallback): {cpu_brand}  [AMD · {zt}]"
+    else:
+        cpu_line = f"  CPU (resto + fallback): {cpu_brand}"
     lines = [
         "Reparto iGPU+CPU (fijo, sin elección de dispositivo):",
-        f"  PyTorch (YOLO/ViT/SAM): {plan['torch_device']}{torch_note}",
+        f"  PyTorch (YOLO/ViT/SAM): {torch_dev}{torch_note}",
         f"  ONNX (VballNet):        {' + '.join(plan['onnx_providers'])}{ort_note}",
         f"  RTMPose:                device={plan['rtmlib_device']}, "
         f"backend={plan['rtmlib_backend']}",
+        cpu_line,
     ]
     if not plan["any_gpu"]:
-        if plan["physical_gpus"]:
+        if plan["cpu_is_amd"]:
+            lines.append("  ✓ Sin GPU utilizable, pero el CPU es AMD: objetivo "
+                         "válido — CLARA corre en CPU AMD (no aborta).")
+            if plan["physical_gpus"]:
+                lines.append("    (hay GPU AMD sin runtime; para usarla instala:)")
+                lines += _gpu_hint_lines(plan)
+            if not plan["zentorch"]:
+                lines.append("    acelera la mitad-CPU: pip install zentorch")
+        elif plan["physical_gpus"]:
             lines.append("  ⚠ Hay GPU pero su runtime NO está instalado — todo "
                          "en CPU. Instala:")
             lines += _gpu_hint_lines(plan)
@@ -580,6 +864,10 @@ def run_doctor(prefer=None):
     if plan["any_gpu"]:
         print("✓ Reparto GPU+CPU ACTIVO: la inferencia usa la GPU; la CPU corre "
               "el resto del pipeline y los ops que la GPU no soporta.")
+    elif plan["cpu_is_amd"]:
+        print("✓ CPU AMD ACTIVA: sin GPU utilizable, CLARA corre en la CPU AMD "
+              "(objetivo válido)" + (" con zentorch." if plan["zentorch"]
+              else "; `pip install zentorch` para acelerarla."))
     return 0
 
 

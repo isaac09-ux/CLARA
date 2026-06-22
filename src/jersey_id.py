@@ -273,12 +273,13 @@ class GlmOcrEngine:
         self._torch = torch
         self.max_new_tokens = max_new_tokens
         # Reparto vendor-agnóstico GPU integrada/discreta + CPU (device_utils).
-        #   - NVIDIA discreta/Jetson y AMD discreta (ROCm/Linux) -> 'cuda'
+        #   - NVIDIA discreta/Jetson y AMD discreta (ROCm: Linux y Windows RDNA4
+        #     RX 9070, torch.cuda vía HIP) -> 'cuda'
         #   - Apple Silicon -> 'mps'
         #   - Intel iGPU/dGPU (intel-extension-for-pytorch) -> 'xpu'
         self._device = _pick_device(device)
 
-        # iGPU AMD (APU) o cualquier GPU DX12 en Windows -> DirectML. torch no la
+        # iGPU AMD (Radeon 780M / Vega) en Windows -> DirectML: torch no la
         # expone como cuda/mps/xpu, hay que pedir su device aparte
         # (torch-directml). Solo si no encontramos otro acelerador y el prefer
         # no es CPU explícito.

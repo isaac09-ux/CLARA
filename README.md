@@ -155,15 +155,19 @@ integrada + CPU* section below. By hardware:
 
 | Hardware | Accelerator | How |
 |----------|-----------|-----|
+| **AMD discrete RDNA4 (RX 9070 / 9060), Windows or Linux** | cuda (ROCm/HIP) | torch ROCm wheels |
+| **AMD iGPU (Radeon 780M etc.), Windows** | dml | `torch-directml` (OCR); person-det on CPU |
+| **AMD discrete (any), Linux** | cuda (ROCm/HIP) | torch ROCm |
 | NVIDIA (discrete/Jetson) | cuda | torch CUDA |
-| **AMD discrete (Linux)** | cuda (ROCm/HIP) | torch-ROCm |
 | Apple Silicon | mps | torch MPS |
 | **Intel iGPU** | xpu | intel-extension-for-pytorch |
-| **AMD iGPU (APU) / any DX12 GPU on Windows** | dml | `torch-directml` |
 
-Install the right runtime for your hardware (see `requirements.txt`). On AMD
-iGPU via DirectML, OCR runs on the iGPU and person detection falls back to CPU
-(ultralytics doesn't take the DML device) — still a real GPU+CPU split.
+Install the right runtime for your hardware (see `requirements.txt`). On an **AMD
+RDNA4 discrete card (RX 9070)** the Windows ROCm PyTorch wheels expose `cuda`
+(HIP), so the OCR nets run on the GPU. On an **AMD iGPU (780M)** ROCm isn't
+available on Windows, so OCR runs on the iGPU via `torch-directml` and person
+detection falls back to CPU (ultralytics doesn't take the DML device) — still a
+real GPU+CPU split.
 
 **CPU optimizations:** on CPU the cascade itself is the biggest win — PARSeq-small
 is tiny and fast, so it clears most frames and the heavy VLM only fires on the
@@ -350,32 +354,39 @@ correct in a labeler and train. The trained spotter then beats the heuristic and
 is ball-recall-independent. Full plan in
 [docs/event_spotting.md](docs/event_spotting.md).
 
-## GPU integrada + CPU (reparto OBLIGATORIO, sin elección)
+## GPU/CPU AMD-first (reparto OBLIGATORIO, con excepción AMD CPU)
 
-CLARA **siempre reparte la inferencia entre la GPU integrada y la CPU** — no es
-opcional ni se elige. La iGPU corre las redes; la CPU corre el resto del pipeline
-y los ops que la iGPU no soporte. **No hay modo solo-CPU:** si pides correr solo
-en CPU (`--no-gpu` o `--device cpu`, o `CLARA_DEVICE=cpu`), CLARA **aborta con
-error** y te obliga al reparto iGPU+CPU. Y si **ningún** motor alcanza una GPU
-(falta el runtime de tu hardware), también aborta —con código 2 y el `pip
-install` exacto— en vez de degradar a CPU en silencio.
+CLARA está **orientada a AMD** y **reparte la inferencia entre la GPU y la CPU**.
+La GPU corre las redes; la CPU corre el resto del pipeline y los ops que la GPU
+no soporte. **No hay modo solo-CPU en hardware no-AMD:** si pides correr solo en
+CPU (`--no-gpu` / `--device cpu` / `CLARA_DEVICE=cpu`), CLARA **aborta** y te
+obliga al reparto GPU+CPU; y si **ningún** motor alcanza una GPU (falta el
+runtime), también aborta —con código 2 y el `pip install` exacto—.
+
+**Excepción AMD (AMD-first):** una **CPU AMD** (Ryzen/EPYC) es un objetivo de
+cómputo válido por sí sola. En una máquina AMD sin GPU utilizable CLARA **NO
+aborta**: corre en la CPU AMD (acelerada con **ZenDNN/zentorch** si está
+instalado) y solo-CPU está permitido. Si hay una GPU AMD sin runtime, te avisa
+para que lo instales pero **no bloquea**.
 
 | Hardware | Acelerador usado | Extra a instalar |
 |---|---|---|
-| Apple Silicon (M1/M2/M3) | PyTorch `mps` / CoreML | — (out-of-the-box) |
-| Intel iGPU (UHD/Iris) | OpenVINO `HETERO:GPU,CPU` + `xpu` | `onnxruntime-openvino` (+ `intel-extension-for-pytorch`) |
-| AMD / GPU DX12 (Windows) | DirectML | `onnxruntime-directml` (+ `torch-directml`) |
+| **AMD discreta RDNA4 (RX 9070/9060)** | ROCm → torch `cuda` (HIP): YOLO/ViT/SAM en GPU | Win: `pip install --index-url https://rocm.nightlies.amd.com/v2/gfx1201/ --pre torch torchvision` · Linux: torch ROCm (pytorch.org) |
+| **AMD iGPU (Radeon 780M / Vega)** | Win: DirectML (ONNX/OCR; YOLO/ViT en CPU) · Linux: ROCm + `HSA_OVERRIDE_GFX_VERSION` | `onnxruntime-directml` (Win) · torch ROCm + override (Linux) |
+| **AMD CPU (Ryzen/EPYC)** | CPU vía ZenDNN/zentorch; objetivo válido **sin GPU** | `pip install zentorch` |
 | NVIDIA (discreta) | CUDA | `onnxruntime-gpu` + torch CUDA |
+| Intel iGPU (UHD/Iris) | OpenVINO `HETERO:GPU,CPU` + `xpu` | `onnxruntime-openvino` (+ `intel-extension-for-pytorch`) |
+| Apple Silicon (M1/M2/M3) | PyTorch `mps` / CoreML | — (out-of-the-box) |
 
 ```bash
-python src/clara.py video.mp4 --calibration cal.json                # reparto iGPU+CPU (siempre)
-python src/clara.py video.mp4 --calibration cal.json --no-gpu       # ✖ ABORTA: solo-CPU no permitido
-python src/clara.py video.mp4 --calibration cal.json --device cpu   # ✖ ABORTA: solo-CPU no permitido
+python src/clara.py video.mp4 --calibration cal.json                # reparto GPU+CPU (si hay GPU)
+python src/clara.py video.mp4 --calibration cal.json --no-gpu       # CPU AMD: ✓ corre · no-AMD: ✖ ABORTA
+python src/clara.py video.mp4 --calibration cal.json --device cpu   # idem: solo-CPU permitido en CPU AMD
 ```
 
-El dispositivo **no se elige.** `--device` solo sirve para rechazar
-explícitamente el solo-CPU; cualquier otro valor (`auto`/`gpu`/`cuda`/…) produce
-el mismo reparto iGPU+CPU.
+En hardware con GPU el dispositivo **no se elige:** `--device` solo sirve para
+pedir solo-CPU (permitido únicamente en **CPU AMD**); cualquier otro valor
+(`auto`/`gpu`/`cuda`/…) produce el mismo reparto GPU+CPU.
 
 **Diagnóstico (sin procesar video):**
 
@@ -389,6 +400,9 @@ runtime**, el `pip install` exacto para tu hardware.
 Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
 **mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver
 las notas en `requirements.txt`.
+
+**Compatibilidad AMD por recurso** (YOLO/ViT/SAM3/VballNet/RTMPose/OCR, con
+estado verificado y caveats): [docs/amd_compatibility.md](docs/amd_compatibility.md).
 
 ## Project structure
 
