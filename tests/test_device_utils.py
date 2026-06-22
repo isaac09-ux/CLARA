@@ -44,11 +44,15 @@ def _fake_ort(providers):
 
 
 @contextmanager
-def hardware(torch_mod="absent", ort_providers="absent", env=None):
-    """Parchea sys.modules (torch/onnxruntime) y os.environ.
+def hardware(torch_mod="absent", ort_providers="absent", env=None,
+             cpu="intel", zentorch=False):
+    """Parchea sys.modules (torch/onnxruntime), os.environ y el CPU.
 
     torch_mod: 'absent' -> import torch falla; o un módulo falso.
     ort_providers: 'absent' -> import onnxruntime falla; o lista de EPs.
+    cpu: fabricante de CPU simulado ('intel' por defecto para que las pruebas
+         del veto solo-CPU sean herméticas; 'amd' activa la excepción AMD).
+    zentorch: si zentorch_available() debe reportar True.
     """
     saved = {}
     for name, val in (("torch", torch_mod), ("onnxruntime", ort_providers)):
@@ -66,7 +70,12 @@ def hardware(torch_mod="absent", ort_providers="absent", env=None):
     clean.pop("CLARA_OPENVINO_DEVICE", None)
     clean.update(env)
     try:
-        with mock.patch.dict(os.environ, clean, clear=True):
+        with mock.patch.dict(os.environ, clean, clear=True), \
+             mock.patch.object(device_utils, "detect_cpu",
+                               lambda: {"vendor": cpu,
+                                        "brand": f"test-{cpu}-cpu"}), \
+             mock.patch.object(device_utils, "zentorch_available",
+                               lambda: zentorch):
             yield
     finally:
         for name, prev in saved.items():
@@ -294,16 +303,111 @@ class TestDetectAndPlan(unittest.TestCase):
         self.assertEqual(gpus[0]["vendor"], "nvidia")
         self.assertEqual(gpus[0]["kind"], "dgpu")
 
+    def test_detect_gpus_windows_amd_rdna4_discreta(self):
+        # RX 9070 (RDNA4) → dgpu: cae por la ruta ROCm (torch en GPU).
+        gpus = self._windows_detect(["AMD Radeon RX 9070 XT"])
+        self.assertEqual(gpus[0]["vendor"], "amd")
+        self.assertEqual(gpus[0]["kind"], "dgpu")
+
+    def test_detect_gpus_windows_amd_780m_es_igpu(self):
+        # 780M → igpu: ruta DirectML (ROCm no la soporta en Windows).
+        gpus = self._windows_detect(["AMD Radeon(TM) 780M Graphics"])
+        self.assertEqual(gpus[0]["vendor"], "amd")
+        self.assertEqual(gpus[0]["kind"], "igpu")
+
+    def test_detect_gpus_windows_amd_vega_es_igpu(self):
+        # iGPU Vega (APU Ryzen) → igpu: ruta DirectML como cualquier iGPU AMD.
+        for nm in ("AMD Radeon(TM) Vega 8 Graphics",
+                   "AMD Radeon(TM) RX Vega 11 Graphics"):
+            gpus = self._windows_detect([nm])
+            self.assertEqual(gpus[0]["vendor"], "amd", nm)
+            self.assertEqual(gpus[0]["kind"], "igpu", nm)
+
     def test_detect_gpus_windows_sin_adaptadores_no_truena(self):
         self.assertEqual(self._windows_detect([]), [])
 
-    def test_install_hint_amd_windows_es_directml_y_honesto(self):
+    def test_install_hint_amd_windows_rdna4_es_rocm(self):
+        # RX 9070 (RDNA4, gfx1201) en Windows → ROCm: torch en GPU (YOLO/ViT/SAM).
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Windows"):
+            label, cmd = device_utils.install_hint("amd",
+                                                   "AMD Radeon RX 9070 XT")
+        self.assertIn("ROCm", label)
+        self.assertIn("rocm.nightlies.amd.com/v2/gfx1201", cmd)
+        self.assertIn("torch", cmd)
+        self.assertIn("GPU", cmd)   # YOLO/ViT/SAM ya NO se quedan en CPU
+
+    def test_install_hint_amd_windows_rx9060_es_gfx1200(self):
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Windows"):
+            _, cmd = device_utils.install_hint("amd", "AMD Radeon RX 9060 XT")
+        self.assertIn("gfx1200", cmd)
+
+    def test_install_hint_amd_windows_igpu_780m_es_directml(self):
+        # 780M (gfx1103): ROCm no la soporta en Windows → DirectML, torch en CPU.
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Windows"):
+            label, cmd = device_utils.install_hint(
+                "amd", "AMD Radeon(TM) 780M Graphics")
+        self.assertIn("DirectML", label)
+        self.assertIn("onnxruntime-directml", cmd)
+        # Honesto: NO promete torch-directml (ultralytics no usa privateuseone).
+        self.assertNotIn("torch-directml", cmd)
+
+    def test_install_hint_amd_windows_generico_ofrece_ambas_rutas(self):
+        # Sin modelo concreto: el hint menciona ROCm (RDNA4) y DirectML (iGPU).
         with mock.patch.object(device_utils.platform, "system",
                                lambda: "Windows"):
             _, cmd = device_utils.install_hint("amd")
         self.assertIn("onnxruntime-directml", cmd)
-        # Honesto: NO promete torch-directml (pick_torch_device no lo usa).
-        self.assertNotIn("torch-directml", cmd)
+        self.assertIn("rocm", cmd.lower())
+
+    def test_install_hint_amd_windows_vega_es_directml(self):
+        # iGPU Vega en Windows → DirectML (ROCm no la soporta ahí).
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Windows"):
+            label, cmd = device_utils.install_hint(
+                "amd", "AMD Radeon(TM) Vega 8 Graphics")
+        self.assertIn("DirectML", label)
+        self.assertIn("onnxruntime-directml", cmd)
+
+    def test_install_hint_amd_linux_es_rocm(self):
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Linux"):
+            label, cmd = device_utils.install_hint("amd")
+        self.assertIn("ROCm", label)
+        self.assertIn("rocm", cmd.lower())
+
+    def test_install_hint_amd_linux_vega_sugiere_hsa_override(self):
+        # En Linux una Vega corre con HSA_OVERRIDE_GFX_VERSION=9.0.0.
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Linux"):
+            _, cmd = device_utils.install_hint(
+                "amd", "AMD Radeon(TM) Vega 8 Graphics")
+        self.assertIn("HSA_OVERRIDE_GFX_VERSION=9.0.0", cmd)
+
+    def test_install_hint_amd_linux_780m_hsa_override_11(self):
+        with mock.patch.object(device_utils.platform, "system",
+                               lambda: "Linux"):
+            _, cmd = device_utils.install_hint(
+                "amd", "AMD Radeon(TM) 780M Graphics")
+        self.assertIn("HSA_OVERRIDE_GFX_VERSION=11.0.0", cmd)
+
+    def test_amd_igpu_hsa_override_mapping(self):
+        f = device_utils._amd_igpu_hsa_override
+        self.assertEqual(f("AMD Radeon(TM) Vega 8 Graphics"), "9.0.0")
+        self.assertEqual(f("AMD Radeon 680M"), "10.3.0")
+        self.assertEqual(f("AMD Radeon 780M"), "11.0.0")
+        self.assertEqual(f("AMD Radeon RX 9070 XT"), "")   # discreta, no aplica
+
+    def test_amd_gfx_arch_mapping(self):
+        self.assertEqual(device_utils._amd_gfx_arch("AMD Radeon RX 9070 XT"),
+                         "gfx1201")
+        self.assertEqual(device_utils._amd_gfx_arch("Radeon RX 9060 XT"),
+                         "gfx1200")
+        # iGPU y no-AMD no tienen arch ROCm soportada en Windows → None.
+        self.assertIsNone(device_utils._amd_gfx_arch("AMD Radeon(TM) 780M Graphics"))
+        self.assertIsNone(device_utils._amd_gfx_arch("Intel Iris Xe"))
 
     def test_install_hint_intel_is_openvino(self):
         _, cmd = device_utils.install_hint("intel")
@@ -353,7 +457,7 @@ class TestNormalizeAndDescribe(unittest.TestCase):
 
 
 class TestRejectCpuOnly(unittest.TestCase):
-    """CPU-only PROHIBIDO: CLARA exige el reparto iGPU+CPU y aborta si no."""
+    """CPU-only vetado en NO-AMD (hardware() simula CPU Intel por defecto)."""
 
     def test_cpu_requests_raise(self):
         with hardware():
@@ -378,6 +482,82 @@ class TestRejectCpuOnly(unittest.TestCase):
             with self.assertRaises(device_utils.CpuOnlyForbiddenError) as cm:
                 device_utils.reject_cpu_only("cpu")
             self.assertIn("iGPU", str(cm.exception))
+
+    def test_amd_cpu_allows_cpu_only(self):
+        # EXCEPCIÓN AMD: en una CPU AMD, solo-CPU está PERMITIDO (no lanza).
+        with hardware(cpu="amd"):
+            for req in ("cpu", "no-gpu", "none", "CLARA_DEVICE-via-env"):
+                device_utils.reject_cpu_only(req)   # no raise
+        with hardware(cpu="amd", env={"CLARA_DEVICE": "cpu"}):
+            device_utils.reject_cpu_only("cpu")     # no raise
+
+
+class TestAmdCpuTarget(unittest.TestCase):
+    """AMD-first: una CPU AMD es objetivo válido por sí sola (corre sin GPU)."""
+
+    def test_detect_cpu_never_throws_and_has_vendor(self):
+        cpu = device_utils.detect_cpu()
+        self.assertIn("vendor", cpu)
+        self.assertIn("brand", cpu)
+
+    def test_plan_exposes_cpu_fields(self):
+        with hardware(torch_mod=_fake_torch(mps=True), cpu="amd",
+                      zentorch=True):
+            plan = device_utils.acceleration_plan("auto")
+            self.assertEqual(plan["cpu_vendor"], "amd")
+            self.assertTrue(plan["cpu_is_amd"])
+            self.assertTrue(plan["zentorch"])
+
+    def test_require_acceleration_amd_cpu_no_gpu_does_not_raise(self):
+        # CPU AMD, ninguna GPU: NO aborta (corre en CPU AMD), devuelve el plan.
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent",
+                      cpu="amd"):
+            with mock.patch.object(device_utils, "detect_gpus", lambda: []):
+                plan = device_utils.require_acceleration("gpu")
+                self.assertTrue(plan["cpu_is_amd"])
+                self.assertFalse(plan["any_gpu"])
+
+    def test_require_acceleration_amd_cpu_missing_runtime_warns_not_raises(self):
+        # GPU AMD presente sin runtime + CPU AMD: avisa pero NO bloquea.
+        amd_gpu = {"vendor": "amd", "name": "AMD Radeon RX 9070 XT",
+                   "kind": "dgpu"}
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent",
+                      cpu="amd"):
+            with mock.patch.object(device_utils, "detect_gpus",
+                                   lambda: [amd_gpu]):
+                plan = device_utils.require_acceleration("gpu")  # no raise
+                self.assertTrue(plan["missing_runtime"])
+                self.assertTrue(plan["cpu_is_amd"])
+
+    def test_non_amd_cpu_still_raises_without_gpu(self):
+        # Control: en CPU NO-AMD sin GPU sigue abortando (política intacta).
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent",
+                      cpu="intel"):
+            with mock.patch.object(device_utils, "detect_gpus", lambda: []):
+                with self.assertRaises(device_utils.NoAcceleratorError):
+                    device_utils.require_acceleration("gpu")
+
+    def test_describe_amd_cpu_mentions_zentorch_hint(self):
+        with hardware(torch_mod=_fake_torch(), ort_providers="absent",
+                      cpu="amd", zentorch=False):
+            with mock.patch.object(device_utils, "detect_gpus", lambda: []):
+                text = device_utils.describe("auto")
+                self.assertIn("CPU AMD", text)
+                self.assertIn("zentorch", text)
+
+    def test_maybe_zentorch_compile_passthrough_when_unavailable(self):
+        # Sin zentorch / CPU no-AMD: devuelve el modelo intacto (no rompe).
+        sentinel = object()
+        with hardware(cpu="intel", zentorch=False):
+            self.assertIs(device_utils.maybe_zentorch_compile(sentinel),
+                          sentinel)
+
+    def test_cpu_install_hint_amd_without_zentorch(self):
+        with hardware(cpu="amd", zentorch=False):
+            label, cmd = device_utils.cpu_install_hint()
+            self.assertIn("zentorch", cmd)
+        with hardware(cpu="intel", zentorch=False):
+            self.assertEqual(device_utils.cpu_install_hint(), ("", ""))
 
 
 if __name__ == "__main__":

@@ -58,28 +58,39 @@ scikit-learn>=1.3.0
 # Optional: CLARA-VLM (rama de percepción semántica con Gemini) — scouting de clip rival
 google-genai>=1.0.0
 
-# ── Aceleración por GPU integrada (OBLIGATORIA, sin elección) ───────────────
-# CLARA SIEMPRE reparte la inferencia entre la GPU integrada y la CPU
-# (device_utils.py). No hay flag de dispositivo: el reparto es fijo, y si
-# NINGÚN motor alcanza una GPU, CLARA aborta pidiendo el runtime (no corre
-# solo-CPU a escondidas). En un install pelado una iGPU Intel/AMD NO se usa
-# sin el runtime adecuado — instala el que corresponda a tu hardware.
+# ── Aceleración AMD-first (GPU + CPU) ────────────────────────────────────────
+# CLARA está orientada a AMD y reparte la inferencia entre la GPU y la CPU
+# (device_utils.py). El reparto es fijo; en hardware NO-AMD, si ningún motor
+# alcanza una GPU CLARA aborta pidiendo el runtime (no corre solo-CPU a
+# escondidas). EXCEPCIÓN AMD: una CPU AMD (Ryzen/EPYC) es objetivo válido por sí
+# sola — en AMD sin GPU CLARA corre en la CPU (con zentorch si está) y solo-CPU
+# está permitido.
 #
 # ¿No sabes qué te falta? Diagnostícalo (no procesa video):
 #     python src/clara.py --device-check      # o: python src/device_utils.py
 #
-# Instala el que corresponda a tu hardware:
+# Instala el que corresponda a tu hardware (AMD primero):
 #
-#   Intel (iGPU UHD/Iris) — ONNX (VballNet/RTMPose) vía OpenVINO HETERO:GPU,CPU:
+#   AMD discreta RDNA4 (RX 9070/9060, gfx1201/gfx1200) — ROCm. En Windows YA hay
+#   wheels de PyTorch ROCm → YOLO/ViT/SAM corren en la GPU (torch.cuda vía HIP):
+#       # Windows (RX 9070 = gfx1201; RX 9060 = gfx1200):
+#       pip install --index-url https://rocm.nightlies.amd.com/v2/gfx1201/ --pre torch torchvision
+#       # (o los wheels fijados de https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/)
+#       # Linux: torch ROCm desde https://pytorch.org
+#       # El balón/pose (ONNX) se acelera aparte:  pip install onnxruntime-directml
+#   AMD iGPU (Radeon 780M, Vega 8/11, …) — DirectML en Windows (ROCm no las
+#   soporta ahí); acelera VballNet/RTMPose/OCR, YOLO/ViT quedan en CPU:
+#       pip install onnxruntime-directml
+#       # Linux: torch ROCm + export HSA_OVERRIDE_GFX_VERSION=9.0.0 (Vega) / 11.0.0 (780M)
+#   AMD CPU (Ryzen/EPYC) — objetivo válido SIN GPU; acelera la mitad-CPU:
+#       pip install zentorch        # ZenDNN para PyTorch (afinado para EPYC)
+#   NVIDIA (discreta) — pip install onnxruntime-gpu  (+ torch con CUDA)
+#   Intel (iGPU UHD/Iris) — ONNX vía OpenVINO HETERO:GPU,CPU:
 #       pip install onnxruntime-openvino
 #       # y para YOLO/ViT en la iGPU Intel:  pip install intel-extension-for-pytorch
-#   AMD / cualquier GPU DX12 en Windows — ONNX vía DirectML:
-#       pip install onnxruntime-directml
-#       # (acelera VballNet/RTMPose; YOLO/ViT siguen en CPU — torch-directml
-#       #  aún no es fiable con ultralytics, ver device_utils.install_hint)
 #   Apple Silicon (M1/M2/M3) — out-of-the-box (PyTorch mps / CoreML EP), sin extra.
-#   NVIDIA (discreta) — pip install onnxruntime-gpu  (+ torch con CUDA)
 #
 # NOTA: onnxruntime, onnxruntime-openvino, onnxruntime-directml y onnxruntime-gpu
 # son MUTUAMENTE EXCLUYENTES. Desinstala 'onnxruntime' antes de instalar otra
-# variante (pip uninstall onnxruntime).
+# variante (pip uninstall onnxruntime). zentorch y los wheels torch-ROCm NO son
+# variantes de onnxruntime: conviven con la que elijas.

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Dispositivo AMD-first: ROCm (RDNA4), DirectML (iGPU 780M/Vega) y CPU AMD
+  (ZenDNN).** `device_utils.py` pasa a estar orientado a AMD, cubriendo toda la
+  gama sin romper la autodetección del resto de fabricantes.
+  - **AMD discreta RDNA4 (RX 9070/9060, gfx1201/gfx1200) → ROCm.** Ahora que hay
+    wheels de PyTorch ROCm para Windows, una RDNA4 expone `torch.cuda` (HIP) y
+    **YOLO/ViT/SAM corren en la GPU también en Windows** (antes quedaban en CPU
+    porque solo había DirectML). El `install_hint` es sensible al modelo: detecta
+    la arquitectura gfx y da el `pip install --index-url …/v2/gfx1201/ --pre
+    torch torchvision` correcto (gfx1200 para RX 9060).
+  - **iGPU AMD (Radeon 780M, Vega 8/11, 600M/700M/800M, "Radeon Graphics") →
+    DirectML en Windows** (ROCm no las soporta ahí: no están en la allowlist y
+    `HSA_OVERRIDE` no aplica en Windows). En **Linux** corren con ROCm spoofeando
+    una gfx soportada vía `HSA_OVERRIDE_GFX_VERSION` (9.0.0 Vega, 11.0.0 RDNA3,
+    10.3.0 RDNA2), que el hint ahora sugiere. `detect_gpus` clasifica RX 9000
+    como `dgpu` (ruta ROCm) y las iGPU como `igpu` (ruta DirectML).
+  - **CPU AMD (Ryzen/EPYC) como objetivo válido + ZenDNN/zentorch.** `detect_cpu`
+    reconoce el fabricante; `maybe_zentorch_compile()` acelera el torch path en
+    CPU AMD (best-effort, no rompe si falta zentorch). **Excepción a la política
+    de no-solo-CPU:** en una máquina AMD sin GPU utilizable CLARA ya **no aborta**
+    — corre en la CPU AMD y `--device cpu` está permitido (`reject_cpu_only` /
+    `require_acceleration` relajados solo para AMD; el veto sigue en no-AMD). Si
+    hay GPU AMD sin runtime, avisa pero no bloquea. El doctor/banner muestran la
+    CPU y el estado de zentorch.
+  - README, requirements.txt y docs/architecture.md actualizados a AMD-first.
+    +21 tests (RDNA4/iGPU/Vega, HSA override, CPU AMD, zentorch) — 64 en total.
+
 - **touch_gate: guarda espacial contra los toques fantasma de la atribución.**
   `touch_machine` atribuye cada toque a la jugadora más cercana **en metros**, con
   `MAX_ATTRIBUTION_DIST_M` laxo a propósito (el balón está 2-3 m de altura en el
