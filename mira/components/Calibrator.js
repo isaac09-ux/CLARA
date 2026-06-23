@@ -387,7 +387,7 @@ export default function Calibrator({
       const isCorner = r && r.corner !== null;
       ctx.beginPath();
       ctx.arc(m.x, m.y, 7 * S, 0, Math.PI * 2);
-      ctx.fillStyle = isCorner ? "#b87a6a" : "#5fd0d8";
+      ctx.fillStyle = isCorner ? "#f0006c" : "#5fd0d8";
       ctx.fill();
       ctx.lineWidth = 2 * S;
       ctx.strokeStyle = "#0a0a0a";
