@@ -2224,6 +2224,11 @@ if __name__ == "__main__":
                         "(no corre el análisis).")
     p.add_argument("--calibrate-frame", type=int, default=None,
                    help="Frame a usar en MIRA (default: el del medio del video).")
+    p.add_argument("--ui", action="store_true",
+                   help="Calibra con la MIRA WEB (Next.js en CLARA/mira): CLARA "
+                        "lanza el server, abre el navegador, auto-carga el frame "
+                        "y recibe el cal.json por el puente — todo en un comando. "
+                        "Requiere Node. Sin --ui, --calibrate usa la UI OpenCV.")
     p.add_argument("--court-model", default=None,
                    help="Modelo YOLO-pose de cancha para auto-calibracion. "
                         "Si se da, CLARA calibra sola; si falla, cae a "
@@ -2410,10 +2415,10 @@ if __name__ == "__main__":
     if (a.calibration is None and a.court_model is None and
             a.court_seg_model is None and not a.court_motion
             and a.court_sam is None and not a.court_consensus
-            and not (a.calibrate or a.calibrate_only)):
+            and not (a.calibrate or a.calibrate_only or a.ui)):
         p.error("Se requiere --calibration cal.json, --court-model, "
                 "--court-seg-model, --court-motion, --court-sam, "
-                "--court-consensus o --calibrate (MIRA)")
+                "--court-consensus, --calibrate (MIRA OpenCV) o --ui (MIRA web)")
     # Resolver los 3 ejes (ruleset/encuadre) con precedencia flag > categoría >
     # default. Falla ruidoso si --category no existe (no caer en 6/12 erróneo).
     try:
@@ -2426,15 +2431,22 @@ if __name__ == "__main__":
     print(f"[•] Categoría={category or '(default)'} · court_size={court_size_sel} "
           f"· players_per_side={players_per_side} · sides_in_frame={sides_in_frame} "
           f"· expected_tracks={sides_in_frame * players_per_side}")
-    # MIRA: calibrador manual integrado. Abre la UI, produce el cal.json y
-    # CLARA sigue con esa cal — un solo terminal (sin Node, sin 2º proceso).
-    if a.calibrate or a.calibrate_only:
+    # MIRA: calibrador integrado. Abre la UI (web con --ui, OpenCV con
+    # --calibrate), produce el cal.json y CLARA sigue con esa cal — un solo
+    # terminal.
+    if a.ui or a.calibrate or a.calibrate_only:
         import mira
         Path(a.out).mkdir(parents=True, exist_ok=True)
         cal_out = a.calibration or str(Path(a.out) / "cal_mira.json")
-        produced = mira.run_calibrator(
-            a.video, cal_out, half_court=(court_size_sel == "half"),
-            frame_idx=a.calibrate_frame, net_side=a.net_side)
+        half = (court_size_sel == "half")
+        if a.ui:
+            produced = mira.run_web_ui(
+                a.video, cal_out, half_court=half,
+                frame_idx=a.calibrate_frame, net_side=a.net_side)
+        else:
+            produced = mira.run_calibrator(
+                a.video, cal_out, half_court=half,
+                frame_idx=a.calibrate_frame, net_side=a.net_side)
         if produced is None:
             raise SystemExit("[MIRA] calibración cancelada — no se analiza.")
         a.calibration = produced

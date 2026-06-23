@@ -431,6 +431,90 @@ def run_calibrator(video_path, out_path, half_court=False, frame_idx=None,
     return out_path
 
 
+def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
+               net_side="far", port=3000):
+    """Lanza la MIRA web (Next.js en CLARA/mira), abre el navegador y espera a
+    que el calibrador escriba el cal.json vía el puente /api/save-cal.
+
+    Un solo terminal: extrae el frame, arranca `npm run dev` con las env vars
+    del puente (CLARA_CAL_OUT/FRAME/VIDEO_REF/HALF_COURT), abre el navegador y
+    bloquea hasta que aparezca el cal.json; luego apaga el server y devuelve la
+    ruta. Devuelve None si el server muere antes de calibrar.
+    """
+    import os
+    import subprocess
+    import time
+    import urllib.request
+    import webbrowser
+
+    mira_dir = Path(__file__).resolve().parent.parent / "mira"
+    if not (mira_dir / "package.json").exists():
+        raise RuntimeError(
+            f"No encuentro la MIRA web en {mira_dir}. ¿Se migró el repo? "
+            "Usa --calibrate (fallback OpenCV) si no.")
+    if not (mira_dir / "node_modules").exists():
+        raise RuntimeError(
+            f"Faltan dependencias de MIRA. Corre: (cd {mira_dir} && npm install)")
+
+    # 1. Extraer el frame y publicarlo para que MIRA lo auto-cargue.
+    cap = cv2.VideoCapture(str(video_path))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cur = frame_idx if frame_idx is not None else total // 2
+    cap.set(cv2.CAP_PROP_POS_FRAMES, cur)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok:
+        raise RuntimeError(f"No pude leer frame de {video_path}")
+    pub = mira_dir / "public" / "clara"
+    pub.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(pub / "frame.png"), frame)
+
+    # 2. Preparar la ruta de salida (borrar una previa para detectar la nueva).
+    cal_out = Path(cal_out).resolve()
+    cal_out.parent.mkdir(parents=True, exist_ok=True)
+    if cal_out.exists():
+        cal_out.unlink()
+
+    ts = int(time.time())
+    env = dict(os.environ,
+               CLARA_CAL_OUT=str(cal_out),
+               CLARA_FRAME_URL=f"/clara/frame.png?ts={ts}",  # cache-bust
+               CLARA_VIDEO_REF=Path(video_path).name,
+               CLARA_HALF_COURT="1" if half_court else "0")
+
+    # 3. Arrancar el server de Next (npm run dev). shell=True para npm.cmd en Win.
+    print(f"[MIRA-web] arrancando MIRA en {mira_dir} (puerto {port})...")
+    proc = subprocess.Popen("npm run dev", cwd=str(mira_dir), env=env,
+                            shell=True)
+    url = f"http://localhost:{port}"
+    try:
+        for _ in range(120):
+            if proc.poll() is not None:
+                raise RuntimeError("el server de MIRA terminó al arrancar "
+                                   "(revisa Node/npm).")
+            try:
+                urllib.request.urlopen(url, timeout=1)
+                break
+            except Exception:
+                time.sleep(1)
+        webbrowser.open(url)
+        print(f"[MIRA-web] abierto en {url}")
+        print("[MIRA-web] calibra y pulsa 'Guardar en CLARA'. Esperando...")
+        while not cal_out.exists():
+            if proc.poll() is not None:
+                print("[MIRA-web] el server se cerró antes de recibir el cal.")
+                return None
+            time.sleep(1)
+        print(f"[MIRA-web] cal recibido: {cal_out}")
+        return str(cal_out)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+
+
 def main():
     import device_utils
     device_utils.enable_utf8_stdout()
