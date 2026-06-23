@@ -94,3 +94,7 @@ google-genai>=1.0.0
 # son MUTUAMENTE EXCLUYENTES. Desinstala 'onnxruntime' antes de instalar otra
 # variante (pip uninstall onnxruntime). zentorch y los wheels torch-ROCm NO son
 # variantes de onnxruntime: conviven con la que elijas.
+
+# Optional: MIRA en ventana NATIVA (clara.py --ui). Sin pywebview, --ui cae al
+# navegador del sistema. La MIRA web (CLARA/mira) además requiere Node/npm.
+pywebview>=5.0

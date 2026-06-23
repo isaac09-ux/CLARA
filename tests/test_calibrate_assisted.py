@@ -144,8 +144,11 @@ class TestCalibrateAssisted(unittest.TestCase):
         # Deben ser idénticos a los iniciales debido al reset
         np.testing.assert_array_almost_equal(final_corners, self.corners)
 
-    @patch("court_segmentation.court_mask_from_result")
-    @patch("court_segmentation.mask_quality")
+    # Parchear DONDE se usan (calibrate_assisted los importó con `from ...
+    # import`, así que tiene su propia referencia; patchear court_segmentation.*
+    # no afectaría a la ya importada).
+    @patch("calibrate_assisted.court_mask_from_result")
+    @patch("calibrate_assisted.mask_quality")
     def test_seg_corners(self, mock_mask_quality, mock_court_mask):
         """_seg_corners retorna esquinas a partir de la predicción de YOLO."""
         mock_model = MagicMock()
@@ -203,16 +206,16 @@ class TestCalibrateAssisted(unittest.TestCase):
             self.assertEqual(data["seed_method"], "seg")
             self.assertEqual(len(data["corners_true"]), 4)
 
-    def test_save_training_example_mkdir_failure_returns_none(self):
-        """save_training_example maneja el error OSError si no se puede crear la carpeta y retorna None."""
+    @patch("calibrate_assisted.Path.mkdir", side_effect=OSError("permiso denegado"))
+    def test_save_training_example_mkdir_failure_returns_none(self, _mock_mkdir):
+        """save_training_example maneja el OSError al crear la carpeta y retorna
+        None. Mockeamos mkdir (en vez de una ruta 'imposible', que en Windows sí
+        es creable) para probar el manejo de error de forma portable."""
         frame = np.zeros((800, 1000, 3), dtype=np.uint8)
-        
-        # Usamos una ruta imposible o protegida
-        bad_dir = "/nonexistent_root_dir_abc_123/restricted"
         lp = ca.save_training_example(
             frame, self.corners, self.corners, self.court_size,
             "partido.mp4", frame_idx=0, half=False, side_view=False,
-            labels_dir=bad_dir
+            labels_dir="data/court_labels"
         )
         self.assertIsNone(lp)
 

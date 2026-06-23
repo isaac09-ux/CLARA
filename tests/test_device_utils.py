@@ -582,5 +582,48 @@ class TestAmdCpuTarget(unittest.TestCase):
             self.assertEqual(device_utils.cpu_install_hint(), ("", ""))
 
 
+class TestFreeTorchMemory(unittest.TestCase):
+    """free_torch_memory(): suelta la VRAM cacheada entre fases. Best-effort,
+    nunca lanza, y solo toca cuda cuando hay GPU."""
+
+    @staticmethod
+    def _fake_torch_cuda(available):
+        m = types.ModuleType("torch")
+        calls = []
+        m.cuda = types.SimpleNamespace(
+            is_available=lambda: available,
+            empty_cache=lambda: calls.append("empty"),
+        )
+        m.version = types.SimpleNamespace(hip=None)
+        m._empty_calls = calls
+        return m
+
+    def test_no_torch_is_noop(self):
+        with hardware(torch_mod="absent"):
+            device_utils.free_torch_memory()   # no raise
+
+    def test_empties_cache_when_cuda_available(self):
+        t = self._fake_torch_cuda(True)
+        with hardware(torch_mod=t):
+            device_utils.free_torch_memory()
+        self.assertEqual(t._empty_calls, ["empty"])
+
+    def test_skips_empty_when_no_cuda(self):
+        t = self._fake_torch_cuda(False)
+        with hardware(torch_mod=t):
+            device_utils.free_torch_memory()
+        self.assertEqual(t._empty_calls, [])
+
+    def test_swallows_empty_cache_errors(self):
+        m = types.ModuleType("torch")
+        def boom():
+            raise RuntimeError("driver hiccup")
+        m.cuda = types.SimpleNamespace(is_available=lambda: True,
+                                       empty_cache=boom)
+        m.version = types.SimpleNamespace(hip=None)
+        with hardware(torch_mod=m):
+            device_utils.free_torch_memory()   # no raise
+
+
 if __name__ == "__main__":
     unittest.main()

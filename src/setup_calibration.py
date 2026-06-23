@@ -41,12 +41,19 @@ def build_cal(points, video_path, frame_shape, half_court=False,
     # y=court_h.
     net_y = (court_h / 2.0 if not half_court
              else (0.0 if net_side == "far" else float(court_h)))
+    # pixel_corners en winding CANÓNICO [TL,TR,BR,BL] = lejana_izq, lejana_der,
+    # cercana_der, cercana_izq — igual que los generadores SAM/keypoints y que
+    # canonical_corners del gate. `points` viene en el orden inverso de
+    # CORNER_NAMES (cercana_izq…), así que lo revertimos. Sin esto,
+    # measure_reprojection_error (solo tolera rotación cíclica, NO reflexión)
+    # rechaza la cal (~267px) aunque la homografía sea correcta.
+    pixel_corners = src[::-1].astype(int).tolist()
     return {
         "video_reference": Path(video_path).name,
         "frame_shape": list(frame_shape[:2]),
         "court_size_m": [court_w, court_h],
         "pixels_per_meter": ppm,
-        "pixel_corners": src.astype(int).tolist(),
+        "pixel_corners": pixel_corners,
         "homography_matrix": H.tolist(),
         "half_court": half_court,
         "net_y": net_y,
