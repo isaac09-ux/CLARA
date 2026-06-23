@@ -48,6 +48,34 @@ def _preprocess_frame(frame_bgr):
     return resized.astype(np.float32) / 255.0
 
 
+def _check_compatible_model(session, model_path):
+    """Valida que el modelo encaje con el adapter ANTES de procesar.
+
+    El adapter alimenta UN solo input: la secuencia de 9 frames grayscale
+    288x512. Falla temprano y claro (en vez de reventar a mitad del run) si el
+    modelo no encaja: los VballNet RECURRENTES (V1c piden un input extra 'h0') o
+    los GRID (input 'clip' de 432x768) no son compatibles.
+    """
+    name = Path(model_path).name
+    inputs = session.get_inputs()
+    if len(inputs) > 1:
+        extra = [i.name for i in inputs[1:]]
+        raise ValueError(
+            f"Modelo VballNet incompatible: {name} pide inputs extra {extra} "
+            f"(recurrente tipo V1c con estado 'h0'). El adapter de CLARA solo "
+            f"soporta modelos de UN input. Usa uno single-input, p.ej. "
+            f"VballNetV1b_seq9_grayscale_best.onnx.")
+    shape = inputs[0].shape  # p.ej. ['batch', 9, 288, 512]
+    if (len(shape) >= 4 and isinstance(shape[-1], int)
+            and isinstance(shape[-2], int)
+            and (shape[-2], shape[-1]) != (MODEL_H, MODEL_W)):
+        raise ValueError(
+            f"Modelo VballNet incompatible: {name} espera input "
+            f"{shape[-2]}x{shape[-1]}, pero el adapter preprocesa a "
+            f"{MODEL_H}x{MODEL_W} (los modelos Grid usan otra resolución). Usa "
+            f"un VballNet seq9 288x512, p.ej. VballNetV1b_seq9_grayscale_best.onnx.")
+
+
 def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
                           orig_w=None, orig_h=None):
     """
@@ -90,6 +118,7 @@ class VballNetPredictor:
         """
         import device_utils
         self.session = device_utils.make_ort_session(model_path, prefer=device)
+        _check_compatible_model(self.session, model_path)
         self.input_name = self.session.get_inputs()[0].name
         self.threshold = threshold
         self.buffer = []
@@ -160,6 +189,7 @@ def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
     # OpenVINO — violaba el reparto iGPU+CPU justo en las máquinas objetivo.)
     import device_utils
     session = device_utils.make_ort_session(model_path, prefer=device)
+    _check_compatible_model(session, model_path)
     if verbose:
         print(f"[VballNet] Providers: {session.get_providers()}")
     input_name = session.get_inputs()[0].name
