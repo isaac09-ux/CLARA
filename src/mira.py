@@ -41,8 +41,12 @@ GRAB_RADIUS = 22          # px (coords ESCALADAS de la UI) para agarrar una marc
 LUPA_SIZE = 180           # lado del recuadro de la lupa (px de pantalla)
 LUPA_ZOOM = 5             # aumento de la lupa
 
-# Orden estricto de esquinas de CLARA.
+# Orden estricto de esquinas de CLARA (el de los puntos de referencia).
 CORNER_NAMES = ["cercana_izq", "cercana_der", "lejana_der", "lejana_izq"]
+# Winding CANÓNICO [TL,TR,BR,BL] para `pixel_corners` del cal.json — igual que
+# canonical_corners del gate y que los generadores SAM/keypoints (lejana=arriba,
+# cercana=abajo). El gate de reproyección rechaza el orden inverso.
+PIXEL_CORNER_ORDER = ["lejana_izq", "lejana_der", "cercana_der", "cercana_izq"]
 
 
 # ── Puntos de referencia ────────────────────────────────────────────────
@@ -131,17 +135,20 @@ def build_calibration(marks, frame_shape, half_court=False,
 
     court_w, court_h = 9, (9 if half_court else 18)
     cw, ch = court_w * ppm, court_h * ppm
-    corner_uv = [court_uv(p["s"], p["t"], ppm, half_court)
-                 for p in reference_points(half_court)[:4]]
+    # pixel_corners en winding CANÓNICO [TL,TR,BR,BL] = lejana_izq, lejana_der,
+    # cercana_der, cercana_izq — el MISMO orden que los generadores SAM/keypoints
+    # y que canonical_corners del gate. (setup_calibration usa el orden inverso,
+    # que el gate de reproyección —solo tolera rotación, no reflexión— rechaza.)
     mark_by_id = {m["id"]: m for m in marks}
     pixel_corners = []
-    for i, name in enumerate(CORNER_NAMES):
+    for name in PIXEL_CORNER_ORDER:
         m = mark_by_id.get(name)
         if m is not None:
             pixel_corners.append([int(round(m["x"])), int(round(m["y"]))])
         else:
-            p = cv2.perspectiveTransform(
-                np.float32([[corner_uv[i]]]), Hinv)[0][0]
+            rp = by_id[name]
+            uv = court_uv(rp["s"], rp["t"], ppm, half_court)
+            p = cv2.perspectiveTransform(np.float32([[uv]]), Hinv)[0][0]
             pixel_corners.append([int(round(p[0])), int(round(p[1]))])
 
     net_y = (court_h / 2.0 if not half_court
@@ -432,14 +439,17 @@ def run_calibrator(video_path, out_path, half_court=False, frame_idx=None,
 
 
 def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
-               net_side="far", port=3000):
-    """Lanza la MIRA web (Next.js en CLARA/mira), abre el navegador y espera a
-    que el calibrador escriba el cal.json vía el puente /api/save-cal.
+               net_side="far", port=None):
+    """Lanza la MIRA web (Next.js en CLARA/mira) en una VENTANA NATIVA
+    (pywebview) y espera a que el calibrador escriba el cal.json vía el puente
+    /api/save-cal.
 
     Un solo terminal: extrae el frame, arranca `npm run dev` con las env vars
-    del puente (CLARA_CAL_OUT/FRAME/VIDEO_REF/HALF_COURT), abre el navegador y
-    bloquea hasta que aparezca el cal.json; luego apaga el server y devuelve la
-    ruta. Devuelve None si el server muere antes de calibrar.
+    del puente (CLARA_CAL_OUT/FRAME/VIDEO_REF/HALF_COURT), abre MIRA en una
+    ventana de app (no en el navegador) y bloquea hasta que aparezca el
+    cal.json; luego cierra la ventana, apaga el server y devuelve la ruta.
+    Si pywebview no está, cae al navegador del sistema. Devuelve None si se
+    cierra sin calibrar o el server muere antes.
     """
     import os
     import subprocess
@@ -475,17 +485,28 @@ def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
     if cal_out.exists():
         cal_out.unlink()
 
+    # Puerto LIBRE: evita el auto-incremento de Next (si 3000 está ocupado se
+    # iría a 3001 y la ventana quedaría apuntando al puerto equivocado).
+    if port is None:
+        import socket
+        _s = socket.socket()
+        _s.bind(("127.0.0.1", 0))
+        port = _s.getsockname()[1]
+        _s.close()
+
     ts = int(time.time())
     env = dict(os.environ,
+               PORT=str(port),
                CLARA_CAL_OUT=str(cal_out),
                CLARA_FRAME_URL=f"/clara/frame.png?ts={ts}",  # cache-bust
                CLARA_VIDEO_REF=Path(video_path).name,
                CLARA_HALF_COURT="1" if half_court else "0")
 
-    # 3. Arrancar el server de Next (npm run dev). shell=True para npm.cmd en Win.
+    # 3. Arrancar Next en ESE puerto (shell=True para npm.cmd en Win; -p fuerza
+    # el puerto que ya validamos libre).
     print(f"[MIRA-web] arrancando MIRA en {mira_dir} (puerto {port})...")
-    proc = subprocess.Popen("npm run dev", cwd=str(mira_dir), env=env,
-                            shell=True)
+    proc = subprocess.Popen(f"npm run dev -- -p {port}", cwd=str(mira_dir),
+                            env=env, shell=True)
     url = f"http://localhost:{port}"
     try:
         for _ in range(120):
@@ -497,8 +518,48 @@ def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
                 break
             except Exception:
                 time.sleep(1)
+        # Abrir MIRA en una VENTANA NATIVA (pywebview) — se siente parte de
+        # CLARA, no una pestaña de navegador. Fallback al navegador si no está.
+        try:
+            import webview
+        except ImportError:
+            webview = None
+
+        if webview is not None:
+            import threading
+            print("[MIRA-web] abriendo MIRA en ventana nativa...")
+            print("[MIRA-web] calibra y pulsa 'Guardar en CLARA'.")
+            # maximized: usa toda la pantalla (en monitores chicos un tamaño
+            # fijo se salía). resizable para que el usuario la ajuste.
+            window = webview.create_window(
+                "MIRA — Calibrador de CLARA", url,
+                width=1440, height=920, resizable=True, maximized=True)
+
+            def _watch():
+                # Cierra la ventana automáticamente cuando llega el cal (o si el
+                # server muere), para devolver el control a CLARA sin que el
+                # usuario tenga que cerrar a mano.
+                while True:
+                    if cal_out.exists() or proc.poll() is not None:
+                        try:
+                            window.destroy()
+                        except Exception:
+                            pass
+                        return
+                    time.sleep(0.5)
+
+            threading.Thread(target=_watch, daemon=True).start()
+            webview.start()   # BLOQUEA hasta que la ventana se cierra
+            if cal_out.exists():
+                print(f"[MIRA-web] cal recibido: {cal_out}")
+                return str(cal_out)
+            print("[MIRA-web] ventana cerrada sin guardar cal.")
+            return None
+
+        # Fallback: navegador del sistema.
         webbrowser.open(url)
-        print(f"[MIRA-web] abierto en {url}")
+        print(f"[MIRA-web] abierto en {url} "
+              "(instala pywebview para ventana nativa)")
         print("[MIRA-web] calibra y pulsa 'Guardar en CLARA'. Esperando...")
         while not cal_out.exists():
             if proc.poll() is not None:

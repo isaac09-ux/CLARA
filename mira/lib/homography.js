@@ -219,6 +219,16 @@ export const CORNER_NAMES = [
   "lejana_izq",
 ];
 
+// Winding CANÓNICO [TL,TR,BR,BL] para pixel_corners del cal.json — igual que
+// canonical_corners del gate de CLARA y los generadores SAM/keypoints
+// (lejana=arriba, cercana=abajo). El gate de reproyección rechaza el inverso.
+export const PIXEL_CORNER_ORDER = [
+  "lejana_izq",
+  "lejana_der",
+  "cercana_der",
+  "cercana_izq",
+];
+
 export const CORNER_LABELS = [
   "Cercana izquierda",
   "Cercana derecha",
@@ -348,14 +358,19 @@ export function buildCalibration({
   const H = solveHomography(src, dst);
   const Hinv = invert3x3(H);
 
-  // pixel_corners: si la esquina se marcó, usa el píxel real; si no, se
-  // extrapola proyectando la esquina de espacio-cancha con H⁻¹.
-  const cornerUV = referenceCorners(halfCourt, ppm);
+  // pixel_corners en winding CANÓNICO [TL,TR,BR,BL] = lejana_izq, lejana_der,
+  // cercana_der, cercana_izq — el MISMO orden que canonical_corners del gate de
+  // CLARA y que los generadores SAM/keypoints. (El orden inverso de
+  // setup_calibration lo rechaza el gate de reproyección, que solo tolera
+  // rotación cíclica, no reflexión.) Si la esquina se marcó, usa el píxel real;
+  // si no, se extrapola proyectando la esquina de espacio-cancha con H⁻¹.
   const markById = Object.fromEntries(marks.map((m) => [m.id, m]));
-  const pixel_corners = CORNER_NAMES.map((id, i) => {
+  const pixel_corners = PIXEL_CORNER_ORDER.map((id) => {
     const m = markById[id];
     if (m) return [Math.round(m.x), Math.round(m.y)];
-    const [px, py] = projectPoint(Hinv, cornerUV[i][0], cornerUV[i][1]);
+    const rp = byId[id];
+    const uv = courtPointUV(halfCourt, ppm, rp.s, rp.t);
+    const [px, py] = projectPoint(Hinv, uv[0], uv[1]);
     return [Math.round(px), Math.round(py)];
   });
 

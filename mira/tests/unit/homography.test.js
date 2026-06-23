@@ -262,8 +262,9 @@ describe("buildCalibration con puntos flexibles", () => {
       ppm: 40,
     });
     expect(cal.pixel_corners).toHaveLength(4);
-    // La esquina extrapolada (índice 3, lejana_izq) debe ser entero finito.
-    const [lx, ly] = cal.pixel_corners[3];
+    // pixel_corners en winding canónico [lejana_izq, lejana_der, cercana_der,
+    // cercana_izq] → la esquina extrapolada (lejana_izq) es el índice 0.
+    const [lx, ly] = cal.pixel_corners[0];
     expect(Number.isInteger(lx)).toBe(true);
     expect(Number.isInteger(ly)).toBe(true);
     expect(Number.isFinite(lx)).toBe(true);
