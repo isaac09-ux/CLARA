@@ -264,6 +264,29 @@ def _ort():
         return None
 
 
+def free_torch_memory():
+    """Libera la VRAM cacheada de torch entre fases del pipeline.
+
+    El caching allocator de PyTorch retiene como *reservada* la memoria de un
+    modelo aunque ese modelo ya saliera de scope. Sin esto, el pico de una fase
+    (p.ej. SAM3 o LocateAnything-3B en la calibración, ~3-6 GB) sigue ocupando
+    VRAM durante el tracking, y dos fases pesadas pueden sumar en vez de
+    solaparse — el riesgo real en GPUs de 8 GB. Llamar en las fronteras de fase
+    (calibración → tracking). `gc.collect()` primero para soltar los objetos sin
+    referencia antes de devolver sus bloques. Best-effort, nunca lanza.
+    """
+    import gc
+    gc.collect()
+    torch = _torch()
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 # Política fija: CLARA SIEMPRE reparte iGPU+CPU. 'gpu' es el modo que EXIGE la
 # GPU (no cae a CPU en silencio) y deja el resto del pipeline en la CPU. NO es
 # configurable: este es el único valor que produce normalize_prefer().

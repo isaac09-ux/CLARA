@@ -159,6 +159,22 @@ class NVIDIALocator:
         except Exception as e:
             print(f"⚠ [nvidia] Error cargando modelo: {e}. Usando fallback heurístico.")
 
+    def unload(self):
+        """Libera el modelo 3B (~6 GB en fp16) de la GPU/RAM.
+
+        Se llama tras el grounding y ANTES de cargar SAM, para que el pico de
+        VRAM de la calibración sea max(Locate, SAM) en vez de su suma — clave
+        para que el consenso quepa en una GPU de 8 GB. Best-effort.
+        """
+        self.model = None
+        self.processor = None
+        self.tokenizer = None
+        try:
+            import device_utils
+            device_utils.free_torch_memory()
+        except Exception:
+            pass
+
     def get_line_boxes(self, frame, prompts=["volleyball court baseline", "volleyball court sideline", "net"]):
         from PIL import Image
         import torch
@@ -411,14 +427,7 @@ class HybridCalibrationOrchestrator:
         self.judge = Gemma4Judge()
         self.client = ClaraServiceClient() # Intento de conexión al daemon
 
-    def _lazy_load(self):
-        # 0. Si el daemon está vivo, no cargamos nada local
-        if self.client.is_alive():
-            print("⚡ [orchestrator] Usando CLARA Service (IA persistente en background).")
-            return
-
-        if self.locator is None:
-            self.locator = NVIDIALocator(self.locator_model_path)
+    def _load_segmenter(self):
         if self.segmenter is None:
             import device_utils
             weights = resolver_pesos_sam(self.segmenter_weights_path)
@@ -427,19 +436,31 @@ class HybridCalibrationOrchestrator:
             self.silo = SAMSiloProcessor(self.segmenter)
 
     def calibrate_industrial(self, frame, ppm=40):
-        self._lazy_load()
-        
-        # 1. NVIDIA Locate (Grounding)
-        if self.client.is_alive():
+        # Si el daemon está vivo, la IA persiste en otro proceso: no cargamos
+        # nada local (ver ClaraServiceClient).
+        use_daemon = self.client.is_alive()
+        if use_daemon:
+            print("⚡ [orchestrator] Usando CLARA Service (IA persistente en background).")
+
+        # 1. NVIDIA Locate (Grounding). En modo local, liberamos el modelo 3B
+        # (~6 GB) ANTES de cargar SAM: así el pico de VRAM es max(Locate, SAM)
+        # y no su suma (~9 GB) — el único camino de CLARA que, sin esto, se
+        # pasa de 8 GB.
+        if use_daemon:
             line_boxes = self.client.locate(frame, prompts=["volleyball court baseline", "volleyball court sideline", "net"])
         else:
+            if self.locator is None:
+                self.locator = NVIDIALocator(self.locator_model_path)
             line_boxes = self.locator.get_line_boxes(frame)
-        
-        # 2. SAM Refinement (Mask)
-        if self.client.is_alive():
+            self.locator.unload()
+            self.locator = None
+
+        # 2. SAM Refinement (Mask) — se carga lazy, ya con el locator liberado.
+        if use_daemon:
             # El daemon devuelve la máscara ya procesada
             clean_mask = self.client.segment(frame, prompt=line_boxes.tolist() if line_boxes is not None else "volleyball court")
         else:
+            self._load_segmenter()
             clean_mask = self.silo.segment_from_boxes(frame, line_boxes)
         
         # 3. VALIDACIÓN GEOMÉTRICA (Senior Computer Vision Logic)

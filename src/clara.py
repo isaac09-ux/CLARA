@@ -987,6 +987,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # basura silenciosos en el marco de coordenadas equivocado.
     validate_calibration(cal, source=cal_src, frame=gate_frame,
                          max_reproj_px=max_reproj)
+    # Fin de la fase de calibración. Suelta la VRAM que reservaron SAM3 /
+    # LocateAnything (el caching allocator de torch la retiene aunque el modelo
+    # ya salió de scope) para que el tracking arranque con la GPU limpia — clave
+    # en GPUs de 8 GB, donde calibración + tracking no deben sumar.
+    device_utils.free_torch_memory()
     H = np.array(cal["homography_matrix"])
     # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
     # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
@@ -2208,6 +2213,17 @@ if __name__ == "__main__":
     p.add_argument("--calibration", default=None,
                    help="cal.json manual (de MIRA). Opcional si se usa "
                         "--court-model.")
+    p.add_argument("--calibrate", action="store_true",
+                   help="Abre MIRA (calibrador manual integrado) sobre el video "
+                        "ANTES de analizar: marcas 4+ puntos, verificas en vivo, "
+                        "y CLARA sigue con esa cal — todo en un solo terminal. "
+                        "El cal.json se escribe en --calibration (si se dio) o en "
+                        "<out>/cal_mira.json.")
+    p.add_argument("--calibrate-only", action="store_true",
+                   help="Como --calibrate pero termina al guardar el cal.json "
+                        "(no corre el análisis).")
+    p.add_argument("--calibrate-frame", type=int, default=None,
+                   help="Frame a usar en MIRA (default: el del medio del video).")
     p.add_argument("--court-model", default=None,
                    help="Modelo YOLO-pose de cancha para auto-calibracion. "
                         "Si se da, CLARA calibra sola; si falla, cae a "
@@ -2393,10 +2409,11 @@ if __name__ == "__main__":
                 "--device-check)")
     if (a.calibration is None and a.court_model is None and
             a.court_seg_model is None and not a.court_motion
-            and a.court_sam is None and not a.court_consensus):
+            and a.court_sam is None and not a.court_consensus
+            and not (a.calibrate or a.calibrate_only)):
         p.error("Se requiere --calibration cal.json, --court-model, "
-                "--court-seg-model, --court-motion, --court-sam o "
-                "--court-consensus")
+                "--court-seg-model, --court-motion, --court-sam, "
+                "--court-consensus o --calibrate (MIRA)")
     # Resolver los 3 ejes (ruleset/encuadre) con precedencia flag > categoría >
     # default. Falla ruidoso si --category no existe (no caer en 6/12 erróneo).
     try:
@@ -2409,6 +2426,21 @@ if __name__ == "__main__":
     print(f"[•] Categoría={category or '(default)'} · court_size={court_size_sel} "
           f"· players_per_side={players_per_side} · sides_in_frame={sides_in_frame} "
           f"· expected_tracks={sides_in_frame * players_per_side}")
+    # MIRA: calibrador manual integrado. Abre la UI, produce el cal.json y
+    # CLARA sigue con esa cal — un solo terminal (sin Node, sin 2º proceso).
+    if a.calibrate or a.calibrate_only:
+        import mira
+        Path(a.out).mkdir(parents=True, exist_ok=True)
+        cal_out = a.calibration or str(Path(a.out) / "cal_mira.json")
+        produced = mira.run_calibrator(
+            a.video, cal_out, half_court=(court_size_sel == "half"),
+            frame_idx=a.calibrate_frame, net_side=a.net_side)
+        if produced is None:
+            raise SystemExit("[MIRA] calibración cancelada — no se analiza.")
+        a.calibration = produced
+        if a.calibrate_only:
+            print(f"[MIRA] listo: {produced} (--calibrate-only: no analizo).")
+            raise SystemExit(0)
     try:
         run(a.video, a.calibration, a.out, a.stride,
             a.person_conf, a.ball_conf,
