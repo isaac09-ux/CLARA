@@ -278,11 +278,25 @@ def gate_attributed_touches(touches, raw_tracks, fps,
         kp, sc, bbox = got
         ratio, verdict, cc = gate_touch((bx, by), kp, bbox, kp_conf=sc,
                                         accept=accept, reject=reject)
-        
+
         # Penalización por Kalman (interpolación): proporcional al gap.
         # Un frame a 1-2 frames de una detección real → penalización leve (~0.85).
         # Un frame a 15 frames de distancia → penalización fuerte (~0.30).
         # Cae a ×0.6 fijo si el JSON no trae gap_frames (compatibilidad hacia atrás).
+        #
+        # NO es un doble conteo con _interpolation_confidence() de ball_tracker:
+        # aquélla alimenta el campo `conf` del ball_track (usado en touch_machine
+        # SÓLO como desempate por frame, reconstruct_ball), mientras que esto
+        # penaliza `contact_confidence` (cc) — distancia balón→cuerpo EN PÍXELES.
+        # Son DIMENSIONES distintas (calidad de detección vs. proximidad espacial)
+        # y NINGUNA decide el rechazo: el reject lo dicta `verdict` (abajo), no cc.
+        # cc es anotación informativa. Por eso conviven sin sobre-penalizar.
+        #
+        # DEUDA CONOCIDA: hoy la rama proporcional está MUERTA en el pipeline real
+        # — clara.py NO serializa gap_frames en ball_track y touch_machine no lo
+        # arrastra al toque, así que t.get("gap_frames") es siempre None y SIEMPRE
+        # cae al ×0.6 fijo. Si se quiere reactivar el decaimiento por gap, hay que
+        # propagar gap_frames clara.py→ball_track→touch (ver reporte Fase 2).
         if t.get("is_interpolated", False):
             gap = t.get("gap_frames", None)
             if gap is not None and gap > 0:
