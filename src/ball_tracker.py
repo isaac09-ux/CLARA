@@ -138,10 +138,18 @@ def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
     return round(max(min_conf, min(max_conf, decay)), 3)
 
 
-def filter_ball_detections(detections, fps=30, max_gap=10):
+def filter_ball_detections(detections, fps=30):
     """
     Toma una lista de detecciones crudas y devuelve la trayectoria suavizada/interpolada.
     detections: list of dicts with 'frame', 'img_x', 'img_y'
+
+    Punto de verdad ÚNICO para el corte de hueco: MAX_MISSED_FRAMES, aplicado por
+    BallKalmanTracker.predict() cuando devuelve (None, None) (el bucle de abajo
+    descarta ese frame con `continue`). El antiguo parámetro `max_gap=10` era una
+    perilla MUERTA:
+    ningún llamador lo pasaba y el cuerpo de la función nunca lo leía: sólo
+    sugería un segundo corte que no existía. Eliminado para no tener dos perillas
+    que aparenten controlar lo mismo.
     """
     if not detections:
         return []
