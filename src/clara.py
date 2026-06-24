@@ -1211,15 +1211,31 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     current_audit_future = None
     current_score = cal.get("auto_calibration", {}).get("interior_score", 0.7)
 
+    # Guarda de la invariante de ByteTrack: el filtro de Kalman INTERNO de
+    # jugadoras predice por IoU asumiendo frames CONSECUTIVOS. Si alguien
+    # reintrodujera vid_stride/salto de frames a la entrada del tracker, los
+    # tracks se fragmentarían EN SILENCIO (sin error, solo IDs de más). Este
+    # contador exige que cada frame que entra a person_model.track avance de a
+    # 1. El submuestreo para analítica va DESPUÉS (frame_idx % stride, abajo).
+    _last_tracked_frame = -1
+
     try:
         for frame_idx in range(total_frames):
             frame_img = reader.get()
             if frame_img is None:
                 break
 
+            # No saltar frames hacia el tracker: rompería la asociación del
+            # Kalman de ByteTrack sin avisar. Ver comentario de _last_tracked_frame.
+            assert frame_idx == _last_tracked_frame + 1, (
+                f"ByteTrack recibió frames no consecutivos "
+                f"({_last_tracked_frame} → {frame_idx}): el Kalman de jugadoras "
+                f"fragmenta tracks en silencio. ¿Se coló un vid_stride/salto?")
+            _last_tracked_frame = frame_idx
+
             # Disparo paralelo de inferencia (CPU vs GPU/DML)
             # 1. YOLO Tracker (Estado secuencial)
-            future_yolo = executor.submit(person_model.track, frame_img, 
+            future_yolo = executor.submit(person_model.track, frame_img,
                                           persist=True, tracker=tracker_arg,
                                           classes=classes_to_track,
                                           conf=min(person_conf, ball_conf),
