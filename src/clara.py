@@ -1211,6 +1211,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     current_audit_future = None
     current_score = cal.get("auto_calibration", {}).get("interior_score", 0.7)
 
+    # ── Invariante de ByteTrack: frames CONSECUTIVOS ──────────────────────
+    # El Kalman interno de ByteTrack asocia detecciones por IoU asumiendo que ve
+    # TODOS los frames del video, en orden. Si alguien reintroduce un salto
+    # (vid_stride, o un `continue` que decime frames ANTES de person_model.track),
+    # la jugadora se desplaza ~stride veces más en píxeles entre dos frames vistos,
+    # el IoU cae por debajo de match_thresh y ByteTrack le inventa un ID nuevo →
+    # tracks fragmentados. Lo peor: ocurre EN SILENCIO. Este contador convierte
+    # cualquier salto futuro en un fallo ruidoso (ver guardia antes del submit).
+    _prev_tracked_idx = -1
+
     try:
         for frame_idx in range(total_frames):
             frame_img = reader.get()
@@ -1219,7 +1229,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
             # Disparo paralelo de inferencia (CPU vs GPU/DML)
             # 1. YOLO Tracker (Estado secuencial)
-            future_yolo = executor.submit(person_model.track, frame_img, 
+            # Guardia de la invariante de arriba: NO saltarse frames antes del
+            # tracker. Si esto revienta, alguien metió un decimado/vid_stride que
+            # rompería en silencio la asociación del Kalman interno de jugadoras.
+            if frame_idx != _prev_tracked_idx + 1:
+                raise RuntimeError(
+                    f"ByteTrack recibió frames NO consecutivos "
+                    f"({_prev_tracked_idx} → {frame_idx}): saltar frames rompe en "
+                    f"silencio la asociación del Kalman interno de jugadoras (el IoU "
+                    f"cae < match_thresh → IDs nuevos). No introducir vid_stride ni "
+                    f"decimar frames antes de person_model.track; el submuestreo "
+                    f"para analítica va DESPUÉS, dentro del loop."
+                )
+            _prev_tracked_idx = frame_idx
+            future_yolo = executor.submit(person_model.track, frame_img,
                                           persist=True, tracker=tracker_arg,
                                           classes=classes_to_track,
                                           conf=min(person_conf, ball_conf),
