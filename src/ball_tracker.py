@@ -138,10 +138,16 @@ def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
     return round(max(min_conf, min(max_conf, decay)), 3)
 
 
-def filter_ball_detections(detections, fps=30, max_gap=10):
+def filter_ball_detections(detections, fps=30):
     """
     Toma una lista de detecciones crudas y devuelve la trayectoria suavizada/interpolada.
     detections: list of dicts with 'frame', 'img_x', 'img_y'
+
+    El corte de huecos tiene UN solo punto de verdad: MAX_MISSED_FRAMES (el
+    tracker deja de interpolar vía predict()→None). El viejo parámetro `max_gap`
+    de esta firma estaba MUERTO (nunca se leía en el cuerpo) y sugería un segundo
+    corte redundante a 10 frames que no existía — eliminado para no tener dos
+    perillas pisándose.
     """
     if not detections:
         return []
