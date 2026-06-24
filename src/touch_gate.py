@@ -279,17 +279,27 @@ def gate_attributed_touches(touches, raw_tracks, fps,
         ratio, verdict, cc = gate_touch((bx, by), kp, bbox, kp_conf=sc,
                                         accept=accept, reject=reject)
         
-        # Penalización por Kalman (interpolación): proporcional al gap.
-        # Un frame a 1-2 frames de una detección real → penalización leve (~0.85).
-        # Un frame a 15 frames de distancia → penalización fuerte (~0.30).
-        # Cae a ×0.6 fijo si el JSON no trae gap_frames (compatibilidad hacia atrás).
+        # Penalización por interpolación de Kalman, sobre contact_confidence.
+        # NO se compone con _interpolation_confidence de ball_tracker: ésa vive en
+        # ball_track["conf"] y sólo es desempate por-frame en reconstruct_ball;
+        # NUNCA llega al toque. No hay doble conteo: son cantidades distintas.
+        #
+        # DEUDA CONOCIDA (Fase 2 — hardening del Kalman): los toques que produce
+        # touch_machine.detect_touches NO llevan 'gap_frames', así que
+        # `t.get("gap_frames")` es siempre None → la rama exponencial de abajo
+        # está INERTE y SIEMPRE se aplica el ×0.6 fijo. La penalización
+        # "proporcional al gap" que se anunciaba aquí no ocurre hoy. Se conserva la
+        # rama por si un productor futuro propaga gap_frames al toque.
+        # Además, OJO: cc sólo alimenta contact_confidence (metadato reportado);
+        # NO decide el conteo ni la atribución de toques — eso lo hace
+        # verdict=="reject", derivado del ratio en píxeles, independiente de cc.
         if t.get("is_interpolated", False):
             gap = t.get("gap_frames", None)
             if gap is not None and gap > 0:
-                # decaimiento exponencial: half-life de 4 frames
+                # decaimiento exponencial (half-life ~4.3 frames). Inactivo hoy.
                 cc *= max(0.30, 0.85 ** gap)
             else:
-                cc *= 0.6  # fallback para JSONs viejos sin gap_frames
+                cc *= 0.6  # RUTA REAL hoy: gap_frames no se propaga al toque
             
         t["gate_ratio"] = round(ratio, 3) if ratio != float("inf") else None
         t["gate_verdict"] = verdict

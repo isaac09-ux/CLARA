@@ -131,6 +131,12 @@ def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
 
     Un frame a 1 frame de distancia de una detección real → conf ~0.80.
     Un frame a gap_frames=10 de distancia → conf ~0.25 (mínimo).
+
+    NOTA (Fase 2): esta salida cae en ball_track["conf"] y touch_machine la usa
+    SÓLO como desempate por-frame en reconstruct_ball (elegir la detección de
+    mayor conf cuando hay varias en el mismo frame). NO se propaga al toque ni se
+    convierte en contact_confidence, así que NO se compone con la penalización por
+    gap de touch_gate (son cantidades distintas; no hay doble penalización).
     """
     if gap_frames <= 0:
         return 1.0
