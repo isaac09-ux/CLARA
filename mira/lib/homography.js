@@ -391,6 +391,15 @@ export function buildCalibration({
       };
     });
 
+  // Todas las marcas que el usuario REALMENTE clicó (esquinas + internos), con
+  // su id de punto de referencia. Distinto de pixel_corners: ahí las esquinas
+  // no marcadas van EXTRAPOLADAS (proyectadas con H⁻¹), así que medir cobertura
+  // sobre pixel_corners mentiría (siempre da cancha completa). cal_diagnose usa
+  // marked_points para saber cuánto del campo abarcan tus clics de verdad.
+  const marked_points = marks
+    .filter((m) => byId[m.id])
+    .map((m) => ({ name: m.id, pixel: [Math.round(m.x), Math.round(m.y)] }));
+
   const cal = {
     _comment:
       "Generado con MIRA — calibrador de CLARA. Verificado visualmente antes de exportar.",
@@ -404,6 +413,7 @@ export function buildCalibration({
     court_horizon_y: null,
     max_person_height_ratio: 0.55,
     max_person_width_ratio: 0.4,
+    marked_points,
   };
   // Solo se agrega cuando hay puntos no-esquina, para que el caso clásico de
   // 4 esquinas produzca exactamente el mismo JSON de antes.

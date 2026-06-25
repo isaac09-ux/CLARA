@@ -68,6 +68,26 @@ export default function Calibrator({
   const catalog = referencePoints(halfCourt);
   const markById = Object.fromEntries(marks.map((m) => [m.id, m]));
 
+  // ── Cobertura/anclaje de los puntos marcados ─────────────
+  // Una homografía solo es fiable DENTRO del área que abarcan sus puntos: el
+  // perímetro fuera de ese span se EXTRAPOLA y, en perspectiva, amplifica el
+  // error de marcado (puntos amontonados en el centro → bordes inventados). Se
+  // mide cuánto del largo (t = profundidad) y ancho (s) cubren las marcas para
+  // avisar cuando están apretadas (p. ej. solo la franja de ataque).
+  const refByIdCat = Object.fromEntries(catalog.map((p) => [p.id, p]));
+  const stMarks = marks.map((m) => refByIdCat[m.id]).filter(Boolean);
+  const tVals = stMarks.map((r) => r.t);
+  const sVals = stMarks.map((r) => r.s);
+  const minT = tVals.length ? Math.min(...tVals) : 0;
+  const maxT = tVals.length ? Math.max(...tVals) : 0;
+  const sSpan = sVals.length ? Math.max(...sVals) - Math.min(...sVals) : 0;
+  const depthPct = Math.round((maxT - minT) * 100);
+  // Bien anclado: las marcas tocan (casi) ambas líneas de fondo y todo el ancho,
+  // así nada del perímetro se extrapola.
+  const wellAnchored =
+    stMarks.length >= 4 && minT <= 0.1 && maxT >= 0.9 && sSpan >= 0.9;
+  const lowSpan = stMarks.length >= 4 && !wellAnchored;
+
   // Flag para evitar setState si la imagen termina de decodificar después
   // del unmount (típico al cambiar de pestaña mientras carga).
   const mountedRef = useRef(true);
@@ -362,18 +382,51 @@ export default function Calibrator({
           const H = solveHomography(src, dst);
           const Hinv = invert3x3(H);
           const lines = courtLines(halfCourt, ppm);
-          ctx.strokeStyle = "#5fd0d8";
-          ctx.lineWidth = 2.5 * S;
+          // Clasifica cada segmento: SOPORTADO (dentro del span de las marcas en
+          // coords de cancha) vs EXTRAPOLADO (fuera). El extrapolado se dibuja
+          // ámbar punteado: así se VE qué parte la está inventando la H y no se
+          // confía en un perímetro que en perspectiva amplifica el error.
+          const stm = marks.map((m) => refById[m.id]).filter(Boolean);
+          const tv = stm.map((r) => r.t);
+          const sv = stm.map((r) => r.s);
+          const minTs = tv.length ? Math.min(...tv) : 0;
+          const maxTs = tv.length ? Math.max(...tv) : 1;
+          const minSs = sv.length ? Math.min(...sv) : 0;
+          const maxSs = sv.length ? Math.max(...sv) : 1;
+          const cwp = 9 * ppm;
+          const chp = (halfCourt ? 9 : 18) * ppm;
+          const tol = 0.03;
+          const supported = (x, y) => {
+            const s = x / cwp;
+            const t = 1 - y / chp; // inverso de courtPointUV
+            return (
+              s >= minSs - tol &&
+              s <= maxSs + tol &&
+              t >= minTs - tol &&
+              t <= maxTs + tol
+            );
+          };
           ctx.shadowColor = "rgba(0,0,0,0.6)";
           ctx.shadowBlur = 3 * S;
           lines.forEach(([a, b]) => {
             const [ax, ay] = projectPoint(Hinv, a[0], a[1]);
             const [bx, by] = projectPoint(Hinv, b[0], b[1]);
+            const extrap = !(supported(a[0], a[1]) && supported(b[0], b[1]));
             ctx.beginPath();
             ctx.moveTo(ax, ay);
             ctx.lineTo(bx, by);
+            if (extrap) {
+              ctx.strokeStyle = "#f0a020"; // ámbar = tramo extrapolado (inventado)
+              ctx.lineWidth = 2 * S;
+              ctx.setLineDash([7 * S, 5 * S]);
+            } else {
+              ctx.strokeStyle = "#5fd0d8"; // cian = tramo soportado por las marcas
+              ctx.lineWidth = 2.5 * S;
+              ctx.setLineDash([]);
+            }
             ctx.stroke();
           });
+          ctx.setLineDash([]);
           ctx.shadowBlur = 0;
         }
       } catch {
@@ -877,12 +930,28 @@ export default function Calibrator({
           <div className="verify">
             {ready ? (
               <p className="verify-ok">
-                ✓ Cancha proyectada en cian. Verifica que calce con las líneas
-                reales antes de exportar — si no, arrastra los puntos.
+                ✓ Cancha proyectada. Lo <strong>cian</strong> está apoyado en tus
+                marcas; lo <strong>ámbar punteado</strong> es extrapolado
+                (inventado). Verifica que calce con las líneas reales.
               </p>
             ) : (
               <p className="verify-wait">
                 Faltan {missing} punto{missing === 1 ? "" : "s"} (mínimo 4).
+              </p>
+            )}
+            {lowSpan && (
+              <p className="verify-span">
+                ⚠ Tus puntos cubren solo <strong>{depthPct}%</strong> del largo de
+                la cancha. El perímetro (ámbar punteado) se extrapola y puede
+                salir "detrás" de la cancha. Marca <strong>esquinas</strong> o
+                puntos de <strong>fondo</strong> visibles para anclar más
+                profundidad.
+              </p>
+            )}
+            {wellAnchored && (
+              <p className="verify-ok">
+                ✓ Buen anclaje — cubres {depthPct}% del largo, casi nada se
+                extrapola.
               </p>
             )}
             {claraSession && (
@@ -1130,6 +1199,16 @@ export default function Calibrator({
         }
         .verify-wait {
           color: var(--text-dim);
+        }
+        .verify-span {
+          font-size: 12px;
+          line-height: 1.6;
+          margin-bottom: 14px;
+          padding: 8px 10px;
+          border-radius: 6px;
+          color: #f0a020;
+          background: rgba(240, 160, 32, 0.1);
+          border: 1px solid rgba(240, 160, 32, 0.4);
         }
         .muted {
           color: var(--text-dim);

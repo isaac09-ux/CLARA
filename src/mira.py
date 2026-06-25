@@ -165,6 +165,13 @@ def build_calibration(marks, frame_shape, half_court=False,
         "homography_matrix": H.tolist(),
         "half_court": half_court,
         "net_y": net_y,
+        # Marcas REALES (esquinas + internos): a diferencia de pixel_corners
+        # —donde las esquinas no marcadas van extrapoladas— esto deja medir la
+        # COBERTURA real del campo (cal_diagnose). Ver [[homography.js]].
+        "marked_points": [
+            {"name": m["id"], "pixel": [int(round(m["x"])), int(round(m["y"]))]}
+            for m in marks if m["id"] in by_id
+        ],
     }
     ref = [m for m in marks if by_id[m["id"]]["corner"] is None]
     if ref:
