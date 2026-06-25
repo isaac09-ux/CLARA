@@ -118,7 +118,9 @@ PROMPT_DESTILACION_TMPL = """A continuacion tienes DOS fuentes sobre el MISMO cl
 
 REGLAS:
 - Para cada afirmacion relevante del analisis previo decide si las MEDICIONES
-  la CONFIRMAN, la REFUTAN o NO_PERMITEN_EVALUARLA, citando el dato que usaste.
+  la CONFIRMAN, la REFUTAN o NO_PERMITEN_EVALUARLA, citando el dato que usaste,
+  y LISTALA en el bloque "cruce_metrico" (confirmadas / refutadas / no_evaluables).
+  NO escribas conteos numericos: el sistema los calcula contando las listas.
 - Si las metricas contradicen al scout visual, gana el dato medido (y dilo).
   Lo no evaluable con metricas se conserva como inferencia de confianza baja,
   no se borra.
@@ -148,7 +150,12 @@ Responde UNICAMENTE con un objeto JSON valido con esta estructura EXACTA:
   "jugadoras_a_neutralizar": [{{"dorsal": "...", "razon": "por que es peligrosa segun ambas fuentes", "como": "como anularla"}}],
   "jugadoras_a_atacar": [{{"dorsal": "...", "razon": "eslabon debil a explotar"}}],
   "recomendaciones_tacticas": ["acciones concretas basadas en los datos"],
-  "limitaciones": "que NO se puede concluir + lista de afirmaciones del analisis previo CONFIRMADAS / REFUTADAS / NO EVALUABLES por las metricas"
+  "limitaciones": "que NO se puede concluir de estas metricas y advertencias de confianza",
+  "cruce_metrico": {{
+    "confirmadas": ["afirmacion del scout visual que las metricas CONFIRMAN (cita el dato)"],
+    "refutadas": ["afirmacion que las metricas REFUTAN (cita el dato)"],
+    "no_evaluables": ["afirmacion que las metricas NO permiten evaluar con los datos"]
+  }}
 }}"""
 
 
@@ -710,6 +717,25 @@ def main():
     # (ball_detection_rate / quality / dorsales corroborados). Solo BAJA.
     scouting, dorsales_no_corrob = regrabar_confianza(data, scouting)
 
+    # Tally del cruce métrico (modo destilación): los CONTEOS los deriva Python
+    # con len() — NO se confía en los enteros que escriba el LLM.
+    cruce = None
+    if vlm is not None and isinstance(scouting, dict):
+        cm = scouting.get("cruce_metrico")
+        if isinstance(cm, dict):
+            def _n(k):
+                v = cm.get(k)
+                return len(v) if isinstance(v, list) else 0
+            cf, rf, ne = _n("confirmadas"), _n("refutadas"), _n("no_evaluables")
+            tot = cf + rf + ne
+            cruce = {"confirmadas": cf, "refutadas": rf, "no_evaluables": ne,
+                     "total": tot,
+                     "resumen": (f"{cf} de {tot} afirmaciones del análisis previo "
+                                 f"sobreviven el cruce métrico ({rf} refutadas, "
+                                 f"{ne} no evaluables)" if tot
+                                 else "sin afirmaciones cruzables")}
+            print(f"[clara_reason] cruce métrico: {cruce['resumen']}")
+
     out = {
         # source FIJO en CLARA-REASON en todos los modos: LUCÍA solo conoce
         # CLARA-VLM y CLARA-REASON; la destilación se distingue por metadata.
@@ -725,6 +751,7 @@ def main():
             "metricas_de": src.name,
             "confianza_regrabada": True,
             "dorsales_no_corroborados": dorsales_no_corrob,
+            "cruce_metrico": cruce,
         },
         "scouting": scouting,
     }

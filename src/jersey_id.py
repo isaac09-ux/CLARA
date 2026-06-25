@@ -324,7 +324,7 @@ class GlmOcrEngine:
         pref = str(device or "auto").strip().lower()
         if self._device == "cpu" and pref in ("auto", "gpu", "dml", "directml"):
             try:
-                import torch_directml
+                import torch_directml  # type: ignore[import]
                 if torch_directml.is_available():
                     self._dml = torch_directml.device()
                     self._device = self._dml  # objeto device, no string
@@ -371,7 +371,7 @@ class GlmOcrEngine:
         # gracia si torchao no está.
         if is_cpu and cpu_quantize:
             try:
-                from torchao.quantization import (
+                from torchao.quantization import (  # type: ignore[import]
                     quantize_, Int8DynamicActivationInt8WeightConfig)
                 nn = torch.nn
                 quantize_(
@@ -522,6 +522,7 @@ class JerseyIdentifier:
                  max_obs_per_track=30, max_strong_per_track=12,
                  ocr_conf_min=0.3, fast_accept_conf=0.75,
                  fast_weight=1.0, strong_weight=1.0, agreement_bonus=0.5,
+                 glm_solo_gate=False, glm_solo_min_conf=0.85,
                  device=None,
                  glm_model_id=GLM_OCR_MODEL, max_new_tokens=32,
                  ocr_max_side=448, cpu_quantize=False, num_threads=None,
@@ -552,6 +553,12 @@ class JerseyIdentifier:
                           sin escalar a GLM (camino barato)
         fast_weight/strong_weight  peso relativo de cada motor en la urna
         agreement_bonus   bono al número cuando PARSeq y GLM coinciden
+        glm_solo_gate     (opt-in, default OFF) si un voto es SOLO de GLM (sin
+                          confirmación de PARSeq), exige conf alta para contarlo;
+                          si no, no vota (evita que GLM nombre una alucinación
+                          válida-en-roster). Solo relevante en 1080p/cercano.
+        glm_solo_min_conf umbral de conf de GLM para aceptar un voto solo-GLM
+                          cuando glm_solo_gate está activo (default 0.85)
         device            prefer de dispositivo (auto|gpu|cpu|cuda|mps|xpu|dml)
         glm_model_id      modelo GLM-OCR en Hugging Face Hub
         max_new_tokens    tope de tokens a generar por GLM (un dorsal es corto)
@@ -582,6 +589,8 @@ class JerseyIdentifier:
         self.fast_weight = fast_weight
         self.strong_weight = strong_weight
         self.agreement_bonus = agreement_bonus
+        self.glm_solo_gate = glm_solo_gate
+        self.glm_solo_min_conf = glm_solo_min_conf
         self.ocr_max_side = ocr_max_side
         self.engine_mode = engine
 
@@ -771,17 +780,25 @@ class JerseyIdentifier:
             except Exception:
                 num_strong, conf_s = None, 0.0
             if num_strong is not None and conf_s >= self.ocr_conf_min:
-                w = conf_s * self.strong_weight * crop_weight
-                # Bono de acuerdo: PARSeq coincide con GLM — pero solo si la
-                # lectura de PARSeq fue al menos CREÍBLE (>= ocr_conf_min). Una
-                # lectura basura (conf ~0.05) que coincide por azar no es
-                # confirmación, es ruido.
-                if (num_fast is not None and num_fast == num_strong
-                        and conf_fast >= self.ocr_conf_min):
-                    w += (conf_fast * self.fast_weight * self.agreement_bonus
-                          * crop_weight)
-                self._votes[tid][num_strong] += w
-                return
+                # ¿PARSeq confirma a GLM? Solo cuenta si su lectura fue CREÍBLE
+                # (>= ocr_conf_min): una lectura basura (conf ~0.05) que coincide
+                # por azar no es confirmación, es ruido.
+                agreement = (num_fast is not None and num_fast == num_strong
+                             and conf_fast >= self.ocr_conf_min)
+                # Gate anti-alucinación (opt-in, default OFF): un voto SOLO-GLM
+                # (sin confirmación de PARSeq) puede nombrar una alucinación
+                # válida-en-roster. Si está activo y la confianza de GLM no es muy
+                # alta, NO votamos y caemos a la Etapa 3 (rescate del voto débil
+                # de PARSeq) en vez de creerle a GLM a ciegas.
+                gated = (self.glm_solo_gate and not agreement
+                         and conf_s < self.glm_solo_min_conf)
+                if not gated:
+                    w = conf_s * self.strong_weight * crop_weight
+                    if agreement:       # bono de acuerdo PARSeq + GLM
+                        w += (conf_fast * self.fast_weight * self.agreement_bonus
+                              * crop_weight)
+                    self._votes[tid][num_strong] += w
+                    return
 
         # ── Etapa 3: sin GLM (no cargó o agotó su cupo): rescata la lectura
         # débil de PARSeq si al menos superó el mínimo. La votación por track la

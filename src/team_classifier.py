@@ -77,7 +77,7 @@ class SiglipEmbedder:
         # La iGPU Intel ('xpu') necesita IPEX importado para registrar el device.
         if device.startswith("xpu"):
             try:
-                import intel_extension_for_pytorch  # noqa: F401
+                import intel_extension_for_pytorch  # type: ignore[import]  # noqa: F401
             except Exception:
                 pass
         print(f"[Team] Cargando SigLIP {model_name} (device={device})...")
@@ -299,7 +299,7 @@ def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES):
     method = "spherical-2means"
     if len(pts) >= min_samples:
         try:
-            import umap
+            import umap  # type: ignore[import]
             from sklearn.cluster import KMeans
             X = np.stack(pts).astype(np.float32)
             n_neighbors = int(min(15, max(2, len(pts) - 1)))

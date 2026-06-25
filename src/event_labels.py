@@ -48,45 +48,119 @@ class VolleyVision:
 
 # ─── Lógica de Heurística (Weak Labels) ────────────────────────────────
 
-def touches_to_events(touches, label_heuristics=True):
+# Banda (m) alrededor de la red para considerar un toque "en la red" (BLOQUEO).
+NET_BAND_M = 1.0
+
+
+def _seq_label(seq):
+    """Etiqueta por POSICIÓN en el rally (heurística débil de siempre)."""
+    return {0: VolleyVision.SERVE, 1: VolleyVision.RECEPTION,
+            2: VolleyVision.SET, 3: VolleyVision.ATTACK}.get(
+        seq, VolleyVision.FREEBALL)
+
+
+def _net_geometry(data):
+    """(net_y, court_len) en metros si la geometría es FIABLE, o None.
+
+    None (→ se usa solo la heurística seq) cuando: es media cancha (la red queda
+    en un borde), no hay court_size_m, o el aspecto no es ~2:1 (no es una cancha
+    completa estándar y no podemos ubicar la red con confianza).
     """
-    Convierte `touches[]` en eventos pre-clasificados usando la heurística de
-    contexto de rally.
+    if data.get("half_court"):
+        return None
+    cs = data.get("court_size_m")
+    if not (isinstance(cs, (list, tuple)) and len(cs) >= 2):
+        return None
+    try:
+        a, b = float(cs[0]), float(cs[1])
+    except (TypeError, ValueError):
+        return None
+    court_len, court_w = max(a, b), min(a, b)
+    if court_w <= 0 or court_len / court_w < 1.5:
+        return None
+    return court_len / 2.0, court_len   # red a la mitad del eje largo (y)
+
+
+def _court_side(court_y, net_y, court_len, margin=2.0):
+    """('near'|'far', y) según el lado de la red, o (None, None) si court_y es
+    implausible (fuera de cancha ± margin) — la proyección del balón aéreo a piso
+    es basura, así que solo confiamos en court_y dentro de límites."""
+    if court_y is None:
+        return None, None
+    try:
+        y = float(court_y)
+    except (TypeError, ValueError):
+        return None, None
+    if not (-margin <= y <= court_len + margin):
+        return None, None
+    return ("near" if y < net_y else "far"), y
+
+
+def _geo_refine(seq, i, sides, ys, net_y):
+    """Refina la etiqueta seq con geometría de red/lado. Devuelve una clase o None
+    (None = no tocar, gana la heurística seq). CONSERVADOR: solo actúa cuando los
+    lados de ambos extremos del cruce son plausibles."""
+    s = sides[i]
+    if s is None:
+        return None
+    s_next = sides[i + 1] if i + 1 < len(sides) else None
+    s_prev = sides[i - 1] if i - 1 >= 0 else None
+    cross_next = s_next is not None and s_next != s
+    cross_prev = s_prev is not None and s_prev != s
+    near_net = ys[i] is not None and abs(ys[i] - net_y) <= NET_BAND_M
+
+    if seq == 0:
+        return None  # SAQUE: no lo tocamos
+    # La pelota cruza la red TRAS este toque → este toque la mandó al otro lado = ATAQUE
+    if cross_next and seq >= 2:
+        return VolleyVision.ATTACK
+    # 3er toque que NO cruza la red → más probable SET que ATAQUE
+    if seq == 3 and s_next is not None and not cross_next:
+        return VolleyVision.SET
+    # Primer toque tras un cruce (la pelota acaba de llegar del otro lado):
+    if cross_prev and seq >= 2:
+        return VolleyVision.BLOCK if near_net else VolleyVision.DIG
+    return None  # sin señal clara → heurística seq (incl. el FREEBALL de seq>=4)
+
+
+def touches_to_events(touches, label_heuristics=True, net_geom=None):
+    """Convierte `touches[]` en eventos pre-clasificados.
+
+    Base: heurística de posición en el rally (seq). Si `net_geom` (net_y, court_len)
+    está disponible y es fiable, REFINA con geometría de red/lado (ATAQUE vs SET,
+    BLOQUEO vs DEFENSA, y rescata los seq>=4 que antes caían a FREEBALL), siempre
+    gateado por la plausibilidad-piso de court_y y con fallback a la heurística.
     """
     events = []
-    
+
     # Agrupar por rally para tener contexto secuencial
     rallies = {}
     for t in touches:
-        rid = t.get("rally_id", 0)
-        if rid not in rallies:
-            rallies[rid] = []
-        rallies[rid].append(t)
-        
+        rallies.setdefault(t.get("rally_id", 0), []).append(t)
+
+    net_y, court_len = net_geom if net_geom else (None, None)
+
     for rid, r_touches in rallies.items():
         r_touches.sort(key=lambda x: x["frame"])
-        
+
+        if net_y is not None:
+            sides, ys = [], []
+            for t in r_touches:
+                s, y = _court_side(t.get("court_y"), net_y, court_len)
+                sides.append(s); ys.append(y)
+        else:
+            sides = ys = None
+
         for i, t in enumerate(r_touches):
-            label = VolleyVision.FREEBALL # Default
-            
+            label = VolleyVision.FREEBALL  # Default
+
             if label_heuristics:
                 seq = t.get("seq_in_rally", i)
-                
-                if seq == 0:
-                    label = VolleyVision.SERVE
-                elif seq == 1:
-                    # El primer toque tras el saque suele ser recepción
-                    label = VolleyVision.RECEPTION
-                elif seq == 2:
-                    # El segundo toque suele ser colocada (set)
-                    label = VolleyVision.SET
-                elif seq == 3:
-                    # El tercer toque suele ser ataque
-                    label = VolleyVision.ATTACK
-                else:
-                    # A partir de aquí es más complejo, pero si es el 1º tras pasar la red...
-                    # Por ahora lo dejamos en FREEBALL para revisión manual
-                    label = VolleyVision.FREEBALL
+                label = _seq_label(seq)
+                if net_y is not None:
+                    geo = _geo_refine(seq, i, sides, ys, net_y)
+                    if geo is not None:
+                        label = geo
 
             events.append({
                 "frame": int(t["frame"]),
@@ -95,7 +169,7 @@ def touches_to_events(touches, label_heuristics=True):
                 "rally_id": rid,
                 "seq_in_rally": t.get("seq_in_rally", i)
             })
-            
+
     return sorted(events, key=lambda x: x["frame"])
 
 
@@ -182,7 +256,7 @@ def run(scouting_path, out_format="both", export_colab=False):
         print("⚠ El JSON no tiene `touches`. Ejecuta primero touch_machine.py.")
         return
 
-    events = touches_to_events(touches)
+    events = touches_to_events(touches, net_geom=_net_geometry(data))
     hist = label_histogram(events)
     
     print(f"▸ bootstrapping events: {len(events)}")

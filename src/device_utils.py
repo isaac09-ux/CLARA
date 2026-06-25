@@ -690,7 +690,7 @@ def cpu_is_amd():
 def zentorch_available():
     """True si el plugin zentorch (ZenDNN para PyTorch) está instalado."""
     try:
-        import zentorch  # noqa: F401
+        import zentorch  # type: ignore[import]  # noqa: F401
         return True
     except Exception:
         return False
@@ -708,7 +708,7 @@ def maybe_zentorch_compile(model):
         return model
     try:
         import torch
-        import zentorch  # noqa: F401
+        import zentorch  # type: ignore[import]  # noqa: F401
         return torch.compile(model, backend="zentorch")
     except Exception:
         return model
