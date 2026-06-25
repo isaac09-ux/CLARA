@@ -89,20 +89,38 @@ para medir honestamente con `ball_threshold_sweep`.
 
 ### Paso 2 — Entrenar (Colab ahora, RTX después)
 
-Ya tienes `clara_train_colab.ipynb` para entrenar en Colab mientras llega la
-laptop RTX. El flujo (comandos exactos en el README de `vball-net`):
+> ⚠️ **OJO (corregido jun 2026):** `clara_train_colab.ipynb` **NO** entrena VballNet —
+> es el notebook del path VIEJO de balón por YOLO/Roboflow (`clara_balon_v1.pt`). El
+> fine-tune de VballNet vive en el repo `asigatchov/vball-net` (PyTorch sobre TrackNetV4),
+> no en ese notebook. No lo uses para esto.
+
+El fine-tune corre en `asigatchov/vball-net` (Colab mientras llega la RTX). El flujo
+(comandos exactos en el README de ese repo):
 
 ```bash
 git clone https://github.com/asigatchov/vball-net
 # coloca tus CSV + frames en el layout de dataset que pide el repo
 # fine-tune PARTIENDO del checkpoint preentrenado (no entrenes de cero):
 #   --weights <checkpoint preentrenado>   (clave: arrancar de los pesos buenos)
-# entrena pocas epochs y vigila Acc@5px en TU set de validación
+# entrena pocas epochs, exporta checkpoints intermedios a ONNX seq9 (1,9,288,512)
 ```
 
 > Arranca **siempre** del checkpoint preentrenado (`_148` es el de mejor Acc@5px
 > según `docs/integrations.md`). Fine-tune ≠ entrenar de cero: con pocos datos,
 > de cero das peor que el preentrenado.
+
+**La métrica de selección la decide CLARA, no el repo upstream.** El `Acc@5px` de
+`vball-net` no es lo que gatea tu pipeline — el recall/F1@radio sí. Exporta varios
+checkpoints intermedios a ONNX y elige el mejor con TU métrica de producción:
+
+```bash
+# Selecciona el mejor checkpoint+umbral por F1 de CLARA sobre el clip held-out
+python src/ball_threshold_sweep.py val_clip.mp4 --ground-truth val_ball.csv \
+    --select-best models/finetune/*.onnx --plot
+```
+
+(Ver `--select-best` en `ball_threshold_sweep.py`: corre el barrido sobre cada ONNX y
+reporta el ganador por F1 — eval-cadence/best-checkpoint con la métrica que importa.)
 
 ### Paso 3 — Exportar a ONNX (+ OpenVINO para la iGPU Intel)
 

@@ -136,6 +136,20 @@ def best_by_f1(eval_rows):
     return max(eval_rows, key=lambda r: (r["f1"], r["recall"]))
 
 
+def pick_winner(model_bests):
+    """De [(model_name, best_row|None), ...] elige el de mayor F1 (desempate recall).
+
+    Es la pieza de "best-checkpoint por la métrica de PRODUCCIÓN de CLARA": al
+    fine-tunear VballNet exportas varios .onnx; en vez de elegir por el Acc@5px del
+    repo upstream (que no es lo que gatea el pipeline), eliges por el F1@radio que
+    SÍ importa. Devuelve (model_name, best_row) o None si ninguno tuvo F1.
+    """
+    cand = [(m, b) for m, b in model_bests if b]
+    if not cand:
+        return None
+    return max(cand, key=lambda mb: (mb[1]["f1"], mb[1]["recall"]))
+
+
 # ─── E/S: ground-truth ──────────────────────────────────────────────────
 
 def load_truth_csv(path):
@@ -276,10 +290,114 @@ def run(video, model, thresholds, stride=1, ground_truth=None,
     return result
 
 
+def save_select_plot(all_rows, out_path):
+    """Una curva F1-vs-umbral por modelo, superpuestas (para --select-best)."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("⚠ matplotlib no instalado, saltando plot")
+        return
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for name, rows in all_rows.items():
+        ax.plot([r["threshold"] for r in rows], [r["f1"] for r in rows],
+                "-o", label=name[:30])
+    ax.set_xlabel("umbral del heatmap de VballNet")
+    ax.set_ylabel("F1")
+    ax.set_ylim(0, 1.02)
+    ax.set_title("select-best: F1 por modelo")
+    ax.legend(fontsize=7)
+    ax.grid(alpha=0.2)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=110)
+    plt.close(fig)
+    print(f"✓ {out_path}")
+
+
+def run_select(video, models, thresholds, ground_truth,
+               match_radius_px=DEFAULT_MATCH_RADIUS_PX, stride=1, out=None, plot=False):
+    """Corre el barrido sobre VARIOS .onnx y elige el mejor (modelo, umbral) por F1.
+
+    Es el harness de selección de un fine-tune de VballNet: en vez de elegir el
+    checkpoint por el Acc@5px del repo upstream, lo eliges por el recall/F1@radio
+    que gatea el pipeline de CLARA. Una pasada de VballNet por modelo (al umbral
+    más bajo) y se filtra por confianza sin re-inferir.
+    """
+    import device_utils
+    device_utils.enable_utf8_stdout()
+    import ball_vballnet
+
+    if not ground_truth:
+        raise ValueError(
+            "--select-best necesita --ground-truth: sin él no hay F1 que comparar "
+            "entre modelos. Etiqueta un clip held-out (ball.csv).")
+    truth = load_truth_csv(ground_truth)
+    thr = sorted(set(thresholds))
+    min_thr = min(thr)
+    print(f"▸ ground-truth: {len(truth)} frames con balón visible "
+          f"(radio {match_radius_px}px) | {len(models)} modelos · barrido {thr}")
+
+    model_bests, all_rows = [], {}
+    for m in models:
+        name = Path(m).name
+        print(f"\n── {name} — VballNet @ {min_thr} (una pasada, luego filtro) ──")
+        dets = ball_vballnet.detect_balls(video, m, threshold=min_thr,
+                                          stride=stride, device=None)
+        rows = evaluate(dets, truth, thr, match_radius_px)
+        best = best_by_f1(rows)
+        all_rows[name] = rows
+        model_bests.append((name, best))
+        if best:
+            print(f"   mejor F1={best['f1']} @ thr={best['threshold']} "
+                  f"(recall={best['recall']}, precision={best['precision']})")
+        else:
+            print("   sin F1 (¿0 detecciones o GT vacío?)")
+
+    print("\n┌─ Comparación de modelos (su mejor F1) ──────────────────────")
+    print("│  modelo                                   thr    F1   recall   prec")
+    for name, b in sorted(model_bests,
+                          key=lambda mb: -(mb[1]["f1"] if mb[1] else -1.0)):
+        if b:
+            print(f"│  {name[:40]:<40} {b['threshold']:<5} {b['f1']:.3f}  "
+                  f"{b['recall']:.3f}   {b['precision']:.3f}")
+        else:
+            print(f"│  {name[:40]:<40}   (sin F1)")
+    print("└──────────────────────────────────────────────────────────────")
+
+    win = pick_winner(model_bests)
+    if win:
+        wn, wb = win
+        print(f"\n✓ GANADOR: {wn} @ threshold={wb['threshold']} "
+              f"(F1={wb['f1']}, recall={wb['recall']}, precision={wb['precision']})")
+        print(f"  Úsalo:  python src/clara.py video.mp4 --ball-detector vballnet "
+              f"--vballnet-model {wn} --vballnet-threshold {wb['threshold']} …")
+
+    result = {
+        "tool": "ball_threshold_sweep", "version": VERSION, "mode": "select-best",
+        "video": str(video), "ground_truth": str(ground_truth),
+        "match_radius_px": match_radius_px,
+        "models": all_rows,
+        "winner": ({"model": win[0], **win[1]} if win else None),
+    }
+    if out:
+        Path(out).write_text(json.dumps(result, indent=2))
+        print(f"✓ {out}")
+    if plot:
+        plot_path = (Path(out).with_suffix(".png") if out
+                     else Path(video).with_name(Path(video).stem + "_select.png"))
+        save_select_plot(all_rows, plot_path)
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=f"ball_threshold_sweep v{VERSION}")
     p.add_argument("video", help="video .mp4 a evaluar")
-    p.add_argument("--model", required=True, help="modelo VballNet (.onnx)")
+    p.add_argument("--model", help="modelo VballNet (.onnx)")
+    p.add_argument("--select-best", nargs="+", default=None, metavar="ONNX",
+                   help="varios .onnx (p.ej. models/finetune/*.onnx): corre el barrido "
+                        "sobre cada uno y elige el mejor (modelo, umbral) por F1. "
+                        "Necesita --ground-truth.")
     p.add_argument("--thresholds", default=",".join(str(t) for t in DEFAULT_THRESHOLDS),
                    help="rejilla de umbrales separada por comas "
                         f"(default: {','.join(str(t) for t in DEFAULT_THRESHOLDS)})")
@@ -292,9 +410,16 @@ def main():
     p.add_argument("--out", default=None, help="vuelca el resultado a JSON")
     p.add_argument("--plot", action="store_true", help="PNG recall/precision/F1 vs umbral")
     a = p.parse_args()
-    run(a.video, a.model, parse_thresholds(a.thresholds), stride=a.stride,
-        ground_truth=a.ground_truth, match_radius_px=a.match_radius,
-        out=a.out, plot=a.plot)
+    if a.select_best:
+        run_select(a.video, a.select_best, parse_thresholds(a.thresholds),
+                   ground_truth=a.ground_truth, match_radius_px=a.match_radius,
+                   stride=a.stride, out=a.out, plot=a.plot)
+    else:
+        if not a.model:
+            p.error("se requiere --model <onnx> (o --select-best <onnx...> para comparar varios)")
+        run(a.video, a.model, parse_thresholds(a.thresholds), stride=a.stride,
+            ground_truth=a.ground_truth, match_radius_px=a.match_radius,
+            out=a.out, plot=a.plot)
 
 
 if __name__ == "__main__":

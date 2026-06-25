@@ -2,6 +2,18 @@
 detections_adapter.py — bridge CLARA detections to supervision's sv.Detections.
 Adopt the FORMAT and utilities (zones, smoothing, annotators). Do NOT rip out
 the already-tuned ByteTrack; keep it and feed/consume sv.Detections around it.
+
+API verificada contra la doc oficial de supervision >=0.29 (jun 2026). NOTAS para
+cuando se cableen las utilidades (evitan TypeError con ejemplos viejos):
+  - sv.PolygonZone YA NO acepta `frame_resolution_wh` (removido). Constrúyelo así:
+      sv.PolygonZone(polygon=np.array(pts, np.int64),
+                     triggering_anchors=(sv.Position.BOTTOM_CENTER,))
+    Para zonas FIVB, detections_to_court() (abajo) es preferible: proyecta el pie a
+    METROS (independiente del warp) en vez de zonas sobre píxeles.
+  - sv.BoxAnnotator YA NO dibuja texto (>=0.22). Para etiquetas usa LabelAnnotator
+    (labels=[...]) por separado; no pases labels= a BoxAnnotator.
+  - VideoSink:  with sv.VideoSink(out, sv.VideoInfo.from_video_path(src)) as s:
+                    s.write_frame(frame_bgr)
 """
 import numpy as np
 import supervision as sv

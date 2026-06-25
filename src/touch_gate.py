@@ -83,6 +83,22 @@ COCO_EDGES = [(5, 7), (7, 9), (6, 8), (8, 10), (5, 6), (5, 11), (6, 12),
               (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
               (3, 5), (4, 6), (0, 5), (0, 6)]
 
+# COCO-WholeBody-133 añade pies (17-22) y manos (91-132). Si la pose viene en
+# wholebody (rtmlib RTMW/wholebody en vez de body-17), medimos también los
+# segmentos del PIE (tobillo→dedos/talón) para el dig/pancake bajo, donde el balón
+# toca cerca de los pies. Los keypoints de MANO (sets/remates/bloqueos) ya entran
+# como PUNTOS en ball_to_body_px (usa todos los kp presentes), así que con wholebody
+# el contacto balón-dedos mejora gratis. Para activarlo, pose_rtmlib debe emitir
+# wholebody (cambiar el modelo rtmlib); este gate es backward-compat: con body-17
+# usa solo COCO_EDGES.
+WHOLEBODY_FOOT_EDGES = [(15, 17), (15, 18), (15, 19),   # tobillo izq → dedos/talón
+                        (16, 20), (16, 21), (16, 22)]   # tobillo der → dedos/talón
+
+
+def _body_edges(n_kp):
+    """Segmentos de cuerpo según el nº de keypoints (backward-compat con body-17)."""
+    return COCO_EDGES + WHOLEBODY_FOOT_EDGES if n_kp >= 23 else COCO_EDGES
+
 
 # ─── 1. Geometría: balón → silueta, en píxeles ─────────────────────────
 
@@ -121,7 +137,7 @@ def ball_to_body_px(ball_xy, kp, bbox, kp_conf=None, conf_thr=KP_CONF_MIN):
             if not _kp_ok(kp, kp_conf, i, conf_thr):
                 continue
             best = min(best, math.hypot(bx - kp[i][0], by - kp[i][1]))
-        for a, b in COCO_EDGES:
+        for a, b in _body_edges(len(kp)):
             if not (_kp_ok(kp, kp_conf, a, conf_thr)
                     and _kp_ok(kp, kp_conf, b, conf_thr)):
                 continue
