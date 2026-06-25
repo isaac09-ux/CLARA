@@ -64,6 +64,13 @@ runs/
 
 # Large models
 LocateAnything-3B/
+# pesos entrenados (p.ej. jersey_temporal/best_model.pth) — no versionar
+models/**/*.pth
+models/**/*.onnx
+**/__pycache__/
+
+# Dataset de dorsales/OCR (recortes de dígitos acumulados por el usuario) — no versionar
+data/dorsales/
 
 # Logs
 *.log

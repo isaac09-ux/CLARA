@@ -169,6 +169,43 @@ def load_roster(path):
     return roster
 
 
+def clean_jersey_text(text_raw):
+    """Limpieza estricta de caracteres deportivos tras el OCR.
+
+    El dominio de un dorsal de voleibol es CERRADO: solo dígitos (1-99).
+    PARSeq-small es un transformer de texto general entrenado en texto
+    natural; si ve una arruga en un crop diminuto del fondo de la cancha,
+    puede leer una letra en vez de un dígito (ej. '1O' en vez de '10',
+    'S2' en vez de '52', 'l8' en vez de '18').
+
+    Esta función fuerza el dominio cerrado:
+      1) Primero extrae solo dígitos (si hay, son lo que buscamos).
+      2) Si no quedan dígitos, mapea las confusiones mas comunes de OCR
+         genérico (O→0, I/l→1, S→5, Z→2, B→8, etc.) e intenta extraer
+         dígitos del texto mapeado.
+
+    Devuelve el texto limpio (solo dígitos) o cadena vacía si nada.
+    """
+    # Reemplazos comunes de confusion de OCR generico.
+    # Se aplican ANTES de extraer dígitos para corregir '1O'→'10', 'S2'→'52', etc.
+    # Los caracteres que YA son dígitos no están en el mapa y pasan intactos.
+    replacements = {
+        'O': '0', 'o': '0',
+        'I': '1', 'i': '1', 'l': '1', 'L': '1',
+        'S': '5', 's': '5',
+        'Z': '2', 'z': '2',
+        'B': '8', 'b': '6',
+        'G': '6', 'g': '6',
+        'T': '7', 't': '7',
+        'A': '4', 'a': '4',
+        'D': '0',  # 'D' se confunde con '0' partido
+    }
+    text_mapped = "".join([replacements.get(c, c) for c in text_raw])
+    # Forzar dominio cerrado: eliminar todo lo que no sea dígito
+    text_clean = "".join([char for char in text_mapped if char.isdigit()])
+    return text_clean
+
+
 def torso_crop(frame, bbox, pose=None, pad=0.18):
     """Recorta la región del número del jersey.
 
@@ -480,7 +517,8 @@ class JerseyIdentifier:
     """
 
     def __init__(self, roster_path=None, *, engine="cascade",
-                 min_crop_px=40, vote_threshold=1.5, min_dominance=0.5,
+                 min_crop_px=40, min_crop_px_bypass=20,
+                 vote_threshold=1.5, min_dominance=0.5,
                  max_obs_per_track=30, max_strong_per_track=12,
                  ocr_conf_min=0.3, fast_accept_conf=0.75,
                  fast_weight=1.0, strong_weight=1.0, agreement_bonus=0.5,
@@ -498,6 +536,11 @@ class JerseyIdentifier:
                           default), 'parseq' (sólo PARSeq) o 'glm' (sólo GLM).
         min_crop_px       lado mínimo del recorte; más chico = OCR basura, se
                           salta.
+        min_crop_px_bypass umbral reducido para el fondo de cancha: si el crop
+                          mide entre min_crop_px_bypass y min_crop_px Y la pose
+                          es clara (4 keypoints de torso con alta confianza),
+                          se infla el parche y se manda a PARSeq en vez de
+                          descartarlo. Default 20px.
         vote_threshold    peso acumulado mínimo (suma de confianzas) para nombrar
         min_dominance     fracción del peso total que debe llevarse el ganador
         max_obs_per_track tope de observaciones (lecturas PARSeq) por track
@@ -529,6 +572,7 @@ class JerseyIdentifier:
             self.roster = {}
             self.valid_numbers = None               # open-set (descubrir)
         self.min_crop_px = min_crop_px
+        self.min_crop_px_bypass = min_crop_px_bypass
         self.vote_threshold = vote_threshold
         self.min_dominance = min_dominance
         self.max_obs_per_track = max_obs_per_track
@@ -622,15 +666,54 @@ class JerseyIdentifier:
     def observe(self, tid, frame, bbox, pose=None):
         """Intenta leer el número de un track en un frame (cascade
         PARSeq-small → GLM-OCR) y acumula votos. Sale temprano si el track ya
-        tiene suficientes observaciones (acota el costo de OCR)."""
+        tiene suficientes observaciones (acota el costo de OCR).
+
+        v0.9: bypass de crops diminutos del fondo de cancha con pose clara,
+        limpieza de dominio deportivo (clean_jersey_text) tras PARSeq, y
+        voto ponderado por tamaño de crop (un frame del fondo vale menos).
+        """
         if self._obs[tid] >= self.max_obs_per_track:
             return
         crop = torso_crop(frame, bbox, pose=pose)
-        if crop is None or min(crop.shape[:2]) < self.min_crop_px:
+        if crop is None:
             return
+
+        # ── Bypass de fondo de cancha ──────────────────────────────────────
+        # Si el crop es menor a min_crop_px (default 40px) pero mayor o igual
+        # a min_crop_px_bypass (default 20px) Y la pose es clara (los 4
+        # keypoints del torso pasaron TORSO_POSE_CONF en torso_crop), se
+        # permite el crop inflándolo AGRESIVAMENTE antes del OCR. El voto de
+        # estos crops se castiga proporcionalmente a su tamaño.
+        # Si es menor a min_crop_px_bypass, se descarta como antes.
+        crop_min_side = min(crop.shape[:2])
+        is_bypass = False
+        if crop_min_side < self.min_crop_px:
+            if crop_min_side < self.min_crop_px_bypass:
+                return  # demasiado chico incluso para bypass
+            # Verificar que la pose es clara: los 4 keypoints del torso
+            # pasaron TORSO_POSE_CONF en torso_crop (cx1 no es None).
+            # Si no hay pose o no es clara, el bypass no aplica.
+            pose_clear = False
+            if pose is not None:
+                kp = pose.get("kp")
+                sc = pose.get("sc")
+                if (kp is not None and sc is not None
+                        and len(kp) > R_HIP and len(sc) > R_HIP):
+                    idx = [L_SHOULDER, R_SHOULDER, L_HIP, R_HIP]
+                    pose_clear = all(sc[i] >= TORSO_POSE_CONF for i in idx)
+            if not pose_clear:
+                return  # crop chico sin pose clara → basura
+            is_bypass = True
+
         self._obs[tid] += 1
 
-        proc = preprocess_for_ocr(crop, max_side=self.ocr_max_side)
+        # ── Preprocesado con inflado extra para bypass ─────────────────────
+        # Los crops de bypass (20-39 px) necesitan un upscale más agresivo
+        # para que PARSeq distinga trazos. El default de preprocess_for_ocr
+        # usa min_side=128; aquí se sube a 256 para el bypass.
+        bypass_min_side = 256 if is_bypass else 128
+        proc = preprocess_for_ocr(crop, min_side=bypass_min_side,
+                                  max_side=self.ocr_max_side)
         if min(proc.shape[:2]) < 8:
             # Aspect ratio extremo: tras el tope de max_side el lado corto quedó
             # ilegible — ni PARSeq ni GLM leen nada útil de una tira de píxeles.
@@ -642,17 +725,35 @@ class JerseyIdentifier:
         except Exception:
             return
 
+        # ── Factor de peso por tamaño de crop ──────────────────────────────
+        # Un crop del fondo de cancha (pocos píxeles) vale menos que uno
+        # nítido de cerca. El factor escala linealmente desde
+        #   min_crop_px_bypass / min_crop_px  (mínimo, p.ej. 20/40 = 0.5)
+        # hasta 1.0 en min_crop_px. Crops ≥ min_crop_px valen 1.0.
+        if crop_min_side >= self.min_crop_px:
+            crop_weight = 1.0
+        else:
+            crop_weight = crop_min_side / self.min_crop_px
+            # clamp al rango del bypass: nunca baja de bypass/min_crop_px
+            crop_weight = max(crop_weight,
+                              self.min_crop_px_bypass / self.min_crop_px)
+
         # ── Etapa 1: lector rápido (PARSeq-small) ──
         num_fast, conf_fast = None, 0.0
         if self._fast is not None:
             try:
                 text_f, conf_fast = self._fast.read(pil_img)
+                # Limpieza de dominio deportivo: fuerza solo dígitos
+                text_f = clean_jersey_text(text_f)
                 num_fast = self._best_number(text_f)
             except Exception:
                 num_fast, conf_fast = None, 0.0
             if num_fast is not None and conf_fast >= self.fast_accept_conf:
                 # camino barato: PARSeq seguro -> vota y listo (sin gastar GLM)
-                self._votes[tid][num_fast] += conf_fast * self.fast_weight
+                # El peso se escala por crop_weight: un crop diminuto vota
+                # proporcionalmente menos.
+                self._votes[tid][num_fast] += (
+                    conf_fast * self.fast_weight * crop_weight)
                 return
 
         # ── Etapa 2: escalar al adjudicador fuerte (GLM-OCR) ──
@@ -670,14 +771,15 @@ class JerseyIdentifier:
             except Exception:
                 num_strong, conf_s = None, 0.0
             if num_strong is not None and conf_s >= self.ocr_conf_min:
-                w = conf_s * self.strong_weight
+                w = conf_s * self.strong_weight * crop_weight
                 # Bono de acuerdo: PARSeq coincide con GLM — pero solo si la
                 # lectura de PARSeq fue al menos CREÍBLE (>= ocr_conf_min). Una
                 # lectura basura (conf ~0.05) que coincide por azar no es
                 # confirmación, es ruido.
                 if (num_fast is not None and num_fast == num_strong
                         and conf_fast >= self.ocr_conf_min):
-                    w += conf_fast * self.fast_weight * self.agreement_bonus
+                    w += (conf_fast * self.fast_weight * self.agreement_bonus
+                          * crop_weight)
                 self._votes[tid][num_strong] += w
                 return
 
@@ -686,7 +788,7 @@ class JerseyIdentifier:
         # entierra si estaba mal. ──
         if num_fast is not None and conf_fast >= self.ocr_conf_min:
             self._votes[tid][num_fast] += (
-                conf_fast * self.fast_weight * 0.5)
+                conf_fast * self.fast_weight * 0.5 * crop_weight)
 
     def resolve(self, aliases=None):
         """Cierra la votación. Devuelve {tid: identidad}.
