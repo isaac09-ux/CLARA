@@ -39,6 +39,67 @@ def ball_to_sv(center_xy, radius_px=6.0, confidence=1.0):
                          class_id=np.array([1]))
 
 
+def annotate_video(video_path, tracks_by_id, ball_track, out_path):
+    """Escribe un video anotado con supervision a partir de las detecciones que
+    CLARA YA calculó (jugadoras con tracker_id + balón). CONECTA supervision al
+    pipeline: usa sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink (API
+    verificada contra la doc de supervision >=0.29). Pura visualización — NO toca
+    el scouting_data.json. Devuelve la ruta o None si supervision/IO fallan.
+
+    tracks_by_id: {tid: [samples con 'frame' y 'bbox']}
+    ball_track:   [{'frame','img_x','img_y'}, ...]
+    """
+    try:
+        import cv2
+        import supervision as sv
+        from collections import defaultdict
+    except Exception as e:
+        print(f"⚠ anotación supervision omitida (import: {e})")
+        return None
+    try:
+        players = defaultdict(list)
+        for tid, samples in (tracks_by_id or {}).items():
+            for s in samples:
+                bb = s.get("bbox")
+                if bb and s.get("frame") is not None:
+                    players[int(s["frame"])].append((bb, int(tid)))
+        ball = {int(b["frame"]): (b["img_x"], b["img_y"])
+                for b in (ball_track or []) if b.get("img_x") is not None}
+
+        box = sv.BoxAnnotator(thickness=2)
+        lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
+        ball_box = sv.BoxAnnotator(color=sv.Color.RED, thickness=2)
+        info = sv.VideoInfo.from_video_path(str(video_path))
+        cap = cv2.VideoCapture(str(video_path))
+        n = 0
+        with sv.VideoSink(str(out_path), info) as sink:
+            idx = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                items = players.get(idx, [])
+                if items:
+                    xyxy = np.asarray([it[0] for it in items], float)
+                    tids = np.asarray([it[1] for it in items], int)
+                    det = sv.Detections(xyxy=xyxy,
+                                        class_id=np.zeros(len(items), int),
+                                        tracker_id=tids)
+                    frame = box.annotate(frame, det)
+                    frame = lab.annotate(frame, det, labels=[f"#{t}" for t in tids])
+                if idx in ball:
+                    frame = ball_box.annotate(frame, ball_to_sv(ball[idx], radius_px=8))
+                sink.write_frame(frame)
+                idx += 1
+                n += 1
+        cap.release()
+        print(f"[supervision] video anotado: {out_path} ({n} frames)")
+        return str(out_path)
+    except Exception as e:
+        print(f"⚠ anotación supervision falló ({e}); el análisis no se ve afectado")
+        return None
+
+
 def detections_to_court(det, H, ppm):
     """Foot-point (bottom-center of each box) -> métric court coords via homography.
 

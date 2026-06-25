@@ -1923,6 +1923,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     with open(out / "scouting_data.json", "w") as f:
         json.dump(metrics, f, indent=2)
 
+    # ── Video anotado con supervision (CONECTA detections_adapter al pipeline) ──
+    # Dibuja jugadoras (con tracker_id) + balón sobre las detecciones que CLARA ya
+    # calculó, usando sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink. Pura
+    # visualización: NO afecta el scouting_data.json (es un output extra que el coach
+    # puede ver). annotate_video es defensiva: si supervision falla, el análisis no
+    # se ve afectado.
+    import detections_adapter
+    detections_adapter.annotate_video(
+        video_path, raw_tracks, ball_track, str(out / "annotated.mp4"))
+
     quality_label = ("EXCELENTE" if score >= 80 else
                      "BUENO" if score >= 60 else
                      "REGULAR" if score >= 40 else
