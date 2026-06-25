@@ -1,18 +1,21 @@
 :root {
-  --bg: #0a0a0a;
-  --bg-elev: #111111;
-  --surface: #171717;
-  --surface-2: #1f1f1f;
-  --border: #2a2a2a;
-  --border-strong: #3a3a3a;
-  --text: #ebe9e3;
-  --text-dim: #807d76;
-  --text-dimmer: #555350;
-  --accent: #b87a6a;
-  --accent-dim: #6f4a41;
-  --ok: #7a9479;
-  --warn: #b89469;
-  --bad: #b86a6a;
+  /* Paleta del rebrand de Las Chispas (2026). Base = chasis del sistema;
+     acentos = colores insignia del club. */
+  --bg: #0a0a0f;            /* Negro profundo (fondo / jersey líbero) */
+  --bg-elev: #121218;
+  --surface: #18181f;
+  --surface-2: #21212b;
+  --border: #2c2c38;
+  --border-strong: #3c3c4a;
+  --text: #f0ede3;          /* Hueso cálido (números de cancha) */
+  --text-dim: #9a968b;
+  --text-dimmer: #615e57;
+  --accent: #f0006c;        /* Rosa mexicano (Chispas Rosas — Selección/Élite) */
+  --accent-dim: #7b1e3c;    /* Guinda (Chispas Guinda — Competitivo) */
+  --gold: #c9a84c;          /* Oro viejo (número de líbero) */
+  --ok: #12ba45;            /* Jade (Chispas Verdes) */
+  --warn: #c9a84c;          /* Oro viejo */
+  --bad: #e24312;           /* Rojo tezontle (Chispitas) */
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
 }

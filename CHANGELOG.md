@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+- **Hardening del Kalman del balón: limpieza, invariantes y cierre validado con
+  ground-truth.** Investigación sobre el filtro de Kalman del balón
+  (`ball_tracker.py`, CV 2D `[x,y,vx,vy]`) y su acoplamiento con `touch_machine`
+  y `touch_gate`. Resultado neto: **0 cambios de comportamiento** (solo borrado de
+  código muerto, guardas y documentación); la cirugía arquitectónica que se evaluó
+  **NO se hizo** porque el ground-truth la refutó.
+  - **`filter_ball_detections`: eliminada la perilla muerta `max_gap`.** No se
+    usaba en el cuerpo ni la pasaba ningún llamador; sugería un segundo corte de
+    hueco inexistente. Único punto de verdad para el corte: `MAX_MISSED_FRAMES`
+    (vía `BallKalmanTracker.predict()→(None,None)`).
+  - **Guarda de frames consecutivos para ByteTrack** (`clara.py`): su Kalman
+    interno asocia por IoU asumiendo frames consecutivos; si alguien reintroduce
+    `vid_stride`/decimado **antes** del tracker, fragmenta IDs **en silencio**.
+    Ahora un salto lanza `RuntimeError` (no-op en la ruta feliz; `if/raise` en vez
+    de `assert` para no desaparecer con `python -O`).
+  - **Diagnóstico de la "doble penalización" de interpolación:** las dos
+    penalizaciones (`_interpolation_confidence` de ball_tracker vs la de gap de
+    touch_gate) **NO se componen** — son cantidades distintas (la primera solo es
+    desempate por-frame en `reconstruct_ball`, nunca llega al toque). Además la
+    rama exponencial de `touch_gate` está **inerte** (los toques de
+    `detect_touches` no llevan `gap_frames` → siempre `×0.6` fijo). Documentado;
+    `contact_confidence` no decide conteo ni atribución.
+  - **Conclusiones validadas con ground-truth** (toques etiquetados sobre
+    `Test1_clip`; documentadas en la cabecera de `ball_tracker.py`): **(a)**
+    `PROCESS_NOISE` alto NO mejora la detección de toques —`touch_machine` ya
+    re-suaviza (`SMOOTH_WINDOW=3`) + umbral por percentil; con señal cruda salen
+    ~igual o menos toques. Bajar Q es seguro pero **solo aporta a la
+    visualización**. **(b)** Desacoplar `touch_machine` para leer las detecciones
+    crudas es **pérdida neta de recall** (81%→56% medido); la interpolación del
+    Kalman recupera toques reales en oclusión → el Kalman ayuda. **(c)** El cuello
+    de botella de los toques es `detect_touches` (~24% de precisión, igual en
+    frames reales que interpolados), **no** el filtro — mejorarlo es otra
+    investigación (gate espacial más estricto / event-spotting / heurístico de
+    picos). **Decisión: no "split de señal" (Fase 3), no bajar Q.**
+  - **`touch_gt.py`** (nuevo): labeler mínimo de ground-truth de toques —genera
+    montajes por candidato (balón marcado, zoom nativo) + plantilla, y puntúa
+    precisión/recall de la señal filtrada vs cruda contra las etiquetas. Para
+    auditar/medir cualquier cambio futuro a `detect_touches` contra GT.
+
 - **Dispositivo AMD-first: ROCm (RDNA4), DirectML (iGPU 780M/Vega) y CPU AMD
   (ZenDNN).** `device_utils.py` pasa a estar orientado a AMD, cubriendo toda la
   gama sin romper la autodetección del resto de fabricantes.

@@ -15,6 +15,34 @@ v0.8.1 — correcciones de auditoría:
   - conf interpolada proporcional al gap: un frame pegado a una detección
     real recibe conf ~0.9; uno en el fondo del gap recibe ~0.3.
   - Eliminado self.history (atributo muerto que sólo consumía RAM).
+
+v0.8.2 — CONCLUSIONES de la investigación "hardening del Kalman" (jun 2026,
+validado con ground-truth de toques sobre Test1_clip). LEER antes de tocar
+PROCESS_NOISE o de "desacoplar" touch_machine de la señal filtrada:
+
+  (a) PROCESS_NOISE alto NO mejora la detección de toques. touch_machine ya
+      re-suaviza por su cuenta (SMOOTH_WINDOW=3) y umbral por percentil +
+      prominencia, así que es robusto al nivel de suavizado del Kalman: con la
+      señal CRUDA (sin filtro) salen ~igual o MENOS toques, no más (el jitter
+      en la 2ª derivada se auto-normaliza por el umbral de percentil). Subir Q
+      a 5e-1 fue para no aplanar picos, pero su efecto MEDIDO en los toques es
+      marginal. => Bajar Q es SEGURO, pero solo aporta a la VISUALIZACIÓN
+      (trayectoria más limpia), NO a los toques.
+
+  (b) NO desacoplar touch_machine para que lea las detecciones CRUDAS. Medido:
+      es PÉRDIDA NETA de recall (81% → 56% sobre toques reales). La
+      interpolación del Kalman RECUPERA toques reales durante oclusiones que el
+      crudo se pierde; la precisión NO mejora (24% → 23%). El Kalman ayuda —
+      déjalo alimentando a touch_machine.
+
+  (c) El cuello de botella de los toques es detect_touches (touch_machine), NO
+      este filtro: ~24% de precisión (3 de cada 4 "toques" no son contactos
+      reales), por igual en frames reales que interpolados — así que los
+      "artefactos de re-adquisición" del Kalman no son peores que el resto.
+      [El 24% absoluto es incierto: etiquetado por modelo sobre footage de
+      scouting diminuto y con criterio estricto; lo robusto es lo RELATIVO.]
+      Atacarlo es OTRA investigación (gate espacial más estricto / event-
+      spotting tipo T-DEED / repensar el heurístico de picos), no tocar aquí.
 """
 
 import numpy as np
@@ -131,6 +159,12 @@ def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
 
     Un frame a 1 frame de distancia de una detección real → conf ~0.80.
     Un frame a gap_frames=10 de distancia → conf ~0.25 (mínimo).
+
+    NOTA (Fase 2): esta salida cae en ball_track["conf"] y touch_machine la usa
+    SÓLO como desempate por-frame en reconstruct_ball (elegir la detección de
+    mayor conf cuando hay varias en el mismo frame). NO se propaga al toque ni se
+    convierte en contact_confidence, así que NO se compone con la penalización por
+    gap de touch_gate (son cantidades distintas; no hay doble penalización).
     """
     if gap_frames <= 0:
         return 1.0
@@ -138,10 +172,18 @@ def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
     return round(max(min_conf, min(max_conf, decay)), 3)
 
 
-def filter_ball_detections(detections, fps=30, max_gap=10):
+def filter_ball_detections(detections, fps=30):
     """
     Toma una lista de detecciones crudas y devuelve la trayectoria suavizada/interpolada.
     detections: list of dicts with 'frame', 'img_x', 'img_y'
+
+    Punto de verdad ÚNICO para el corte de hueco: MAX_MISSED_FRAMES, aplicado por
+    BallKalmanTracker.predict() cuando devuelve (None, None) (el bucle de abajo
+    descarta ese frame con `continue`). El antiguo parámetro `max_gap=10` era una
+    perilla MUERTA:
+    ningún llamador lo pasaba y el cuerpo de la función nunca lo leía: sólo
+    sugería un segundo corte que no existía. Eliminado para no tener dos perillas
+    que aparenten controlar lo mismo.
     """
     if not detections:
         return []

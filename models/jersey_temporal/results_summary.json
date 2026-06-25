@@ -1,0 +1,60 @@
+{
+  "config": {
+    "img_size": [
+      128,
+      128
+    ],
+    "sequence_length": 8,
+    "use_anchor": true,
+    "backbone": "efficientnet_b0",
+    "feature_dim": 256,
+    "lstm_hidden": 128,
+    "lstm_layers": 2,
+    "dropout": 0.3,
+    "batch_size": 16,
+    "num_epochs": 50,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "scheduler": "cosine",
+    "warmup_epochs": 5,
+    "train_ratio": 0.7,
+    "val_ratio": 0.15,
+    "test_ratio": 0.15,
+    "num_workers": 0,
+    "seed": 42
+  },
+  "model_architecture": {
+    "backbone": "efficientnet_b0",
+    "total_parameters": 5194384,
+    "trainable_parameters": 5194384,
+    "model_size_mb": 20.777536
+  },
+  "training": {
+    "best_epoch": 35,
+    "best_val_jersey_acc": 0.9719350073855244,
+    "total_epochs": 50
+  },
+  "test_results": {
+    "jersey_accuracy": 0.9594202898550724,
+    "tens_accuracy": 0.9942028985507246,
+    "units_accuracy": 0.9623188405797102
+  },
+  "dataset_info": {
+    "total_sequences": 4547,
+    "train_sequences": 3180,
+    "val_sequences": 677,
+    "test_sequences": 690,
+    "jersey_classes": [
+      "4",
+      "48",
+      "49",
+      "6",
+      "64",
+      "66",
+      "8",
+      "88",
+      "89",
+      "9"
+    ]
+  }
+}
