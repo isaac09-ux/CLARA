@@ -148,47 +148,105 @@ def detect_touches_frames(data, fps):
     return [t["frame"] for t in tm.detect_touches(ball, fps)[0]]
 
 
-def run_ab(scouting_path, touch_gt_path, video_name, epochs=80, val_frac=0.3, tol=2):
-    """A/B HONESTO sobre el split de validación: entrena el cabezal en el train-split
-    y compara, EN EL VAL-SPLIT, su F1 vs el de detect_touches — ambos contra el GT del
-    labeler. Con 1 clip es un split temporal (últimos val_frac); el A/B fuerte usa
-    clips distintos para train y val.
+def run_ab(clips, touch_gt_path, epochs=80, val_frac=0.3, tol=2,
+           val_clip_names=None, log_path="runs/touch_ab.jsonl"):
+    """A/B HONESTO con split POR CLIP COMPLETO + precision/recall (no solo F1).
+
+    clips: lista de (scouting_path, video_name). Cada clip es su PROPIA secuencia
+    (no se concatenan: pegar el final de un clip con el inicio de otro mete
+    adyacencia falsa en la conv). El GT vive en touch_gt_path (touch_gt.json,
+    indexado por video_name) y puede contener varios clips.
+
+    Validación = clips COMPLETOS apartados (no un corte temporal DENTRO de un clip,
+    que filtra contexto train→val y da números optimistas). Con val_clip_names
+    eliges cuáles; si no, se apartan los últimos ceil(val_frac*n). Con UN solo clip
+    se cae al split temporal legacy e imprime una ADVERTENCIA de fuga. Reporta
+    precision Y recall (agregando conteos sobre val) y loguea el resultado a JSONL.
     """
-    data = json.load(open(scouting_path, encoding="utf-8"))
-    fps = data.get("fps") or 30.0
-    frames, X = build_features(data)
-    y = labels_from_touch_gt_json(touch_gt_path, video_name, frames, tol=1)
-    n_gt = int(y.sum())
-    if n_gt == 0:
-        print("⚠ 0 toques GT para ese video en el json — ¿nombre/clave correcta?")
-        return None
+    import math
+    if isinstance(clips, str):
+        raise TypeError(
+            "run_ab ahora toma una LISTA de (scouting_path, video_name). "
+            "CLI: ab <touch_gt.json> <scouting> <video> [<scouting> <video> ...]")
 
-    n = len(frames); cut = int(n * (1 - val_frac))
-    f0 = int(frames[0])
+    per_clip = []
+    for scouting_path, video_name in clips:
+        data = json.load(open(scouting_path, encoding="utf-8"))
+        fps = data.get("fps") or 30.0
+        frames, X = build_features(data)
+        if len(frames) == 0:
+            print(f"⚠ {video_name}: ball_track insuficiente — clip omitido"); continue
+        y = labels_from_touch_gt_json(touch_gt_path, video_name, frames, tol=1)
+        dt = set(detect_touches_frames(data, fps))   # frames absolutos del heurístico
+        per_clip.append({"name": video_name, "frames": frames, "X": X, "y": y, "dt": dt})
+    if not per_clip:
+        print("⚠ ningún clip utilizable"); return None
+    n_gt_total = int(sum(int(c["y"].sum()) for c in per_clip))
+    if n_gt_total == 0:
+        print("⚠ 0 toques GT en los clips dados — ¿nombres/claves correctas?"); return None
 
-    # baseline detect_touches → probs binarias, evaluado SOLO en el val-split
-    dt = set(fr - f0 for fr in detect_touches_frames(data, fps)
-             if f0 <= fr <= int(frames[-1]))
-    dt_prob = np.array([1.0 if i in dt else 0.0 for i in range(n)], np.float32)
-    f1_detect_val = _f1(dt_prob[cut:], y[cut:], tol=tol)
+    names = [c["name"] for c in per_clip]
+    if len(per_clip) == 1:
+        leaky = True
+        c = per_clip[0]; n = len(c["frames"]); cut = int(n * (1 - val_frac))
+        train_seqs = [(c["X"][:cut], c["y"][:cut])]
+        val_seqs = [{"name": c["name"], "X": c["X"][cut:], "y": c["y"][cut:],
+                     "frames": c["frames"][cut:], "dt": c["dt"]}]
+        print("⚠ 1 solo clip → split TEMPORAL (fuga train→val). Para un A/B honesto "
+              "pasa ≥2 clips: se aparta el clip COMPLETO.")
+    else:
+        leaky = False
+        val_set = set(val_clip_names) if val_clip_names else set(
+            names[-max(1, math.ceil(val_frac * len(names))):])
+        train_seqs = [(c["X"], c["y"]) for c in per_clip if c["name"] not in val_set]
+        val_seqs = [c for c in per_clip if c["name"] in val_set]
+        if not train_seqs:
+            print("⚠ todos los clips quedaron en val — baja val_frac o pasa más clips")
+            return None
+        print(f"  split por clip → train={[n for n in names if n not in val_set]} "
+              f"| val={sorted(val_set)}")
 
-    # cabezal entrenado (train() ya parte 1-val_frac internamente y elige best por F1)
-    model, f1_head_best = train(X, y, epochs=epochs, val_frac=val_frac)
+    model, _ = train_multi(train_seqs, [(v["X"], v["y"]) for v in val_seqs], epochs=epochs)
+
     import torch
-    with torch.no_grad():
-        head_prob = torch.sigmoid(model(torch.tensor(X[None])))[0].numpy()
-    f1_head_val = _f1(head_prob[cut:], y[cut:], tol=tol)
+    tot_dt = [0, 0, 0, 0]; tot_hd = [0, 0, 0, 0]; val_gt = 0
+    for v in val_seqs:
+        val_gt += int(v["y"].sum())
+        base = _aligned_prob(v["frames"], v["dt"])
+        with torch.no_grad():
+            hp = torch.sigmoid(model(torch.tensor(v["X"][None])))[0].numpy()
+        for acc, prob in ((tot_dt, base), (tot_hd, hp)):
+            c = _prf_counts(prob, v["y"], tol=tol)
+            for i in range(4):
+                acc[i] += c[i]
+    pd_, rd_, fd_ = _prf_from_counts(*tot_dt)
+    ph_, rh_, fh_ = _prf_from_counts(*tot_hd)
 
-    print(f"\n=== A/B (val-split, tol±{tol}f) — GT={n_gt} toques ===")
-    print(f"  detect_touches (heurístico actual): F1 = {f1_detect_val:.3f}")
-    print(f"  cabezal temporal (entrenado):       F1 = {f1_head_val:.3f}")
-    verdict = ("el CABEZAL gana" if f1_head_val > f1_detect_val + 0.02 else
+    split = "temporal-LEAKY" if leaky else "clip-held-out"
+    print(f"\n=== A/B ({split}, tol±{tol}f) — GT total={n_gt_total}, GT en val={val_gt} ===")
+    print(f"  detect_touches:   P={pd_:.3f}  R={rd_:.3f}  F1={fd_:.3f}")
+    print(f"  cabezal temporal: P={ph_:.3f}  R={rh_:.3f}  F1={fh_:.3f}")
+    verdict = ("el CABEZAL gana" if fh_ > fd_ + 0.02 else
                "EMPATE/insuficiente (necesitas más clips etiquetados)"
-               if abs(f1_head_val - f1_detect_val) <= 0.02 else
+               if abs(fh_ - fd_) <= 0.02 else
                "detect_touches gana (cabezal sub-entrenado / pocos labels)")
     print(f"  → {verdict}")
-    return {"n_gt": n_gt, "f1_detect_touches": round(f1_detect_val, 3),
-            "f1_head": round(f1_head_val, 3)}
+    if leaky:
+        print("  (split con fuga: trata estos números como PISO optimista, no como verdad)")
+
+    record = {
+        "ts": _now_iso(), "git": _git_sha(), "split": split,
+        "clips": names, "val_clips": sorted(v["name"] for v in val_seqs),
+        "touch_gt": str(touch_gt_path), "epochs": epochs, "val_frac": val_frac,
+        "tol": tol, "n_gt_total": n_gt_total, "n_gt_val": val_gt,
+        "detect_touches": {"precision": round(pd_, 3), "recall": round(rd_, 3),
+                           "f1": round(fd_, 3)},
+        "head": {"precision": round(ph_, 3), "recall": round(rh_, 3),
+                 "f1": round(fh_, 3)},
+        "verdict": verdict,
+    }
+    append_run_log(record, log_path)
+    return record
 
 
 # ─── 3. Modelo: TCN 1D compacto ─────────────────────────────────────────
@@ -257,21 +315,111 @@ def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"
     return model, (best.best if best.best > -float("inf") else 0.0)
 
 
-def _f1(prob, y, thr=0.5, tol=2):
-    """F1 de eventos con tolerancia ±tol frames (un toque no tiene que caer exacto).
+def train_multi(train_seqs, val_seqs, epochs=80, lr=3e-3, warmup=5,
+                ckpt="touch_head.pt"):
+    """Entrena el TCN sobre VARIAS secuencias (una por clip) — NO las concatena
+    (pegar el final de un clip con el inicio de otro mete adyacencia falsa en la
+    conv). best-checkpoint por F1 AGREGADO sobre val_seqs. train_seqs/val_seqs son
+    listas de (X, y). Devuelve (model, best_f1)."""
+    import torch
+    from train_utils import WarmupCosine, clip_grads, BestCheckpoint
+    model = _build_model()
+    ypos = np.concatenate([y for _, y in train_seqs]) if train_seqs else np.zeros(1)
+    pos = max(1.0, (ypos == 0).sum() / max(1.0, (ypos == 1).sum()))
+    lossf = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos))
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = WarmupCosine(total_steps=epochs, peak_lr=lr,
+                         warmup_ratio=warmup / max(1, epochs), min_lr=lr * 0.05)
+    tr = [(torch.tensor(X[None]), torch.tensor(y[None])) for X, y in train_seqs]
+    best = BestCheckpoint()
+    for e in range(epochs):
+        sched.apply(opt, e)
+        model.train(); opt.zero_grad()
+        for Xt, yt in tr:                       # acumula grad sobre los clips de train
+            (lossf(model(Xt), yt) / max(1, len(tr))).backward()
+        clip_grads(model, e, sched.warmup, 1.0)  # clip SOLO tras warmup
+        opt.step()
+        model.eval()
+        agg = [0, 0, 0, 0]
+        with torch.no_grad():
+            for Xv, yv in val_seqs:
+                prob = torch.sigmoid(model(torch.tensor(Xv[None])))[0].numpy()
+                c = _prf_counts(prob, yv)
+                for i in range(4):
+                    agg[i] += c[i]
+        best.update(_prf_from_counts(*agg)[2], model)
+    best.restore(model)
+    if best.state is not None:
+        torch.save(best.state, ckpt)
+    return model, (best.best if best.best > -float("inf") else 0.0)
 
-    Conteos SEPARADOS para no mezclar bases (un GT puede casar con varias
-    predicciones y al revés): recall = #GT con alguna predicción a ≤tol / #GT;
-    precision = #predicciones con algún GT a ≤tol / #predicciones.
-    """
+
+def _prf_counts(prob, y, thr=0.5, tol=2):
+    """Conteos crudos para AGREGAR P/R sobre varios clips de validación:
+    (tp_pred, n_pred, tp_gt, n_gt) con tolerancia ±tol frames. Bases SEPARADAS —
+    un GT puede casar con varias predicciones y al revés."""
     pred = np.where(prob >= thr)[0]; gt = np.where(y >= 0.5)[0]
     if not len(gt) or not len(pred):
-        return 0.0
+        return 0, len(pred), 0, len(gt)
     tp_gt = sum(any(abs(p - g) <= tol for p in pred) for g in gt)      # para recall
     tp_pred = sum(any(abs(g - p) <= tol for g in gt) for p in pred)    # para precision
-    rec = tp_gt / len(gt)
-    prec = tp_pred / len(pred)
-    return 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+    return int(tp_pred), int(len(pred)), int(tp_gt), int(len(gt))
+
+
+def _prf_from_counts(tp_pred, n_pred, tp_gt, n_gt):
+    """(precision, recall, f1) desde conteos agregados."""
+    prec = tp_pred / n_pred if n_pred else 0.0
+    rec = tp_gt / n_gt if n_gt else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+    return prec, rec, f1
+
+
+def _prf(prob, y, thr=0.5, tol=2):
+    """(precision, recall, f1) de eventos con tolerancia ±tol frames."""
+    return _prf_from_counts(*_prf_counts(prob, y, thr=thr, tol=tol))
+
+
+def _f1(prob, y, thr=0.5, tol=2):
+    """F1 escalar (lo usa el best-checkpoint del train); P y R por separado en _prf."""
+    return _prf(prob, y, thr=thr, tol=tol)[2]
+
+
+def _aligned_prob(frames, hit_frames):
+    """Vector binario alineado a `frames` (índices absolutos): 1 donde el frame
+    cae en hit_frames (p.ej. los frames que dispara detect_touches)."""
+    hits = set(int(f) for f in hit_frames)
+    return np.array([1.0 if int(f) in hits else 0.0 for f in frames], np.float32)
+
+
+# ─── Logging del A/B (JSONL plano, reproducibilidad — sin MLflow) ───────
+def _now_iso():
+    try:
+        from datetime import datetime
+        return datetime.now().isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
+def _git_sha():
+    try:
+        import subprocess
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        return None
+
+
+def append_run_log(record, path="runs/touch_ab.jsonl"):
+    """Apendea una línea JSON con el resultado del A/B. Crea runs/ si falta; es
+    DEFENSIVA (nunca tumba el A/B por un fallo de I/O)."""
+    import os
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"⚠ no pude escribir el run-log ({path}): {e}")
 
 
 # ─── 5. Smoke test ──────────────────────────────────────────────────────
@@ -303,9 +451,18 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    # A/B:  python src/temporal_touch_head.py ab <scouting.json> <touch_gt.json> <video_name>
-    if len(sys.argv) >= 5 and sys.argv[1] == "ab":
-        run_ab(sys.argv[2], sys.argv[3], sys.argv[4])
+    # A/B (split por clip completo, reporta P/R/F1):
+    #   python src/temporal_touch_head.py ab <touch_gt.json> \
+    #       <scouting1.json> <video1> [<scouting2.json> <video2> ...]
+    if len(sys.argv) >= 4 and sys.argv[1] == "ab":
+        touch_gt = sys.argv[2]
+        rest = sys.argv[3:]
+        if len(rest) < 2 or len(rest) % 2 != 0:
+            print("uso: ab <touch_gt.json> <scouting.json> <video_name> "
+                  "[<scouting.json> <video_name> ...]")
+            sys.exit(2)
+        clips = [(rest[i], rest[i + 1]) for i in range(0, len(rest), 2)]
+        run_ab(clips, touch_gt)
     else:  # smoke: features + forward/backward
         path = sys.argv[1] if len(sys.argv) > 1 else "out/clara_v3/scouting_data.json"
         _smoke(path)

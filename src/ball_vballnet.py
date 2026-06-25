@@ -76,38 +76,80 @@ def _check_compatible_model(session, model_path):
             f"un VballNet seq9 288x512, p.ej. VballNetV1b_seq9_grayscale_best.onnx.")
 
 
+def _subpixel_offset(left, center, right):
+    """Offset sub-píxel del vértice de la parábola que pasa por (left, center, right).
+
+    `center` es el valor en el pico (argmax), así que es >= left y >= right y la
+    parábola abre hacia abajo (denominador <= 0). `left`/`right` son None en el
+    borde del heatmap → no refinamos en ese eje (offset 0). El resultado se acota
+    a [-0.5, 0.5] (el pico real no puede caer en otra celda).
+    """
+    if left is None or right is None:
+        return 0.0
+    left = float(left)
+    right = float(right)
+    center = float(center)
+    denom = left + right - 2.0 * center
+    if abs(denom) < 1e-6:
+        return 0.0
+    off = 0.5 * (left - right) / denom
+    return max(-0.5, min(0.5, float(off)))
+
+
 def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
                           orig_w=None, orig_h=None):
     """
     Convierte un heatmap del modelo en (x, y, radius) en coords originales.
     Returns None si no hay detección sobre el umbral.
+
+    El dict incluye `area` (nº de píxeles del blob) y `peak` (valor máximo del
+    heatmap, = confidence): señales de tamaño/deformación del balón que viajan por
+    ball_track para que touch_gate/detect_touches las puedan usar aguas abajo.
     """
     if heatmap.max() < threshold:
         return None
 
-    # Centroide del cluster más fuerte
+    # Pico del cluster más fuerte: argmax entero + refinamiento sub-píxel.
+    peak = float(heatmap.max())
     y_idx, x_idx = np.unravel_index(np.argmax(heatmap), heatmap.shape)
+    hh, hw = heatmap.shape[:2]
+
+    # Refinamiento sub-píxel: ajusta una parábola 1D a los 3 vecinos del pico en
+    # cada eje y toma su vértice. Quita el ruido de cuantización (~0.5px) del
+    # argmax — gratis, sin inferencia extra. NO usamos la máscara threshold*0.5
+    # para el centroide: un segundo blob (reflejo, segunda jugadora) la corre del
+    # pico real. La máscara queda SOLO para estimar el radio.
+    dx = _subpixel_offset(heatmap[y_idx, x_idx - 1] if x_idx > 0 else None,
+                          peak,
+                          heatmap[y_idx, x_idx + 1] if x_idx < hw - 1 else None)
+    dy = _subpixel_offset(heatmap[y_idx - 1, x_idx] if y_idx > 0 else None,
+                          peak,
+                          heatmap[y_idx + 1, x_idx] if y_idx < hh - 1 else None)
+    x_sub = float(x_idx) + dx
+    y_sub = float(y_idx) + dy
 
     # Estimar radio basado en cuántos píxeles superan threshold * 0.5
     mask = heatmap > (threshold * 0.5)
-    if mask.sum() > 0:
+    area = int(mask.sum())
+    if area > 0:
         # Aproximamos el radio asumiendo un blob ~circular
-        radius_model = max(2.0, np.sqrt(mask.sum() / np.pi))
+        radius_model = max(2.0, np.sqrt(area / np.pi))
     else:
         radius_model = 3.0
 
     # Reescalar a coords originales si se proveen
     if orig_w is not None and orig_h is not None:
-        x = float(x_idx) * orig_w / MODEL_W
-        y = float(y_idx) * orig_h / MODEL_H
+        x = x_sub * orig_w / MODEL_W
+        y = y_sub * orig_h / MODEL_H
         # El radio escala proporcionalmente al ancho (asumiendo aspect ratio similar)
         radius = float(radius_model) * orig_w / MODEL_W
     else:
-        x = float(x_idx)
-        y = float(y_idx)
+        x = x_sub
+        y = y_sub
         radius = float(radius_model)
 
-    return {"x": x, "y": y, "radius": radius, "confidence": float(heatmap.max())}
+    return {"x": x, "y": y, "radius": radius, "confidence": peak,
+            "area": area, "peak": peak}
 
 
 class VballNetPredictor:

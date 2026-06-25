@@ -210,6 +210,98 @@ def construir_contents(archivo, prompt, fps=None, desde=None, hasta=None):
     return [parte_video, prompt]
 
 
+def _scouting_schema():
+    """Pydantic v2 que ESPEJA PROMPT (para `response_schema` de Gemini).
+
+    Lazy + guarded: pydantic viene con google-genai, pero si por lo que sea no
+    está, devolvemos None y seguimos solo con response_mime_type (igual que antes).
+    Todos los campos son Optional → schema permisivo (un clip rara vez llena todo);
+    la decodificación restringida sí fija la FORMA y el enum de `confianza`.
+    """
+    try:
+        from typing import List, Optional, Literal
+        from pydantic import BaseModel
+    except Exception:
+        return None
+
+    Conf = Literal["alta", "media", "baja"]
+
+    class _JugObs(BaseModel):
+        dorsal: Optional[str] = None
+        observacion: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Saque(BaseModel):
+        tipos_observados: Optional[List[str]] = None
+        tendencias: Optional[str] = None
+        jugadoras_clave: Optional[List[_JugObs]] = None
+        zonas_objetivo: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Recepcion(BaseModel):
+        formacion: Optional[str] = None
+        calidad_general: Optional[str] = None
+        eslabon_debil: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Armado(BaseModel):
+        tendencias_distribucion: Optional[str] = None
+        posicion_preferida: Optional[str] = None
+        bajo_presion: Optional[str] = None
+        tempo: Optional[str] = None
+        telegrafia: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Ataque(BaseModel):
+        rematadoras_principales: Optional[List[_JugObs]] = None
+        zonas_preferidas: Optional[str] = None
+        tipos_golpe: Optional[str] = None
+        opcion_primaria: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Bloqueo(BaseModel):
+        timing: Optional[str] = None
+        formacion: Optional[str] = None
+        huecos: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _DefensaCampo(BaseModel):
+        cobertura: Optional[str] = None
+        zonas_vulnerables: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Rotaciones(BaseModel):
+        mas_fuerte: Optional[str] = None
+        mas_debil: Optional[str] = None
+        observaciones: Optional[str] = None
+        confianza: Optional[Conf] = None
+
+    class _Neutralizar(BaseModel):
+        dorsal: Optional[str] = None
+        razon: Optional[str] = None
+        como: Optional[str] = None
+
+    class _Atacar(BaseModel):
+        dorsal: Optional[str] = None
+        razon: Optional[str] = None
+
+    class _Scouting(BaseModel):
+        resumen_general: Optional[str] = None
+        saque: Optional[_Saque] = None
+        recepcion: Optional[_Recepcion] = None
+        armado: Optional[_Armado] = None
+        ataque: Optional[_Ataque] = None
+        bloqueo: Optional[_Bloqueo] = None
+        defensa_campo: Optional[_DefensaCampo] = None
+        rotaciones: Optional[_Rotaciones] = None
+        jugadoras_a_neutralizar: Optional[List[_Neutralizar]] = None
+        jugadoras_a_atacar: Optional[List[_Atacar]] = None
+        recomendaciones_tacticas: Optional[List[str]] = None
+        limitaciones: Optional[str] = None
+
+    return _Scouting
+
+
 def analizar(client, archivo, fps=None, desde=None, hasta=None, media_res=None):
     """Manda el clip + prompt y devuelve el dict de scouting.
 
@@ -221,6 +313,12 @@ def analizar(client, archivo, fps=None, desde=None, hasta=None, media_res=None):
           + (f" [{desde or 0}s-{hasta or 'fin'}s]" if (desde or hasta) else "")
           + (f" (media={media_res})" if media_res else "") + " ...")
     cfg = dict(response_mime_type="application/json", temperature=TEMPERATURE)
+    # response_schema (Pydantic): fija la FORMA del JSON con decodificación
+    # restringida. Lazy/guarded; si pydantic falta seguimos solo con
+    # response_mime_type (comportamiento previo). El fallback _raw se conserva.
+    schema = _scouting_schema()
+    if schema is not None:
+        cfg["response_schema"] = schema
     if media_res:
         cfg["media_resolution"] = getattr(
             types.MediaResolution, f"MEDIA_RESOLUTION_{media_res.upper()}")
@@ -287,10 +385,20 @@ def analizar(client, archivo, fps=None, desde=None, hasta=None, media_res=None):
         texto = texto[texto.find("{"): texto.rfind("}") + 1]
 
     try:
-        return json.loads(texto)
+        obj = json.loads(texto)
     except json.JSONDecodeError:
         print("      [aviso] no se pudo parsear como JSON; guardo el texto crudo.")
         return {"_raw": texto, "_error": "respuesta no fue JSON valido"}
+    # response_schema fija la FORMA, pero un JSON schema-válido aún puede traer un
+    # valor fuera de rango (p.ej. confianza="moderada"). Validamos el VALOR; si
+    # falla NO descartamos el scouting (es el análisis del coach): lo devolvemos
+    # anotado con _schema_error para que clara_drift / inspección lo detecten.
+    if schema is not None and isinstance(obj, dict):
+        try:
+            schema.model_validate(obj)
+        except Exception as e:
+            obj["_schema_error"] = str(e)[:300]
+    return obj
 
 
 def main():

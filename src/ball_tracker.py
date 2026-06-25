@@ -195,19 +195,22 @@ def filter_ball_detections(detections, fps=30):
     # Una detección por frame: si hay varias (balón real + globo/luz), gana la de
     # MAYOR confianza (determinista) — antes el dict se quedaba con la última,
     # perdiendo silenciosamente la mejor.
+    # Llevamos también area/peak del heatmap (señal de tamaño/deformación del
+    # balón en el contacto) cuando vienen de VballNet. Sólo existen en frames
+    # REALES; en los interpolados por el Kalman van como None.
     det_map = {}
     for d in detections:
         f = d['frame']
         c = d.get('conf', 1.0)
         if f not in det_map or c > det_map[f][2]:
-            det_map[f] = (d['img_x'], d['img_y'], c)
+            det_map[f] = (d['img_x'], d['img_y'], c, d.get('area'), d.get('peak'))
 
     optimizer = BallTrajectoryOptimizer(fps=fps)
     smoothed = []
 
     for f in range(start_f, end_f + 1):
         if f in det_map:
-            x, y, conf = det_map[f]
+            x, y, conf, area, peak = det_map[f]
             res = optimizer.process(f, x, y)
             res['conf'] = conf
         else:
@@ -216,6 +219,7 @@ def filter_ball_detections(detections, fps=30):
                 continue  # gap demasiado grande → no interpolamos
             gap = res.get('gap_frames', 1)
             res['conf'] = _interpolation_confidence(gap)
+            area, peak = None, None
 
         smoothed.append({
             "frame": res['frame'],
@@ -224,6 +228,8 @@ def filter_ball_detections(detections, fps=30):
             "is_interpolated": res['is_interpolated'],
             "conf": res['conf'],
             "gap_frames": res.get('gap_frames', 0),
+            "area": area,
+            "peak": peak,
         })
 
     return smoothed
