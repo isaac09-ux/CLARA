@@ -69,7 +69,10 @@ de toque, cerrando el lazo con el hilo del Kalman).
   `src/touch_gate.py`.
 - **Keypoints de mano/cuerpo-completo vía rtmlib (NO OpenPose)** en `touch_gate` para el
   contacto balón-mano del remate/dedos. `src/touch_gate.py`, `src/pose_rtmlib.py`.
-- **INT8 (OpenVINO QDQ)** de VballNet/YOLO para la iGPU. `src/device_utils.py`.
+- ~~**INT8** de VballNet~~ — **MEDIDO Y DESCARTADO** (jun 2026): INT8 dinámico hace
+  VballNet **8× MÁS LENTO** (187→1489 ms/inf) y degrada la posición (p90 157px, acuerdo
+  ≤2px solo 68%). El overhead QDQ domina en un modelo conv-pequeño (9 convs) y DirectML
+  no aprovecha INT8 ONNX. Harness reusable: `src/quantize_vballnet.py`.
 - **Monitoreo train-serve skew + drift de recall** entre gyms (la brecha 34↔68 ES eso) +
   firma/lineage de cada corrida en el JSON. *applied-ml/ai-eng*. `src/clara.py`.
 - **Cerrar supervision**: `src/detections_adapter.py` ya existe + `supervision>=0.29` ya en
