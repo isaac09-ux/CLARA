@@ -15,6 +15,34 @@ v0.8.1 — correcciones de auditoría:
   - conf interpolada proporcional al gap: un frame pegado a una detección
     real recibe conf ~0.9; uno en el fondo del gap recibe ~0.3.
   - Eliminado self.history (atributo muerto que sólo consumía RAM).
+
+v0.8.2 — CONCLUSIONES de la investigación "hardening del Kalman" (jun 2026,
+validado con ground-truth de toques sobre Test1_clip). LEER antes de tocar
+PROCESS_NOISE o de "desacoplar" touch_machine de la señal filtrada:
+
+  (a) PROCESS_NOISE alto NO mejora la detección de toques. touch_machine ya
+      re-suaviza por su cuenta (SMOOTH_WINDOW=3) y umbral por percentil +
+      prominencia, así que es robusto al nivel de suavizado del Kalman: con la
+      señal CRUDA (sin filtro) salen ~igual o MENOS toques, no más (el jitter
+      en la 2ª derivada se auto-normaliza por el umbral de percentil). Subir Q
+      a 5e-1 fue para no aplanar picos, pero su efecto MEDIDO en los toques es
+      marginal. => Bajar Q es SEGURO, pero solo aporta a la VISUALIZACIÓN
+      (trayectoria más limpia), NO a los toques.
+
+  (b) NO desacoplar touch_machine para que lea las detecciones CRUDAS. Medido:
+      es PÉRDIDA NETA de recall (81% → 56% sobre toques reales). La
+      interpolación del Kalman RECUPERA toques reales durante oclusiones que el
+      crudo se pierde; la precisión NO mejora (24% → 23%). El Kalman ayuda —
+      déjalo alimentando a touch_machine.
+
+  (c) El cuello de botella de los toques es detect_touches (touch_machine), NO
+      este filtro: ~24% de precisión (3 de cada 4 "toques" no son contactos
+      reales), por igual en frames reales que interpolados — así que los
+      "artefactos de re-adquisición" del Kalman no son peores que el resto.
+      [El 24% absoluto es incierto: etiquetado por modelo sobre footage de
+      scouting diminuto y con criterio estricto; lo robusto es lo RELATIVO.]
+      Atacarlo es OTRA investigación (gate espacial más estricto / event-
+      spotting tipo T-DEED / repensar el heurístico de picos), no tocar aquí.
 """
 
 import numpy as np
