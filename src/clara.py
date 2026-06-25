@@ -1724,8 +1724,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
          for b in ball_clean),
         key=lambda b: b["frame"])
 
+    import run_signature
     metrics = {
         "clara_version": "0.8",
+        # Firma reproducible de la corrida: commit de git, modelos (ruta+hash+tamaño),
+        # parámetros que mandan y versiones de libs. Reproducibilidad + cazar
+        # train-serve skew (¿el ONNX servido es el que entrenaste?). build_run_signature
+        # es DEFENSIVA — nunca lanza, así que no puede tumbar un run de horas.
+        "run_signature": run_signature.build_run_signature(
+            models={"vballnet": vballnet_model, "ball_yolo": ball_model_path,
+                    "calibration": calibration_path},
+            params={"ball_detector": ball_detector,
+                    "vballnet_threshold": vballnet_threshold,
+                    "stride": stride, "vballnet_stride": vballnet_stride,
+                    "ball_conf": ball_conf, "person_conf": person_conf}),
         "video": Path(video_path).name,
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
