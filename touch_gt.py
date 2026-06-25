@@ -1,425 +1,391 @@
 #!/usr/bin/env python3
 """
-touch_gt.py — Labeler MÍNIMO de ground-truth de toques + scoring.
+touch_gt.py — etiquetador manual de toques (ground truth) para CLARA
 
-Herramienta de validación CONTENIDA para la Fase 3 del hardening del Kalman.
-NO está commiteada a propósito: es para decidir, con datos, si los toques que el
-Kalman genera sobre frames interpolados (artefactos de re-adquisición) son toques
-REALES o no — y de paso medir precisión/recall de la señal filtrada vs cruda.
+Marca a mano el frame EXACTO de cada contacto con el balón en 1-2 clips, para:
+  (1) entrenar el spotter de eventos que reemplace a detect_touches, y
+  (2) servir de verdad-terreno en el A/B contra detect_touches.
 
-Dos modos:
-  build : genera, para el clip out/Test1_clip.mp4, los CANDIDATOS de toque
-          (unión de los streams filtrado y crudo), un MONTAJE por candidato
-          (balón marcado, ±3 frames de contexto) y una plantilla labels.csv.
-          Ordena los candidatos poniendo PRIMERO los interpolados/re-adquisición
-          (los que están en duda), para que puedas etiquetar solo esos si quieres.
-  score : lee labels.csv (rellenaste is_touch ∈ {0,1}) y reporta:
-            · tasa-real de candidatos interpolados vs reales vs solo-crudo
-            · precisión de cada stream (filtrado, crudo, filtrado-sin-artefactos)
-            · recall si añades toques perdidos en missed.csv
+Esto es ground truth CONFIRMADO por ti, no los auto-labels débiles de
+event_labels.py. Pocos clips bien marcados > miles de labels ruidosos.
 
-Uso:
-    python touch_gt.py build
-    # … abres out/Test1/touch_gt/montages/*.jpg y rellenas labels.csv (is_touch)…
-    python touch_gt.py score
+Se apoya en supervision (Roboflow): si le pasas las detecciones del balón
+(--ball-csv) pinta el balón y su ESTELA sobre el video. El quiebre de la
+trayectoria es la señal visual del contacto — ahí marcas el frame.
+Opcional: --players-csv dibuja las cajas de jugadoras con su track id.
+
+Controles
+  espacio            play / pausa
+  d / →              +1 frame          a / ←   -1 frame
+  . (punto)          +10 frames        , (coma) -10 frames
+  1-6                fija el tipo de toque (ver abajo)
+  t / enter          marca un toque en el frame actual (con el tipo activo)
+  u / backspace      borra el último toque marcado
+  s                  guarda
+  h                  muestra/oculta la ayuda
+  q / ESC            salir (autoguarda)
+
+Tipos:  0 toque  1 saque  2 recepción  3 colocación  4 ataque  5 bloqueo  6 defensa
+
+Uso
+  python touch_gt.py --video clip1.mp4 --ball-csv ball_clip1.csv
+  # luego clip2 sobre el mismo gt:
+  python touch_gt.py --video clip2.mp4 --ball-csv ball_clip2.csv --out touch_gt.json
 """
-import sys, os, json, csv, argparse, subprocess
-import numpy as np
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
 import cv2
+import numpy as np
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(ROOT, "src"))
-import touch_machine as tm
+try:
+    import supervision as sv
+    HAS_SV = True
+except ImportError:
+    HAS_SV = False
 
-CLIP  = os.path.join(ROOT, "out", "Test1_clip.mp4")
-SC    = os.path.join(ROOT, "out", "Test1", "scouting_data.json")
-CACHE = os.path.join(ROOT, "out", "Test1_clip.vballnet_cache.json")
-OUT   = os.path.join(ROOT, "out", "Test1", "touch_gt")
-MONT  = os.path.join(OUT, "montages")
-LABELS = os.path.join(OUT, "labels.csv")
-CANDJS = os.path.join(OUT, "candidates.json")
-
-REACQ_TOL = 2     # ≤ este nº de frames del borde de re-adquisición = "@reacq"
-DEDUP_TOL = 2     # toques de distinto stream a ≤ este nº de frames = mismo candidato
-MATCH_TOL = 2     # para scoring: un toque casa con un candidato a ≤ este nº de frames
-
-
-# ─── Carga + streams (idéntico al análisis de la Fase 3) ───────────────
-def _load():
-    sc = json.load(open(SC, encoding="utf-8"))
-    bt = sc["ball_track"]
-    fps = sc.get("fps") or 30.0
-    cache = json.load(open(CACHE, encoding="utf-8"))
-    cmap = {d["frame"]: (d["x"], d["y"], d["confidence"])
-            for d in cache["detections"] if isinstance(d, dict) and "frame" in d}
-    return sc, bt, fps, cmap
+TYPES = {
+    0: "toque", 1: "saque", 2: "recepcion", 3: "colocacion",
+    4: "ataque", 5: "bloqueo", 6: "defensa",
+}
+BALL_COLOR = (60, 200, 255)   # ámbar (BGR)
+TRACE_COLOR = (255, 210, 90)  # cian claro
+PLAYER_COLOR = (60, 230, 60)  # verde lima
+TOUCH_COLOR = (60, 60, 235)   # rojo
 
 
-def _streams(sc, bt, fps, cmap):
-    ballf = tm.reconstruct_ball(bt, tm.MAX_GAP_INTERP_FRAMES, tm.SMOOTH_WINDOW)
-    tf = tm.detect_touches(ballf, fps)[0]
-    raw_stream = [{"frame": b["frame"], "img_x": cmap[b["frame"]][0],
-                   "img_y": cmap[b["frame"]][1], "conf": cmap[b["frame"]][2],
-                   "is_interpolated": False}
-                  for b in bt if not b.get("is_interpolated") and b["frame"] in cmap]
-    tr = tm.detect_touches(
-        tm.reconstruct_ball(raw_stream, tm.MAX_GAP_INTERP_FRAMES, tm.SMOOTH_WINDOW),
-        fps)[0]
-    return tf, tr, ballf
+class TouchGT:
+    def __init__(self, args):
+        self.video = Path(args.video)
+        if not self.video.exists():
+            raise SystemExit(f"No existe el video: {self.video}")
+        self.out = Path(args.out)
+        self.csv_out = self.out.with_suffix(".csv")
+        self.view = args.view
+        self.trace_len = args.trace_len
 
-
-def _gap_structure(ballf):
-    """Devuelve (trailing_edges set de índices, fn gap_len_at(idx))."""
-    present = ballf["present"]; n = len(present)
-    trailing = set()
-    for i in range(1, n):
-        if not present[i-1] and present[i]:
-            trailing.add(i-1)
-    runs = []
-    i = 0
-    while i < n:
-        if not present[i]:
-            j = i
-            while j < n and not present[j]:
-                j += 1
-            runs.append((i, j-1, j-i)); i = j
+        # --- metadata del video ---
+        if HAS_SV:
+            info = sv.VideoInfo.from_video_path(str(self.video))
+            self.fps = info.fps or 30.0
+            self.total = info.total_frames or self._count_frames()
+            self.W, self.H = info.width, info.height
         else:
-            i += 1
-    def gap_len_at(idx):
-        for a, b, L in runs:
-            if a <= idx <= b:
-                return L
-        return 0
-    return trailing, gap_len_at, ballf["f_min"]
+            self.cap_meta()
 
+        self.scale = self.view / max(self.W, self.H)
 
-# ─── BUILD ─────────────────────────────────────────────────────────────
-def build():
-    os.makedirs(MONT, exist_ok=True)
-    sc, bt, fps, cmap = _load()
-    tf, tr, ballf = _streams(sc, bt, fps, cmap)
-    trailing, gap_len_at, f_min = _gap_structure(ballf)
+        # --- detecciones opcionales ---
+        self.ball = self._load_ball(args.ball_csv) if args.ball_csv else {}
+        self.players = self._load_players(args.players_csv) if args.players_csv else {}
 
-    ff = {t["frame"] for t in tf}
-    fr = {t["frame"] for t in tr}
-    interp_frames = {t["frame"] for t in tf if t.get("is_interpolated")}
-    # mapa frame -> touch filtrado (para track_id si lo hubiera) — opcional
-    # Posiciones del balón por frame para dibujar
-    filt_pos = {b["frame"]: (b["img_x"], b["img_y"], bool(b.get("is_interpolated")))
-                for b in bt}
+        # --- estado ---
+        self.cap = cv2.VideoCapture(str(self.video))
+        self._last_read = -2
+        self.cur_frame = None
+        self.idx = 0
+        self.playing = False
+        self.active_type = 0
+        self.show_help = True
 
-    # Candidatos: unión de frames de toque, agrupando los que están a ≤DEDUP_TOL
-    allf = sorted(ff | fr)
-    candidates = []
-    used = [False] * len(allf)
-    for i, f in enumerate(allf):
-        if used[i]:
-            continue
-        group = [f]
-        used[i] = True
-        for j in range(i+1, len(allf)):
-            if allf[j] - group[-1] <= DEDUP_TOL:
-                group.append(allf[j]); used[j] = True
-            else:
-                break
-        # representante: prioriza un frame que sea de filtered
-        rep = next((g for g in group if g in ff), group[0])
-        idx = rep - f_min
-        is_interp = rep in interp_frames or any(g in interp_frames for g in group)
-        gl = gap_len_at(idx)
-        reacq = any(abs((g - f_min) - te) <= REACQ_TOL for g in group for te in trailing)
-        candidates.append({
-            "frame": int(rep),
-            "time_s": round(rep / fps, 2),
-            "in_filtered": bool(rep in ff or any(g in ff for g in group)),
-            "in_raw": bool(rep in fr or any(g in fr for g in group)),
-            "kind": "interp" if is_interp else "real",
-            "gap_len": int(gl),
-            "at_reacq": bool(reacq),
-            "group": [int(g) for g in group],
-        })
+        # --- ground truth (resume-safe) ---
+        self.data = self._load_gt()
+        self.touches = self.data.get(self.video.name, {}).get("touches", [])
+        # touches: lista de dicts {frame, time_s, type}
+        self._touch_frames = {t["frame"]: t for t in self.touches}
 
-    # Orden de etiquetado: primero lo que está EN DUDA (interp@reacq de hueco largo),
-    # luego interp, luego solo-crudo, luego real. Así puedes parar tras los decisivos.
-    def prio(c):
-        if c["kind"] == "interp" and c["at_reacq"] and c["gap_len"] > 5:
-            return 0
-        if c["kind"] == "interp":
-            return 1
-        if c["in_raw"] and not c["in_filtered"]:
-            return 2
-        return 3
-    candidates.sort(key=lambda c: (prio(c), c["frame"]))
-
-    json.dump({"clip": "Test1_clip.mp4", "fps": fps,
-               "n_filtered": len(tf), "n_raw": len(tr),
-               "n_candidates": len(candidates), "candidates": candidates},
-              open(CANDJS, "w"), indent=2)
-
-    # Montajes
-    cap = cv2.VideoCapture(CLIP)
-    nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    rows = []
-    for k, c in enumerate(candidates):
-        f = c["frame"]
-        name = f"cand_{k:03d}_f{f}_{c['kind']}{'_reacq' if c['at_reacq'] else ''}.jpg"
-        _montage(cap, f, filt_pos, cmap, nfr, fps, c, k,
-                 os.path.join(MONT, name))
-        rows.append({
-            "idx": k, "frame": f, "time_s": c["time_s"],
-            "streams": ("F" if c["in_filtered"] else "") + ("R" if c["in_raw"] else ""),
-            "kind": c["kind"], "gap_len": c["gap_len"],
-            "at_reacq": int(c["at_reacq"]), "montage": name,
-            "is_touch": "", "player": "", "notes": "",
-        })
-    cap.release()
-
-    with open(LABELS, "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        w.writeheader(); w.writerows(rows)
-
-    # Sub-clip de recall (opcional): 150–210 s para cazar toques NO detectados
-    sub = os.path.join(OUT, "recall_150-210s.mp4")
-    try:
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", "150",
-                        "-i", CLIP, "-t", "60", "-c", "copy", sub], check=True)
-        sub_ok = True
-    except Exception as e:
-        sub_ok = False
-        print(f"⚠ no pude cortar el sub-clip de recall ({e})")
-
-    _write_readme(len(candidates), interp_frames, candidates, sub_ok, fps)
-    n_dudosos = sum(1 for c in candidates if prio(c) == 0)
-    n_interp = sum(1 for c in candidates if c["kind"] == "interp")
-    print(f"✓ {len(candidates)} candidatos | {n_interp} interpolados "
-          f"({n_dudosos} interp@reacq de hueco largo = los más en duda)")
-    print(f"✓ montajes:   {MONT}")
-    print(f"✓ plantilla:  {LABELS}  (rellena la columna is_touch con 1/0)")
-    print(f"✓ instrucciones: {os.path.join(OUT,'README.md')}")
-    print("\nSiguiente: abre los montajes, marca is_touch en labels.csv, "
-          "y corre  python touch_gt.py score")
-
-
-def _draw(frame, pos, color, r, thick=3):
-    if pos is None:
-        return
-    x, y = int(round(pos[0])), int(round(pos[1]))
-    cv2.circle(frame, (x, y), r, color, thick)
-    cv2.drawMarker(frame, (x, y), color, cv2.MARKER_CROSS, r*2, 1)
-
-
-def _montage(cap, f, filt_pos, cmap, nfr, fps, c, k, path):
-    # Footage de scouting = gran angular: el balón y las jugadoras son DIMINUTOS a
-    # tamaño completo. Recortamos una ventana ZOOM centrada en el balón (a resolución
-    # nativa) para poder juzgar el contacto. Misma caja de recorte en los 7 frames.
-    CW, CH = 480, 400          # tamaño del recorte (px nativos)
-    half = 3
-    g0 = max(0, f - half); g1 = min(nfr - 1, f + half)
-
-    # Centro del recorte: preferimos posiciones de balón REALES (detección verde o
-    # cruda amarilla) para mantener en cuadro el balón y las jugadoras; las posiciones
-    # interpoladas (naranja, extrapoladas a las gradas) solo se usan si no hay reales.
-    pts_real, pts_all = [], []
-    for g in range(g0, g1 + 1):
-        if g in filt_pos:
-            p = (filt_pos[g][0], filt_pos[g][1])
-            pts_all.append(p)
-            if not filt_pos[g][2]:
-                pts_real.append(p)
-        if g in cmap:
-            p = (cmap[g][0], cmap[g][1])
-            pts_all.append(p); pts_real.append(p)
-    pts = pts_real or pts_all
-    W_full, H_full = 1280, 720
-    if pts:
-        cx = sum(p[0] for p in pts) / len(pts)
-        cy = sum(p[1] for p in pts) / len(pts)
-    else:
-        cx, cy = W_full / 2, H_full / 2
-    x0 = int(min(max(cx - CW/2, 0), max(W_full - CW, 0)))
-    y0 = int(min(max(cy - CH/2, 0), max(H_full - CH, 0)))
-
-    cap.set(cv2.CAP_PROP_POS_FRAMES, g0)
-    tiles = []
-    for g in range(g0, g1 + 1):
-        ok, frame = cap.read()
-        if not ok:
-            frame = np.zeros((H_full, W_full, 3), np.uint8)
-        # balón filtrado (verde=real, naranja=interp Kalman) y crudo (amarillo),
-        # dibujados a resolución completa ANTES de recortar.
-        if g in filt_pos:
-            x, y, it = filt_pos[g]
-            _draw(frame, (x, y), (0, 165, 255) if it else (0, 255, 0), 16)
-        if g in cmap:
-            rx, ry, _ = cmap[g]
-            _draw(frame, (rx, ry), (0, 255, 255), 10, 2)
-        tile = frame[y0:y0+CH, x0:x0+CW].copy()
-        if tile.shape[:2] != (CH, CW):
-            tile = cv2.copyMakeBorder(tile, 0, CH-tile.shape[0], 0,
-                                      CW-tile.shape[1], cv2.BORDER_CONSTANT)
-        if g == f:
-            cv2.rectangle(tile, (1, 1), (CW-2, CH-2), (0, 0, 255), 3)
-        cv2.putText(tile, f"f{g}", (5, CH-8), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6, (255, 255, 255), 2, cv2.LINE_AA)
-        tiles.append(tile)
-    strip = cv2.hconcat(tiles)
-    # header
-    hdr = np.zeros((44, strip.shape[1], 3), np.uint8)
-    txt = (f"#{k}  f{f}  t{f/fps:.1f}s  [{('F' if c['in_filtered'] else '')}"
-           f"{('R' if c['in_raw'] else '')}]  {c['kind'].upper()}  "
-           f"gap{c['gap_len']}f  {'@REACQ' if c['at_reacq'] else ''}")
-    cv2.putText(hdr, txt, (8, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                (0, 255, 255), 1, cv2.LINE_AA)
-    cv2.imwrite(path, cv2.vconcat([hdr, strip]))
-
-
-def _write_readme(ncand, interp_frames, candidates, sub_ok, fps):
-    n_interp = sum(1 for c in candidates if c["kind"] == "interp")
-    n_dudosos = sum(1 for c in candidates
-                    if c["kind"] == "interp" and c["at_reacq"] and c["gap_len"] > 5)
-    txt = f"""# Ground-truth de toques — Test1_clip (validación Fase 3)
-
-Objetivo: decidir CON DATOS si los toques que el Kalman genera sobre frames
-interpolados (artefactos de re-adquisición) son toques REALES, antes de borrar
-nada o tocar la arquitectura.
-
-## Qué hay aquí
-- `montages/cand_###.jpg` — un montaje por candidato de toque ({ncand} en total).
-  7 frames (±3 alrededor del candidato, recuadro rojo = el frame del candidato).
-  Círculo VERDE = balón detectado real · NARANJA = posición interpolada por el
-  Kalman (¡ojo, es inventada!) · AMARILLO = detección cruda de VballNet.
-- `labels.csv` — una fila por candidato. **Rellena la columna `is_touch`** con:
-    1 = sí, una jugadora tocó/contactó el balón en ese instante
-    0 = no (el balón solo pasa/vuela, o no hay contacto)
-  (deja vacío lo que no puedas juzgar). `player` y `notes` son opcionales.
-- `recall_150-210s.mp4` — {'sub-clip de 60 s para cazar toques que NINGÚN stream detectó' if sub_ok else '(no se generó)'}.
-
-## Orden sugerido (mínimo esfuerzo)
-Las filas están ordenadas poniendo PRIMERO lo que está en duda:
-  1. {n_dudosos} candidatos INTERP @reacq de hueco largo  ← los decisivos
-  2. el resto de los {n_interp} interpolados
-  3. los de solo-crudo
-  4. los reales (control)
-Con etiquetar los ~{n_interp} interpolados (filas de arriba) ya respondemos la
-pregunta central. El resto da precisión/recall completos si tienes ganas.
-
-## Recall (opcional)
-Mira `recall_150-210s.mp4`. Si ves un toque REAL que no aparezca como candidato,
-anótalo en un `missed.csv` con columnas: frame,player,notes
-(frame ≈ 150*{fps:.0f} + segundos_en_el_subclip*{fps:.0f}).
-
-## Después
-    python touch_gt.py score
-Reporta: tasa-real de interpolados vs reales, precisión de filtrado vs crudo vs
-filtrado-sin-artefactos, y recall si pusiste missed.csv.
-"""
-    open(os.path.join(OUT, "README.md"), "w", encoding="utf-8").write(txt)
-
-
-# ─── SCORE ─────────────────────────────────────────────────────────────
-def _nearest_label(frame, labeled):
-    """labeled: dict frame->is_touch. Devuelve is_touch del candidato más cercano
-    a ≤MATCH_TOL, o None."""
-    best, bd = None, None
-    for lf, v in labeled.items():
-        d = abs(lf - frame)
-        if bd is None or d < bd:
-            best, bd = v, d
-    return best if (bd is not None and bd <= MATCH_TOL) else None
-
-
-def score():
-    if not os.path.exists(LABELS):
-        print(f"✗ no existe {LABELS}. Corre antes:  python touch_gt.py build")
-        return
-    rows = list(csv.DictReader(open(LABELS, encoding="utf-8")))
-    def parse(v):
-        v = (v or "").strip()
-        return int(v) if v in ("0", "1") else None
-    labeled = {int(r["frame"]): parse(r["is_touch"]) for r in rows
-               if parse(r["is_touch"]) is not None}
-    by_kind = {}
-    for r in rows:
-        v = parse(r["is_touch"])
-        if v is None:
-            continue
-        is_reacq = (r["kind"] == "interp" and r.get("at_reacq") in ("1", 1)
-                    and int(r["gap_len"]) > 5)
-        key = "interp@reacq(>5f)" if is_reacq else r["kind"]
-        by_kind.setdefault(key, []).append(v)
-    n_lab = len(labeled)
-    print(f"▸ candidatos etiquetados: {n_lab}/{len(rows)}")
-    if n_lab == 0:
-        print("  (rellena is_touch en labels.csv y vuelve a correr)")
-        return
-
-    print("\n=== Tasa-real por tipo de candidato ===")
-    for k in ("interp@reacq(>5f)", "interp", "real",):
-        if k in by_kind:
-            v = by_kind[k]
-            print(f"  {k:<18}: {sum(v)}/{len(v)} reales = {100*sum(v)/len(v):.0f}%")
-    # solo-crudo
-    rawonly = [parse(r["is_touch"]) for r in rows
-               if r["streams"] == "R" and parse(r["is_touch"]) is not None]
-    if rawonly:
-        print(f"  {'solo-crudo':<18}: {sum(rawonly)}/{len(rawonly)} reales = "
-              f"{100*sum(rawonly)/len(rawonly):.0f}%")
-
-    # Precisión por stream (sobre los toques de cada stream que estén etiquetados)
-    sc, bt, fps, cmap = _load()
-    tf, tr, ballf = _streams(sc, bt, fps, cmap)
-    trailing, gap_len_at, f_min = _gap_structure(ballf)
-
-    def precision(touches, exclude_reacq=False):
-        hits = tot = 0
-        for t in touches:
-            if exclude_reacq and t.get("is_interpolated"):
-                idx = t["frame"] - f_min
-                if gap_len_at(idx) > 5 and any(abs(idx-te) <= REACQ_TOL for te in trailing):
-                    continue  # lo descartaríamos como artefacto
-            lab = _nearest_label(t["frame"], labeled)
-            if lab is None:
-                continue
-            tot += 1; hits += lab
-        return hits, tot
-
-    print("\n=== Precisión por stream (sobre toques etiquetados) ===")
-    for label, touches, excl in (
-            ("filtrado (actual)", tf, False),
-            ("filtrado SIN artefactos re-adq", tf, True),
-            ("crudo (post-Fase-3)", tr, False)):
-        h, tot = precision(touches, excl)
-        n = len([t for t in touches]) if not excl else \
-            len([t for t in touches if not (t.get("is_interpolated")
-                 and gap_len_at(t["frame"]-f_min) > 5
-                 and any(abs((t["frame"]-f_min)-te) <= REACQ_TOL for te in trailing))])
-        pr = f"{100*h/tot:.0f}%" if tot else "—"
-        print(f"  {label:<32}: precisión {h}/{tot} = {pr}  (toques totales={n})")
-
-    # Recall (si hay missed.csv)
-    missed_p = os.path.join(OUT, "missed.csv")
-    gt_real = {f for f, v in labeled.items() if v == 1}
-    if os.path.exists(missed_p):
-        for r in csv.DictReader(open(missed_p, encoding="utf-8")):
+        # --- anotador de balón con supervision (con fallback) ---
+        self._dot = None
+        if HAS_SV and self.ball:
             try:
-                gt_real.add(int(r["frame"]))
+                # color_lookup=INDEX: sin esto, supervision >=0.22 intenta resolver el
+                # color por class_id (que el balón no tiene) y revienta en annotate().
+                self._dot = sv.DotAnnotator(color=sv.Color(60, 200, 255), radius=7,
+                                            color_lookup=sv.ColorLookup.INDEX)
             except Exception:
-                pass
-    if gt_real:
-        print(f"\n=== Recall (sobre {len(gt_real)} toques reales conocidos"
-              f"{' + missed.csv' if os.path.exists(missed_p) else ''}) ===")
-        for label, touches in (("filtrado", tf), ("crudo", tr)):
-            tfr = sorted(t["frame"] for t in touches)
-            got = sum(1 for g in gt_real
-                      if any(abs(g - x) <= MATCH_TOL for x in tfr))
-            print(f"  {label:<10}: {got}/{len(gt_real)} = {100*got/len(gt_real):.0f}%")
-        if not os.path.exists(missed_p):
-            print("  (nota: recall relativo a los candidatos etiquetados; añade "
-                  "missed.csv con toques NO detectados para recall absoluto)")
+                self._dot = None
+
+        self.win = "CLARA · touch ground-truth"
+
+    # ---------- metadata / carga ----------
+
+    def cap_meta(self):
+        cap = cv2.VideoCapture(str(self.video))
+        self.fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        self.total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        self.W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+
+    def _count_frames(self):
+        cap = cv2.VideoCapture(str(self.video))
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+        return n or 1
+
+    def _load_ball(self, path):
+        """CSV con columnas frame,x,y[,conf] -> dict frame -> (x,y)."""
+        d = {}
+        with open(path, newline="") as f:
+            r = csv.DictReader(f)
+            for row in r:
+                try:
+                    fr = int(float(row["frame"]))
+                    x = float(row["x"]); y = float(row["y"])
+                except (KeyError, ValueError):
+                    continue
+                d[fr] = (x, y)
+        print(f"↺ {len(d)} posiciones de balón cargadas")
+        return d
+
+    def _load_players(self, path):
+        """CSV con columnas frame,track_id,x1,y1,x2,y2 -> dict frame -> [(tid,(x1,y1,x2,y2))]."""
+        d = {}
+        with open(path, newline="") as f:
+            r = csv.DictReader(f)
+            for row in r:
+                try:
+                    fr = int(float(row["frame"]))
+                    tid = int(float(row.get("track_id", -1)))
+                    box = (float(row["x1"]), float(row["y1"]),
+                           float(row["x2"]), float(row["y2"]))
+                except (KeyError, ValueError):
+                    continue
+                d.setdefault(fr, []).append((tid, box))
+        print(f"↺ jugadoras cargadas en {len(d)} frames")
+        return d
+
+    def _load_gt(self):
+        if self.out.exists():
+            try:
+                data = json.loads(self.out.read_text())
+                n = len(data.get(self.video.name, {}).get("touches", []))
+                if n:
+                    print(f"↺ Recuperé {n} toques de {self.out} para este clip")
+                return data
+            except Exception as e:
+                print(f"⚠ No pude leer {self.out} ({e}); empiezo de cero.")
+        return {}
+
+    # ---------- persistencia ----------
+
+    def save(self):
+        self.touches.sort(key=lambda t: t["frame"])
+        self.data[self.video.name] = {
+            "fps": self.fps,
+            "total_frames": self.total,
+            "width": self.W,
+            "height": self.H,
+            "touches": self.touches,
+        }
+        tmp = self.out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2))
+        tmp.replace(self.out)
+
+        # CSV plano de todos los clips
+        with open(self.csv_out, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["video", "frame", "time_s", "type"])
+            for vid, blk in self.data.items():
+                for t in blk.get("touches", []):
+                    w.writerow([vid, t["frame"], f"{t['time_s']:.3f}", t["type"]])
+
+        print(f"✓ {len(self.touches)} toques en este clip -> {self.out} (+ {self.csv_out.name})")
+
+    # ---------- frames ----------
+
+    def _get_frame(self, idx):
+        idx = max(0, min(idx, self.total - 1))
+        if idx == self._last_read + 1:
+            ok, frame = self.cap.read()
+        else:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frame = self.cap.read()
+        self._last_read = idx
+        if not ok or frame is None:
+            return np.zeros((self.H, self.W, 3), dtype=np.uint8)
+        return frame
+
+    # ---------- marcado ----------
+
+    def mark(self):
+        if self.idx in self._touch_frames:
+            return  # ya hay uno en este frame
+        t = {"frame": self.idx, "time_s": self.idx / self.fps, "type": TYPES[self.active_type]}
+        self.touches.append(t)
+        self._touch_frames[self.idx] = t
+
+    def undo(self):
+        if not self.touches:
+            return
+        last = max(self.touches, key=lambda t: t["frame"])
+        self.touches.remove(last)
+        self._touch_frames.pop(last["frame"], None)
+
+    # ---------- render ----------
+
+    def _render(self):
+        frame = self.cur_frame.copy()
+
+        # estela del balón (manual: robusta ante saltos)
+        if self.ball:
+            pts = []
+            for f in range(max(0, self.idx - self.trace_len), self.idx + 1):
+                if f in self.ball:
+                    pts.append(self.ball[f])
+            if len(pts) >= 2:
+                arr = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(frame, [arr], False, TRACE_COLOR, 2, cv2.LINE_AA)
+            # punto actual del balón
+            if self.idx in self.ball:
+                bx, by = self.ball[self.idx]
+                drawn = False
+                if self._dot is not None:
+                    try:
+                        dets = sv.Detections(
+                            xyxy=np.array([[bx - 1, by - 1, bx + 1, by + 1]], dtype=float))
+                        frame = self._dot.annotate(scene=frame, detections=dets)
+                        drawn = True
+                    except Exception:
+                        self._dot = None   # cae a cv2.circle de aquí en adelante
+                if not drawn:
+                    cv2.circle(frame, (int(bx), int(by)), 7, BALL_COLOR, -1)
+
+        # jugadoras
+        for tid, (x1, y1, x2, y2) in self.players.get(self.idx, []):
+            cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), PLAYER_COLOR, 2)
+            cv2.putText(frame, str(tid), (int(x1), int(y1) - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, PLAYER_COLOR, 1, cv2.LINE_AA)
+
+        disp = cv2.resize(frame, None, fx=self.scale, fy=self.scale,
+                          interpolation=cv2.INTER_AREA)
+        disp = self._draw_hud(disp)
+        cv2.imshow(self.win, disp)
+
+    def _draw_hud(self, disp):
+        h, w = disp.shape[:2]
+
+        # banner si este frame tiene un toque marcado
+        if self.idx in self._touch_frames:
+            cv2.rectangle(disp, (0, 0), (w, h), TOUCH_COLOR, 6)
+            tag = self._touch_frames[self.idx]["type"]
+            cv2.putText(disp, f"# TOQUE: {tag}", (12, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, TOUCH_COLOR, 2, cv2.LINE_AA)
+
+        # barra superior
+        bar = disp.copy()
+        cv2.rectangle(bar, (0, 0), (w, 34), (20, 20, 20), -1)
+        disp = cv2.addWeighted(bar, 0.75, disp, 0.25, 0)
+        st = (f"f {self.idx}/{self.total - 1}   {self.idx / self.fps:5.2f}s   "
+              f"tipo: {TYPES[self.active_type]}   toques: {len(self.touches)}   "
+              f"{'▶' if self.playing else 'II'}")
+        cv2.putText(disp, st, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (240, 240, 240), 1, cv2.LINE_AA)
+
+        # timeline abajo con marcas de toques + cursor
+        ty = h - 22
+        cv2.line(disp, (10, ty), (w - 10, ty), (90, 90, 90), 2)
+        span = max(1, self.total - 1)
+        for t in self.touches:
+            tx = int(10 + (w - 20) * t["frame"] / span)
+            cv2.line(disp, (tx, ty - 7), (tx, ty + 7), TOUCH_COLOR, 2)
+        cx = int(10 + (w - 20) * self.idx / span)
+        cv2.line(disp, (cx, ty - 11), (cx, ty + 11), (240, 240, 240), 2)
+
+        if self.show_help:
+            lines = [
+                "espacio play/pausa   a/d +-1   ,/. +-10",
+                "1-6 tipo   t/enter marca   u/backspace borra",
+                "s guarda   h ayuda   q/ESC salir",
+            ]
+            y = h - 44 - 18 * (len(lines) - 1)
+            for ln in lines:
+                cv2.rectangle(disp, (6, y - 14), (8 + 7 * len(ln), y + 4), (20, 20, 20), -1)
+                cv2.putText(disp, ln, (8, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                            (200, 200, 200), 1, cv2.LINE_AA)
+                y += 18
+        return disp
+
+    # ---------- loop ----------
+
+    def run(self):
+        if not HAS_SV:
+            print("⚠ supervision no está instalado (pip install supervision). "
+                  "Sigo sin overlays avanzados del balón.")
+        cv2.namedWindow(self.win, cv2.WINDOW_AUTOSIZE)
+        self.cur_frame = self._get_frame(self.idx)
+        print("Listo. h para ayuda, q para salir.")
+
+        while True:
+            self._render()
+            delay = max(1, int(1000 / self.fps)) if self.playing else 20
+            k = cv2.waitKeyEx(delay)
+
+            if self.playing and k == -1:
+                if self.idx < self.total - 1:
+                    self.idx += 1
+                    self.cur_frame = self._get_frame(self.idx)
+                else:
+                    self.playing = False
+                continue
+            if k == -1:
+                continue
+
+            kc = k & 0xFF
+            moved = False
+            if kc == ord(" "):
+                self.playing = not self.playing
+            elif kc in (ord("d"),) or k in (65363, 2555904):  # → +1
+                self.idx = min(self.total - 1, self.idx + 1); moved = True
+            elif kc in (ord("a"),) or k in (65361, 2424832):  # ← -1
+                self.idx = max(0, self.idx - 1); moved = True
+            elif kc == ord("."):
+                self.idx = min(self.total - 1, self.idx + 10); moved = True
+            elif kc == ord(","):
+                self.idx = max(0, self.idx - 10); moved = True
+            elif ord("0") <= kc <= ord("6"):
+                self.active_type = kc - ord("0")
+            elif kc in (ord("t"), 13):  # t / enter
+                self.mark()
+            elif kc in (ord("u"), 8, 127, 255):
+                self.undo()
+            elif kc == ord("s"):
+                self.save()
+            elif kc == ord("h"):
+                self.show_help = not self.show_help
+            elif kc in (ord("q"), 27):
+                break
+
+            if moved:
+                self.playing = False
+                self.cur_frame = self._get_frame(self.idx)
+
+        self.save()
+        self.cap.release()
+        cv2.destroyAllWindows()
+        print("Hasta luego.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Etiquetador manual de toques (GT) — CLARA")
+    ap.add_argument("--video", required=True, help="clip a etiquetar")
+    ap.add_argument("--out", default="touch_gt.json",
+                    help="ground truth de salida; acumula varios clips (default: touch_gt.json)")
+    ap.add_argument("--ball-csv", default=None,
+                    help="detecciones del balón (frame,x,y[,conf]) para la estela con supervision")
+    ap.add_argument("--players-csv", default=None,
+                    help="cajas de jugadoras (frame,track_id,x1,y1,x2,y2) para atribución visual")
+    ap.add_argument("--trace-len", type=int, default=30,
+                    help="largo de la estela del balón en frames (default: 30)")
+    ap.add_argument("--view", type=int, default=1280,
+                    help="tamaño del lado mayor en pantalla (default: 1280)")
+    args = ap.parse_args()
+
+    TouchGT(args).run()
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="GT mínimo de toques (validación Fase 3)")
-    ap.add_argument("mode", choices=["build", "score"])
-    a = ap.parse_args()
-    (build if a.mode == "build" else score)()
+    main()
