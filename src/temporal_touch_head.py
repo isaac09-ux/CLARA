@@ -162,31 +162,28 @@ def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"
     lossf = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
-    def lr_at(e):  # warmup lineal + cosine
-        if e < warmup:
-            return (e + 1) / warmup
-        import math
-        p = (e - warmup) / max(1, epochs - warmup)
-        return 0.5 * (1 + math.cos(math.pi * p))
-
-    best_f1, best_state = -1.0, None
+    # Scheduler + clip + best-ckpt canibalizados de appendix-D/ch5 (src/train_utils).
+    # Arregla 3 cosas del loop anterior: cosine ya NO decae a 0 (piso min_lr), el
+    # grad-clip es SOLO tras warmup, y no hay `import math` por época.
+    from train_utils import WarmupCosine, clip_grads, BestCheckpoint
+    sched = WarmupCosine(total_steps=epochs, peak_lr=lr,
+                         warmup_ratio=warmup / max(1, epochs), min_lr=lr * 0.05)
+    best = BestCheckpoint()
     for e in range(epochs):
-        for g in opt.param_groups:
-            g["lr"] = lr * lr_at(e)
+        sched.apply(opt, e)
         model.train(); opt.zero_grad()
         loss = lossf(model(Xt), yt)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)   # grad clip
+        clip_grads(model, e, sched.warmup, 1.0)   # clip SOLO tras warmup
         opt.step()
         model.eval()
         with torch.no_grad():
             f1 = _f1(torch.sigmoid(model(Xv))[0].numpy(), yv[0].numpy())
-        if f1 > best_f1:
-            best_f1, best_state = f1, {k: v.clone() for k, v in model.state_dict().items()}
-    if best_state:
-        model.load_state_dict(best_state)
-        import torch as _t; _t.save(best_state, ckpt)
-    return model, best_f1
+        best.update(f1, model)
+    best.restore(model)
+    if best.state is not None:
+        torch.save(best.state, ckpt)
+    return model, (best.best if best.best > -float("inf") else 0.0)
 
 
 def _f1(prob, y, thr=0.5, tol=2):
