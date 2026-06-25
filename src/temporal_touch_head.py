@@ -111,13 +111,84 @@ def _nearest_player_dist(data, frames, bx, by, W, H):
 
 # ─── 2. Labels por-frame desde el GT de touch_gt ────────────────────────
 def labels_from_touch_gt(labels_csv, frames):
-    """labels.csv de touch_gt (frame,is_touch) → vector binario alineado a `frames`."""
+    """labels.csv viejo (frame,is_touch) → vector binario. (formato del labeler de
+    montajes; se conserva por compat)."""
     import csv
     pos = set()
     for r in csv.DictReader(open(labels_csv, encoding="utf-8")):
         if (r.get("is_touch") or "").strip() == "1":
             pos.add(int(r["frame"]))
     return np.array([1.0 if int(f) in pos else 0.0 for f in frames], np.float32)
+
+
+def labels_from_touch_gt_json(json_path, video_name, frames, tol=1):
+    """touch_gt.json del labeler MANUAL (frame-a-frame) → vector binario alineado a
+    `frames`. Marca 1 en cada frame a <= tol de un toque GT (el contacto dura unos
+    frames; un solo frame positivo es demasiado escaso para entrenar). video_name =
+    la clave en el json (nombre del archivo de video)."""
+    import os
+    data = json.load(open(json_path, encoding="utf-8"))
+    blk = (data.get(video_name) or data.get(os.path.basename(str(video_name))) or {})
+    gt = [int(t["frame"]) for t in blk.get("touches", [])]
+    wins = set()
+    for f in gt:
+        for d in range(-tol, tol + 1):
+            wins.add(f + d)
+    return np.array([1.0 if int(fr) in wins else 0.0 for fr in frames], np.float32)
+
+
+def detect_touches_frames(data, fps):
+    """Frames donde dispara detect_touches (el heurístico ACTUAL) — el baseline a
+    batir. Reusa touch_machine, sin re-procesar video."""
+    import touch_machine as tm
+    ball = tm.reconstruct_ball(data.get("ball_track") or [],
+                               tm.MAX_GAP_INTERP_FRAMES, tm.SMOOTH_WINDOW)
+    if ball is None:
+        return []
+    return [t["frame"] for t in tm.detect_touches(ball, fps)[0]]
+
+
+def run_ab(scouting_path, touch_gt_path, video_name, epochs=80, val_frac=0.3, tol=2):
+    """A/B HONESTO sobre el split de validación: entrena el cabezal en el train-split
+    y compara, EN EL VAL-SPLIT, su F1 vs el de detect_touches — ambos contra el GT del
+    labeler. Con 1 clip es un split temporal (últimos val_frac); el A/B fuerte usa
+    clips distintos para train y val.
+    """
+    data = json.load(open(scouting_path, encoding="utf-8"))
+    fps = data.get("fps") or 30.0
+    frames, X = build_features(data)
+    y = labels_from_touch_gt_json(touch_gt_path, video_name, frames, tol=1)
+    n_gt = int(y.sum())
+    if n_gt == 0:
+        print("⚠ 0 toques GT para ese video en el json — ¿nombre/clave correcta?")
+        return None
+
+    n = len(frames); cut = int(n * (1 - val_frac))
+    f0 = int(frames[0])
+
+    # baseline detect_touches → probs binarias, evaluado SOLO en el val-split
+    dt = set(fr - f0 for fr in detect_touches_frames(data, fps)
+             if f0 <= fr <= int(frames[-1]))
+    dt_prob = np.array([1.0 if i in dt else 0.0 for i in range(n)], np.float32)
+    f1_detect_val = _f1(dt_prob[cut:], y[cut:], tol=tol)
+
+    # cabezal entrenado (train() ya parte 1-val_frac internamente y elige best por F1)
+    model, f1_head_best = train(X, y, epochs=epochs, val_frac=val_frac)
+    import torch
+    with torch.no_grad():
+        head_prob = torch.sigmoid(model(torch.tensor(X[None])))[0].numpy()
+    f1_head_val = _f1(head_prob[cut:], y[cut:], tol=tol)
+
+    print(f"\n=== A/B (val-split, tol±{tol}f) — GT={n_gt} toques ===")
+    print(f"  detect_touches (heurístico actual): F1 = {f1_detect_val:.3f}")
+    print(f"  cabezal temporal (entrenado):       F1 = {f1_head_val:.3f}")
+    verdict = ("el CABEZAL gana" if f1_head_val > f1_detect_val + 0.02 else
+               "EMPATE/insuficiente (necesitas más clips etiquetados)"
+               if abs(f1_head_val - f1_detect_val) <= 0.02 else
+               "detect_touches gana (cabezal sub-entrenado / pocos labels)")
+    print(f"  → {verdict}")
+    return {"n_gt": n_gt, "f1_detect_touches": round(f1_detect_val, 3),
+            "f1_head": round(f1_head_val, 3)}
 
 
 # ─── 3. Modelo: TCN 1D compacto ─────────────────────────────────────────
@@ -232,5 +303,9 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    path = sys.argv[1] if len(sys.argv) > 1 else "out/clara_v3/scouting_data.json"
-    _smoke(path)
+    # A/B:  python src/temporal_touch_head.py ab <scouting.json> <touch_gt.json> <video_name>
+    if len(sys.argv) >= 5 and sys.argv[1] == "ab":
+        run_ab(sys.argv[2], sys.argv[3], sys.argv[4])
+    else:  # smoke: features + forward/backward
+        path = sys.argv[1] if len(sys.argv) > 1 else "out/clara_v3/scouting_data.json"
+        _smoke(path)
