@@ -57,9 +57,11 @@ balón) y sólo separan `serve` (1er toque del rally) de `contact`. El flujo:
 
 ## Entrenar y evaluar
 
-- **GPU**: E2E-Spot cabe en una sola GPU; entrénalo en `clara_train_colab.ipynb`
-  (Colab) ahora, o en la RTX cuando llegue. T-DEED es más pesado — déjalo para la
-  RTX.
+- **GPU**: E2E-Spot cabe en una sola GPU; entrénalo en Colab siguiendo el README
+  del repo upstream (jhong93/e2e-spot) ahora, o en la RTX cuando llegue. T-DEED es
+  más pesado — déjalo para la RTX. (OJO: `clara_train_colab.ipynb` **NO** sirve para
+  esto — sólo entrena YOLO de balón, no event-spotters; ver `docs/training_vballnet.md`.)
+  El andamio del cabezal temporal propio vive en `src/temporal_touch_head.py`.
 - **Métrica**: mAP a tolerancia temporal (±1, ±2 frames), igual que SoccerNet
   Ball Action Spotting. Es el análogo directo a "¿marqué el contacto en el frame
   correcto?".

@@ -71,12 +71,12 @@ python src/clara.py video.mp4 --calibration cal.json \
 
 # C — Con VballNet (recomendado: motion-based, sin entrenar)
 python src/clara.py video.mp4 --calibration cal.json \
-    --ball-detector vballnet --vballnet-model VballNetV1.onnx \
+    --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
     --out results/
 
 # D — Full multimodal: VballNet + pose
 python src/clara.py video.mp4 --calibration cal.json \
-    --ball-detector vballnet --vballnet-model VballNetV1.onnx \
+    --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
     --pose rtmlib \
     --out results/
 
