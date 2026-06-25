@@ -125,7 +125,10 @@ def _build_model(n_feat=N_FEAT, ch=48):
     import torch.nn as nn
 
     class TemporalTouchHead(nn.Module):
-        """TCN dilatado: campo receptivo amplio sin recurrencia. Logit por frame."""
+        """TCN dilatado estilo WaveNet (Bai-Kolter-Koltun, arXiv:1803.01271): campo
+        receptivo amplio sin recurrencia. La conv es CENTRADA/acausal (same-padding,
+        ve pasado Y futuro) — correcto para event-spotting OFFLINE (clasificas cada
+        frame con toda la secuencia, no pronosticas). Logit de toque por frame."""
         def __init__(self):
             super().__init__()
             def block(cin, cout, d):
@@ -187,13 +190,19 @@ def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"
 
 
 def _f1(prob, y, thr=0.5, tol=2):
-    """F1 de eventos con tolerancia ±tol frames (un toque no tiene que caer exacto)."""
+    """F1 de eventos con tolerancia ±tol frames (un toque no tiene que caer exacto).
+
+    Conteos SEPARADOS para no mezclar bases (un GT puede casar con varias
+    predicciones y al revés): recall = #GT con alguna predicción a ≤tol / #GT;
+    precision = #predicciones con algún GT a ≤tol / #predicciones.
+    """
     pred = np.where(prob >= thr)[0]; gt = np.where(y >= 0.5)[0]
-    if not len(gt):
+    if not len(gt) or not len(pred):
         return 0.0
-    tp = sum(any(abs(p - g) <= tol for p in pred) for g in gt)
-    prec = tp / len(pred) if len(pred) else 0.0
-    rec = tp / len(gt)
+    tp_gt = sum(any(abs(p - g) <= tol for p in pred) for g in gt)      # para recall
+    tp_pred = sum(any(abs(g - p) <= tol for g in gt) for p in pred)    # para precision
+    rec = tp_gt / len(gt)
+    prec = tp_pred / len(pred)
     return 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
 
 
@@ -222,5 +231,9 @@ def _smoke(scouting_path):
 
 
 if __name__ == "__main__":
+    try:  # ✓/→ revientan en consolas Windows cp1252 sin esto
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     path = sys.argv[1] if len(sys.argv) > 1 else "out/clara_v3/scouting_data.json"
     _smoke(path)

@@ -115,4 +115,8 @@ def main():
 
 
 if __name__ == "__main__":
+    try:  # box-chars ─/✓ revientan en consolas Windows cp1252 sin esto
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     main()

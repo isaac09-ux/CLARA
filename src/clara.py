@@ -167,7 +167,11 @@ def project(H, x, y):
     Optimizado con aritmética directa para evitar el overhead de cv2 y la
     re-conversión de H a np.array en cada llamada."""
     w = H[2, 0] * x + H[2, 1] * y + H[2, 2]
-    if abs(w) < 1e-9:
+    # `w != w` cacha NaN (homografía degenerada/NaN) SIN el overhead de np.isfinite
+    # en este hot-path. Sin esto, una H con NaN propaga court_x/court_y=NaN en
+    # silencio aguas abajo (is_in_court devuelve False para NaN, pero otros usos
+    # del coord no lo detectan). abs(w)<1e-9 ya cubría el denominador proyectivo ~0.
+    if w != w or abs(w) < 1e-9:
         return (0.0, 0.0)
     return (
         (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / w,
@@ -1025,6 +1029,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     Hf = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
+    if total_frames <= 0:
+        # Algunos contenedores mp4 MIENTEN sobre el nº de frames (memoria CLARA);
+        # 0/negativo rompe `for i in range(total_frames)` y divide por cero en
+        # duración (total_frames/fps) y en el % de progreso (frame/total_frames).
+        raise ValueError(
+            f"El video reporta {total_frames} frames (contenedor corrupto/streaming). "
+            f"Re-codifica: ffmpeg -i in.mp4 -c:v libx264 out.mp4")
+    if W <= 0 or Hf <= 0:
+        raise ValueError(f"Resolución de video inválida: {W}x{Hf}")
     if not fps or fps <= 0:
         # Algunos codecs/containers reportan FPS 0 — sin este guard, todo lo
         # que divide por fps (duración, stitching, rallies) muere con
