@@ -118,7 +118,9 @@ PROMPT_DESTILACION_TMPL = """A continuacion tienes DOS fuentes sobre el MISMO cl
 
 REGLAS:
 - Para cada afirmacion relevante del analisis previo decide si las MEDICIONES
-  la CONFIRMAN, la REFUTAN o NO_PERMITEN_EVALUARLA, citando el dato que usaste.
+  la CONFIRMAN, la REFUTAN o NO_PERMITEN_EVALUARLA, citando el dato que usaste,
+  y LISTALA en el bloque "cruce_metrico" (confirmadas / refutadas / no_evaluables).
+  NO escribas conteos numericos: el sistema los calcula contando las listas.
 - Si las metricas contradicen al scout visual, gana el dato medido (y dilo).
   Lo no evaluable con metricas se conserva como inferencia de confianza baja,
   no se borra.
@@ -148,7 +150,12 @@ Responde UNICAMENTE con un objeto JSON valido con esta estructura EXACTA:
   "jugadoras_a_neutralizar": [{{"dorsal": "...", "razon": "por que es peligrosa segun ambas fuentes", "como": "como anularla"}}],
   "jugadoras_a_atacar": [{{"dorsal": "...", "razon": "eslabon debil a explotar"}}],
   "recomendaciones_tacticas": ["acciones concretas basadas en los datos"],
-  "limitaciones": "que NO se puede concluir + lista de afirmaciones del analisis previo CONFIRMADAS / REFUTADAS / NO EVALUABLES por las metricas"
+  "limitaciones": "que NO se puede concluir de estas metricas y advertencias de confianza",
+  "cruce_metrico": {{
+    "confirmadas": ["afirmacion del scout visual que las metricas CONFIRMAN (cita el dato)"],
+    "refutadas": ["afirmacion que las metricas REFUTAN (cita el dato)"],
+    "no_evaluables": ["afirmacion que las metricas NO permiten evaluar con los datos"]
+  }}
 }}"""
 
 
@@ -385,11 +392,16 @@ def validar_modelo_vision(model, keyframes, model_explicit):
           file=sys.stderr)
 
 
-def ollama_chat(host, api_key, model, messages, images=None):
-    """Llama a {host}/api/chat de Ollama (local o cloud) con format=json.
+def ollama_chat(host, api_key, model, messages, images=None, schema=None,
+                is_local=False, temperature=0.3):
+    """Llama a {host}/api/chat de Ollama (local o cloud).
 
     Sin dependencias externas: HTTP plano por urllib. images = lista de rutas a
     imagenes (base64) si el modelo es de vision (modo hibrido).
+
+    schema: JSON-Schema (dict) para structured outputs. SOLO se envía a un host
+    LOCAL (`is_local`): Ollama Cloud rechaza `format`=schema. En cloud / sin schema
+    se cae a `format="json"` (JSON mode laxo, comportamiento previo).
     """
     if images:
         import base64
@@ -400,12 +412,13 @@ def ollama_chat(host, api_key, model, messages, images=None):
         messages = [dict(m) for m in messages]
         messages[-1]["images"] = b64
 
+    fmt = schema if (schema is not None and is_local) else "json"
     body = json.dumps({
         "model": model,
         "messages": messages,
         "stream": False,
-        "format": "json",
-        "options": {"temperature": 0.3},
+        "format": fmt,
+        "options": {"temperature": temperature},
     }).encode()
 
     req = urllib.request.Request(
@@ -432,6 +445,169 @@ def ollama_chat(host, api_key, model, messages, images=None):
             "[clara_reason] Respuesta de Ollama sin 'message' — payload: "
             f"{json.dumps(payload, ensure_ascii=False)[:400]}")
     return payload.get("message", {}).get("content", "")
+
+
+def _try_parse_json(raw):
+    """Parsea JSON tolerando envoltura ```json. Devuelve dict o None."""
+    cands = [raw]
+    try:
+        cands.append(raw.strip().removeprefix("```json").removeprefix("```")
+                     .removesuffix("```").strip())
+    except AttributeError:
+        return None
+    for c in cands:
+        try:
+            obj = json.loads(c)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def chat_json(host, api_key, model, messages, images=None, schema=None,
+              is_local=False, retries=2):
+    """ollama_chat + parse robusto con reintentos. Devuelve (dict, raw).
+
+    1er intento determinista (temperature 0 si hay schema). Si el parse falla,
+    REINTENTA re-enviando los mismos mensajes MÁS la respuesta mala + un pedido de
+    'devuelve SOLO JSON válido' (los keyframes ya viajaron en el 1er intento).
+    Antes un solo parse fallido hacía SystemExit TRAS minutos de cómputo; ahora
+    solo aborta tras agotar los reintentos.
+    """
+    temp = 0.0 if schema is not None else 0.3
+    msgs = list(messages)
+    last_raw = ""
+    for intento in range(retries + 1):
+        raw = ollama_chat(host, api_key, model, msgs, images=images,
+                          schema=schema, is_local=is_local, temperature=temp)
+        last_raw = raw
+        obj = _try_parse_json(raw)
+        if obj is not None:
+            return obj, raw
+        if intento < retries:
+            print(f"[clara_reason] ⚠ respuesta no-JSON (intento {intento + 1}/"
+                  f"{retries + 1}); reintento pidiendo JSON válido...",
+                  file=sys.stderr)
+            msgs = list(messages) + [
+                {"role": "assistant", "content": (raw or "")[:2000]},
+                {"role": "user", "content":
+                 "Tu respuesta anterior no fue JSON válido. Devuelve ÚNICAMENTE "
+                 "el objeto JSON pedido, sin markdown ni texto adicional."}]
+            images = None  # ya se enviaron en el primer intento
+    raise SystemExit(
+        f"[clara_reason] ✗ El modelo no devolvió JSON válido tras "
+        f"{retries + 1} intentos.\nRespuesta cruda (primeros 500 chars):\n"
+        f"{last_raw[:500]}")
+
+
+def _reason_schema():
+    """JSON-Schema (laxo) que espeja PROMPT_TMPL para structured outputs de Ollama
+    LOCAL — solo el modo MÉTRICAS base (destilación/híbrido usan otra forma). Todo
+    opcional → no rechaza un clip incompleto; fija la FORMA y el enum de confianza.
+    """
+    conf = {"type": "string", "enum": ["alta", "media", "baja"]}
+    jug = {"type": "object", "properties": {
+        "dorsal": {"type": "string"}, "observacion": {"type": "string"},
+        "confianza": conf}}
+    return {
+        "type": "object",
+        "properties": {
+            "resumen_general": {"type": "string"},
+            "ocupacion_cancha": {"type": "string"},
+            "balon": {"type": "object", "properties": {
+                "tempo": {"type": "string"}, "tendencias": {"type": "string"},
+                "confianza": conf}},
+            "ataque": {"type": "object", "properties": {
+                "zonas_preferidas": {"type": "string"},
+                "jugadoras_clave": {"type": "array", "items": jug},
+                "confianza": conf}},
+            "defensa_campo": {"type": "object", "properties": {
+                "cobertura": {"type": "string"},
+                "zonas_vulnerables": {"type": "string"}, "confianza": conf}},
+            "jugadoras_a_neutralizar": {"type": "array", "items": {
+                "type": "object", "properties": {
+                    "dorsal": {"type": "string"}, "razon": {"type": "string"},
+                    "como": {"type": "string"}}}},
+            "jugadoras_a_atacar": {"type": "array", "items": {
+                "type": "object", "properties": {
+                    "dorsal": {"type": "string"}, "razon": {"type": "string"}}}},
+            "recomendaciones_tacticas": {"type": "array", "items": {"type": "string"}},
+            "limitaciones": {"type": "string"},
+        },
+    }
+
+
+# ── Confianza determinista, anclada en métricas medidas (no la verbaliza el LLM) ──
+_CONF_RANK = {"baja": 0, "media": 1, "alta": 2}
+_CONF_BY_RANK = {0: "baja", 1: "media", 2: "alta"}
+
+
+def _cap_global(data):
+    """Techo de confianza global (0=baja,1=media,2=alta) por señales MEDIDAS.
+    Umbrales FIJOS y conservadores — NO tunear sobre touch_gt (2 toques GT)."""
+    ball_pct = float(data.get("ball_detection_rate", 0) or 0) * 100.0
+    q = data.get("quality_score")
+    q = float(q) if q is not None else None
+    if ball_pct < 40 or (q is not None and q < 40):
+        return 0
+    if ball_pct < 60 or (q is not None and q < 65):
+        return 1
+    return 2
+
+
+def _corroborated_dorsals(data):
+    """Dorsales que la VISIÓN sí soporta: identity.number de los tracks +
+    roster_detected. En scouting 720p suele quedar VACÍO (OCR 0/44) → entonces
+    toda afirmación con dorsal se baja a 'baja' (el resultado honesto)."""
+    nums = set()
+    for t in data.get("tracks", []):
+        n = (t.get("identity") or {}).get("number")
+        if n is not None:
+            nums.add(str(n))
+    rd = data.get("roster_detected")
+    if isinstance(rd, dict):
+        nums.update(str(k) for k in rd)
+        nums.update(str(v) for v in rd.values() if isinstance(v, (int, str)))
+    elif isinstance(rd, list):
+        nums.update(str(x) for x in rd)
+    return nums
+
+
+def regrabar_confianza(data, scouting):
+    """Re-escribe 'confianza' de forma DETERMINISTA. Solo BAJA, nunca SUBE lo que
+    dijo el modelo. (a) techo global por ball_detection_rate/quality; (b) cualquier
+    objeto con un 'dorsal' NO corroborado por CV se fuerza a 'baja'. Camina el dict
+    recursivamente → sirve para el esquema base y el de destilación. Devuelve
+    (scouting, dorsales_no_corroborados)."""
+    if not isinstance(scouting, dict):
+        return scouting, []
+    cap = _cap_global(data)
+    ok = _corroborated_dorsals(data)
+    notas = []
+
+    def _down(conf, ceil):
+        cur = _CONF_RANK.get(str(conf).lower())
+        return _CONF_BY_RANK[min(cur, ceil)] if cur is not None else "baja"
+
+    def walk(node):
+        if isinstance(node, dict):
+            dorsal = node.get("dorsal")
+            ceil = cap
+            if (dorsal not in (None, "", "...", "no observable")
+                    and str(dorsal) not in ok):
+                ceil = 0
+                notas.append(str(dorsal))
+            if "confianza" in node:
+                node["confianza"] = _down(node["confianza"], ceil)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(scouting)
+    return scouting, sorted(set(notas))
 
 
 def main():
@@ -518,11 +694,16 @@ def main():
         modo = "hibrido" if images else "metricas"
 
     print(f"[clara_reason] Razonando con {model} en {host} (modo={modo})...")
+    # Structured outputs (schema) SOLO para host local en el modo MÉTRICAS base
+    # (Ollama Cloud rechaza format=schema; destilación/híbrido usan otra forma).
+    is_local = bool(args.local) or "localhost" in host or "127.0.0.1" in host
+    schema = _reason_schema() if (is_local and vlm is None and not images) else None
     try:
-        raw = ollama_chat(host, api_key, model,
-                          [{"role": "system", "content": SYSTEM},
-                           {"role": "user", "content": prompt}],
-                          images=images or None)
+        scouting, raw = chat_json(
+            host, api_key, model,
+            [{"role": "system", "content": SYSTEM},
+             {"role": "user", "content": prompt}],
+            images=images or None, schema=schema, is_local=is_local)
     finally:
         # Los keyframes son temporales (se escriben junto al video); sin esto
         # se acumulaban _kf_*.jpg en cada corrida con --keyframes.
@@ -532,19 +713,28 @@ def main():
             except OSError:
                 pass
 
-    try:
-        scouting = json.loads(raw)
-    except json.JSONDecodeError:
-        # cinturon: el modelo a veces envuelve en ```json
-        t = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        try:
-            scouting = json.loads(t)
-        except json.JSONDecodeError as e:
-            # El modelo no devolvió JSON ni con el cinturón: mostrar QUÉ
-            # devolvió en vez de morir con un traceback críptico.
-            raise SystemExit(
-                f"[clara_reason] ✗ El modelo no devolvió JSON válido ({e}).\n"
-                f"Respuesta cruda (primeros 500 chars):\n{raw[:500]}")
+    # Confianza determinista: ancla 'confianza' en métricas MEDIDAS
+    # (ball_detection_rate / quality / dorsales corroborados). Solo BAJA.
+    scouting, dorsales_no_corrob = regrabar_confianza(data, scouting)
+
+    # Tally del cruce métrico (modo destilación): los CONTEOS los deriva Python
+    # con len() — NO se confía en los enteros que escriba el LLM.
+    cruce = None
+    if vlm is not None and isinstance(scouting, dict):
+        cm = scouting.get("cruce_metrico")
+        if isinstance(cm, dict):
+            def _n(k):
+                v = cm.get(k)
+                return len(v) if isinstance(v, list) else 0
+            cf, rf, ne = _n("confirmadas"), _n("refutadas"), _n("no_evaluables")
+            tot = cf + rf + ne
+            cruce = {"confirmadas": cf, "refutadas": rf, "no_evaluables": ne,
+                     "total": tot,
+                     "resumen": (f"{cf} de {tot} afirmaciones del análisis previo "
+                                 f"sobreviven el cruce métrico ({rf} refutadas, "
+                                 f"{ne} no evaluables)" if tot
+                                 else "sin afirmaciones cruzables")}
+            print(f"[clara_reason] cruce métrico: {cruce['resumen']}")
 
     out = {
         # source FIJO en CLARA-REASON en todos los modos: LUCÍA solo conoce
@@ -559,6 +749,9 @@ def main():
             "generado": datetime.now(timezone.utc).isoformat(),
             "basado_en_calidad": data.get("quality_score"),
             "metricas_de": src.name,
+            "confianza_regrabada": True,
+            "dorsales_no_corroborados": dorsales_no_corrob,
+            "cruce_metrico": cruce,
         },
         "scouting": scouting,
     }

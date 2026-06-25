@@ -637,6 +637,9 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
             "court_x": float(cx_m) / ppm,
             "court_y": float(cy_m) / ppm,
             "conf": d["confidence"],
+            # area/peak del heatmap (señal de deformación; None en cache viejo).
+            "area": d.get("area"),
+            "peak": d.get("peak"),
         })
     if n_malformed:
         print(f"⚠ VballNet: {n_malformed} detecciones malformadas ignoradas "
@@ -1311,6 +1314,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         "court_x": float(cx_m) / ppm,
                         "court_y": float(cy_m) / ppm,
                         "conf": det["confidence"],
+                        "area": det.get("area"), "peak": det.get("peak"),
                     })
 
             # 3. Inyectar VballNet desde cache si existe (para proyectar con H actual)
@@ -1325,6 +1329,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "court_x": float(cx_m) / ppm,
                             "court_y": float(cy_m) / ppm,
                             "conf": d["confidence"],
+                            "area": d.get("area"), "peak": d.get("peak"),
                         })
 
             # Solo recolectamos un sample para analitica cada `stride` frames
@@ -1733,6 +1738,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
           "img_x": round(b["img_x"], 1), "img_y": round(b["img_y"], 1),
           "court_x": round(b["court_x"], 2), "court_y": round(b["court_y"], 2),
           "conf": round(float(b["conf"]), 3),
+          # Señal de deformación del balón (VballNet): area=píxeles del blob,
+          # peak=máx del heatmap. None en frames interpolados / detector YOLO.
+          "area": b.get("area"),
+          "peak": (round(float(b["peak"]), 3) if b.get("peak") is not None else None),
           "is_interpolated": bool(b.get("is_interpolated", False))}
          for b in ball_clean),
         key=lambda b: b["frame"])

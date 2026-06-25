@@ -1,0 +1,20 @@
+{
+  "wa0006_30s.mp4": {
+    "fps": 30.0,
+    "total_frames": 899,
+    "width": 848,
+    "height": 478,
+    "touches": [
+      {
+        "frame": 388,
+        "time_s": 12.933333333333334,
+        "type": "toque"
+      },
+      {
+        "frame": 572,
+        "time_s": 19.066666666666666,
+        "type": "toque"
+      }
+    ]
+  }
+}
