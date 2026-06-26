@@ -71,6 +71,21 @@ Source: https://github.com/Tau-J/rtmlib
 
 rtmlib is a lightweight wrapper around RTMPose models. No mmcv/mmpose/mmdet dependencies. Apache 2.0.
 
+### Por qué rtmlib y no OpenPose
+
+OpenPose (CMU) es el clásico, pero es un mal encaje para CLARA y por eso **no** se integra:
+
+| Eje | OpenPose (CMU) | rtmlib (RTMPose) |
+|---|---|---|
+| Enfoque | bottom-up (PAF): re-detecta todo el frame | top-down: recibe el bbox de cada jugadora ya trackeada |
+| Dependencias | Caffe + CUDA/cuDNN + build C++ | `pip install rtmlib onnxruntime` |
+| CUDA | obligatorio de facto (en CPU se desploma) | **no requiere CUDA**; corre por ORT/DirectML |
+| iGPU AMD (la caja real) | sin soporte → CPU C++ ≈ inviable a video | acelera en la 780M vía DirectML (`device_utils`) |
+| Licencia | **no comercial** (CMU) | **Apache 2.0** |
+| Manos/cara/pies | sí (133-135 kp) — su único diferenciador | sí, vía el modelo **wholebody** (ver abajo) |
+
+Lo único que OpenPose hacía mejor (manos/cara/pies) se **canibaliza** sin reintroducir CUDA ni la licencia no-comercial: el modelo **RTMW wholebody (133 kp)** corre en el mismo runtime ONNX/DirectML.
+
 ### Setup
 
 ```bash
@@ -119,6 +134,36 @@ def my_metric(keypoints, scores, min_score=0.5):
     if scores[9] < min_score: return None
     # ... compute and return
 ```
+
+### Wholebody (133 keypoints) — manos/cara/pies
+
+`PoseEstimator(keypoint_set="wholebody")` carga el modelo RTMW de 133 keypoints
+en vez de los 17 COCO. **Los índices 0-16 son idénticos a COCO**, así que todas
+las métricas de cuerpo (torso/stance/rodilla/salto) y `touch_gate` siguen igual
+sin tocarse; encima quedan disponibles:
+
+| Rango | Región | Helper |
+|---|---|---|
+| 0-16 | cuerpo (COCO) | `torso_lean_angle`, `stance_width`, `knee_flexion` |
+| 17-22 | pies | — |
+| 23-90 | cara (68) | — (se estima, no se dibuja) |
+| 91-111 | mano izquierda (21) | `hand_center(..., "left")` |
+| 112-132 | mano derecha (21) | `hand_center(..., "right")`, `hands_overhead(...)` |
+
+- **`hand_center(keypoints, scores, side)`** — centro robusto de la mano (promedio
+  de sus 21 puntos), la posición **real** de la mano (no solo la muñeca COCO).
+  Útil para contacto del balón y forma de colocación.
+- **`hands_overhead(keypoints, scores)`** — manos sobre la cabeza + su separación
+  en px (≈ ancho de bloqueo / ventana de colocación).
+
+```bash
+# Prueba el modelo wholebody sobre una imagen
+python src/pose_rtmlib.py jugadora.jpg --wholebody --out pose_wb.jpg
+```
+
+> Coste: el modelo wholebody es un poco más pesado que body (más keypoints a
+> decodificar). Úsalo solo cuando analices contacto/manos; para métricas de
+> cuerpo y salto, `body` (default) basta y es más barato.
 
 ### Performance cost
 
