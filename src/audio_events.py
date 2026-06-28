@@ -81,9 +81,28 @@ def _scratch_dir():
         return tempfile.gettempdir()
 
 
+def _ffmpeg_bin():
+    """Ruta a ffmpeg. PATH primero; si no está (winget NO añade shim al PATH hasta
+    reiniciar la shell), busca las ubicaciones típicas de winget/choco en Windows.
+    Devuelve la ruta o None."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import glob
+    home = os.path.expanduser("~")
+    cands = glob.glob(os.path.join(
+        home, r"AppData\Local\Microsoft\WinGet\Packages",
+        "Gyan.FFmpeg*", "**", "bin", "ffmpeg.exe"), recursive=True)
+    cands.append(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe")
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
 def _have_ffmpeg():
-    """True si hay un ffmpeg invocable en el PATH."""
-    return shutil.which("ffmpeg") is not None
+    """True si hay un ffmpeg invocable (PATH o ubicaciones de winget/choco)."""
+    return _ffmpeg_bin() is not None
 
 
 # ─── 1. Extracción de audio ──────────────────────────────────────────────
@@ -109,7 +128,7 @@ def extract_audio(video_path, sr=PANNS_SR):
 
     # -vn sin video, -ac 1 mono, -ar sr, PCM 16-bit (universalmente legible).
     cmd = [
-        "ffmpeg", "-y", "-i", video_path,
+        _ffmpeg_bin(), "-y", "-i", video_path,
         "-vn", "-ac", "1", "-ar", str(sr),
         "-acodec", "pcm_s16le", "-f", "wav", wav_path,
     ]
@@ -201,7 +220,11 @@ def _whistle_label_indices(tagger):
     idx = []
     for i, name in enumerate(labels):
         low = str(name).lower()
-        if "whistle" in low or "whistling" in low:
+        # Silbato del ÁRBITRO: 'Whistle' (402) / 'Whistling' (40). Excluimos
+        # 'Train whistle' (330) y 'Steam whistle' (403): son tonos de tren/vapor,
+        # no el pitido deportivo, y solo inflarían el score con falsos positivos.
+        if (("whistle" in low or "whistling" in low)
+                and "train" not in low and "steam" not in low):
             idx.append(i)
     return idx
 
