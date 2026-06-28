@@ -54,13 +54,19 @@ def _validate_audio(video_path, fps, out, max_seconds=None):
     wav, sr = ae.extract_audio(video_path, max_seconds=max_seconds)
     os.remove(video_path)                          # ← libera el mp4 INMEDIATAMENTE
     print(f"  ✓ video borrado; audio en memoria ({len(wav)/sr:.1f}s @ {sr}Hz)")
-    whistles = ae.detect_whistles(wav, sr)
+    wdiag = {}
+    whistles = ae.detect_whistles(wav, sr, diag=wdiag)
     hits = ae.detect_ball_hits(wav, sr, fps=fps)
     rallies = ae.rallies_from_whistles(whistles)
     print(f"  ✓ audio_events: {len(whistles)} silbatos, {len(hits)} golpes, "
           f"{len(rallies)} rallies")
+    if wdiag:
+        print(f"    [diag silbato] max_score={wdiag.get('max_score')} "
+              f"p95={wdiag.get('p95_score')} thr={wdiag.get('threshold')} "
+              f"→ {'sin silbato audible' if wdiag.get('max_score',0)<0.1 else 'hay señal; baja el threshold'}")
     out["audio"] = {
         "n_whistles": len(whistles), "n_hits": len(hits), "n_rallies": len(rallies),
+        "whistle_diag": wdiag,
         "whistles": whistles[:30], "hits": hits[:80], "rallies": rallies[:30],
     }
     return {"whistles": whistles, "hits": hits}

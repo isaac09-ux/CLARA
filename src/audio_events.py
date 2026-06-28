@@ -233,12 +233,16 @@ def _whistle_label_indices(tagger):
     return idx
 
 
-def detect_whistles(wav, sr, threshold=0.3, win_s=1.0, hop_s=0.5):
+def detect_whistles(wav, sr, threshold=0.3, win_s=1.0, hop_s=0.5, diag=None):
     """Detecta silbatos del árbitro. Devuelve [{t_start, t_end, score}].
 
     Ventanea el audio en trozos de ~win_s con salto ~hop_s, corre CNN14 en cada
     ventana, toma la prob máxima de las clases 'Whistle'/'Whistling' y umbraliza.
     Las ventanas contiguas que pasan el umbral se agrupan en intervalos.
+
+    diag: si se pasa un dict, se rellena IN-PLACE con {max_score, p95_score,
+    n_windows} — el score MÁXIMO de silbato visto aunque NO pase el umbral, para
+    diagnosticar '0 silbatos' sin re-procesar (¿no hubo, o el threshold es alto?).
 
     Degradación con gracia: si falta panns_inference (o no carga), avisa y
     devuelve [] — el rally se delimitará con otra heurística aguas arriba.
@@ -264,6 +268,7 @@ def detect_whistles(wav, sr, threshold=0.3, win_s=1.0, hop_s=0.5):
     hop = max(1, int(round(hop_s * sr)))
 
     hits = []   # (t_start, t_end, score) por ventana que pasa el umbral
+    all_scores = []
     for start in range(0, max(1, len(wav) - win + 1), hop):
         chunk = wav[start:start + win]
         if len(chunk) < win:                     # padea la última ventana
@@ -277,10 +282,18 @@ def detect_whistles(wav, sr, threshold=0.3, win_s=1.0, hop_s=0.5):
             break
         probs = np.asarray(clipwise)[0]
         score = float(max(probs[i] for i in widx))
+        all_scores.append(score)
         if score >= threshold:
             t0 = start / sr
             t1 = (start + win) / sr
             hits.append((t0, t1, score))
+
+    if diag is not None and all_scores:          # diagnóstico del '0 silbatos'
+        arr = np.asarray(all_scores)
+        diag["max_score"] = round(float(arr.max()), 4)
+        diag["p95_score"] = round(float(np.percentile(arr, 95)), 4)
+        diag["n_windows"] = len(arr)
+        diag["threshold"] = threshold
 
     return _merge_intervals(hits)
 
