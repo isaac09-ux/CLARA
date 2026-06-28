@@ -298,6 +298,68 @@ def _whistle_scores(wav, sr, tagger, widx, win_s=1.0, hop_s=0.5):
     return out
 
 
+def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
+                         hop_length=512, z_thresh=3.0, flatness_max=0.30,
+                         min_dur_s=0.12, diag=None):
+    """Detecta silbatos por TONO (DSP, sin red) — plan B cuando PANNs/AudioSet no
+    reconoce el silbato deportivo (medido: max_score 0.11 sobre footage real con
+    silbatos confirmados). Un silbato de árbitro es un tono SOSTENIDO, AGUDO (~2-4kHz)
+    y TONAL. Lógica: energía en la banda [fmin,fmax] z-scoreada EN EL TIEMPO (robusto
+    al ruido de fondo de gimnasio) + baja planitud espectral (tonal, no banda ancha
+    como un golpe) + sostenido >= min_dur_s. Devuelve [{t_start, t_end, score}].
+
+    diag: si es dict, se rellena con max_z y el perfil — para calibrar sin re-bajar.
+    """
+    if wav is None or len(wav) == 0 or not _HAS_LIBROSA:
+        if not _HAS_LIBROSA:
+            print("[audio_events] librosa no disponible; sin detector de tono.",
+                  file=sys.stderr)
+        return []
+    S = np.abs(librosa.stft(wav, n_fft=n_fft, hop_length=hop_length))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    band = (freqs >= fmin) & (freqs <= fmax)
+    if not band.any():
+        return []
+    band_e = S[band].sum(axis=0)
+    flat = librosa.feature.spectral_flatness(S=S)[0]
+    # baseline ROBUSTO (mediana/MAD): un silbato es un OUTLIER alto y sostenido; con
+    # media/std el propio silbato inflaba el baseline y se diluía (medido). La mediana
+    # captura el ruido de fondo y el silbato destaca, sin importar su duración relativa.
+    mu = np.median(band_e)
+    mad = np.median(np.abs(band_e - mu)) + 1e-9
+    z = (band_e - mu) / (1.4826 * mad)
+    times = librosa.frames_to_time(np.arange(S.shape[1]), sr=sr, hop_length=hop_length)
+    is_w = (z >= z_thresh) & (flat <= flatness_max)
+    min_frames = max(1, int(round(min_dur_s * sr / hop_length)))
+
+    # agrupar runs contiguos de frames-silbato que duren >= min_frames
+    out = []
+    i, n = 0, len(is_w)
+    while i < n:
+        if is_w[i]:
+            j = i
+            while j < n and is_w[j]:
+                j += 1
+            if j - i >= min_frames:
+                out.append({"t_start": float(times[i]),
+                            "t_end": float(times[min(j, n - 1)]),
+                            "score": round(float(z[i:j].max()), 3)})
+            i = j
+        else:
+            i += 1
+
+    if diag is not None:
+        diag["max_z"] = round(float(z.max()), 2)
+        diag["min_flatness"] = round(float(flat.min()), 4)
+        diag["n_tone"] = len(out)
+        # z/flatness en los frames de máxima energía de banda (candidatos a silbato)
+        top = np.argsort(band_e)[-5:][::-1]
+        diag["top_band_t"] = [round(float(times[k]), 1) for k in top]
+        diag["top_band_z"] = [round(float(z[k]), 2) for k in top]
+        diag["top_band_flat"] = [round(float(flat[k]), 3) for k in top]
+    return out
+
+
 def diagnose_audio(wav, sr, fps=None):
     """Diagnóstico EXHAUSTIVO en UNA pasada de PANNs: para silbatos, cuántos saldrían
     a varios thresholds + perfil de score; para golpes, cuántos a varios percentiles.
@@ -328,6 +390,15 @@ def diagnose_audio(wav, sr, fps=None):
         out["hits"] = {"n_onsets_total": int(len(of)),
                        "por_percentil": {str(p): int((st >= np.percentile(st, p)).sum())
                                          for p in (80, 85, 88, 92)} if len(st) else {}}
+        # Plan B: detector de tono. Reporta el perfil + cuántos silbatos saldrían
+        # con varios z_thresh (calibración sin re-bajar).
+        tdiag = {}
+        tones = detect_whistles_tone(wav, sr, diag=tdiag)
+        by_z = {str(zt): len(detect_whistles_tone(wav, sr, z_thresh=zt))
+                for zt in (2.0, 2.5, 3.0, 4.0)}
+        out["whistle_tone"] = {"n_default": len(tones), "por_z_thresh": by_z,
+                               "primeros_t": [round(t["t_start"], 1) for t in tones[:8]],
+                               **tdiag}
     return out
 
 
