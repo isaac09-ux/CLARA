@@ -45,7 +45,7 @@ def _gdown(file_id, dest):
     return dest
 
 
-def _validate_audio(video_path, fps, out, max_seconds=None):
+def _validate_audio(video_path, fps, out, max_seconds=None, diagnose=False):
     """Extrae audio, BORRA el video en el acto, y corre audio_events sobre el wav."""
     import audio_events as ae
     print(f"  extrayendo audio de {os.path.basename(video_path)} "
@@ -54,6 +54,11 @@ def _validate_audio(video_path, fps, out, max_seconds=None):
     wav, sr = ae.extract_audio(video_path, max_seconds=max_seconds)
     os.remove(video_path)                          # ← libera el mp4 INMEDIATAMENTE
     print(f"  ✓ video borrado; audio en memoria ({len(wav)/sr:.1f}s @ {sr}Hz)")
+    if diagnose:                                   # análisis exhaustivo (1 pasada PANNs)
+        d = ae.diagnose_audio(wav, sr, fps=fps)
+        out["audio_diag"] = d
+        print(f"  [DIAG silbato] {d.get('whistle')}")
+        print(f"  [DIAG golpes ] {d.get('hits')}")
     wdiag = {}
     whistles = ae.detect_whistles(wav, sr, diag=wdiag)
     hits = ae.detect_ball_hits(wav, sr, fps=fps)
@@ -127,6 +132,9 @@ def main():
     ap.add_argument("--fps", type=float, default=None, help="fps del video (para mapear golpes)")
     ap.add_argument("--max-seconds", type=float, default=None,
                     help="extraer sólo los primeros N s de audio (partido largo)")
+    ap.add_argument("--diagnose", action="store_true",
+                    help="análisis exhaustivo de audio (silbato multi-threshold, "
+                         "golpes multi-percentil) en una pasada de PANNs")
     args = ap.parse_args()
 
     results_dir = os.path.join(_HERE, "..", "data", "validation_results")
@@ -138,7 +146,8 @@ def main():
     try:
         if args.video_id:
             mp4 = _gdown(args.video_id, os.path.join(work, "clip.mp4"))
-            audio_ev = _validate_audio(mp4, args.fps, out, max_seconds=args.max_seconds)
+            audio_ev = _validate_audio(mp4, args.fps, out, max_seconds=args.max_seconds,
+                                       diagnose=args.diagnose)
         if args.scouting_id:
             sj = _gdown(args.scouting_id, os.path.join(work, "scouting.json"))
             _validate_scouting(sj, audio_ev, out)

@@ -264,38 +264,71 @@ def detect_whistles(wav, sr, threshold=0.3, win_s=1.0, hop_s=0.5, diag=None):
               file=sys.stderr)
         return []
 
+    scores = _whistle_scores(wav, sr, tagger, widx, win_s, hop_s)
     win = max(1, int(round(win_s * sr)))
-    hop = max(1, int(round(hop_s * sr)))
+    hits = [(t0, t0 + win / sr, sc) for (t0, sc) in scores if sc >= threshold]
 
-    hits = []   # (t_start, t_end, score) por ventana que pasa el umbral
-    all_scores = []
-    for start in range(0, max(1, len(wav) - win + 1), hop):
-        chunk = wav[start:start + win]
-        if len(chunk) < win:                     # padea la última ventana
-            chunk = np.pad(chunk, (0, win - len(chunk)))
-        # AudioTagging espera batch 2D: (n_clips, n_samples).
-        batch = chunk[None, :].astype(np.float32)
-        try:
-            clipwise, _ = tagger.inference(batch)
-        except Exception as e:
-            print(f"[audio_events] inferencia PANNs falló: {e}", file=sys.stderr)
-            break
-        probs = np.asarray(clipwise)[0]
-        score = float(max(probs[i] for i in widx))
-        all_scores.append(score)
-        if score >= threshold:
-            t0 = start / sr
-            t1 = (start + win) / sr
-            hits.append((t0, t1, score))
-
-    if diag is not None and all_scores:          # diagnóstico del '0 silbatos'
-        arr = np.asarray(all_scores)
+    if diag is not None and scores:               # diagnóstico del '0 silbatos'
+        arr = np.asarray([sc for _, sc in scores])
         diag["max_score"] = round(float(arr.max()), 4)
         diag["p95_score"] = round(float(np.percentile(arr, 95)), 4)
         diag["n_windows"] = len(arr)
         diag["threshold"] = threshold
 
     return _merge_intervals(hits)
+
+
+def _whistle_scores(wav, sr, tagger, widx, win_s=1.0, hop_s=0.5):
+    """Corre PANNs por ventanas y devuelve [(t_start, score_whistle)] de TODAS las
+    ventanas (sin umbral). Aislado para poder iterar thresholds SIN re-correr CNN14."""
+    win = max(1, int(round(win_s * sr)))
+    hop = max(1, int(round(hop_s * sr)))
+    out = []
+    for start in range(0, max(1, len(wav) - win + 1), hop):
+        chunk = wav[start:start + win]
+        if len(chunk) < win:
+            chunk = np.pad(chunk, (0, win - len(chunk)))
+        try:
+            clipwise, _ = tagger.inference(chunk[None, :].astype(np.float32))
+        except Exception as e:
+            print(f"[audio_events] inferencia PANNs falló: {e}", file=sys.stderr)
+            break
+        probs = np.asarray(clipwise)[0]
+        out.append((start / sr, float(max(probs[i] for i in widx))))
+    return out
+
+
+def diagnose_audio(wav, sr, fps=None):
+    """Diagnóstico EXHAUSTIVO en UNA pasada de PANNs: para silbatos, cuántos saldrían
+    a varios thresholds + perfil de score; para golpes, cuántos a varios percentiles.
+    Sirve para decidir, con footage real, si '0 silbatos' es real o un umbral alto, y
+    para calibrar los umbrales sin re-procesar. Devuelve un dict."""
+    out = {"whistle": {}, "hits": {}}
+    tagger = _get_panns_tagger()
+    if tagger is not None:
+        widx = _whistle_label_indices(tagger)
+        scores = _whistle_scores(wav, sr, tagger, widx) if widx else []
+        if scores:
+            arr = np.asarray([s for _, s in scores])
+            out["whistle"] = {
+                "n_windows": len(arr),
+                "max_score": round(float(arr.max()), 4),
+                "p99": round(float(np.percentile(arr, 99)), 4),
+                "p95": round(float(np.percentile(arr, 95)), 4),
+                "por_threshold": {str(th): int((arr >= th).sum())
+                                  for th in (0.05, 0.1, 0.15, 0.2, 0.3, 0.5)},
+                "top5_t": [round(scores[i][0], 1)
+                           for i in np.argsort(arr)[-5:][::-1]],
+            }
+    if _HAS_LIBROSA:
+        env = librosa.onset.onset_strength(y=wav, sr=sr)
+        of = librosa.onset.onset_detect(y=wav, sr=sr, onset_envelope=env,
+                                        backtrack=True, units="frames")
+        st = env[np.clip(of, 0, len(env) - 1)] if len(of) else np.array([])
+        out["hits"] = {"n_onsets_total": int(len(of)),
+                       "por_percentil": {str(p): int((st >= np.percentile(st, p)).sum())
+                                         for p in (80, 85, 88, 92)} if len(st) else {}}
+    return out
 
 
 def _merge_intervals(hits, max_gap_s=0.6):
