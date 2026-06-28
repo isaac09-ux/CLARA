@@ -85,6 +85,11 @@ mock_scouting_*.json
 colab_training/
 cal_log.txt
 
+# Flujo EFÍMERO de validación con Drive (scripts/ephemeral_validate.py):
+# nada de footage descargado se versiona. El harness ya borra el temporal solo.
+data/drive_backup/
+data/validation_results/
+
 # MIRA (UI web Next.js migrada a CLARA/mira)
 mira/node_modules/
 mira/.next/
