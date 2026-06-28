@@ -870,7 +870,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         net_side="auto",
         category=None,
         ball_physics_gate=True,
-        save_diagnostic=True):
+        save_diagnostic=True,
+        birdseye=False,
+        audio=False):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1932,6 +1934,35 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     with open(out / "scouting_data.json", "w") as f:
         json.dump(metrics, f, indent=2)
 
+    # ── Eventos por AUDIO (opt-in --audio): silbatos (rallies) + golpes al balón ──
+    # Inmune a la resolución (jugadoras a 38px). Adjunta whistles/hits/rallies al
+    # scouting_data.json para que touch_machine/event_labels los crucen. Defensiva:
+    # si faltan ffmpeg/panns/librosa, avisa y sigue (no afecta el análisis).
+    if audio:
+        try:
+            import audio_events
+            ev = audio_events.analyze(video_path, fps=metrics.get("fps"))
+            ev["rallies"] = audio_events.rallies_from_whistles(ev.get("whistles") or [])
+            metrics["audio_events"] = ev
+            with open(out / "scouting_data.json", "w") as f:
+                json.dump(metrics, f, indent=2)
+            print(f"│ Audio: {len(ev.get('whistles') or [])} silbatos, "
+                  f"{len(ev.get('hits') or [])} golpes, "
+                  f"{len(ev.get('rallies') or [])} rallies")
+        except Exception as e:
+            print(f"⚠ audio_events no aplicado ({e}); sigo sin eventos de audio")
+
+    # ── Minimapa cenital (opt-in --birdseye): reusa las court coords ya proyectadas ──
+    # Win visual de scouting; NO re-estima homografía. Defensiva ante codec/cv2.
+    if birdseye:
+        try:
+            import birdseye as _be
+            _be.render_heatmap(metrics, out / "birdseye_heat.png", source="ball")
+            _be.render_video(metrics, out / "birdseye.mp4", fps=metrics.get("fps"))
+            print(f"│ Birdseye: {out / 'birdseye.mp4'} + birdseye_heat.png")
+        except Exception as e:
+            print(f"⚠ birdseye no generado ({e})")
+
     # ── Video anotado con supervision (CONECTA detections_adapter al pipeline) ──
     # Dibuja jugadoras (con tracker_id) + balón sobre las detecciones que CLARA ya
     # calculó, usando sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink. Pura
@@ -2463,6 +2494,13 @@ if __name__ == "__main__":
                    help="Desactiva el prior FÍSICO de píxeles (gate de outliers "
                         "drag+Magnus, ball_trajectory_physics) que corre antes del "
                         "Kalman del balón. Por defecto está ACTIVO.")
+    p.add_argument("--birdseye", action="store_true",
+                   help="Genera un minimapa cenital (birdseye.mp4 + heatmap) "
+                        "reusando las court coords ya calibradas. Win visual.")
+    p.add_argument("--audio", action="store_true",
+                   help="Detecta eventos por audio: silbatos (rallies) + golpes "
+                        "al balón (onsets). Inmune a la resolución; requiere "
+                        "ffmpeg + panns_inference/librosa. Se adjunta al scouting.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -2553,7 +2591,9 @@ if __name__ == "__main__":
             court_size=court_size_sel,
             net_side=a.net_side,
             category=category,
-            ball_physics_gate=not a.no_ball_gate)
+            ball_physics_gate=not a.no_ball_gate,
+            birdseye=a.birdseye,
+            audio=a.audio)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

@@ -458,7 +458,8 @@ def _find_raw_tracks(scouting_path, explicit):
     return sib if sib.exists() else None
 
 
-def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
+def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
+        inpaint=False):
     # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
     # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
     import device_utils
@@ -483,6 +484,22 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
     print(f"▸ ball_track:  {len(ball_track)} detecciones")
     print(f"▸ tracks:      {len(tracks)} jugadoras")
     print(f"▸ fps ({fps_origen}): {fps:.1f}")
+
+    # Reparación de trayectoria por física (ball_inpaint, opt-in): rellena huecos
+    # de oclusión con una parábola balística en vez de la cuerda lineal del Kalman,
+    # ANTES de reconstruct_ball. Sube el recall efectivo de detect_touches durante
+    # oclusiones. Opt-in (--inpaint) porque el balón es el cuello multiplicador y
+    # esto debe A/B-earse con GT antes de quedar default-on. Degrada con gracia.
+    if inpaint:
+        try:
+            import ball_inpaint
+            if not data.get("fps"):
+                data["fps"] = fps
+            data, _diag = ball_inpaint.apply_to_scouting(data)
+            ball_track = data.get("ball_track", ball_track)
+            ball_inpaint.print_diag(_diag)
+        except Exception as e:
+            print(f"⚠ ball_inpaint no aplicado ({e}); sigo con la trayectoria original")
 
     ball = reconstruct_ball(ball_track, MAX_GAP_INTERP_FRAMES, SMOOTH_WINDOW)
     if ball is None:
@@ -593,9 +610,13 @@ def main():
                         "(default: el hermano del scouting JSON)")
     p.add_argument("--no-gate", action="store_true",
                    help="desactiva la guarda espacial (touch_gate)")
+    p.add_argument("--inpaint", action="store_true",
+                   help="repara huecos de oclusión de la trayectoria con una "
+                        "parábola balística (ball_inpaint) antes de detectar "
+                        "toques — sube recall efectivo; A/B-éalo con GT")
     args = p.parse_args()
     run(args.scouting_json, args.out, args.plot,
-        raw_tracks=args.raw_tracks, gate=not args.no_gate)
+        raw_tracks=args.raw_tracks, gate=not args.no_gate, inpaint=args.inpaint)
 
 
 if __name__ == "__main__":

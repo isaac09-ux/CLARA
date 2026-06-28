@@ -98,3 +98,14 @@ google-genai>=1.0.0
 # Optional: MIRA en ventana NATIVA (clara.py --ui). Sin pywebview, --ui cae al
 # navegador del sistema. La MIRA web (CLARA/mira) además requiere Node/npm.
 pywebview>=5.0
+
+# Optional: eventos por AUDIO (clara.py --audio, audio_events.py) — capacidad
+# nueva inmune a la resolución (jugadoras a 38px). Dos señales:
+#   - SILBATO del árbitro (delimita rallies) vía PANNs (CNN14/AudioSet, en CPU).
+#   - GOLPE al balón (onset impulsivo) vía librosa (ISC/BSD; NO aubio que es GPL).
+# REQUIERE ffmpeg en el PATH (binario de sistema, no pip) para extraer el audio.
+# Degradación con gracia: sin estas deps, --audio avisa y sigue sin eventos de
+# audio (no afecta el resto del análisis). soundfile acelera la lectura del wav.
+panns-inference>=0.1.0
+librosa>=0.10.0
+soundfile>=0.12.0
