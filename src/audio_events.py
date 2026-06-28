@@ -106,13 +106,16 @@ def _have_ffmpeg():
 
 
 # ─── 1. Extracción de audio ──────────────────────────────────────────────
-def extract_audio(video_path, sr=PANNS_SR):
+def extract_audio(video_path, sr=PANNS_SR, max_seconds=None):
     """video → (waveform mono np.float32 en [-1,1], sr) vía ffmpeg.
 
     Saca un wav temporal mono al sample-rate pedido (PANNs quiere 32 kHz) y lo
     lee de vuelta. Prefiere soundfile (rápido); cae a librosa si está; como
     último recurso parsea el header WAV a mano (sin deps). Si ffmpeg falta,
     lanza RuntimeError con un mensaje claro — el llamador decide si degradar.
+
+    max_seconds: si se da, sólo extrae los primeros N segundos (ffmpeg -t) —
+    útil para no cargar horas de audio de un partido completo en una prueba.
     """
     if not os.path.isfile(video_path):
         raise FileNotFoundError(f"No existe el video: {video_path}")
@@ -127,11 +130,12 @@ def extract_audio(video_path, sr=PANNS_SR):
     wav_path = os.path.join(out_dir, f"_clara_audio_{base}_{sr}.wav")
 
     # -vn sin video, -ac 1 mono, -ar sr, PCM 16-bit (universalmente legible).
-    cmd = [
-        _ffmpeg_bin(), "-y", "-i", video_path,
-        "-vn", "-ac", "1", "-ar", str(sr),
-        "-acodec", "pcm_s16le", "-f", "wav", wav_path,
-    ]
+    # -t (si max_seconds) limita la duración extraída.
+    cmd = [_ffmpeg_bin(), "-y", "-i", video_path]
+    if max_seconds:
+        cmd += ["-t", str(float(max_seconds))]
+    cmd += ["-vn", "-ac", "1", "-ar", str(sr),
+            "-acodec", "pcm_s16le", "-f", "wav", wav_path]
     try:
         subprocess.run(
             cmd, check=True,

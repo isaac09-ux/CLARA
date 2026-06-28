@@ -45,12 +45,13 @@ def _gdown(file_id, dest):
     return dest
 
 
-def _validate_audio(video_path, fps, out):
+def _validate_audio(video_path, fps, out, max_seconds=None):
     """Extrae audio, BORRA el video en el acto, y corre audio_events sobre el wav."""
     import audio_events as ae
     print(f"  extrayendo audio de {os.path.basename(video_path)} "
-          f"({os.path.getsize(video_path)/1e6:.1f} MB)…")
-    wav, sr = ae.extract_audio(video_path)        # crea un wav temporal interno
+          f"({os.path.getsize(video_path)/1e6:.1f} MB)"
+          f"{f' [primeros {max_seconds}s]' if max_seconds else ''}…")
+    wav, sr = ae.extract_audio(video_path, max_seconds=max_seconds)
     os.remove(video_path)                          # ← libera el mp4 INMEDIATAMENTE
     print(f"  ✓ video borrado; audio en memoria ({len(wav)/sr:.1f}s @ {sr}Hz)")
     whistles = ae.detect_whistles(wav, sr)
@@ -118,6 +119,8 @@ def main():
     ap.add_argument("--scouting-id", default="158TKrklUn6ISb2ebX-USZHk6EnSIMRl6",
                     help="ID Drive del scouting_data.json (compartido). '' para omitir.")
     ap.add_argument("--fps", type=float, default=None, help="fps del video (para mapear golpes)")
+    ap.add_argument("--max-seconds", type=float, default=None,
+                    help="extraer sólo los primeros N s de audio (partido largo)")
     args = ap.parse_args()
 
     results_dir = os.path.join(_HERE, "..", "data", "validation_results")
@@ -129,7 +132,7 @@ def main():
     try:
         if args.video_id:
             mp4 = _gdown(args.video_id, os.path.join(work, "clip.mp4"))
-            audio_ev = _validate_audio(mp4, args.fps, out)
+            audio_ev = _validate_audio(mp4, args.fps, out, max_seconds=args.max_seconds)
         if args.scouting_id:
             sj = _gdown(args.scouting_id, os.path.join(work, "scouting.json"))
             _validate_scouting(sj, audio_ev, out)
