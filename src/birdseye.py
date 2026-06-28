@@ -354,6 +354,17 @@ def _num_frames(data):
     return fmax + 1
 
 
+def _p(msg):
+    """print defensivo: nunca revienta en consolas Windows cp1252. Los ✓/⚠/▸ que
+    usa CLARA tumban un print normal si stdout no está en utf-8 y el llamador (p.ej.
+    clara.py como librería, o un test) no lo reconfiguró. Aquí degradamos a ascii."""
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(str(msg).encode(enc, "replace").decode(enc))
+
+
 def render_video(data, out_path, fps=None, scale_px_per_m=SCALE_PX_PER_M):
     """Genera un MP4 del minimapa para todo el clip (cv2.VideoWriter).
 
@@ -376,8 +387,8 @@ def render_video(data, out_path, fps=None, scale_px_per_m=SCALE_PX_PER_M):
             writer.release()
         writer = None
     if writer is None or not writer.isOpened():
-        print("⚠ no se pudo abrir un VideoWriter (sin codec mp4v/avc1/MJPG). "
-              "Salta el video; prueba el PNG o el heatmap.")
+        _p("⚠ no se pudo abrir un VideoWriter (sin codec mp4v/avc1/MJPG). "
+           "Salta el video; prueba el PNG o el heatmap.")
         return None
 
     for f in range(n_frames):
@@ -385,7 +396,7 @@ def render_video(data, out_path, fps=None, scale_px_per_m=SCALE_PX_PER_M):
                              scale_px_per_m=scale_px_per_m)
         writer.write(frame)
     writer.release()
-    print(f"✓ video minimapa: {out_path}  ({n_frames} frames @ {fps:.1f} fps)")
+    _p(f"✓ video minimapa: {out_path}  ({n_frames} frames @ {fps:.1f} fps)")
     return out_path
 
 
@@ -437,11 +448,11 @@ def render_heatmap(data, out_path=None, source="ball", scale_px_per_m=SCALE_PX_P
         img[line_mask] = overlay[line_mask]
     else:
         img = base_canvas
-        print("⚠ heatmap sin posiciones válidas (¿court_x/court_y todos null?)")
+        _p("⚠ heatmap sin posiciones válidas (¿court_x/court_y todos null?)")
 
     if out_path is not None:
         cv2.imwrite(str(out_path), img)
-        print(f"✓ heatmap ({source}): {out_path}  ({len(pts)} posiciones)")
+        _p(f"✓ heatmap ({source}): {out_path}  ({len(pts)} posiciones)")
     return img
 
 
