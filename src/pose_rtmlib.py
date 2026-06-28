@@ -51,10 +51,16 @@ _POSE_MODELS = {
         "n_kpts": 17,
     },
     "wholebody": {
+        # RTMW (cocktail14, 133 kp COCO-WholeBody). El rtmpose-m wholebody viejo
+        # (rtmposev1/onnx_sdk/...-coco-wholebody_...20230123.zip) quedó 404 en
+        # openmmlab; rtmlib ya migró su solución Wholebody a RTMW (rtmw/onnx_sdk).
+        # Variante lightweight (dw-l-m, ~114 MB) porque RTMPose corre en CPU; para
+        # más precisión en GPU está rtmw-dw-x-l (~203 MB, misma ruta). Los índices
+        # 0-16 siguen siendo COCO → las métricas de cuerpo no cambian.
         "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
-                "rtmposev1/onnx_sdk/rtmpose-m_simcc-coco-wholebody_"
-                "pt-aic-coco_270e-256x192-cd5e8463_20230123.zip"),
-        "cache_name": "rtmpose-m_wholebody.zip",
+                "rtmw/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_"
+                "270e-256x192_20231122.zip"),
+        "cache_name": "rtmw-dw-l-m_wholebody.zip",
         "input_size": (192, 256),
         "n_kpts": 133,
     },
