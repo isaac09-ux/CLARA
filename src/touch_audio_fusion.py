@@ -64,19 +64,23 @@ def _gauss_smooth(a, sigma):
     return np.convolve(a, k, mode="same")
 
 
-def _xcorr(v, a, L):
+def _xcorr(v, a, L, min_overlap_frac=0.5):
     """Correlación cruzada normalizada de v y a en lags [-L, L] (sin wrap: solo la
-    parte solapada). Devuelve (corr, lags). lag>0 = a desplazado a la derecha."""
+    parte solapada). Los lags cuyo solape < min_overlap_frac*n se marcan NaN (con
+    pocas muestras el producto-medio es ruidoso y produce argmax espurios en el borde
+    de la ventana — el verificador lo señaló). Devuelve (corr, lags)."""
     n = len(v)
     lags = np.arange(-L, L + 1)
-    out = []
-    for lag in lags:
+    min_ov = max(1, int(min_overlap_frac * n))
+    out = np.full(len(lags), np.nan)
+    for k, lag in enumerate(lags):
         if lag >= 0:
             vv, aa = v[lag:], a[:n - lag]
         else:
             vv, aa = v[:n + lag], a[-lag:]
-        out.append(float(np.dot(vv, aa) / len(vv)) if len(vv) else 0.0)
-    return np.asarray(out), lags
+        if len(vv) >= min_ov:
+            out[k] = float(np.dot(vv, aa) / len(vv))
+    return out, lags
 
 
 # ─── Normalización de onsets ────────────────────────────────────────────
@@ -94,7 +98,7 @@ def _onset_frames(audio_hits, fps, whistles, whistle_guard_s):
         return []
     guard = float(whistle_guard_s)
     wins = [(w.get("t_start", 0.0) - guard, w.get("t_end", 0.0) + guard)
-            for w in (whistles or [])]
+            for w in (whistles or []) if isinstance(w, dict)]
     out = []
     for h in audio_hits:
         t = h.get("t")
@@ -112,11 +116,13 @@ def _estimate_offset(touches, onsets, accel, accel_frames, fps, *,
                      corr_peak_z, prominence_ratio, mad_max_s):
     """Devuelve (offset_frames:int, reliable:bool, diag:dict).
 
-    offset_frames = cuántos frames ADELANTA el onset al toque (f_audio_corregido =
-    frame_onset - offset_frames centra los onsets sobre los toques). Doble evidencia:
+    offset_frames = mediana(frame_onset - frame_toque): NEGATIVO cuando el onset
+    PRECEDE al toque (el caso típico por el backtrack de librosa). f_audio_corregido
+    = frame_onset - offset_frames centra los onsets sobre los toques. Doble evidencia:
     (A) correlación cruzada densa de la envolvente |a| con el tren de onsets, para la
-    confianza (peak_z, prominencia); (B) mediana de deltas onset↔toque, para fijar el
-    valor y su dispersión (MAD). reliable sólo si ambas concuerdan y son inequívocas.
+    confianza (peak_z, prominencia) Y el lag; (B) mediana de deltas onset↔toque, para
+    fijar el valor y su dispersión (MAD). reliable sólo si ambas concuerdan EN POSICIÓN
+    (|lag_xcorr - delta_med| <= jitter) y son inequívocas.
     """
     diag = {"n_onsets": len(onsets), "n_touches": len(touches),
             "peak_z": None, "prominence": None, "mad_s": None, "method": None}
@@ -141,16 +147,23 @@ def _estimate_offset(touches, onsets, accel, accel_frames, fps, *,
     mad = float(np.median(np.abs(deltas - delta_med)))
     diag["mad_s"] = round(mad / fps, 4)
 
-    # (A) Correlación cruzada densa sobre el grid de accel_frames.
-    peak_z = prominence = None
+    # (A) Correlación cruzada densa sobre el grid de accel_frames. lag_delta es el
+    # offset (convención onset-toque) que IMPLICA el pico de la xcorr — se cruza con
+    # delta_med para validar concordancia de POSICIÓN, no sólo de confianza.
+    peak_z = prominence = lag_delta = None
     if accel is not None and accel_frames is not None and len(accel_frames) > 2:
-        f0 = int(accel_frames[0])
-        n = int(accel_frames[-1]) - f0 + 1
+        # truncar al mínimo común: accel y accel_frames deben alinearse índice a índice
+        # (en el pipeline son len(frames)-2; ante input desalineado no reventamos).
+        m = min(len(accel), len(accel_frames))
+        af_full = np.asarray(accel_frames[:m], dtype=int)
+        accel_arr = np.nan_to_num(np.asarray(accel[:m], dtype=float))
+        f0 = int(af_full[0])
+        n = int(af_full[-1]) - f0 + 1
         if n > 2 * L + 1:
             venv = np.zeros(n)
-            af = np.asarray(accel_frames, dtype=int) - f0
+            af = af_full - f0
             ok = (af >= 0) & (af < n)
-            venv[af[ok]] = np.nan_to_num(np.asarray(accel, dtype=float))[ok]
+            venv[af[ok]] = accel_arr[ok]
             aenv = np.zeros(n)
             for f_on, s in onsets:
                 i = f_on - f0
@@ -159,19 +172,25 @@ def _estimate_offset(touches, onsets, accel, accel_frames, fps, *,
             v = _gauss_smooth(_zscore(venv), jitter_frames)
             a = _gauss_smooth(_zscore(aenv), jitter_frames)
             corr, lags = _xcorr(v, a, L)
-            if corr.std() > 1e-9:
-                pk = int(np.argmax(corr))
-                peak_z = float((corr[pk] - corr.mean()) / corr.std())
-                others = np.delete(corr, pk)
-                second = float(np.max(others)) if len(others) else 0.0
+            valid = ~np.isnan(corr)
+            if valid.sum() >= 3 and np.nanstd(corr) > 1e-9:
+                cmean, cstd = float(np.nanmean(corr)), float(np.nanstd(corr))
+                pk = int(np.nanargmax(corr))
+                peak_z = float((corr[pk] - cmean) / cstd)
+                cv = np.sort(corr[valid])
+                second = float(cv[-2]) if len(cv) >= 2 else 0.0
                 prominence = float(corr[pk] / second) if second > 1e-9 else np.inf
+                lag_delta = -int(lags[pk])     # convención onset - toque
     diag["peak_z"] = None if peak_z is None else round(peak_z, 2)
     diag["prominence"] = None if prominence is None else (
         round(prominence, 2) if np.isfinite(prominence) else 999.0)
+    diag["lag_delta"] = lag_delta
 
-    # (C) Gate: consistencia + inequivocidad. La xcorr CONFIRMA; el control FIJA.
+    # (C) Gate: la xcorr CONFIRMA (pico nítido Y en la MISMA posición que el control);
+    # el control FIJA el valor. corr_ok exige concordancia de posición lag↔mediana.
     corr_ok = (peak_z is not None and peak_z >= corr_peak_z
-               and prominence is not None and prominence >= prominence_ratio)
+               and prominence is not None and prominence >= prominence_ratio
+               and lag_delta is not None and abs(lag_delta - delta_med) <= jitter_frames)
     control_ok = (len(deltas) >= min_offset_matches and mad <= mad_max_s * fps)
     if control_ok and (corr_ok or mad <= 0.5 * mad_max_s * fps):
         diag["method"] = "xcorr+mediana" if corr_ok else "mediana(fallback)"
@@ -232,6 +251,9 @@ def fuse_audio_touches(touches, audio_hits, fps, *, accel=None, accel_frames=Non
     # 0. GUARDA: passthrough garantizado (copia idéntica en claves y orden).
     if not enable or not audio_hits:
         diag["reason"] = "disabled" if not enable else "no_audio"
+        return copy.deepcopy(touches), diag
+    if not fps or fps <= 0:                       # fps inválido → no dividir por 0
+        diag["reason"] = "fps_invalido"
         return copy.deepcopy(touches), diag
 
     out = copy.deepcopy(touches)

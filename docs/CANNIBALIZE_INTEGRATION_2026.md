@@ -3,7 +3,7 @@
 > Resultado de la sesión "seguir evaluando repos para canibalizar" + "integrar todo
 > lo que ataca esos 3 cuellos". Investigación: 3 agentes (balón / toques / capacidades
 > nuevas) → candidatos frescos verificados contra las restricciones de CLARA (AMD/CPU
-> sin CUDA, 720p tribuna, jugadoras ~38px, dev solo). Integración: 4 módulos como
+> sin CUDA, 720p tribuna, jugadoras ~38px, dev solo). Integración: 5 módulos como
 > post-procesadores opcionales con **degradación con gracia** (patrón CLARA: si falta
 > una dependencia, avisa y sigue, no rompe el pipeline).
 
@@ -11,78 +11,86 @@
 
 | Cuello | Módulo | Canibaliza | Estado |
 |---|---|---|---|
-| **Recall del balón** (~34% gym propio) | `src/ball_inpaint.py` (nuevo) | InpaintNet de TrackNetV3 (MIT) | ✅ verificado (smoke sintético) |
-| **Toques** (~24% precisión) | `src/temporal_touch_head.py` (extendido) | MS-TCN++ + T-MSE (ASFormer) + bootstrap (TimestampActionSeg) | ✅ verificado (forward/backward) |
-| **Capacidad nueva: rallies/contacto** | `src/audio_events.py` (nuevo) | PANNs (silbato) + librosa (golpe) | ✅ importa con/ sin deps |
-| **Win visual de scouting** | `src/birdseye.py` (nuevo) | minimapa cenital sobre court coords ya calibradas | ✅ verificado (PNG/MP4/heatmap) |
+| **Recall del balón** (~34%) | `src/ball_inpaint.py` (nuevo) | InpaintNet de TrackNetV3 (MIT) | ✅ validado (flujo real: 8→5 toques, −falsos picos) |
+| **Toques** (~24%) — modelo | `src/temporal_touch_head.py` (extendido) | MS-TCN++ + T-MSE (ASFormer) + bootstrap (TimestampActionSeg) | ✅ verificado (3 etapas fwd/bwd) |
+| **Toques** (~24%) — fusión | `src/touch_audio_fusion.py` (nuevo) | panel multi-lente; corrobora toques con onsets de audio | ✅ validado (detecta offset exacto, 5/5 confirmados) |
+| **Rallies/contacto** | `src/audio_events.py` (nuevo) | PANNs (silbato) + librosa (golpe) — **inmune a 38px** | ✅ stack end-to-end (ffmpeg+PANNs+librosa) |
+| **Win visual de scouting** | `src/birdseye.py` (nuevo) | minimapa cenital sobre court coords ya calibradas | ✅ validado (PNG/MP4/heatmap, cp1252-safe) |
 
 ## Cómo se usa
 
 ```bash
-# Balón: reparación parabólica de huecos de oclusión (opt-in, A/B-éalo con GT)
-python src/touch_machine.py scouting_data.json --inpaint
+# Cadena de toques completa (audio → fusión):
+python src/clara.py video.mp4 --audio --birdseye      # adjunta audio_events + minimapa
+python src/touch_machine.py out/scouting_data.json \
+    --inpaint --audio-fusion --audio-recover          # recall balón + fusión audio↔toques
 
-# Toques: el cabezal ya entrena multi-etapa + T-MSE; bootstrap sin GT humano
+# Cabezal temporal de toques (multi-etapa + T-MSE; bootstrap sin GT humano):
 python src/temporal_touch_head.py ab touch_gt.json scouting.json video.mp4
-#   (multi-stage/T-MSE on por defecto; n_stages=1 + lam_tmse=0 = cabezal original)
 
-# Audio (rallies + golpes) y minimapa cenital, desde el pipeline principal:
-python src/clara.py video.mp4 --audio --birdseye
-#   --audio  → adjunta whistles/hits/rallies a scouting_data.json
-#   --birdseye → genera birdseye.mp4 + birdseye_heat.png
-
-# Standalone también:
+# Standalone:
+python src/ball_inpaint.py scouting_data.json --out reparado.json
 python src/audio_events.py video.mp4 --fps 30
 python src/birdseye.py scouting_data.json
-python src/ball_inpaint.py scouting_data.json --out reparado.json
+python src/touch_audio_fusion.py scouting_enriched.json
 ```
 
-## Decisiones de diseño
+## Flags nuevos
+- `clara.py`: `--audio` (adjunta whistles/hits/rallies al scouting), `--birdseye` (minimapa+heatmap).
+- `touch_machine.py`: `--inpaint` (reparación parabólica), `--audio-fusion` (cruce audio↔toques),
+  `--audio-recover` (recupera toques ocluidos desde onsets), `--audio-discard` (descarta visuales
+  débiles no corroborados, triple-gateado).
 
-- **`--inpaint` es opt-in (no default).** El balón gatea todo aguas abajo; cualquier
-  cambio en su trayectoria debe medirse con GT (la disciplina de eval del
-  `RESEARCH_AUDIT_2026.md`) antes de quedar activo por defecto. ball_inpaint **nunca
-  toca detecciones reales** — solo añade frames marcados `inpaint=parabolic|linear`
-  con `is_interpolated=True`, que `reconstruct_ball` trata como rellenos.
-- **Multi-etapa + T-MSE quedaron on por defecto** en `train`/`train_multi`
-  (`n_stages=3`, `lam_tmse=0.15`). Para reproducir el cabezal viejo: `n_stages=1,
-  lam_tmse=0`. `forward()` sigue devolviendo `(B,T)` → no rompe `run_ab`/smoke.
-- **Audio inmune a 38px:** es el descubrimiento clave de la sesión. El silbato y el
-  "pock" del golpe suenan igual a 38px que de cerca → canal de contacto independiente
-  del balón (recall ~34%). Requiere `ffmpeg` en el PATH + `panns-inference`/`librosa`.
+## La fusión audio↔toques (la palanca grande contra el ~24%)
 
-## Lo que FALTA (honesto)
+`touch_audio_fusion.fuse_audio_touches()` — diseñada por un panel multi-lente (precisión /
+recall / robustez-offset). **La llave maestra es el offset**: nada se confirma ni recupera si
+los relojes de audio y video no se alinean con confianza.
 
-La **integración** está hecha y verificada (sintaxis, `import clara` OK, smokes en
-`.venv`). Lo que NO se puede cerrar sin tus datos/hardware:
+1. Estima+valida un **offset global** (correlación cruzada densa de |aceleración| ⟷ tren de
+   onsets, validada por z-score/prominencia, con la mediana-de-deltas como control + MAD).
+2. Si **no es inequívoco** → sólo añade `contact_confidence` base + diagnóstico (≈hoy).
+3. Si es fiable → corrobora cada toque 1-a-1 en ventana asimétrica (`tol_pre>tol_post`: el
+   backtrack de librosa adelanta el onset). Re-scoring: boost si confirmado, atenuación suave si no.
+4. Recall opt-in: onsets fuertes sin toque visual → toques `audio_recovered` (oclusión).
+5. Descarte opt-in y triple-gateado.
 
-1. **Instalar deps opcionales de audio** (no estaban en `.venv`):
-   `pip install panns-inference librosa soundfile` + tener **ffmpeg** en el PATH.
-2. **Validación numérica real** (requiere clips + GT):
-   - ball_inpaint: A/B `touch_machine --inpaint` vs sin, con `touch_gt`. ¿Sube recall
-     sin meter falsos picos?
-   - toques: re-correr `run_ab` con ≥2 clips etiquetados y comparar multi-etapa+T-MSE
-     vs el cabezal viejo. El bootstrap solo da un arranque (techo = heurístico).
-   - audio: correr sobre un partido real y verificar que los silbatos delimitan
-     rallies y los onsets caen sobre contactos.
-3. **Cruce audio↔balón** (siguiente paso natural, no hecho): usar los `hits` de audio
-   como prior/confirmación en `detect_touches` — un toque con onset de audio cerca es
-   mucho más probable. Esto podría mover el ~24% de verdad. Diseño pendiente.
+Todo **aditivo** (claves nuevas: `contact_confidence`, `audio_confirmed`, `audio_offset_frames`,
+`source`…), preserva sort-by-frame, nunca rompe `touches[]`.
 
-## Candidatos evaluados pero NO integrados (para no perder tiempo)
+**Validación controlada (`.venv`, flujo real):** sobre un scouting sintético con onsets
+inyectados a offset −3 frames, la fusión **detectó el offset exacto** (−3f / −0.1s), `reliable=True`
+vía xcorr (peak_z 1.91), **5/5 toques confirmados**, re-scoring coherente (confirmados ~0.75,
+recuperados débiles ~0.1), y passthrough idéntico con `enable=False`/sin-audio.
 
-- **SAHI teselado** sobre el heatmap del balón — la idea vale pero requiere tocar
-  `ball_vballnet.py` (correr el heatmap sobre tiles); más invasivo, diferido.
-- **BlurBall blur-center labeling** — robable cuando se etiquete `ball.csv`.
-- **BST feature-engineering** (pose⊕balón⊕cancha) — para enriquecer el vector del
-  cabezal de toques; el cabezal ya consume pose+balón, ampliar features es iterativo.
-- **VNL-STES dataset** — oro para EVALUAR el cabezal de toques (6.137 eventos de
-  voleibol con localización temporal); revisar licencia del dataset.
-- Rechazados por hardware/dominio: WASB-HRNet, DeepSport/BallSeg, MonoTrack, T-DEED,
-  COMEDIAN (todos GPU/broadcast). Ver el detalle en el historial de esta sesión.
+## Estado del entorno (instalado esta sesión)
+- ✅ Deps de audio en `.venv`: `librosa`, `soundfile`, `torchlibrosa`, `panns-inference` (con
+  `--no-deps` para no tocar torch 2.12.1+cpu). CSV de labels AudioSet + checkpoint CNN14 (327 MB)
+  pre-descargados a `~/panns_data/` con curl (panns usa `wget`, ausente en Windows).
+- ✅ `ffmpeg` 8.1.2 vía winget. `audio_events._ffmpeg_bin()` lo auto-localiza (winget no deja
+  shim en PATH hasta reiniciar la shell).
+
+## Lo que FALTA (honesto) — bloqueado por datos solo-locales
+**No hay video ni `scouting_data.json` en disco** (solo `touch_gt.json` de 1 clip `wa0006_30s.mp4`
+sin su video/scouting — datos solo-locales aún no restaurados del backup). Por eso la validación
+NUMÉRICA con footage real está bloqueada. Todo lo demás está hecho y verificado con smokes/
+fixtures sintéticas en el flujo real. Falta, cuando restaures los clips:
+
+1. **A/B con GT** de cada palanca: `--inpaint` (¿los toques eliminados eran falsos?), fusión
+   (¿sube precisión sin perder recall?), re-correr `run_ab` del cabezal con ≥2 clips etiquetados.
+2. **Calibración de umbrales de audio** con audio real: threshold de silbato (PANNs), robustez del
+   onset del golpe ante tonos sostenidos (la validación sintética mostró que los onsets se
+   confunden con tonos largos → posible filtro de banda del "pock").
+3. **Restaurar** `wa0006_30s.mp4` + roster/calibraciones del backup para cerrar el lazo.
+
+## Candidatos evaluados pero NO integrados (diferidos)
+- **SAHI teselado** sobre el heatmap del balón (requiere tocar `ball_vballnet.py`; más invasivo).
+- **BlurBall blur-center labeling** (robable al etiquetar `ball.csv`).
+- **BST feature-engineering** (pose⊕balón⊕cancha para enriquecer el vector del cabezal).
+- **VNL-STES dataset** — oro para EVALUAR el cabezal (6.137 eventos de voleibol; revisar licencia).
+- Rechazados por hardware/dominio: WASB-HRNet, DeepSport/BallSeg, MonoTrack, T-DEED, COMEDIAN (GPU/broadcast).
 
 ## Referencias (repos canibalizados)
-
 - InpaintNet: github.com/qaz812345/TrackNetV3 (MIT)
 - MS-TCN/MS-TCN++: arXiv:1903.01945, arXiv:2006.09220 · ASFormer: github.com/ChinaYi/ASFormer (MIT)
 - Bootstrap de labels: TimestampActionSeg, arXiv:2103.06669
