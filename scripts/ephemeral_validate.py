@@ -45,8 +45,9 @@ def _gdown(file_id, dest):
     return dest
 
 
-def _validate_audio(video_path, fps, out, max_seconds=None, diagnose=False):
-    """Extrae audio, BORRA el video en el acto, y corre audio_events sobre el wav."""
+def _audio_from_video(video_path, max_seconds, keep_audio_path=None):
+    """Extrae audio del video, BORRA el mp4 en el acto. Si keep_audio_path, guarda el
+    wav (≈16MB/4min, gitignored) para iterar el detector SIN re-bajar el video."""
     import audio_events as ae
     print(f"  extrayendo audio de {os.path.basename(video_path)} "
           f"({os.path.getsize(video_path)/1e6:.1f} MB)"
@@ -54,6 +55,20 @@ def _validate_audio(video_path, fps, out, max_seconds=None, diagnose=False):
     wav, sr = ae.extract_audio(video_path, max_seconds=max_seconds)
     os.remove(video_path)                          # ← libera el mp4 INMEDIATAMENTE
     print(f"  ✓ video borrado; audio en memoria ({len(wav)/sr:.1f}s @ {sr}Hz)")
+    if keep_audio_path:
+        try:
+            import soundfile as sf
+            sf.write(keep_audio_path, wav, sr)
+            print(f"  ✓ wav conservado para iterar: {os.path.relpath(keep_audio_path)} "
+                  f"({os.path.getsize(keep_audio_path)/1e6:.1f} MB)")
+        except Exception as e:
+            print(f"  ⚠ no pude guardar el wav ({e})")
+    return wav, sr
+
+
+def _validate_audio(wav, sr, fps, out, diagnose=False):
+    """Corre audio_events sobre un wav ya en memoria (de video o de un wav guardado)."""
+    import audio_events as ae
     if diagnose:                                   # análisis exhaustivo (1 pasada PANNs)
         d = ae.diagnose_audio(wav, sr, fps=fps)
         out["audio_diag"] = d
@@ -135,6 +150,12 @@ def main():
     ap.add_argument("--diagnose", action="store_true",
                     help="análisis exhaustivo de audio (silbato multi-threshold, "
                          "golpes multi-percentil) en una pasada de PANNs")
+    ap.add_argument("--keep-audio", action="store_true",
+                    help="conserva el wav extraído (gitignored) para iterar el "
+                         "detector sin re-bajar el video")
+    ap.add_argument("--wav-path", default=None,
+                    help="procesa un wav YA guardado (salta la descarga del video) "
+                         "— para iterar el detector de silbato sin re-bajar")
     args = ap.parse_args()
 
     results_dir = os.path.join(_HERE, "..", "data", "validation_results")
@@ -144,10 +165,19 @@ def main():
     out = {"work": work}
     audio_ev = None
     try:
-        if args.video_id:
+        if args.wav_path:                          # iterar sobre un wav ya guardado
+            import soundfile as sf
+            wav, sr = sf.read(args.wav_path, dtype="float32", always_2d=False)
+            if wav.ndim > 1:
+                wav = wav.mean(axis=1)
+            print(f"▸ wav local: {args.wav_path} ({len(wav)/sr:.1f}s) — sin descarga")
+            audio_ev = _validate_audio(wav, sr, args.fps, out, diagnose=args.diagnose)
+        elif args.video_id:
             mp4 = _gdown(args.video_id, os.path.join(work, "clip.mp4"))
-            audio_ev = _validate_audio(mp4, args.fps, out, max_seconds=args.max_seconds,
-                                       diagnose=args.diagnose)
+            keep = (os.path.join(results_dir, f"{args.video_id}_audio.wav")
+                    if args.keep_audio else None)
+            wav, sr = _audio_from_video(mp4, args.max_seconds, keep_audio_path=keep)
+            audio_ev = _validate_audio(wav, sr, args.fps, out, diagnose=args.diagnose)
         if args.scouting_id:
             sj = _gdown(args.scouting_id, os.path.join(work, "scouting.json"))
             _validate_scouting(sj, audio_ev, out)
