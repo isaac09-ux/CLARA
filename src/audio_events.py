@@ -574,6 +574,45 @@ def rallies_from_whistles(whistles, max_rally_s=120.0):
     return rallies
 
 
+# ─── 6. Clasificación de eventos por audio (sin ASR) ─────────────────────
+def classify_events(hits, rallies=None, strong_pct=85.0, very_strong_pct=93.0,
+                    serve_window_s=2.5):
+    """Clasifica los golpes (detect_ball_hits) en tipos de evento por INTENSIDAD +
+    posición en el rally. Heurístico ACÚSTICO que complementa la visión (event_labels
+    clasifica por geometría/seq; el audio aporta la FUERZA del impacto, que la visión
+    no mide). NO transcribe voz — funciona aunque las voces no sean audibles.
+
+      - SAQUE:  golpe que inicia un rally (a <= serve_window_s del silbato de inicio).
+      - REMATE: golpe muy fuerte (impacto seco), fuera del inicio.
+      - TOQUE:  golpe suave/medio (recepción, colocada, defensa).
+
+    Devuelve [{t, strength, tipo, conf}]. Sin `rallies` no distingue el saque (sólo
+    intensidad). La confianza es deliberadamente modesta: es una señal, no un veredicto.
+    """
+    if not hits:
+        return []
+    st = np.array([h["strength"] for h in hits])
+    strong = float(np.percentile(st, strong_pct))
+    very = float(np.percentile(st, very_strong_pct))
+    starts = sorted(r["start_t"] for r in (rallies or []))
+
+    out = []
+    for h in hits:
+        t, s = h["t"], h["strength"]
+        is_serve = any(0.0 <= t - rs <= serve_window_s for rs in starts)
+        if is_serve and s >= strong:
+            tipo, conf = "saque", "media"
+        elif s >= very:
+            tipo, conf = "remate", "media"
+        elif s >= strong:
+            tipo, conf = "remate/ataque", "baja"
+        else:
+            tipo, conf = "toque", "baja"
+        out.append({"t": round(float(t), 2), "strength": round(float(s), 2),
+                    "tipo": tipo, "conf": conf})
+    return out
+
+
 # ─── Smoke test standalone ───────────────────────────────────────────────
 if __name__ == "__main__":
     try:
