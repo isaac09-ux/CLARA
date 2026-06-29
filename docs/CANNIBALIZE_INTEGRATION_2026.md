@@ -63,6 +63,17 @@ inyectados a offset −3 frames, la fusión **detectó el offset exacto** (−3f
 vía xcorr (peak_z 1.91), **5/5 toques confirmados**, re-scoring coherente (confirmados ~0.75,
 recuperados débiles ~0.1), y passthrough idéntico con `enable=False`/sin-audio.
 
+## Validación de audio con footage real (2026-06-28, RESUELTO)
+Vía `scripts/ephemeral_validate.py` (harness efímero: baja de Drive, borra el mp4 tras
+extraer audio, `try/finally` garantiza el borrado; `--keep-audio`/`--wav-path` para iterar
+sin re-bajar). Sobre un partido real (`20260619`, 4.2 min):
+- **Golpes:** 48 detectados, agrupados en clusters tipo-rally (no ruido) — el insumo de la fusión.
+- **Silbato:** **PANNs/AudioSet NO reconoce el silbato deportivo** (max_score 0.11). Resuelto con un
+  **detector por TONO** (DSP, sin red): energía de banda z-scoreada con baseline robusto mediana/MAD
+  + planitud espectral + estabilidad de frecuencia (descarta chirridos de zapatilla) + **auto-banda**
+  (se calibra al cluster de frecuencia del silbato presente). Resultado: **8 silbatos consistentes**
+  a 3493 Hz → **4 rallies**. `audio_events.analyze(whistle_method='tone')` es el default.
+
 ## Estado del entorno (instalado esta sesión)
 - ✅ Deps de audio en `.venv`: `librosa`, `soundfile`, `torchlibrosa`, `panns-inference` (con
   `--no-deps` para no tocar torch 2.12.1+cpu). CSV de labels AudioSet + checkpoint CNN14 (327 MB)
