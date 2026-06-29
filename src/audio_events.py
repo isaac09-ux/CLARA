@@ -500,12 +500,17 @@ def detect_ball_hits(wav, sr, fps=None, pct_threshold=88.0):
 
 
 # ─── 4. Orquestador ──────────────────────────────────────────────────────
-def analyze(video_path, fps=None, want_whistles=True, want_hits=True):
+def analyze(video_path, fps=None, want_whistles=True, want_hits=True,
+            whistle_method="tone"):
     """Orquesta extracción + ambos detectores. {whistles, hits, fps}.
 
     Cachea el waveform extraído (un solo ffmpeg para los dos detectores). Cada
     etapa degrada con gracia por separado: si una falla, la otra sigue y el
     campo que no se pudo calcular queda en lista vacía.
+
+    whistle_method: 'tone' (default, DSP por banda — MEDIDO: detecta el silbato
+    deportivo que PANNs/AudioSet NO reconoce, max_score 0.11 sobre footage real),
+    'panns' (CNN14/AudioSet, util para silbatos tipo AudioSet) o 'both' (union).
     """
     result = {"whistles": [], "hits": [], "fps": fps}
 
@@ -518,9 +523,14 @@ def analyze(video_path, fps=None, want_whistles=True, want_hits=True):
 
     if want_whistles:
         try:
-            result["whistles"] = detect_whistles(wav, sr)
+            wh = []
+            if whistle_method in ("tone", "both"):
+                wh += detect_whistles_tone(wav, sr)
+            if whistle_method in ("panns", "both"):
+                wh += detect_whistles(wav, sr)
+            result["whistles"] = sorted(wh, key=lambda w: w["t_start"])
         except Exception as e:
-            print(f"[audio_events] detect_whistles falló: {e}", file=sys.stderr)
+            print(f"[audio_events] deteccion de silbato falló: {e}", file=sys.stderr)
 
     if want_hits:
         try:

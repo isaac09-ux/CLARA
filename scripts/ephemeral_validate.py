@@ -75,15 +75,16 @@ def _validate_audio(wav, sr, fps, out, diagnose=False):
         print(f"  [DIAG silbato] {d.get('whistle')}")
         print(f"  [DIAG golpes ] {d.get('hits')}")
     wdiag = {}
-    whistles = ae.detect_whistles(wav, sr, diag=wdiag)
+    # detector de TONO (DSP): PANNs no reconoce el silbato deportivo (medido).
+    whistles = ae.detect_whistles_tone(wav, sr, diag=wdiag)
     hits = ae.detect_ball_hits(wav, sr, fps=fps)
     rallies = ae.rallies_from_whistles(whistles)
     print(f"  ✓ audio_events: {len(whistles)} silbatos, {len(hits)} golpes, "
           f"{len(rallies)} rallies")
     if wdiag:
-        print(f"    [diag silbato] max_score={wdiag.get('max_score')} "
-              f"p95={wdiag.get('p95_score')} thr={wdiag.get('threshold')} "
-              f"→ {'sin silbato audible' if wdiag.get('max_score',0)<0.1 else 'hay señal; baja el threshold'}")
+        print(f"    [diag silbato/tono] {wdiag.get('n_pre_autoband')} candidatos → "
+              f"{wdiag.get('n_tone')} tras auto-banda (centro "
+              f"{wdiag.get('auto_band_center')} Hz)")
     out["audio"] = {
         "n_whistles": len(whistles), "n_hits": len(hits), "n_rallies": len(rallies),
         "whistle_diag": wdiag,
