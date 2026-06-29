@@ -458,7 +458,9 @@ def _find_raw_tracks(scouting_path, explicit):
     return sib if sib.exists() else None
 
 
-def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
+def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
+        inpaint=False, audio_fusion=False, audio_recover=False,
+        audio_discard=False):
     # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
     # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
     import device_utils
@@ -483,6 +485,22 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
     print(f"▸ ball_track:  {len(ball_track)} detecciones")
     print(f"▸ tracks:      {len(tracks)} jugadoras")
     print(f"▸ fps ({fps_origen}): {fps:.1f}")
+
+    # Reparación de trayectoria por física (ball_inpaint, opt-in): rellena huecos
+    # de oclusión con una parábola balística en vez de la cuerda lineal del Kalman,
+    # ANTES de reconstruct_ball. Sube el recall efectivo de detect_touches durante
+    # oclusiones. Opt-in (--inpaint) porque el balón es el cuello multiplicador y
+    # esto debe A/B-earse con GT antes de quedar default-on. Degrada con gracia.
+    if inpaint:
+        try:
+            import ball_inpaint
+            if not data.get("fps"):
+                data["fps"] = fps
+            data, _diag = ball_inpaint.apply_to_scouting(data)
+            ball_track = data.get("ball_track", ball_track)
+            ball_inpaint.print_diag(_diag)
+        except Exception as e:
+            print(f"⚠ ball_inpaint no aplicado ({e}); sigo con la trayectoria original")
 
     ball = reconstruct_ball(ball_track, MAX_GAP_INTERP_FRAMES, SMOOTH_WINDOW)
     if ball is None:
@@ -544,11 +562,41 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True):
             print("▸ guarda espacial omitida (sin raw_tracks.json junto al JSON; "
                   "corre CLARA con --pose para exportarlo)")
 
+    # ─── Fusión audio ⟷ toques (touch_audio_fusion, opt-in --audio-fusion) ───
+    # Corrobora cada toque visual con el onset del golpe al balón (audio_events),
+    # señal INDEPENDIENTE e inmune a 38px. Gateado por la validez del offset
+    # audio-video: si no se puede alinear con confianza, sólo añade contact_confidence
+    # + diag (≈comportamiento de hoy). Aditivo, nunca rompe touches[]. Va ANTES de
+    # group_into_rallies para que los recuperados reciban rally_id/seq. Degrada con
+    # gracia. Lee los onsets del scouting (clara.py --audio los adjunta).
+    fuse_diag = None
+    if audio_fusion:
+        try:
+            import touch_audio_fusion
+            av = data.get("audio_events") or {}
+            touches, fuse_diag = touch_audio_fusion.fuse_audio_touches(
+                touches, av.get("hits"), fps,
+                accel=accel, accel_frames=accel_frames, tracks=tracks,
+                ball_by_frame=ball_by_frame, whistles=av.get("whistles"),
+                court_size=court_size, enable=True,
+                recover=audio_recover, discard_unconfirmed=audio_discard)
+            print(f"▸ fusión audio: reliable={fuse_diag.get('reliable')} "
+                  f"offset={fuse_diag.get('offset_s')}s · "
+                  f"{fuse_diag.get('n_confirmados', 0)} confirmados · "
+                  f"{fuse_diag.get('n_recuperados', 0)} recuperados · "
+                  f"{fuse_diag.get('n_descartados', 0)} descartados "
+                  f"({fuse_diag.get('reason')})")
+        except Exception as e:
+            print(f"⚠ touch_audio_fusion no aplicado ({e}); sigo sin fusión de audio")
+
     rallies = group_into_rallies(touches, fps)
     print(f"▸ rallies:  {len(rallies)}")
 
     data["touch_machine_version"] = VERSION
     data["touches"] = touches
+    if fuse_diag is not None:
+        data["touch_audio_fusion_version"] = touch_audio_fusion.VERSION
+        data["touch_audio_fusion"] = fuse_diag
     # touch_rallies, NO rallies: el JSON de CLARA ya trae `rallies` (de
     # segment_rallies, con serve_side/serve_pos_m) y antes lo PISÁBAMOS con
     # este esquema distinto. Ahora conviven los dos.
@@ -593,9 +641,26 @@ def main():
                         "(default: el hermano del scouting JSON)")
     p.add_argument("--no-gate", action="store_true",
                    help="desactiva la guarda espacial (touch_gate)")
+    p.add_argument("--inpaint", action="store_true",
+                   help="repara huecos de oclusión de la trayectoria con una "
+                        "parábola balística (ball_inpaint) antes de detectar "
+                        "toques — sube recall efectivo; A/B-éalo con GT")
+    p.add_argument("--audio-fusion", action="store_true",
+                   help="corrobora cada toque con el onset de audio del golpe "
+                        "(touch_audio_fusion) — sube precisión; gateado por la "
+                        "validez del offset audio-video. Requiere audio_events "
+                        "en el JSON (clara.py --audio)")
+    p.add_argument("--audio-recover", action="store_true",
+                   help="con --audio-fusion: recupera toques que el balón perdió "
+                        "por oclusión desde onsets fuertes sin toque visual")
+    p.add_argument("--audio-discard", action="store_true",
+                   help="con --audio-fusion: descarta toques visuales débiles NO "
+                        "corroborados por audio (triple-gateado)")
     args = p.parse_args()
     run(args.scouting_json, args.out, args.plot,
-        raw_tracks=args.raw_tracks, gate=not args.no_gate)
+        raw_tracks=args.raw_tracks, gate=not args.no_gate, inpaint=args.inpaint,
+        audio_fusion=args.audio_fusion, audio_recover=args.audio_recover,
+        audio_discard=args.audio_discard)
 
 
 if __name__ == "__main__":

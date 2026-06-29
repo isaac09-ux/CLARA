@@ -17,11 +17,20 @@ montado sobre lo que CLARA ya emite (no toca el video):
     best-checkpoint por F1) — la receta de ch5/appendix-D, no "entrena y reza".
   - evaluate_vs_baseline(): A/B contra detect_touches usando el GT de touch_gt.
 
-ESTADO: andamio verificado (forward/backward corren). Para ENTRENARLO de verdad
-faltan dos cosas, honestamente: (1) labels de toque por-frame fiables (hoy solo
-hay el GT etiquetado-por-modelo de touch_gt; sirve para A/B, es flojo para train);
-(2) idealmente GPU. Cuando haya labels humanas de un par de clips, esto se entrena
-y se compara contra el heurístico con el mismo arnés (touch_gt).
+Mejoras canibalizadas (jun 2026) que atacan el ~24% sin más video:
+  - MULTI-ETAPA (MS-TCN++, arXiv:2006.09220): etapas de refinamiento que pulen la
+    predicción ruidosa de la anterior (`_build_model(n_stages=...)`).
+  - loss BCE + λ·T-MSE (MS-TCN, arXiv:1903.01945): smoothing que mata el jitter y
+    los dobles-picos que el BCE por-frame premia (`_tmse`).
+  - BOOTSTRAP de labels (TimestampActionSeg, arXiv:2103.06669): pre-entrena desde
+    los picos del propio heurístico cuando no hay GT humano (`bootstrap_labels`).
+
+ESTADO: andamio verificado (forward/backward corren). Para ENTRENARLO de verdad,
+honestamente: (1) lo ideal son labels de toque por-frame humanas (hoy solo el GT
+etiquetado-por-modelo de touch_gt; sirve para A/B, flojo para train) — `bootstrap_labels`
+da un arranque sin ellas pero su techo es el heurístico; (2) idealmente GPU. Cuando
+haya labels humanas de un par de clips, esto se entrena y se compara contra el
+heurístico con el mismo arnés (touch_gt).
 
 Smoke test:  python src/temporal_touch_head.py out/clara_v3/scouting_data.json
 """
@@ -249,35 +258,102 @@ def run_ab(clips, touch_gt_path, epochs=80, val_frac=0.3, tol=2,
     return record
 
 
-# ─── 3. Modelo: TCN 1D compacto ─────────────────────────────────────────
-def _build_model(n_feat=N_FEAT, ch=48):
+# ─── 3. Modelo: TCN 1D compacto, multi-stage (MS-TCN++) ─────────────────
+def _build_model(n_feat=N_FEAT, ch=48, n_stages=1):
+    """TCN dilatada con refinamiento multi-etapa CANIBALIZADO de MS-TCN++
+    (Li et al., arXiv:2006.09220) y ASFormer. `n_stages=1` reproduce el cabezal
+    original (una TCN); `n_stages>1` añade etapas de refinamiento que pulen la
+    predicción ruidosa de la etapa previa SIN más datos — el remedio directo al
+    jitter/dobles-picos que el BCE por-frame deja pasar (el cuello del ~24%).
+
+    Compat: `forward(x)` devuelve SIEMPRE (B,T) logits de la ÚLTIMA etapa (no rompe
+    run_ab/_smoke); `forward_stages(x)` devuelve la lista por etapa (lo usa train)."""
+    import torch
     import torch.nn as nn
 
-    class TemporalTouchHead(nn.Module):
-        """TCN dilatado estilo WaveNet (Bai-Kolter-Koltun, arXiv:1803.01271): campo
-        receptivo amplio sin recurrencia. La conv es CENTRADA/acausal (same-padding,
-        ve pasado Y futuro) — correcto para event-spotting OFFLINE (clasificas cada
-        frame con toda la secuencia, no pronosticas). Logit de toque por frame."""
-        def __init__(self):
+    def block(cin, cout, d):
+        return nn.Sequential(
+            nn.Conv1d(cin, cout, 5, padding=2 * d, dilation=d),
+            nn.BatchNorm1d(cout), nn.GELU())
+
+    class _Stage(nn.Module):
+        """Una TCN dilatada estilo WaveNet (Bai-Kolter-Koltun, arXiv:1803.01271):
+        campo receptivo amplio sin recurrencia. Conv CENTRADA/acausal (same-padding,
+        ve pasado Y futuro) — correcto para event-spotting OFFLINE. Logit por frame."""
+        def __init__(self, cin):
             super().__init__()
-            def block(cin, cout, d):
-                return nn.Sequential(
-                    nn.Conv1d(cin, cout, 5, padding=2 * d, dilation=d),
-                    nn.BatchNorm1d(cout), nn.GELU())
             self.net = nn.Sequential(
-                block(n_feat, ch, 1), block(ch, ch, 2), block(ch, ch, 4),
+                block(cin, ch, 1), block(ch, ch, 2), block(ch, ch, 4),
                 block(ch, ch, 8))
             self.head = nn.Conv1d(ch, 1, 1)
 
-        def forward(self, x):           # x: (B, T, F)
-            h = self.net(x.transpose(1, 2))
-            return self.head(h).squeeze(1)   # (B, T) logits
+        def forward(self, z):            # z: (B, Cin, T)
+            return self.head(self.net(z)).squeeze(1)   # (B, T) logits
+
+    class TemporalTouchHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stage0 = _Stage(n_feat)
+            # Etapas de REFINAMIENTO: cada una toma la PROBABILIDAD de la etapa previa
+            # (1 canal) y la re-predice. MS-TCN++ mostró que esto suprime sobre-
+            # segmentación/fragmentación acumulando contexto, no parámetros.
+            self.refines = nn.ModuleList(
+                [_Stage(1) for _ in range(max(0, n_stages - 1))])
+
+        def forward_stages(self, x):     # x: (B, T, F) → [ (B,T) por etapa ]
+            outs = [self.stage0(x.transpose(1, 2))]
+            for r in self.refines:
+                p = torch.sigmoid(outs[-1]).unsqueeze(1)   # (B,1,T)
+                outs.append(r(p))
+            return outs
+
+        def forward(self, x):            # compat: (B, T) logits de la última etapa
+            return self.forward_stages(x)[-1]
     return TemporalTouchHead()
 
 
+def _tmse(logits, tau=4.0):
+    """Truncated MSE smoothing de MS-TCN (Farha-Gall, arXiv:1903.01945): penaliza
+    saltos frame-a-frame en log-prob → mata el jitter y los DOBLES-PICOS que el BCE
+    por-frame premia. Binario: promedia sobre las 2 clases (toque / no-toque). El
+    `clamp` a tau evita que las transiciones legítimas (entrar/salir del toque)
+    dominen el gradiente. logits: (B, T)."""
+    import torch
+    import torch.nn.functional as F
+    out = 0.0
+    for lp in (F.logsigmoid(logits), F.logsigmoid(-logits)):
+        d = torch.clamp((lp[:, 1:] - lp[:, :-1]).abs(), max=tau)
+        out = out + (d ** 2).mean()
+    return out / 2.0
+
+
+def bootstrap_labels(data, fps, tol=2):
+    """Pseudo-labels por-frame desde los picos del heurístico `detect_touches`
+    (idea de TimestampActionSeg, Li et al. arXiv:2103.06669: supervisión mínima →
+    secuencia densa). Permite PRE-ENTRENAR el cabezal sin labels humanas: expande
+    cada pico ±tol frames a una ventana positiva. Devuelve (frames, y).
+
+    Úsalo como ARRANQUE (el techo es el heurístico, ~24% P) y luego afina con el GT
+    real de touch_gt cuando lo tengas — no es un sustituto del GT humano."""
+    frames, _ = build_features(data)
+    if len(frames) == 0:
+        return frames, np.zeros(0, np.float32)
+    wins = set()
+    for f in detect_touches_frames(data, fps):
+        for d in range(-tol, tol + 1):
+            wins.add(int(f) + d)
+    y = np.array([1.0 if int(fr) in wins else 0.0 for fr in frames], np.float32)
+    return frames, y
+
+
 # ─── 4. Train disciplinado (warmup+cosine, grad-clip, best-ckpt) ────────
-def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"):
+def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt",
+          n_stages=3, lam_tmse=0.15):
     """Loop con la receta de ch5/appendix-D. Devuelve (model, best_f1).
+
+    Mejoras canibalizadas (jun 2026): cabezal MULTI-ETAPA (n_stages, MS-TCN++) +
+    loss BCE + λ·T-MSE de smoothing — atacan el jitter/dobles-picos del heurístico
+    de ~24%. n_stages=1 + lam_tmse=0 reproduce el cabezal original.
 
     NOTA: con el GT actual (etiquetado por modelo, escaso y desbalanceado) esto
     es un andamio — usa pos_weight para el desbalance y selecciona por F1 de val.
@@ -286,7 +362,7 @@ def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"
     n = len(X); cut = int(n * (1 - val_frac))
     Xt = torch.tensor(X[None, :cut]); yt = torch.tensor(y[None, :cut])
     Xv = torch.tensor(X[None, cut:]); yv = torch.tensor(y[None, cut:])
-    model = _build_model()
+    model = _build_model(n_stages=n_stages)
     pos = max(1.0, (y[:cut] == 0).sum() / max(1.0, (y[:cut] == 1).sum()))
     lossf = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -301,7 +377,9 @@ def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"
     for e in range(epochs):
         sched.apply(opt, e)
         model.train(); opt.zero_grad()
-        loss = lossf(model(Xt), yt)
+        # loss agregada sobre TODAS las etapas (cada una supervisada, MS-TCN++)
+        stages = model.forward_stages(Xt)
+        loss = sum(lossf(s, yt) + lam_tmse * _tmse(s) for s in stages) / len(stages)
         loss.backward()
         clip_grads(model, e, sched.warmup, 1.0)   # clip SOLO tras warmup
         opt.step()
@@ -316,14 +394,17 @@ def train(X, y, epochs=60, lr=3e-3, warmup=5, val_frac=0.2, ckpt="touch_head.pt"
 
 
 def train_multi(train_seqs, val_seqs, epochs=80, lr=3e-3, warmup=5,
-                ckpt="touch_head.pt"):
+                ckpt="touch_head.pt", n_stages=3, lam_tmse=0.15):
     """Entrena el TCN sobre VARIAS secuencias (una por clip) — NO las concatena
     (pegar el final de un clip con el inicio de otro mete adyacencia falsa en la
     conv). best-checkpoint por F1 AGREGADO sobre val_seqs. train_seqs/val_seqs son
-    listas de (X, y). Devuelve (model, best_f1)."""
+    listas de (X, y). Devuelve (model, best_f1).
+
+    Cabezal MULTI-ETAPA (MS-TCN++) + loss BCE+λ·T-MSE: cada etapa se supervisa y la
+    T-MSE suaviza la salida (mata dobles-picos). n_stages=1+lam_tmse=0 = original."""
     import torch
     from train_utils import WarmupCosine, clip_grads, BestCheckpoint
-    model = _build_model()
+    model = _build_model(n_stages=n_stages)
     ypos = np.concatenate([y for _, y in train_seqs]) if train_seqs else np.zeros(1)
     pos = max(1.0, (ypos == 0).sum() / max(1.0, (ypos == 1).sum()))
     lossf = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos))
@@ -336,7 +417,9 @@ def train_multi(train_seqs, val_seqs, epochs=80, lr=3e-3, warmup=5,
         sched.apply(opt, e)
         model.train(); opt.zero_grad()
         for Xt, yt in tr:                       # acumula grad sobre los clips de train
-            (lossf(model(Xt), yt) / max(1, len(tr))).backward()
+            stages = model.forward_stages(Xt)
+            l = sum(lossf(s, yt) + lam_tmse * _tmse(s) for s in stages) / len(stages)
+            (l / max(1, len(tr))).backward()
         clip_grads(model, e, sched.warmup, 1.0)  # clip SOLO tras warmup
         opt.step()
         model.eval()
@@ -433,17 +516,28 @@ def _smoke(scouting_path):
         import torch
     except ImportError:
         print("torch no instalado — andamio de features OK, modelo no probado"); return
-    model = _build_model()
+    model = _build_model(n_stages=3)   # multi-etapa MS-TCN++
     xb = torch.tensor(X[None])
-    out = model(xb)
-    print(f"forward OK: input {tuple(xb.shape)} → logits {tuple(out.shape)}")
-    # backward de juguete (sin labels reales) para verificar que entrena
+    stages = model.forward_stages(xb)
+    out = stages[-1]
+    print(f"forward OK: input {tuple(xb.shape)} → {len(stages)} etapas, "
+          f"logits {tuple(out.shape)}")
+    # backward de juguete (sin labels reales): BCE + T-MSE sobre TODAS las etapas
     y = torch.zeros_like(out); y[0, ::50] = 1.0
-    loss = torch.nn.BCEWithLogitsLoss()(out, y); loss.backward()
-    print(f"backward OK: loss={loss.item():.3f}, params con grad="
-          f"{sum(p.grad is not None for p in model.parameters())}")
-    print("✓ andamio runnable. Para entrenar de verdad: labels por-frame "
-          "(labels_from_touch_gt) + train().")
+    bce = torch.nn.BCEWithLogitsLoss()
+    loss = sum(bce(s, y) + 0.15 * _tmse(s) for s in stages) / len(stages)
+    loss.backward()
+    print(f"backward OK: loss={loss.item():.3f} (BCE+T-MSE multi-etapa), "
+          f"params con grad={sum(p.grad is not None for p in model.parameters())}")
+    # bootstrap de labels desde el heurístico (sin GT humano)
+    try:
+        fr, yb = bootstrap_labels(data, data.get("fps") or 30.0)
+        print(f"bootstrap OK: {int(yb.sum())} frames positivos de {len(yb)} "
+              f"(pseudo-labels desde detect_touches)")
+    except Exception as e:
+        print(f"bootstrap n/d ({e})")
+    print("✓ andamio runnable (multi-etapa + T-MSE + bootstrap). Para entrenar de "
+          "verdad: labels por-frame (labels_from_touch_gt) o bootstrap_labels + train().")
 
 
 if __name__ == "__main__":
