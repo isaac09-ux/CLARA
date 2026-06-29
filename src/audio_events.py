@@ -300,7 +300,7 @@ def _whistle_scores(wav, sr, tagger, widx, win_s=1.0, hop_s=0.5):
 
 def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
                          hop_length=512, z_thresh=3.0, flatness_max=0.30,
-                         min_dur_s=0.12, diag=None):
+                         min_dur_s=0.20, freq_std_max=180.0, diag=None):
     """Detecta silbatos por TONO (DSP, sin red) — plan B cuando PANNs/AudioSet no
     reconoce el silbato deportivo (medido: max_score 0.11 sobre footage real con
     silbatos confirmados). Un silbato de árbitro es un tono SOSTENIDO, AGUDO (~2-4kHz)
@@ -331,8 +331,13 @@ def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
     times = librosa.frames_to_time(np.arange(S.shape[1]), sr=sr, hop_length=hop_length)
     is_w = (z >= z_thresh) & (flat <= flatness_max)
     min_frames = max(1, int(round(min_dur_s * sr / hop_length)))
+    # frecuencia del pico espectral DENTRO de la banda, por frame (para estabilidad).
+    band_idx = np.where(band)[0]
+    band_freqs = freqs[band_idx]
+    peak_freq = band_freqs[np.argmax(S[band_idx], axis=0)]
 
-    # agrupar runs contiguos de frames-silbato que duren >= min_frames
+    # agrupar runs contiguos de frames-silbato que duren >= min_frames Y cuya FRECUENCIA
+    # pico sea ESTABLE (un silbato no se desliza; el chirrido de zapatilla sí).
     out = []
     i, n = 0, len(is_w)
     while i < n:
@@ -341,9 +346,13 @@ def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
             while j < n and is_w[j]:
                 j += 1
             if j - i >= min_frames:
-                out.append({"t_start": float(times[i]),
-                            "t_end": float(times[min(j, n - 1)]),
-                            "score": round(float(z[i:j].max()), 3)})
+                f_std = float(peak_freq[i:j].std())
+                if f_std <= freq_std_max:          # estable → silbato; inestable → chirrido
+                    out.append({"t_start": float(times[i]),
+                                "t_end": float(times[min(j, n - 1)]),
+                                "score": round(float(z[i:j].max()), 3),
+                                "freq_hz": round(float(np.median(peak_freq[i:j])), 0),
+                                "freq_std": round(f_std, 1)})
             i = j
         else:
             i += 1
