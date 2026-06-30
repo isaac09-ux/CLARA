@@ -37,7 +37,7 @@ Flujo preciso (labelme):
 
 NO commitear los CSV/JPG de salida (van a out/, ignorado). El script sí.
 """
-import os, csv, json, glob, argparse, re
+import os, sys, csv, json, glob, argparse, re
 
 
 def _read_dets(path):

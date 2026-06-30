@@ -203,7 +203,7 @@ class TestCourtCalibrator(unittest.TestCase):
         
         call_count = 0
         def fake_waitkey(delay):
-            nonlocal call_count, mouse_cb
+            nonlocal call_count
             if mouse_cb is not None and call_count < 4:
                 x, y = int(self.img_corners[call_count][0]), int(self.img_corners[call_count][1])
                 mouse_cb(cv2.EVENT_LBUTTONDOWN, x, y, None, None)
