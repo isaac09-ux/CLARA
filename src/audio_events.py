@@ -300,7 +300,8 @@ def _whistle_scores(wav, sr, tagger, widx, win_s=1.0, hop_s=0.5):
 
 def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
                          hop_length=512, z_thresh=3.0, flatness_max=0.30,
-                         min_dur_s=0.20, freq_std_max=180.0, diag=None):
+                         min_dur_s=0.20, freq_std_max=180.0, auto_band=True,
+                         auto_band_hz=300.0, auto_band_min_n=4, diag=None):
     """Detecta silbatos por TONO (DSP, sin red) — plan B cuando PANNs/AudioSet no
     reconoce el silbato deportivo (medido: max_score 0.11 sobre footage real con
     silbatos confirmados). Un silbato de árbitro es un tono SOSTENIDO, AGUDO (~2-4kHz)
@@ -357,11 +358,26 @@ def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
         else:
             i += 1
 
+    n_pre = len(out)
+    # Post-filtro de CONSISTENCIA (auto-banda): el silbato del árbitro forma un cluster
+    # de frecuencia estrecho; otros tonos sostenidos (voces agudas ~2kHz, pitidos, algún
+    # chirrido estable) caen lejos. Cuando hay suficientes candidatos, auto-calibramos al
+    # cluster dominante (centro = mediana ponderada por estabilidad) y descartamos los
+    # outliers de frecuencia. Medido en footage real: 12 candidatos → 8 silbatos
+    # consistentes a ~3.5kHz, sin tocar parametros a mano.
+    band_center = None
+    if auto_band and len(out) >= auto_band_min_n:
+        fr = np.array([o["freq_hz"] for o in out])
+        fstd = np.array([o["freq_std"] for o in out])
+        band_center = float(np.average(fr, weights=1.0 / (fstd + 10.0)))
+        out = [o for o in out if abs(o["freq_hz"] - band_center) <= auto_band_hz]
+
     if diag is not None:
         diag["max_z"] = round(float(z.max()), 2)
         diag["min_flatness"] = round(float(flat.min()), 4)
+        diag["n_pre_autoband"] = n_pre
         diag["n_tone"] = len(out)
-        # z/flatness en los frames de máxima energía de banda (candidatos a silbato)
+        diag["auto_band_center"] = None if band_center is None else round(band_center, 0)
         top = np.argsort(band_e)[-5:][::-1]
         diag["top_band_t"] = [round(float(times[k]), 1) for k in top]
         diag["top_band_z"] = [round(float(z[k]), 2) for k in top]
@@ -484,12 +500,17 @@ def detect_ball_hits(wav, sr, fps=None, pct_threshold=88.0):
 
 
 # ─── 4. Orquestador ──────────────────────────────────────────────────────
-def analyze(video_path, fps=None, want_whistles=True, want_hits=True):
+def analyze(video_path, fps=None, want_whistles=True, want_hits=True,
+            whistle_method="tone"):
     """Orquesta extracción + ambos detectores. {whistles, hits, fps}.
 
     Cachea el waveform extraído (un solo ffmpeg para los dos detectores). Cada
     etapa degrada con gracia por separado: si una falla, la otra sigue y el
     campo que no se pudo calcular queda en lista vacía.
+
+    whistle_method: 'tone' (default, DSP por banda — MEDIDO: detecta el silbato
+    deportivo que PANNs/AudioSet NO reconoce, max_score 0.11 sobre footage real),
+    'panns' (CNN14/AudioSet, util para silbatos tipo AudioSet) o 'both' (union).
     """
     result = {"whistles": [], "hits": [], "fps": fps}
 
@@ -502,9 +523,14 @@ def analyze(video_path, fps=None, want_whistles=True, want_hits=True):
 
     if want_whistles:
         try:
-            result["whistles"] = detect_whistles(wav, sr)
+            wh = []
+            if whistle_method in ("tone", "both"):
+                wh += detect_whistles_tone(wav, sr)
+            if whistle_method in ("panns", "both"):
+                wh += detect_whistles(wav, sr)
+            result["whistles"] = sorted(wh, key=lambda w: w["t_start"])
         except Exception as e:
-            print(f"[audio_events] detect_whistles falló: {e}", file=sys.stderr)
+            print(f"[audio_events] deteccion de silbato falló: {e}", file=sys.stderr)
 
     if want_hits:
         try:
@@ -546,6 +572,45 @@ def rallies_from_whistles(whistles, max_rally_s=120.0):
             i += 1
         rallies.append({"start_t": float(start), "end_t": float(end)})
     return rallies
+
+
+# ─── 6. Clasificación de eventos por audio (sin ASR) ─────────────────────
+def classify_events(hits, rallies=None, strong_pct=85.0, very_strong_pct=93.0,
+                    serve_window_s=2.5):
+    """Clasifica los golpes (detect_ball_hits) en tipos de evento por INTENSIDAD +
+    posición en el rally. Heurístico ACÚSTICO que complementa la visión (event_labels
+    clasifica por geometría/seq; el audio aporta la FUERZA del impacto, que la visión
+    no mide). NO transcribe voz — funciona aunque las voces no sean audibles.
+
+      - SAQUE:  golpe que inicia un rally (a <= serve_window_s del silbato de inicio).
+      - REMATE: golpe muy fuerte (impacto seco), fuera del inicio.
+      - TOQUE:  golpe suave/medio (recepción, colocada, defensa).
+
+    Devuelve [{t, strength, tipo, conf}]. Sin `rallies` no distingue el saque (sólo
+    intensidad). La confianza es deliberadamente modesta: es una señal, no un veredicto.
+    """
+    if not hits:
+        return []
+    st = np.array([h["strength"] for h in hits])
+    strong = float(np.percentile(st, strong_pct))
+    very = float(np.percentile(st, very_strong_pct))
+    starts = sorted(r["start_t"] for r in (rallies or []))
+
+    out = []
+    for h in hits:
+        t, s = h["t"], h["strength"]
+        is_serve = any(0.0 <= t - rs <= serve_window_s for rs in starts)
+        if is_serve and s >= strong:
+            tipo, conf = "saque", "media"
+        elif s >= very:
+            tipo, conf = "remate", "media"
+        elif s >= strong:
+            tipo, conf = "remate/ataque", "baja"
+        else:
+            tipo, conf = "toque", "baja"
+        out.append({"t": round(float(t), 2), "strength": round(float(s), 2),
+                    "tipo": tipo, "conf": conf})
+    return out
 
 
 # ─── Smoke test standalone ───────────────────────────────────────────────

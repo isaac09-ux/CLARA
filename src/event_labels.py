@@ -173,6 +173,63 @@ def touches_to_events(touches, label_heuristics=True, net_geom=None):
     return sorted(events, key=lambda x: x["frame"])
 
 
+# ─── Fusión con AUDIO (intensidad del impacto) ──────────────────────────
+
+# Qué tipo acústico (audio_events.classify_events) ESPERAS para cada etiqueta de
+# visión. La visión clasifica por GEOMETRÍA (posición/red); el audio por FUERZA del
+# impacto. Concordancia → sube confianza; discordancia → señal de revisar (p.ej. un
+# "attack" geométrico SIN impacto fuerte suele ser una finta/tip).
+_AUDIO_ESPERADO = {
+    VolleyVision.SERVE: {"saque"},
+    VolleyVision.ATTACK: {"remate", "remate/ataque"},
+    VolleyVision.BLOCK: {"remate", "remate/ataque"},   # el bloqueo es contacto, suena
+    VolleyVision.RECEPTION: {"toque"},
+    VolleyVision.DIG: {"toque"},
+    VolleyVision.SET: {"toque"},
+    VolleyVision.FREEBALL: {"toque"},
+}
+
+
+def fuse_with_audio(events, data, tol_s=0.35):
+    """Enriquece los eventos clasificados por VISIÓN con la señal de AUDIO (intensidad
+    del impacto, `audio_events.classify_events`). La visión dice QUÉ (saque/ataque/…),
+    el audio dice CUÁN FUERTE — juntos: confirman cuando concuerdan, distinguen un
+    ATAQUE potente (remate) de una finta (tip), y marcan discordancias.
+
+    ADITIVO: añade campos audio_* a cada evento, no borra nada. Sin `data['audio_events']`
+    (clara.py --audio) devuelve los eventos intactos. Cruce por timestamp (frame/fps);
+    el offset fino audio-video lo maneja touch_audio_fusion aguas arriba — aquí basta una
+    tolerancia (tol_s)."""
+    av = data.get("audio_events") or {}
+    hits = av.get("hits")
+    if not hits:
+        return events                       # sin audio → eventos intactos
+    try:
+        import audio_events as ae
+    except Exception as e:
+        print(f"⚠ fusión de audio no aplicada ({e})")
+        return events
+
+    fps, _ = _meta(data)
+    classified = ae.classify_events(hits, rallies=av.get("rallies"))
+    for e in events:
+        t_ev = e["frame"] / max(1e-6, fps)
+        near = [a for a in classified if abs(a["t"] - t_ev) <= tol_s]
+        if not near:
+            e["audio_confirmed"] = False
+            continue
+        a = min(near, key=lambda a: abs(a["t"] - t_ev))
+        e["audio_confirmed"] = True
+        e["audio_strength"] = a["strength"]
+        e["audio_tipo"] = a["tipo"]
+        e["evt_confidence"] = ("alta" if a["tipo"] in _AUDIO_ESPERADO.get(e["label"], set())
+                               else "media")
+        if e["label"] == VolleyVision.ATTACK:
+            e["attack_subtype"] = ("remate" if a["tipo"] in ("remate", "remate/ataque")
+                                   else "finta/tip")
+    return events
+
+
 # ─── Exporters ─────────────────────────────────────────────────────────
 
 def to_e2espot(data, events, video_name=None):
@@ -257,10 +314,16 @@ def run(scouting_path, out_format="both", export_colab=False):
         return
 
     events = touches_to_events(touches, net_geom=_net_geometry(data))
+    events = fuse_with_audio(events, data)   # enriquece con la intensidad de audio si la hay
     hist = label_histogram(events)
-    
+
+    n_aud = sum(1 for e in events if e.get("audio_confirmed"))
+    n_remate = sum(1 for e in events if e.get("attack_subtype") == "remate")
     print(f"▸ bootstrapping events: {len(events)}")
     print(f"▸ weak labels distribution: {hist}")
+    if n_aud:
+        print(f"▸ audio: {n_aud}/{len(events)} eventos con impacto corroborado "
+              f"({n_remate} ataques confirmados como remate por fuerza)")
 
     stem = scouting_path.stem.replace("_enriched", "")
     
