@@ -74,6 +74,16 @@ sin re-bajar). Sobre un partido real (`20260619`, 4.2 min):
   (se calibra al cluster de frecuencia del silbato presente). Resultado: **8 silbatos consistentes**
   a 3493 Hz → **4 rallies**. `audio_events.analyze(whistle_method='tone')` es el default.
 
+## Auto-banda robusta a distribuciones bimodales (2026-06-30, 2º partido)
+Validado sobre un 2º partido (`1ZNDvTn…`, 20 min) la auto-banda daba **0 silbatos**: el centro se
+calculaba como **media ponderada** de los candidatos y, con una distribución **bimodal** (voces
+agudas ~2 kHz + silbato ~4 kHz), la media caía en el **valle vacío** entre clusters (3178 Hz) y
+descartaba TODO. Fix: el centro ahora es el **cluster más denso (moda)** vía mean-shift de un paso
+(candidato con más vecinos en ±`auto_band_hz`, refinado con media ponderada por estabilidad DENTRO
+del cluster). Resultado tras el fix: **42 silbatos** a ~4040 Hz → **21 rallies** (68 candidatos → 42;
+el cluster de voces ~2 kHz correctamente excluido). El silbato de este partido es más agudo (~4.1 kHz)
+que el del `20260619` (3493 Hz): la auto-banda ahora se adapta a cada partido sin tocar parámetros.
+
 ## Estado del entorno (instalado esta sesión)
 - ✅ Deps de audio en `.venv`: `librosa`, `soundfile`, `torchlibrosa`, `panns-inference` (con
   `--no-deps` para no tocar torch 2.12.1+cpu). CSV de labels AudioSet + checkpoint CNN14 (327 MB)
@@ -89,9 +99,11 @@ fixtures sintéticas en el flujo real. Falta, cuando restaures los clips:
 
 1. **A/B con GT** de cada palanca: `--inpaint` (¿los toques eliminados eran falsos?), fusión
    (¿sube precisión sin perder recall?), re-correr `run_ab` del cabezal con ≥2 clips etiquetados.
-2. **Calibración de umbrales de audio** con audio real: threshold de silbato (PANNs), robustez del
+2. **Calibración de umbrales de audio** con audio real: el silbato ya está ✅ (auto-banda robusta a
+   bimodalidad, validada en 2 partidos a 3.5 y 4.1 kHz — ver sección arriba). Queda la robustez del
    onset del golpe ante tonos sostenidos (la validación sintética mostró que los onsets se
-   confunden con tonos largos → posible filtro de banda del "pock").
+   confunden con tonos largos → posible filtro de banda del "pock"); 327 golpes en el 2º partido sin
+   GT para confirmar cuántos son reales.
 3. **Restaurar** `wa0006_30s.mp4` + roster/calibraciones del backup para cerrar el lazo.
 
 ## Candidatos evaluados pero NO integrados (diferidos)

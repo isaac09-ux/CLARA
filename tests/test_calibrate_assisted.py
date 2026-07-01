@@ -75,7 +75,7 @@ class TestCalibrateAssisted(unittest.TestCase):
 
         call_count = 0
         def fake_waitkey(delay):
-            nonlocal call_count, mouse_cb
+            nonlocal call_count
             if mouse_cb is not None and call_count == 0:
                 # 1. Hacer click en la esquina 0 (100, 100) para seleccionarla
                 mouse_cb(cv2.EVENT_LBUTTONDOWN, 100, 100, None, None)
@@ -126,7 +126,7 @@ class TestCalibrateAssisted(unittest.TestCase):
 
         call_count = 0
         def fake_waitkey(delay):
-            nonlocal call_count, mouse_cb
+            nonlocal call_count
             if mouse_cb is not None and call_count == 0:
                 # Arrastrar esquina 0 a (300, 300)
                 mouse_cb(cv2.EVENT_LBUTTONDOWN, 100, 100, None, None)

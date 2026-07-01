@@ -5,6 +5,7 @@ FIVB zone classification, CSV/JSON output generation, and error conditions.
 """
 import sys
 import os
+import json
 import unittest
 from unittest import mock
 import tempfile
