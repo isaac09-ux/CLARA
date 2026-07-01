@@ -369,7 +369,17 @@ def detect_whistles_tone(wav, sr, fmin=1800.0, fmax=4500.0, n_fft=2048,
     if auto_band and len(out) >= auto_band_min_n:
         fr = np.array([o["freq_hz"] for o in out])
         fstd = np.array([o["freq_std"] for o in out])
-        band_center = float(np.average(fr, weights=1.0 / (fstd + 10.0)))
+        # centro = cluster MÁS DENSO (moda), NO la media: con distribución bimodal
+        # (voces agudas ~2kHz + silbato ~4kHz) la media ponderada cae en el valle
+        # vacío entre clusters y descarta TODO (medido en footage real: media 3178Hz
+        # → 0 silbatos, cuando el silbato estaba nítido a ~4.1kHz). Mean-shift de un
+        # paso: sembramos en el candidato con más vecinos en ±auto_band_hz y refinamos
+        # el centro con la media ponderada por estabilidad DENTRO de ese cluster.
+        neigh = np.array([int(np.sum(np.abs(fr - f) <= auto_band_hz)) for f in fr])
+        seed = fr[int(np.argmax(neigh))]
+        in_clust = np.abs(fr - seed) <= auto_band_hz
+        band_center = float(np.average(fr[in_clust],
+                                       weights=1.0 / (fstd[in_clust] + 10.0)))
         out = [o for o in out if abs(o["freq_hz"] - band_center) <= auto_band_hz]
 
     if diag is not None:
