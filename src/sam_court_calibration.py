@@ -354,8 +354,12 @@ class CourtSegmenter:
         # NMS en FP16 no esta implementado en CPU (torchvision) -> en CPU usa FP32.
         if device is None or "cpu" in str(device).lower():
             half = False
+        # imgsz OBLIGATORIO desde ultralytics 8.4.x: sin él, setup_source lee
+        # self.imgsz=None y revienta con "'NoneType' object is not iterable".
+        # 1008 = múltiplo del stride 14 del ViT de SAM3 (resolución nativa).
         overrides = dict(conf=conf, task="segment", mode="predict",
-                         model=weights, half=half, save=False, verbose=False)
+                         model=weights, half=half, save=False, verbose=False,
+                         imgsz=1008)
         if device is not None:
             overrides["device"] = device
         self.predictor = SAM3SemanticPredictor(overrides=overrides)
@@ -365,8 +369,10 @@ class CourtSegmenter:
         h, w = frame.shape[:2]
         # Bbox format: [x1, y1, x2, y2]
         try:
-            # SAM3 en ultralytics permite pasar bboxes directas
-            results = self.predictor(image=frame, bboxes=[box])
+            # SAM3 en ultralytics permite pasar bboxes directas. La imagen va
+            # como `source=` (el viejo `image=` de 8.3.x se ignoraba en 8.4.x
+            # y el predictor terminaba sin fuente).
+            results = self.predictor(source=frame, bboxes=[box])
             r0 = results[0] if isinstance(results, (list, tuple)) else results
             masks = getattr(r0, "masks", None)
             if masks is not None and getattr(masks, "data", None) is not None:
@@ -375,7 +381,10 @@ class CourtSegmenter:
                 if mm.shape[:2] != (h, w):
                     mm = cv2.resize(mm, (w, h), interpolation=cv2.INTER_NEAREST)
                 return mm * 255
-        except:
+        except Exception:
+            # `except Exception`, NO bare except: el bare escondió durante
+            # meses la ruptura de API de 8.4.x (imgsz/source/text) — la máscara
+            # volvía None "sin razón" y el backend parecía simplemente malo.
             pass
         return None
 
@@ -390,8 +399,11 @@ class CourtSegmenter:
         else:
             img = frame_path_or_img
         
-        # SAM3 en ultralytics permite pasar prompts de texto directos
-        results = self.predictor(image=img, texts=list(prompts))
+        # SAM3 en ultralytics permite pasar prompts de texto directos.
+        # API 8.4.x: la imagen va como `source=` y el kwarg es `text=`
+        # (singular) — los viejos `image=`/`texts=` de 8.3.x dejaban al
+        # predictor sin fuente / sin prompt y morían o devolvían vacío.
+        results = self.predictor(source=img, text=list(prompts))
         r0 = results[0] if isinstance(results, (list, tuple)) else results
         masks = getattr(r0, "masks", None)
         if masks is None or getattr(masks, "data", None) is None:
