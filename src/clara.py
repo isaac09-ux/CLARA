@@ -862,7 +862,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_consensus=False,
         judge_host=None,
         judge_model=None,
-        usar_juez=True,
+        usar_juez=False,
         locator_model=None,
         players_per_side=6,
         sides_in_frame=2,
@@ -2368,10 +2368,17 @@ if __name__ == "__main__":
     p.add_argument("--locator-model", default="nvidia/LocateAnything-3B",
                    help="Modelo de regresión de coordenadas (NVIDIA Locate Anything). "
                         "Ruta local o ID de Hugging Face.")
+    p.add_argument("--judge", action="store_true",
+                   help="Activa el juez/validador (OFF por default): la "
+                        "auditoría de la auto-cal durante el run y el árbitro "
+                        "de --court-consensus. Antes venía activado por "
+                        "default, lo que metía el import del stack industrial "
+                        "(court_detector) en TODO run estándar.")
     p.add_argument("--no-judge", action="store_true",
                    help="Desactiva el juez/validador VLM de --court-consensus "
                         "(el consenso decide solo por score). Escape si el "
-                        "juez falla o no hay Ollama disponible.")
+                        "juez falla o no hay Ollama disponible. (Desde el "
+                        "cambio de default solo tiene efecto junto a --judge.)")
     p.add_argument("--vit", action="store_true",
                    help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
                         "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
@@ -2585,7 +2592,7 @@ if __name__ == "__main__":
             court_consensus=a.court_consensus,
             judge_host=a.judge_host,
             judge_model=a.judge_model,
-            usar_juez=not a.no_judge,
+            usar_juez=a.judge and not a.no_judge,
             players_per_side=players_per_side,
             sides_in_frame=sides_in_frame,
             court_size=court_size_sel,
