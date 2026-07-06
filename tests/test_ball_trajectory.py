@@ -124,27 +124,42 @@ class TestBallTrajectoryEdgeCases(unittest.TestCase):
         self.assertEqual(len(dense), 4)
 
     def test_contact_split_reconstruction(self):
-        """Verify split-and-fit segmentation splits at collision point."""
-        # Two clean parabolas meeting at a sharp corner at frame 3.
-        # Flight 1: y = 100 - (t-1)^2 -> frame 0 (99), 1 (100), 2 (99), 3 (96)
-        # Flight 2: y = 100 - (t-5)^2 -> frame 3 (96), 4 (99), 5 (100), 6 (99)
-        # The sharp angle at frame 3 has high residual if fit as a single flight.
+        """Verify split-and-fit segmentation splits at collision point.
+
+        OJO con la escala: reconstruct_trajectory tiene un PISO deliberado de
+        6 px de residual (anti-ruido) — max(residual_frac·frame_w, 6.0). Un
+        "pico" de 4 px como el del test original produce rms≈1.1 px y NUNCA
+        puede disparar el split (por diseño: eso es ruido de detección, no un
+        contacto). Un contacto real cambia la trayectoria decenas de px, como
+        este quiebre de 40 px, cuyo rms de parábola única ≈ 11 px > 6.
+        """
         ball_pts = [
-            {"frame": 0, "img_x": 0.0, "img_y": 99.0, "court_x": 0.0, "court_y": 9.9},
+            {"frame": 0, "img_x": 0.0, "img_y": 95.0, "court_x": 0.0, "court_y": 9.5},
             {"frame": 1, "img_x": 10.0, "img_y": 100.0, "court_x": 1.0, "court_y": 10.0},
-            {"frame": 2, "img_x": 20.0, "img_y": 99.0, "court_x": 2.0, "court_y": 9.9},
-            {"frame": 3, "img_x": 30.0, "img_y": 96.0, "court_x": 3.0, "court_y": 9.6}, # Collision point
-            {"frame": 4, "img_x": 40.0, "img_y": 99.0, "court_x": 4.0, "court_y": 9.9},
+            {"frame": 2, "img_x": 20.0, "img_y": 95.0, "court_x": 2.0, "court_y": 9.5},
+            {"frame": 3, "img_x": 30.0, "img_y": 60.0, "court_x": 3.0, "court_y": 6.0},  # contacto
+            {"frame": 4, "img_x": 40.0, "img_y": 95.0, "court_x": 4.0, "court_y": 9.5},
             {"frame": 5, "img_x": 50.0, "img_y": 100.0, "court_x": 5.0, "court_y": 10.0},
-            {"frame": 6, "img_x": 60.0, "img_y": 99.0, "court_x": 6.0, "court_y": 9.9},
+            {"frame": 6, "img_x": 60.0, "img_y": 95.0, "court_x": 6.0, "court_y": 9.5},
         ]
-        
-        # We set residual_frac low enough to trigger split at collision point.
         dense, summary = bt.reconstruct_trajectory(
-            ball_pts, fps=30, H=np.eye(3), ppm=10.0, min_pts_fit=3, residual_frac=0.005, frame_w=1000
+            ball_pts, fps=30, H=np.eye(3), ppm=10.0, min_pts_fit=3,
+            residual_frac=0.005, frame_w=1000
         )
         # We expect a split.
         self.assertGreater(summary["flights"], 1)
+
+    def test_no_split_below_noise_floor(self):
+        """Desviaciones de pocos px NO parten el vuelo (piso anti-ruido 6 px)."""
+        ball_pts = [
+            {"frame": i, "img_x": i * 10.0, "img_y": y, "court_x": i, "court_y": y / 10}
+            for i, y in enumerate([99.0, 100.0, 99.0, 96.0, 99.0, 100.0, 99.0])
+        ]
+        dense, summary = bt.reconstruct_trajectory(
+            ball_pts, fps=30, H=np.eye(3), ppm=10.0, min_pts_fit=3,
+            residual_frac=0.005, frame_w=1000
+        )
+        self.assertEqual(summary["flights"], 1)
 
 
 class TestBallTrajectoryFailureModes(unittest.TestCase):

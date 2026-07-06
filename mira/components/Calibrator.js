@@ -51,6 +51,13 @@ export default function Calibrator({
   const [selectedId, setSelectedId] = useState("cercana_izq");
   const [loupeZoom, setLoupeZoom] = useState(LOUPE_DEFAULT_ZOOM);
   const [halfCourt, setHalfCourt] = useState(false);
+  // MEDIA cancha: en qué extremo está la RED ("near" = línea cercana a la
+  // cámara, "far" = al fondo). Cambia etiquetas Y geometría (la línea de
+  // ataque va a 3 m de la red). El scouting real se graba con la red al fondo.
+  const [netSide, setNetSide] = useState("near");
+  // Se incrementa al cambiar el frame base (galería): el <canvas> depende de
+  // esto para redibujar, porque imgRef es un ref y no dispara el efecto.
+  const [frameVersion, setFrameVersion] = useState(0);
   const [ppm, setPpm] = useState(40);
   const [videoRef, setVideoRef] = useState("video.mp4");
   // Resolución objetivo opcional ("ANCHOxALTO") del video que procesará CLARA;
@@ -64,8 +71,8 @@ export default function Calibrator({
   // queda null y MIRA se comporta igual que siempre.
   const [claraSession, setClaraSession] = useState(null);
 
-  // Catálogo de puntos marcables según el tipo de cancha.
-  const catalog = referencePoints(halfCourt);
+  // Catálogo de puntos marcables según el tipo de cancha y lado de la red.
+  const catalog = referencePoints(halfCourt, netSide);
   const markById = Object.fromEntries(marks.map((m) => [m.id, m]));
 
   // ── Cobertura/anclaje de los puntos marcados ─────────────
@@ -187,6 +194,7 @@ export default function Calibrator({
         if (cancelled || !s.active) return;
         setClaraSession(s);
         if (typeof s.halfCourt === "boolean") setHalfCourt(s.halfCourt);
+        if (s.netSide === "far" || s.netSide === "near") setNetSide(s.netSide);
         if (s.frameUrl) {
           const resp = await fetch(s.frameUrl);
           const blob = await resp.blob();
@@ -363,7 +371,7 @@ export default function Calibrator({
     const S = img.naturalWidth / 1000; // escala de trazos según resolución
 
     const refById = Object.fromEntries(
-      referencePoints(halfCourt).map((p) => [p.id, p])
+      referencePoints(halfCourt, netSide).map((p) => [p.id, p])
     );
 
     // Verificación: cancha proyectada de vuelta sobre el frame usando la
@@ -376,36 +384,33 @@ export default function Calibrator({
           const r = refById[m.id];
           if (!r) continue;
           src.push([m.x, m.y]);
-          dst.push(courtPointUV(halfCourt, ppm, r.s, r.t));
+          dst.push(courtPointUV(halfCourt, ppm, r.s, r.t, netSide));
         }
         if (src.length >= 4) {
           const H = solveHomography(src, dst);
           const Hinv = invert3x3(H);
-          const lines = courtLines(halfCourt, ppm);
+          const lines = courtLines(halfCourt, ppm, netSide);
           // Clasifica cada segmento: SOPORTADO (dentro del span de las marcas en
           // coords de cancha) vs EXTRAPOLADO (fuera). El extrapolado se dibuja
           // ámbar punteado: así se VE qué parte la está inventando la H y no se
           // confía en un perímetro que en perspectiva amplifica el error.
-          const stm = marks.map((m) => refById[m.id]).filter(Boolean);
-          const tv = stm.map((r) => r.t);
-          const sv = stm.map((r) => r.s);
-          const minTs = tv.length ? Math.min(...tv) : 0;
-          const maxTs = tv.length ? Math.max(...tv) : 1;
-          const minSs = sv.length ? Math.min(...sv) : 0;
-          const maxSs = sv.length ? Math.max(...sv) : 1;
+          // Span de las marcas DIRECTO en espacio-cancha (dst): agnóstico al
+          // mapeo/rotación del netSide — invertir (s,t) a mano rompía con la
+          // vista lateral.
+          const xs = dst.map((p) => p[0]);
+          const ys = dst.map((p) => p[1]);
+          const minX = Math.min(...xs);
+          const maxX = Math.max(...xs);
+          const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
           const cwp = 9 * ppm;
           const chp = (halfCourt ? 9 : 18) * ppm;
-          const tol = 0.03;
-          const supported = (x, y) => {
-            const s = x / cwp;
-            const t = 1 - y / chp; // inverso de courtPointUV
-            return (
-              s >= minSs - tol &&
-              s <= maxSs + tol &&
-              t >= minTs - tol &&
-              t <= maxTs + tol
-            );
-          };
+          const tol = 0.03 * Math.max(cwp, chp);
+          const supported = (x, y) =>
+            x >= minX - tol &&
+            x <= maxX + tol &&
+            y >= minY - tol &&
+            y <= maxY + tol;
           ctx.shadowColor = "rgba(0,0,0,0.6)";
           ctx.shadowBlur = 3 * S;
           lines.forEach(([a, b]) => {
@@ -466,7 +471,7 @@ export default function Calibrator({
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [imageLoaded, marks, halfCourt, ppm, selectedId]);
+  }, [imageLoaded, marks, halfCourt, netSide, ppm, selectedId, frameVersion]);
 
   // ── Render de la lupa ────────────────────────────────────
   // Nota: durante el arrastre mantenemos la lupa visible — sigue siendo útil
@@ -568,6 +573,7 @@ export default function Calibrator({
         points: marks,
         frameShape: [naturalSize[1], naturalSize[0]],
         halfCourt,
+        netSide,
         videoReference: videoRef,
         ppm,
       });
@@ -601,6 +607,7 @@ export default function Calibrator({
         points: marks,
         frameShape: [naturalSize[1], naturalSize[0]],
         halfCourt,
+        netSide,
         videoReference: videoRef,
         ppm,
       });
@@ -647,6 +654,39 @@ export default function Calibrator({
     setMarks([]);
     setDragId(null);
     setSelectedId("cercana_izq");
+  };
+
+  // Cambiar el lado de la red también reinicia: la geometría de los puntos
+  // internos (línea de ataque a 3 m DE LA RED) depende de dónde esté la red —
+  // conservar marcas re-mapearía sus píxeles a coordenadas distintas en
+  // silencio y la homografía saldría mal sin que se note.
+  const changeNetSide = (side) => {
+    if (side === netSide) return;
+    setNetSide(side);
+    setMarks([]);
+    setDragId(null);
+    setSelectedId("cercana_izq");
+  };
+
+  // Cambia el frame base por otro de la galería de CLARA CONSERVANDO las
+  // marcas: es el mismo video y la misma cámara fija, así que los píxeles
+  // marcados siguen siendo válidos — solo cambia qué momento se ve.
+  const swapSessionFrame = (f) => {
+    const img = new Image();
+    img.onload = () => {
+      if (!mountedRef.current) return;
+      imgRef.current = img;
+      setNaturalSize([img.naturalWidth, img.naturalHeight]);
+      setImageLoaded(true);
+      setImageName(`frame @ ${f.time}s`);
+      setCursor(null);
+      setFrameVersion((v) => v + 1);
+    };
+    img.onerror = () => {
+      if (mountedRef.current)
+        setLoadError("No se pudo cargar ese frame de la galería.");
+    };
+    img.src = f.url;
   };
 
   // Micro-guía: qué punto toca marcar ahora o cuál estás ajustando.
@@ -778,15 +818,46 @@ export default function Calibrator({
                 Cambiar frame
               </button>
             )}
+            {claraSession?.frames?.length > 0 && (
+              <>
+                <p className="muted tiny" style={{ marginTop: 10 }}>
+                  ¿Jugadoras tapando las líneas? Elige otro momento del video —
+                  las marcas se conservan (misma cámara).
+                </p>
+                <div className="frame-gallery">
+                  {claraSession.frames.map((f) => (
+                    <button
+                      key={f.url}
+                      className="frame-thumb"
+                      onClick={() => swapSessionFrame(f)}
+                      title={`Usar frame en ${f.time}s`}
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={f.url} alt={`frame ${f.time}s`} />
+                      <span>{Math.round(f.time)}s</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </Section>
 
           <Section title="Puntos de referencia">
             <p className="muted">
               Marca al menos 4 puntos que <strong>sí</strong> se vean — esquinas
-              o puntos internos de la cancha. Elige uno en la lista, clic en el
-              frame (usa la lupa), y afina con las flechas (Shift = 10 px).
-              Puedes arrastrar para corregir.
+              o puntos internos de la cancha. Elige uno en la lista{" "}
+              <strong>o en el mapa</strong>, clic en el frame (usa la lupa), y
+              afina con las flechas (Shift = 10 px). Puedes arrastrar para
+              corregir.
             </p>
+            <CourtMap
+              catalog={catalog}
+              markById={markById}
+              selectedId={selectedId}
+              halfCourt={halfCourt}
+              netSide={netSide}
+              onSelect={setSelectedId}
+            />
             <div className="pts-count">
               <span className={ready ? "ok" : "warn"}>{marks.length}</span>{" "}
               marcado{marks.length === 1 ? "" : "s"} · mínimo 4
@@ -866,8 +937,47 @@ export default function Calibrator({
                 Media 9×9
               </button>
             </div>
+            {halfCourt && (
+              <>
+                <div className="field" style={{ marginTop: 10 }}>
+                  <label>¿Dónde ves la red en el video?</label>
+                </div>
+                <div className="seg net-grid">
+                  <button
+                    className={netSide === "left" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("left")}
+                  >
+                    ◀ Izquierda
+                  </button>
+                  <button
+                    className={netSide === "right" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("right")}
+                  >
+                    Derecha ▶
+                  </button>
+                  <button
+                    className={netSide === "far" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("far")}
+                  >
+                    ▲ Al fondo
+                  </button>
+                  <button
+                    className={netSide === "near" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("near")}
+                  >
+                    ▼ Cerca de ti
+                  </button>
+                </div>
+                <p className="muted tiny">
+                  Importa para la geometría: la línea de ataque va a 3 m de la
+                  red. Grabando <strong>desde las gradas</strong> (lateral) la
+                  red suele quedar a la izquierda o a la derecha.
+                </p>
+              </>
+            )}
             <p className="muted tiny">
-              Cambiar el tipo de cancha reinicia los puntos marcados.
+              Cambiar el tipo de cancha o el lado de la red reinicia los puntos
+              marcados.
             </p>
           </Section>
 
@@ -1305,6 +1415,44 @@ export default function Calibrator({
           color: var(--text-dim);
           margin-top: 2px;
         }
+        .frame-gallery {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 6px;
+          margin-top: 8px;
+          max-height: 220px;
+          overflow-y: auto;
+        }
+        .frame-thumb {
+          position: relative;
+          padding: 0;
+          border: 1px solid var(--border);
+          border-radius: 5px;
+          overflow: hidden;
+          background: var(--bg);
+          cursor: pointer;
+          display: block;
+        }
+        .frame-thumb:hover {
+          border-color: var(--accent);
+        }
+        .frame-thumb img {
+          display: block;
+          width: 100%;
+          aspect-ratio: 16 / 9;
+          object-fit: cover;
+        }
+        .frame-thumb span {
+          position: absolute;
+          right: 3px;
+          bottom: 3px;
+          font-family: var(--mono);
+          font-size: 9px;
+          color: var(--text);
+          background: rgba(10, 10, 10, 0.72);
+          padding: 1px 4px;
+          border-radius: 3px;
+        }
         .pts-count .ok {
           color: var(--ok);
           font-family: var(--mono);
@@ -1324,6 +1472,10 @@ export default function Calibrator({
         .seg {
           display: flex;
           gap: 6px;
+        }
+        .seg.net-grid {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
         }
         .seg button {
           flex: 1;
@@ -1431,6 +1583,209 @@ export default function Calibrator({
             border-left: none;
             border-top: 1px solid var(--border);
           }
+        }
+      `}</style>
+    </div>
+  );
+}
+
+/**
+ * Mini-mapa de ORIENTACIÓN: la cancha dibujada como la ve la cámara (trapecio
+ * en perspectiva, cámara abajo), con la RED del lado correcto y cada punto
+ * marcable en su lugar. Clic en un punto del mapa = seleccionarlo para marcar.
+ * Resuelve el "¿cuál esquina es la 1?" sin adivinar con el ángulo del video.
+ */
+function CourtMap({ catalog, markById, selectedId, halfCourt, netSide, onSelect }) {
+  const lateralView = halfCourt && (netSide === "left" || netSide === "right");
+  // Trapecio como LO VE LA CÁMARA:
+  // - vista de fondo (far/near): cancha "a lo profundo" — angosta arriba.
+  // - vista LATERAL (desde las gradas, el caso real): cancha PANORÁMICA — la
+  //   banda cercana ancha frente a ti, poca profundidad, la red en el lado
+  //   corto izquierdo/derecho.
+  const yAt = lateralView
+    ? (t) => 128 - t * 76 // t=0 → 128, t=1 → 52 (poca profundidad)
+    : (t) => 138 - t * 104;
+  const xAt = (s, t) => {
+    const inset = lateralView ? 16 : 34;
+    const x0 = lateralView ? 8 : 18;
+    const xl = x0 + inset * t;
+    const xr = 200 - x0 - inset * t;
+    return xl + s * (xr - xl);
+  };
+  // Línea horizontal (t constante) o "vertical" en perspectiva (s constante,
+  // para vista lateral: red/ataque a la izquierda o derecha del encuadre).
+  const lineaT = (t, key, cls) => (
+    <line key={key} className={cls}
+          x1={xAt(0, t)} y1={yAt(t)} x2={xAt(1, t)} y2={yAt(t)} />
+  );
+  const lineaS = (s, key, cls) => (
+    <line key={key} className={cls}
+          x1={xAt(s, 0)} y1={yAt(0)} x2={xAt(s, 1)} y2={yAt(1)} />
+  );
+  // Red: media cancha → el lado elegido; completa → horizontal al centro.
+  const lateral = halfCourt && (netSide === "left" || netSide === "right");
+  const sRed = netSide === "left" ? 0 : 1;
+  const tRed = halfCourt ? (netSide === "far" ? 1 : 0) : 0.5;
+  // Líneas de ataque (a 3 m de la red) según el catálogo vigente.
+  const ataques = catalog.filter((c) => c.id.startsWith("ataque"));
+  const tAtaques = lateral ? [] : [...new Set(ataques.map((c) => c.t))];
+  const sAtaques = lateral ? [...new Set(ataques.map((c) => c.s))] : [];
+  const redLabelPos = lateral
+    ? { x: xAt(sRed, 0.5) + (netSide === "left" ? -16 : 5), y: yAt(0.5) }
+    : { x: xAt(1, tRed) + 4, y: yAt(tRed) + 3 };
+  return (
+    <div className="cmap-wrap">
+      <svg viewBox="0 0 200 172" className="cmap" role="img"
+           aria-label="Mapa de orientación de la cancha">
+        {/* piso de la cancha */}
+        <polygon
+          className="cmap-floor"
+          points={`${xAt(0, 0)},${yAt(0)} ${xAt(1, 0)},${yAt(0)} ${xAt(1, 1)},${yAt(1)} ${xAt(0, 1)},${yAt(1)}`}
+        />
+        {/* laterales */}
+        <line className="cmap-line" x1={xAt(0, 0)} y1={yAt(0)} x2={xAt(0, 1)} y2={yAt(1)} />
+        <line className="cmap-line" x1={xAt(1, 0)} y1={yAt(0)} x2={xAt(1, 1)} y2={yAt(1)} />
+        {/* fondo y frente */}
+        {lineaT(0, "t0", "cmap-line")}
+        {lineaT(1, "t1", "cmap-line")}
+        {/* líneas de ataque (horizontales o laterales según la red) */}
+        {tAtaques.map((t, i) => lineaT(t, `atk${i}`, "cmap-attack"))}
+        {sAtaques.map((s, i) => lineaS(s, `atks${i}`, "cmap-attack"))}
+        {/* RED (gruesa) */}
+        {lateral ? lineaS(sRed, "red", "cmap-net") : lineaT(tRed, "red", "cmap-net")}
+        <text className="cmap-net-label" x={redLabelPos.x} y={redLabelPos.y}>
+          RED
+        </text>
+        {lateral && (
+          <text
+            className="cmap-side-label"
+            x={xAt(sRed === 0 ? 1 : 0, 0.5) + (sRed === 0 ? 2 : -2)}
+            y={yAt(0.5)}
+            textAnchor={sRed === 0 ? "start" : "end"}
+          >
+            FONDO
+          </text>
+        )}
+        {lateral && (
+          <text className="cmap-side-label" x={100} y={yAt(0) + 10}
+                textAnchor="middle">
+            banda cercana
+          </text>
+        )}
+        {/* puntos marcables */}
+        {catalog.map((c) => {
+          const marked = !!markById[c.id];
+          const sel = c.id === selectedId;
+          const isCorner = c.corner !== null;
+          return (
+            <g
+              key={c.id}
+              className="cmap-pt"
+              onClick={() => onSelect(c.id)}
+              role="button"
+              aria-label={c.label}
+            >
+              {sel && (
+                <circle className="cmap-sel" cx={xAt(c.s, c.t)} cy={yAt(c.t)} r={9} />
+              )}
+              <circle
+                className={
+                  "cmap-dot" +
+                  (marked ? (isCorner ? " corner" : " inner") : " todo")
+                }
+                cx={xAt(c.s, c.t)}
+                cy={yAt(c.t)}
+                r={5.5}
+              />
+              <text className="cmap-short" x={xAt(c.s, c.t)} y={yAt(c.t) + 2.6}>
+                {c.short}
+              </text>
+            </g>
+          );
+        })}
+        {/* cámara */}
+        <text className="cmap-cam" x={100} y={162}>
+          ▼ CÁMARA (tú) ▼
+        </text>
+      </svg>
+      <style jsx>{`
+        .cmap-wrap {
+          margin: 10px 0 4px;
+        }
+        .cmap {
+          width: 100%;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          display: block;
+        }
+        .cmap-floor {
+          fill: rgba(95, 208, 216, 0.06);
+          stroke: none;
+        }
+        .cmap-line {
+          stroke: var(--border-strong, #555);
+          stroke-width: 1.2;
+        }
+        .cmap-attack {
+          stroke: var(--text-dim, #999);
+          stroke-width: 1;
+          stroke-dasharray: 4 3;
+        }
+        .cmap-net {
+          stroke: #f0006c;
+          stroke-width: 3.4;
+        }
+        .cmap-net-label {
+          fill: #f0006c;
+          font-family: var(--mono);
+          font-size: 7px;
+          font-weight: 700;
+        }
+        .cmap-pt {
+          cursor: pointer;
+        }
+        .cmap-dot.todo {
+          fill: var(--bg-elev, #1a1a1a);
+          stroke: var(--text-dim, #888);
+          stroke-width: 1.2;
+        }
+        .cmap-dot.corner {
+          fill: #f0006c;
+          stroke: #0a0a0a;
+          stroke-width: 1;
+        }
+        .cmap-dot.inner {
+          fill: #5fd0d8;
+          stroke: #0a0a0a;
+          stroke-width: 1;
+        }
+        .cmap-sel {
+          fill: none;
+          stroke: #5fd0d8;
+          stroke-width: 1.6;
+          stroke-dasharray: 3 2.4;
+        }
+        .cmap-short {
+          fill: var(--text, #eee);
+          font-family: var(--mono);
+          font-size: 6.5px;
+          text-anchor: middle;
+          pointer-events: none;
+          font-weight: 600;
+        }
+        .cmap-cam {
+          fill: var(--text-dim, #999);
+          font-family: var(--mono);
+          font-size: 8px;
+          text-anchor: middle;
+          letter-spacing: 0.14em;
+        }
+        .cmap-side-label {
+          fill: var(--text-dim, #999);
+          font-family: var(--mono);
+          font-size: 6.5px;
+          letter-spacing: 0.08em;
         }
       `}</style>
     </div>

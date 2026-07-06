@@ -3,6 +3,11 @@ opencv-python>=4.8.0
 numpy>=1.26,<2   # sam3 exige numpy<2; supervision/torch/scipy/cv2 funcionan en 1.26
 
 # Optional: VballNet ball detector (motion-based, no training needed)
+# ⚠ iGPU AMD/Intel (Windows): si usas onnxruntime-directml, NO re-instales
+#   este requirements sin excluir la línea de abajo — el paquete `onnxruntime`
+#   (CPU) PISA al de directml y el proveedor DML desaparece en silencio
+#   (VballNet/RTMPose caen a CPU; nos pasó 2026-07-05). Receta para DML:
+#   pip uninstall -y onnxruntime onnxruntime-directml && pip install onnxruntime-directml
 onnxruntime>=1.16.0
 
 # Optional: pose estimation

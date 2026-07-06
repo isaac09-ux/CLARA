@@ -107,16 +107,22 @@ class TestCourtMotionCalibration(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             cmc.collect_foot_points("nonexistent.mp4", person_model="dummy_yolo.pt")
 
-    @patch("sys.modules")
-    def test_collect_ball_points(self, mock_modules):
-        """collect_ball_points debe retornar puntos del balón si detect_balls está disponible."""
-        # Creamos un mock para ball_vballnet
+    def test_collect_ball_points(self):
+        """collect_ball_points debe retornar puntos del balón si detect_balls está disponible.
+
+        OJO: @patch(\"sys.modules\") reemplazaba TODO sys.modules por un
+        MagicMock — el `from ball_vballnet import ...` interno nunca veía el
+        mock, importaba el módulo REAL, y detect_balls fallaba con el video
+        dummy → 0 puntos. patch.dict inyecta el mock donde el import lo busca.
+        """
         mock_vballnet = MagicMock()
         mock_vballnet.detect_balls.return_value = [
             {"x": 150.0, "y": 250.0},
             {"x": 600.0, "y": 450.0},
         ]
-        sys.modules['ball_vballnet'] = mock_vballnet
+        self._ctx = patch.dict(sys.modules, {"ball_vballnet": mock_vballnet})
+        self._ctx.start()
+        self.addCleanup(self._ctx.stop)
 
         # bbox de pies para filtrar: (xmin, ymin, xmax, ymax)
         bbox = (100.0, 200.0, 700.0, 500.0)

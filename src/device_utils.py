@@ -339,15 +339,23 @@ def torch_accelerators():
 
 def setup_runtime_env():
     """
-    Configura variables de entorno para evitar picos de CPU y colisiones de hilos.
-    Evita que las librerías de álgebra lineal (BLAS/MKL) lancen demasiados hilos
-    internos que compitan con nuestro ThreadPool de inferencia.
+    Configura variables de entorno para acotar los hilos de las librerías de
+    álgebra lineal (BLAS/MKL/OMP) y que no colisionen con nuestro ThreadPool.
+
+    El tope histórico era 2 — MUY conservador cuando TODO el torch path corre
+    en CPU (deja núcleos ociosos: medido 2-3 de 12 hilos en un Ryzen 5625U).
+    Default nuevo: la mitad de los hilos lógicos (≈ núcleos físicos), con piso
+    de 2. Override explícito con CLARA_CPU_THREADS.
     """
     import os
-    os.environ["OMP_NUM_THREADS"] = "2"
-    os.environ["MKL_NUM_THREADS"] = "2"
-    os.environ["NUMEXPR_NUM_THREADS"] = "2"
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "2"
+    n = os.environ.get("CLARA_CPU_THREADS")
+    if not n:
+        import multiprocessing
+        n = str(max(2, multiprocessing.cpu_count() // 2))
+    os.environ["OMP_NUM_THREADS"] = n
+    os.environ["MKL_NUM_THREADS"] = n
+    os.environ["NUMEXPR_NUM_THREADS"] = n
+    os.environ["VECLIB_MAXIMUM_THREADS"] = n
 
 
 def pick_torch_device(prefer=None):
@@ -716,11 +724,15 @@ def maybe_zentorch_compile(model):
 
 def cpu_install_hint():
     """(etiqueta, comando) para acelerar la mitad-CPU en AMD, o ('','')."""
-    if cpu_is_amd() and not zentorch_available():
+    if not (cpu_is_amd() and not zentorch_available()):
+        return ("", "")
+    if platform.system() != "Linux":
         return ("AMD CPU (ZenDNN)",
-                "pip install zentorch   (acelera el torch path cuando corre en "
-                "CPU AMD; ZenDNN está afinado sobre todo para EPYC)")
-    return ("", "")
+                "zentorch no publica wheel Windows/macOS (solo Linux manylinux, "
+                "ninguna versión) — para probarlo hace falta WSL2 u otro host Linux")
+    return ("AMD CPU (ZenDNN)",
+            "pip install zentorch   (acelera el torch path cuando corre en "
+            "CPU AMD; ZenDNN está afinado sobre todo para EPYC)")
 
 
 def is_force(prefer=None):

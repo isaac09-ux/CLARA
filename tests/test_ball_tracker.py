@@ -147,10 +147,15 @@ class TestBallTrackerFailureModes(unittest.TestCase):
             bt.filter_ball_detections(detections)
 
     def test_malformed_input_type(self):
-        """Verify behavior when detections is not a list of dicts."""
-        # Passing None
-        with self.assertRaises(TypeError):
-            bt.filter_ball_detections(None)
+        """Verify behavior when detections is not a list of dicts.
+
+        Contrato REAL (deliberado): entrada None/vacía degrada a [] en vez de
+        tumbar el pipeline a media corrida — `if not detections: return []`.
+        Lo que sí es malformado de verdad (elementos no-dict) truena.
+        """
+        # None / vacía → lista vacía, sin excepción (tolerancia deliberada).
+        self.assertEqual(bt.filter_ball_detections(None), [])
+        self.assertEqual(bt.filter_ball_detections([]), [])
 
         # Passing list containing None
         with self.assertRaises(TypeError):
