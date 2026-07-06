@@ -1239,11 +1239,44 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # cualquier salto futuro en un fallo ruidoso (ver guardia antes del submit).
     _prev_tracked_idx = -1
 
+    # ── Marcador de PROGRESO ────────────────────────────────────────────────
+    # En runs en background stdout va bufferizado (no-TTY): sin flush el
+    # avance es INVISIBLE desde fuera (aprendido en el scouting 2026-07-05:
+    # 1h de run sin poder saber si iba a la mitad o al 90%). Dos canales:
+    #   - línea flusheada cada ~10 s (legible en el log en vivo), y
+    #   - out/progress.json cada ~2 s (parseable por UI/agente/monitor).
+    _prog_t0 = time.time()
+    _prog_last_json = 0.0
+    _prog_last_print = 0.0
+
     try:
         for frame_idx in range(total_frames):
             frame_img = reader.get()
             if frame_img is None:
                 break
+
+            _now = time.time()
+            if (_now - _prog_last_json >= 2.0) or frame_idx + 1 == total_frames:
+                _prog_last_json = _now
+                _done = frame_idx + 1
+                _fps_ef = _done / max(_now - _prog_t0, 1e-6)
+                _eta_s = int((total_frames - _done) / max(_fps_ef, 1e-6))
+                try:
+                    (out / "progress.json").write_text(json.dumps({
+                        "frame": _done, "total": total_frames,
+                        "pct": round(100.0 * _done / total_frames, 1),
+                        "fps_efectivo": round(_fps_ef, 2),
+                        "eta_s": _eta_s,
+                        "elapsed_s": int(_now - _prog_t0)}))
+                except OSError:
+                    pass  # el progreso nunca debe tumbar el análisis
+                if _now - _prog_last_print >= 10.0 or _done == total_frames:
+                    _prog_last_print = _now
+                    print(f"[progreso] {_done}/{total_frames} "
+                          f"({100.0 * _done / total_frames:.1f}%) · "
+                          f"{_fps_ef:.1f} fps efectivos · "
+                          f"ETA {_eta_s // 60}m{_eta_s % 60:02d}s",
+                          flush=True)
 
             # Disparo paralelo de inferencia (CPU vs GPU/DML)
             # 1. YOLO Tracker (Estado secuencial)
