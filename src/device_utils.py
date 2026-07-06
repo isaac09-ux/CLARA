@@ -724,11 +724,15 @@ def maybe_zentorch_compile(model):
 
 def cpu_install_hint():
     """(etiqueta, comando) para acelerar la mitad-CPU en AMD, o ('','')."""
-    if cpu_is_amd() and not zentorch_available():
+    if not (cpu_is_amd() and not zentorch_available()):
+        return ("", "")
+    if platform.system() != "Linux":
         return ("AMD CPU (ZenDNN)",
-                "pip install zentorch   (acelera el torch path cuando corre en "
-                "CPU AMD; ZenDNN está afinado sobre todo para EPYC)")
-    return ("", "")
+                "zentorch no publica wheel Windows/macOS (solo Linux manylinux, "
+                "ninguna versión) — para probarlo hace falta WSL2 u otro host Linux")
+    return ("AMD CPU (ZenDNN)",
+            "pip install zentorch   (acelera el torch path cuando corre en "
+            "CPU AMD; ZenDNN está afinado sobre todo para EPYC)")
 
 
 def is_force(prefer=None):
