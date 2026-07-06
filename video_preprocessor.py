@@ -355,6 +355,7 @@ def preprocess_video(
     cmd = [
         ffmpeg_bin,
         "-y",                           # sobrescribir si existe
+        "-v", "error",                  # solo errores a stderr (va fusionado)
         "-i", str(video_path),
         "-vf", vf_chain,
         "-c:v", "libx264",
@@ -383,10 +384,17 @@ def preprocess_video(
     )
 
     try:
+        # stderr FUSIONADO a stdout: con stderr=PIPE sin drenar, ffmpeg se
+        # bloquea al llenarse el buffer del pipe (deadlock visto en vivo con
+        # el tonemap HDR) — el padre solo leía stdout. Se guarda una cola de
+        # líneas no-progreso para reportar errores.
+        from collections import deque
+        stderr_tail = deque(maxlen=40)
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
             text=True,
         )
 
@@ -394,6 +402,8 @@ def preprocess_video(
         last_pct = -1
         for line in process.stdout:
             line = line.strip()
+            if line and "=" not in line:
+                stderr_tail.append(line)
             if line.startswith("out_time_us="):
                 try:
                     time_us = int(line.split("=")[1])
@@ -416,10 +426,10 @@ def preprocess_video(
             sys.stdout.flush()
 
         if process.returncode != 0:
-            stderr_output = process.stderr.read() if process.stderr else ""
             raise RuntimeError(
                 f"ffmpeg falló con código {process.returncode} al procesar "
-                f"{video_path.name}.\nstderr: {stderr_output.strip()[:1000]}"
+                f"{video_path.name}.\nstderr: "
+                f"{' | '.join(stderr_tail)[:1000]}"
             )
 
         # ── Verificar que el archivo de salida sea válido ─────────────────
