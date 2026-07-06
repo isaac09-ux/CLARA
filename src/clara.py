@@ -2497,7 +2497,9 @@ if __name__ == "__main__":
     p.add_argument("--sides-in-frame", type=int, choices=[1, 2], default=None,
                    help="Lados de la red en cuadro: 2=análisis propio (default), "
                         "1=scouting de rival (un solo lado).")
-    p.add_argument("--net-side", choices=["auto", "far", "near"], default="auto",
+    p.add_argument("--net-side",
+                   choices=["auto", "far", "near", "left", "right"],
+                   default="auto",
                    help="MEDIA cancha: extremo donde está la red. auto=línea de "
                         "ataque; far=lejana (y=0); near=cercana (y=court_h).")
     p.add_argument("--no-ball-gate", action="store_true",
@@ -2540,7 +2542,9 @@ if __name__ == "__main__":
             print(f"[preprocessor] ⚠ aduana de video falló ({e}); sigo con "
                   "el original.", file=sys.stderr)
         else:
-            if str(_prep["processed_path"]) != str(a.video):
+            # Comparar como Path: la ruta vuelve normalizada (backslashes) y
+            # compararla como str daba "corregido" falso con el mismo archivo.
+            if Path(_prep["processed_path"]) != Path(a.video):
                 print(f"[preprocessor] Video corregido para el pipeline: "
                       f"{_prep['processed_path']}")
             a.video = str(_prep["processed_path"])

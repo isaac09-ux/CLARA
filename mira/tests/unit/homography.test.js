@@ -406,6 +406,100 @@ describe("courtLines", () => {
   });
 });
 
+describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () => {
+  const { referencePoints, pixelCornerOrder } = require("@/lib/homography");
+
+  test("red a la DERECHA: la línea de ataque queda en s=2/3", () => {
+    const atk = referencePoints(true, "right").filter((p) =>
+      p.id.startsWith("ataque")
+    );
+    expect(atk.map((p) => p.s)).toEqual([2 / 3, 2 / 3]);
+    expect(new Set(atk.map((p) => p.t))).toEqual(new Set([0, 1]));
+  });
+
+  test("red a la IZQUIERDA: ataque en s=1/3; red AL FONDO: ataque en t=2/3", () => {
+    const atkL = referencePoints(true, "left").filter((p) =>
+      p.id.startsWith("ataque")
+    );
+    expect(atkL.map((p) => p.s)).toEqual([1 / 3, 1 / 3]);
+    const atkF = referencePoints(true, "far").filter((p) =>
+      p.id.startsWith("ataque")
+    );
+    expect(atkF.map((p) => p.t)).toEqual([2 / 3, 2 / 3]);
+  });
+
+  test("los mapeos laterales ponen la RED en y=0 del espacio-cancha", () => {
+    // left: la red es el borde s=0 de la imagen → y=0 en cancha para TODO t.
+    expect(courtPointUV(true, 40, 0, 0.3, "left")[1]).toBe(0);
+    expect(courtPointUV(true, 40, 0, 0, "left")).toEqual([360, 0]);
+    // right: la red es el borde s=1 → y=0 para todo t.
+    expect(courtPointUV(true, 40, 1, 0.7, "right")[1]).toBe(0);
+    expect(courtPointUV(true, 40, 1, 1, "right")).toEqual([360, 0]);
+    expect(courtPointUV(true, 40, 1, 0, "right")).toEqual([0, 0]);
+  });
+
+  test("mapeos laterales son ROTACIÓN, no reflexión (el gate rechaza espejos)", () => {
+    // Jacobiano [d(x,y)/d(s,t)] con determinante POSITIVO en ambos laterales.
+    for (const side of ["left", "right"]) {
+      const p00 = courtPointUV(true, 40, 0, 0, side);
+      const p10 = courtPointUV(true, 40, 1, 0, side);
+      const p01 = courtPointUV(true, 40, 0, 1, side);
+      const ds = [p10[0] - p00[0], p10[1] - p00[1]];
+      const dt = [p01[0] - p00[0], p01[1] - p00[1]];
+      const det = ds[0] * dt[1] - ds[1] * dt[0];
+      expect(det).toBeGreaterThan(0);
+    }
+  });
+
+  test("courtLines: la línea de ataque queda a 3 m de la red normalizada", () => {
+    // near: red en y=ch=360 → ataque 240. far/left/right: red y=0 → ataque 120.
+    expect(courtLines(true, 40, "near")[4][0][1]).toBe(240);
+    for (const side of ["far", "left", "right"]) {
+      expect(courtLines(true, 40, side)[4][0][1]).toBe(120);
+    }
+  });
+
+  test("pixel_corners conserva el winding canónico con red a la derecha", () => {
+    // Cuadrado sintético en imagen: cercana_izq(0,100) cercana_der(100,100)
+    // lejana_der(100,0) lejana_izq(0,0). Con red a la DERECHA, court TL (0,0)
+    // debe ser cercana_der = (100,100).
+    const cal = buildCalibration({
+      points: [
+        { id: "cercana_izq", x: 0, y: 100 },
+        { id: "cercana_der", x: 100, y: 100 },
+        { id: "lejana_der", x: 100, y: 0 },
+        { id: "lejana_izq", x: 0, y: 0 },
+      ],
+      frameShape: [110, 110],
+      halfCourt: true,
+      netSide: "right",
+      videoReference: "lateral.mp4",
+      ppm: 40,
+    });
+    expect(cal.pixel_corners[0]).toEqual([100, 100]); // cercana_der → TL
+    expect(cal.pixel_corners[1]).toEqual([100, 0]);   // lejana_der → TR
+    expect(cal.net_side).toBe("right");
+    expect(cal.net_y).toBe(0.0);
+    expect(pixelCornerOrder(true, "right")[0]).toBe("cercana_der");
+  });
+
+  test("net_y histórico se conserva con red cercana", () => {
+    const cal = buildCalibration({
+      points: [
+        { id: "cercana_izq", x: 0, y: 100 },
+        { id: "cercana_der", x: 100, y: 100 },
+        { id: "lejana_der", x: 100, y: 0 },
+        { id: "lejana_izq", x: 0, y: 0 },
+      ],
+      frameShape: [110, 110],
+      halfCourt: true,
+      netSide: "near",
+      ppm: 40,
+    });
+    expect(cal.net_y).toBe(9);
+  });
+});
+
 describe("constantes", () => {
   test("CORNER_NAMES y CORNER_LABELS tienen 4 entradas alineadas", () => {
     expect(CORNER_NAMES).toHaveLength(4);

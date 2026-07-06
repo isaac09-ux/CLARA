@@ -76,25 +76,88 @@ REFERENCE_POINTS_FULL = [
 REFERENCE_POINTS_HALF = [
     _rp("cercana_izq", "Cercana izquierda (red)", "1", 0, 0, 0),
     _rp("cercana_der", "Cercana derecha (red)", "2", 1, 0, 1),
-    _rp("lejana_der", "Lejana derecha", "3", 1, 1, 2),
-    _rp("lejana_izq", "Lejana izquierda", "4", 0, 1, 3),
+    _rp("lejana_der", "Lejana derecha (fondo)", "3", 1, 1, 2),
+    _rp("lejana_izq", "Lejana izquierda (fondo)", "4", 0, 1, 3),
     _rp("ataque_izq", "Ataque x banda izq.", "Ai", 0, 1 / 3),
     _rp("ataque_der", "Ataque x banda der.", "Ad", 1, 1 / 3),
     _rp("red_medio", "Medio de la red", "R", 1 / 2, 0),
-    _rp("fondo_lejano_medio", "Medio fondo lejano", "Fl", 1 / 2, 1),
+    _rp("fondo_lejano_medio", "Medio del fondo", "F", 1 / 2, 1),
 ]
 
+# Media cancha: la RED puede estar en CUALQUIERA de los 4 lados de la imagen.
+# El scouting real se graba casi siempre DESDE LAS GRADAS (vista LATERAL): la
+# red queda a la IZQUIERDA o DERECHA del encuadre. No es solo etiquetas: la
+# línea de ataque va a 3 m DE LA RED (lateral → se ve ~vertical, s constante)
+# y el mapeo (s,t)→cancha se ROTA para que la red caiga en y=0 del espacio-
+# cancha (salvo "near", que conserva la convención histórica net_y=ch).
+REFERENCE_POINTS_HALF_FAR = [
+    _rp("cercana_izq", "Fondo x banda izq. (abajo-izq)", "1", 0, 0, 0),
+    _rp("cercana_der", "Fondo x banda der. (abajo-der)", "2", 1, 0, 1),
+    _rp("lejana_der", "RED x banda der. (arriba-der)", "3", 1, 1, 2),
+    _rp("lejana_izq", "RED x banda izq. (arriba-izq)", "4", 0, 1, 3),
+    _rp("ataque_izq", "Ataque x banda izq.", "Ai", 0, 2 / 3),
+    _rp("ataque_der", "Ataque x banda der.", "Ad", 1, 2 / 3),
+    _rp("red_medio", "Medio de la red", "R", 1 / 2, 1),
+    _rp("fondo_medio", "Medio del fondo", "F", 1 / 2, 0),
+]
 
-def reference_points(half_court=False):
-    return REFERENCE_POINTS_HALF if half_court else REFERENCE_POINTS_FULL
+REFERENCE_POINTS_HALF_LEFT = [
+    _rp("cercana_izq", "RED x banda cercana (abajo-izq)", "1", 0, 0, 0),
+    _rp("cercana_der", "Fondo x banda cercana (abajo-der)", "2", 1, 0, 1),
+    _rp("lejana_der", "Fondo x banda lejana (arriba-der)", "3", 1, 1, 2),
+    _rp("lejana_izq", "RED x banda lejana (arriba-izq)", "4", 0, 1, 3),
+    _rp("ataque_cerca", "Ataque x banda cercana", "Ac", 1 / 3, 0),
+    _rp("ataque_lejos", "Ataque x banda lejana", "Al", 1 / 3, 1),
+    _rp("red_medio", "Medio de la red", "R", 0, 1 / 2),
+    _rp("fondo_medio", "Medio del fondo", "F", 1, 1 / 2),
+]
+
+REFERENCE_POINTS_HALF_RIGHT = [
+    _rp("cercana_izq", "Fondo x banda cercana (abajo-izq)", "1", 0, 0, 0),
+    _rp("cercana_der", "RED x banda cercana (abajo-der)", "2", 1, 0, 1),
+    _rp("lejana_der", "RED x banda lejana (arriba-der)", "3", 1, 1, 2),
+    _rp("lejana_izq", "Fondo x banda lejana (arriba-izq)", "4", 0, 1, 3),
+    _rp("ataque_cerca", "Ataque x banda cercana", "Ac", 2 / 3, 0),
+    _rp("ataque_lejos", "Ataque x banda lejana", "Al", 2 / 3, 1),
+    _rp("red_medio", "Medio de la red", "R", 1, 1 / 2),
+    _rp("fondo_medio", "Medio del fondo", "F", 0, 1 / 2),
+]
+
+_HALF_CATALOGS = {"near": REFERENCE_POINTS_HALF,
+                  "far": REFERENCE_POINTS_HALF_FAR,
+                  "left": REFERENCE_POINTS_HALF_LEFT,
+                  "right": REFERENCE_POINTS_HALF_RIGHT}
 
 
-def court_uv(s, t, ppm=DEFAULT_PPM, half_court=False):
+def reference_points(half_court=False, net_side="near"):
+    if not half_court:
+        return REFERENCE_POINTS_FULL
+    return _HALF_CATALOGS.get(net_side, REFERENCE_POINTS_HALF)
+
+
+def court_uv(s, t, ppm=DEFAULT_PPM, half_court=False, net_side="near"):
     """Coordenada en espacio-cancha (px) de una posición normalizada (s,t),
-    en la convención CANÓNICA de CLARA."""
+    en la convención CANÓNICA de CLARA. Con red LATERAL (left/right) el mapeo
+    se ROTA (rotación propia, det>0 — nunca reflexión) para que la red caiga
+    en y=0 del espacio-cancha."""
     cw = 9 * ppm
     ch = (9 if half_court else 18) * ppm
+    if half_court and net_side == "left":
+        return [(1.0 - t) * cw, s * ch]
+    if half_court and net_side == "right":
+        return [t * cw, (1.0 - s) * ch]
     return [s * cw, (1.0 - t) * ch]
+
+
+def pixel_corner_order(half_court=False, net_side="near"):
+    """Ids de esquina cuyo mapeo produce el winding CANÓNICO [court TL, TR,
+    BR, BL] que exige el gate. Con los mapeos rotados (red lateral) el id de
+    imagen que cae en cada esquina de cancha cambia."""
+    if not half_court or net_side in ("near", "far"):
+        return PIXEL_CORNER_ORDER
+    if net_side == "left":
+        return ["lejana_izq", "cercana_izq", "cercana_der", "lejana_der"]
+    return ["cercana_der", "lejana_der", "lejana_izq", "cercana_izq"]
 
 
 # ============================================================
@@ -113,14 +176,14 @@ def build_calibration(marks, frame_shape, half_court=False,
     if len(marks) < 4:
         raise ValueError("Se requieren al menos 4 puntos de referencia.")
 
-    by_id = {p["id"]: p for p in reference_points(half_court)}
+    by_id = {p["id"]: p for p in reference_points(half_court, net_side)}
     src, dst = [], []
     for m in marks:
         rp = by_id.get(m["id"])
         if rp is None:
             raise ValueError(f"Punto de referencia desconocido: {m['id']}")
         src.append([float(m["x"]), float(m["y"])])
-        dst.append(court_uv(rp["s"], rp["t"], ppm, half_court))
+        dst.append(court_uv(rp["s"], rp["t"], ppm, half_court, net_side))
     src = np.float32(src)
     dst = np.float32(dst)
 
@@ -141,18 +204,20 @@ def build_calibration(marks, frame_shape, half_court=False,
     # que el gate de reproyección —solo tolera rotación, no reflexión— rechaza.)
     mark_by_id = {m["id"]: m for m in marks}
     pixel_corners = []
-    for name in PIXEL_CORNER_ORDER:
+    for name in pixel_corner_order(half_court, net_side):
         m = mark_by_id.get(name)
         if m is not None:
             pixel_corners.append([int(round(m["x"])), int(round(m["y"]))])
         else:
             rp = by_id[name]
-            uv = court_uv(rp["s"], rp["t"], ppm, half_court)
+            uv = court_uv(rp["s"], rp["t"], ppm, half_court, net_side)
             p = cv2.perspectiveTransform(np.float32([[uv]]), Hinv)[0][0]
             pixel_corners.append([int(round(p[0])), int(round(p[1]))])
 
+    # Los mapeos far/left/right normalizan la red a y=0 del espacio-cancha;
+    # solo "near" (histórico) la deja en y=court_h.
     net_y = (court_h / 2.0 if not half_court
-             else (0.0 if net_side == "far" else float(court_h)))
+             else (float(court_h) if net_side == "near" else 0.0))
 
     cal = {
         "_comment": "Generado con MIRA (porteo nativo en CLARA). Verificado "
@@ -165,6 +230,7 @@ def build_calibration(marks, frame_shape, half_court=False,
         "homography_matrix": H.tolist(),
         "half_court": half_court,
         "net_y": net_y,
+        "net_side": net_side if half_court else None,
         # Marcas REALES (esquinas + internos): a diferencia de pixel_corners
         # —donde las esquinas no marcadas van extrapoladas— esto deja medir la
         # COBERTURA real del campo (cal_diagnose). Ver [[homography.js]].
@@ -185,7 +251,7 @@ def build_calibration(marks, frame_shape, half_court=False,
     return cal
 
 
-def court_lines(half_court=False, ppm=DEFAULT_PPM):
+def court_lines(half_court=False, ppm=DEFAULT_PPM, net_side="near"):
     """Segmentos [[x1,y1],[x2,y2]] en espacio-cancha CANÓNICO para el overlay
     de verificación (perímetro + red + líneas de ataque)."""
     cw = 9 * ppm
@@ -193,11 +259,11 @@ def court_lines(half_court=False, ppm=DEFAULT_PPM):
     lines = [[[0, 0], [cw, 0]], [[cw, 0], [cw, ch]],
              [[cw, ch], [0, ch]], [[0, ch], [0, 0]]]
     if half_court:
-        # y es profundidad (cercana=ch, lejana=0). La red está en net_side; la
-        # línea de ataque a 3 m. Dibujamos ambas opciones de ataque-3m según
-        # el extremo: usamos la red en y=0 (far) por defecto del overlay.
-        lines.append([[0, ch - 3 * ppm], [cw, ch - 3 * ppm]])  # ataque (red cerca)
-        lines.append([[0, 3 * ppm], [cw, 3 * ppm]])            # ataque (red lejos)
+        # La línea de ataque va a 3 m DE LA RED. En espacio-cancha la red
+        # queda en y=0 con todos los mapeos salvo "near" (histórico y=ch) —
+        # ver court_uv. near → ataque en y=ch-3m; far/left/right → y=3m.
+        y_atk = ch - 3 * ppm if net_side == "near" else 3 * ppm
+        lines.append([[0, y_atk], [cw, y_atk]])
     else:
         mid = ch / 2.0           # red: mitad de la profundidad (9 m de 18)
         off = 3 * ppm            # líneas de ataque a 3 m de la red
@@ -217,7 +283,7 @@ class _Calibrator:
         self.ppm = ppm
         self.net_side = net_side
         self.video_ref = video_ref
-        self.rps = reference_points(half_court)
+        self.rps = reference_points(half_court, net_side)
         self.marks = {}          # id -> (x,y) en px ORIGINALES
         self.sel = 0             # índice del punto de referencia activo
         self.dragging = None     # id que se está arrastrando
@@ -293,7 +359,7 @@ class _Calibrator:
             Hinv = np.linalg.inv(H)
         except np.linalg.LinAlgError:
             return
-        for (a, b) in court_lines(self.half, self.ppm):
+        for (a, b) in court_lines(self.half, self.ppm, self.net_side):
             pa = cv2.perspectiveTransform(np.float32([[a]]), Hinv)[0][0]
             pb = cv2.perspectiveTransform(np.float32([[b]]), Hinv)[0][0]
             cv2.line(vis, self.to_disp(*pa), self.to_disp(*pb),
@@ -473,18 +539,44 @@ def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
         raise RuntimeError(
             f"Faltan dependencias de MIRA. Corre: (cd {mira_dir} && npm install)")
 
-    # 1. Extraer el frame y publicarlo para que MIRA lo auto-cargue.
+    # 1. Extraer el frame principal + una GALERÍA de frames repartidos, para
+    # que el usuario pueda cambiar a un frame limpio (sin jugadoras tapando
+    # líneas) sin salir del calibrador ni cargar el video de GB al navegador.
     cap = cv2.VideoCapture(str(video_path))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     cur = frame_idx if frame_idx is not None else total // 2
     cap.set(cv2.CAP_PROP_POS_FRAMES, cur)
     ok, frame = cap.read()
-    cap.release()
     if not ok:
+        cap.release()
         raise RuntimeError(f"No pude leer frame de {video_path}")
     pub = mira_dir / "public" / "clara"
     pub.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(pub / "frame.png"), frame)
+
+    frames_dir = pub / "frames"
+    frames_dir.mkdir(exist_ok=True)
+    for old in frames_dir.glob("*.jpg"):
+        old.unlink()
+    galeria = []
+    n_gal = 16
+    ts0 = int(time.time())
+    for i, fi in enumerate(
+            {int(x) for x in
+             (cur,) + tuple(int(total * (k + 1) / (n_gal + 1))
+                            for k in range(n_gal))}):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ok, f = cap.read()
+        if not ok:
+            continue
+        nombre = f"f{fi:07d}.jpg"
+        cv2.imwrite(str(frames_dir / nombre), f,
+                    [cv2.IMWRITE_JPEG_QUALITY, 88])
+        galeria.append({"url": f"/clara/frames/{nombre}?ts={ts0}",
+                        "time": round(fi / fps, 2), "frame": fi})
+    galeria.sort(key=lambda g: g["frame"])
+    cap.release()
 
     # 2. Preparar la ruta de salida (borrar una previa para detectar la nueva).
     cal_out = Path(cal_out).resolve()
@@ -507,7 +599,10 @@ def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
                CLARA_CAL_OUT=str(cal_out),
                CLARA_FRAME_URL=f"/clara/frame.png?ts={ts}",  # cache-bust
                CLARA_VIDEO_REF=Path(video_path).name,
-               CLARA_HALF_COURT="1" if half_court else "0")
+               CLARA_HALF_COURT="1" if half_court else "0",
+               CLARA_NET_SIDE=(net_side if net_side in
+                               ("far", "near", "left", "right") else "far"),
+               CLARA_FRAMES_JSON=json.dumps(galeria))
 
     # 3. Arrancar Next en ESE puerto (shell=True para npm.cmd en Win; -p fuerza
     # el puerto que ya validamos libre).
@@ -590,8 +685,10 @@ def main():
     p.add_argument("video")
     p.add_argument("--out", required=True, help="ruta del cal.json a escribir")
     p.add_argument("--half-court", action="store_true")
-    p.add_argument("--net-side", choices=["far", "near"], default="far",
-                   help="MEDIA cancha: extremo donde está la RED (far=lejana).")
+    p.add_argument("--net-side", choices=["far", "near", "left", "right"],
+                   default="far",
+                   help="MEDIA cancha: dónde se ve la RED en la imagen "
+                        "(left/right = grabado de lado desde las gradas).")
     p.add_argument("--frame", type=int, default=None)
     p.add_argument("--ppm", type=int, default=DEFAULT_PPM)
     a = p.parse_args()

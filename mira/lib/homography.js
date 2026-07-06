@@ -263,16 +263,72 @@ export const REFERENCE_POINTS_FULL = [
 export const REFERENCE_POINTS_HALF = [
   { id: "cercana_izq", label: "Cercana izquierda (red)", short: "1", s: 0, t: 0, corner: 0 },
   { id: "cercana_der", label: "Cercana derecha (red)", short: "2", s: 1, t: 0, corner: 1 },
-  { id: "lejana_der", label: "Lejana derecha", short: "3", s: 1, t: 1, corner: 2 },
-  { id: "lejana_izq", label: "Lejana izquierda", short: "4", s: 0, t: 1, corner: 3 },
+  { id: "lejana_der", label: "Lejana derecha (fondo)", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "lejana_izq", label: "Lejana izquierda (fondo)", short: "4", s: 0, t: 1, corner: 3 },
   { id: "ataque_izq", label: "Ataque ∩ banda izq.", short: "Ai", s: 0, t: 1 / 3, corner: null },
   { id: "ataque_der", label: "Ataque ∩ banda der.", short: "Ad", s: 1, t: 1 / 3, corner: null },
   { id: "red_medio", label: "Medio de la red", short: "R", s: 1 / 2, t: 0, corner: null },
-  { id: "fondo_lejano_medio", label: "Medio fondo lejano", short: "Fl", s: 1 / 2, t: 1, corner: null },
+  { id: "fondo_lejano_medio", label: "Medio del fondo", short: "F", s: 1 / 2, t: 1, corner: null },
 ];
 
-export function referencePoints(halfCourt = false) {
-  return halfCourt ? REFERENCE_POINTS_HALF : REFERENCE_POINTS_FULL;
+// ── Media cancha: la RED puede estar en CUALQUIERA de los 4 lados de la
+// imagen ───────────────────────────────────────────────────────────────────
+// El scouting real se graba casi siempre DESDE LAS GRADAS (vista LATERAL):
+// la red queda a la IZQUIERDA o DERECHA del encuadre, no al fondo. Esto NO es
+// solo cambiar etiquetas:
+//   - la línea de ataque está a 3 m DE LA RED → su posición (s,t) depende del
+//     lado de la red (lateral → la línea se ve ~vertical, s constante);
+//   - el mapeo (s,t)→cancha se ROTA para que la red quede SIEMPRE en el borde
+//     y=0 del espacio-cancha (menos "near", que conserva la convención
+//     histórica net_y=ch). Rotación propia (det>0), nunca reflexión — el gate
+//     geométrico de CLARA rechaza reflexiones.
+export const REFERENCE_POINTS_HALF_FAR = [
+  { id: "cercana_izq", label: "Fondo ∩ banda izq. (abajo-izq)", short: "1", s: 0, t: 0, corner: 0 },
+  { id: "cercana_der", label: "Fondo ∩ banda der. (abajo-der)", short: "2", s: 1, t: 0, corner: 1 },
+  { id: "lejana_der", label: "RED ∩ banda der. (arriba-der)", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "lejana_izq", label: "RED ∩ banda izq. (arriba-izq)", short: "4", s: 0, t: 1, corner: 3 },
+  { id: "ataque_izq", label: "Ataque ∩ banda izq.", short: "Ai", s: 0, t: 2 / 3, corner: null },
+  { id: "ataque_der", label: "Ataque ∩ banda der.", short: "Ad", s: 1, t: 2 / 3, corner: null },
+  { id: "red_medio", label: "Medio de la red", short: "R", s: 1 / 2, t: 1, corner: null },
+  { id: "fondo_medio", label: "Medio del fondo", short: "F", s: 1 / 2, t: 0, corner: null },
+];
+
+// Vista LATERAL con la red a la IZQUIERDA de la imagen. La línea de ataque
+// corre "hacia el fondo" de la imagen (s=1/3 constante) e intersecta las dos
+// bandas: la cercana a la cámara (abajo) y la lejana (arriba).
+export const REFERENCE_POINTS_HALF_LEFT = [
+  { id: "cercana_izq", label: "RED ∩ banda cercana (abajo-izq)", short: "1", s: 0, t: 0, corner: 0 },
+  { id: "cercana_der", label: "Fondo ∩ banda cercana (abajo-der)", short: "2", s: 1, t: 0, corner: 1 },
+  { id: "lejana_der", label: "Fondo ∩ banda lejana (arriba-der)", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "lejana_izq", label: "RED ∩ banda lejana (arriba-izq)", short: "4", s: 0, t: 1, corner: 3 },
+  { id: "ataque_cerca", label: "Ataque ∩ banda cercana", short: "Ac", s: 1 / 3, t: 0, corner: null },
+  { id: "ataque_lejos", label: "Ataque ∩ banda lejana", short: "Al", s: 1 / 3, t: 1, corner: null },
+  { id: "red_medio", label: "Medio de la red", short: "R", s: 0, t: 1 / 2, corner: null },
+  { id: "fondo_medio", label: "Medio del fondo", short: "F", s: 1, t: 1 / 2, corner: null },
+];
+
+// Vista LATERAL con la red a la DERECHA de la imagen (espejo de LEFT).
+export const REFERENCE_POINTS_HALF_RIGHT = [
+  { id: "cercana_izq", label: "Fondo ∩ banda cercana (abajo-izq)", short: "1", s: 0, t: 0, corner: 0 },
+  { id: "cercana_der", label: "RED ∩ banda cercana (abajo-der)", short: "2", s: 1, t: 0, corner: 1 },
+  { id: "lejana_der", label: "RED ∩ banda lejana (arriba-der)", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "lejana_izq", label: "Fondo ∩ banda lejana (arriba-izq)", short: "4", s: 0, t: 1, corner: 3 },
+  { id: "ataque_cerca", label: "Ataque ∩ banda cercana", short: "Ac", s: 2 / 3, t: 0, corner: null },
+  { id: "ataque_lejos", label: "Ataque ∩ banda lejana", short: "Al", s: 2 / 3, t: 1, corner: null },
+  { id: "red_medio", label: "Medio de la red", short: "R", s: 1, t: 1 / 2, corner: null },
+  { id: "fondo_medio", label: "Medio del fondo", short: "F", s: 0, t: 1 / 2, corner: null },
+];
+
+const HALF_CATALOGS = {
+  near: REFERENCE_POINTS_HALF,
+  far: REFERENCE_POINTS_HALF_FAR,
+  left: REFERENCE_POINTS_HALF_LEFT,
+  right: REFERENCE_POINTS_HALF_RIGHT,
+};
+
+export function referencePoints(halfCourt = false, netSide = "near") {
+  if (!halfCourt) return REFERENCE_POINTS_FULL;
+  return HALF_CATALOGS[netSide] || REFERENCE_POINTS_HALF;
 }
 
 /**
@@ -295,10 +351,34 @@ export function referenceCorners(halfCourt = false, ppm = 40) {
  * lejana → y=0). NO transpuesta. La MIRA web original mapeaba transpuesto, que
  * el gate geométrico de CLARA marca como bug histórico; aquí se alinea al motor.
  */
-export function courtPointUV(halfCourt, ppm, s, t) {
+export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
   const cw = 9 * ppm;
   const ch = (halfCourt ? 9 : 18) * ppm;
+  if (halfCourt && netSide === "left") {
+    // Rotación 90° propia (det>0): la red (s=0 en imagen) cae en y=0.
+    return [(1 - t) * cw, s * ch];
+  }
+  if (halfCourt && netSide === "right") {
+    // Rotación -90° propia: la red (s=1 en imagen) cae en y=0.
+    return [t * cw, (1 - s) * ch];
+  }
+  // near/far y cancha completa: mapeo histórico (x=ancho, y=profundidad).
+  // far: la red (t=1) cae en y=0; near: la red (t=0) cae en y=ch.
   return [s * cw, (1 - t) * ch];
+}
+
+/**
+ * Orden de ids de esquina cuyo mapeo (s,t)→cancha produce el winding CANÓNICO
+ * [court TL(0,0), TR(cw,0), BR(cw,ch), BL(0,ch)] que exige el gate de CLARA.
+ * Con los mapeos rotados (red left/right) el id de imagen que cae en cada
+ * esquina de cancha CAMBIA — usar el orden fijo produciría un cal rechazado.
+ */
+export function pixelCornerOrder(halfCourt = false, netSide = "near") {
+  if (!halfCourt || netSide === "near" || netSide === "far")
+    return PIXEL_CORNER_ORDER;
+  return netSide === "left"
+    ? ["lejana_izq", "cercana_izq", "cercana_der", "lejana_der"]
+    : ["cercana_der", "lejana_der", "lejana_izq", "cercana_izq"];
 }
 
 /**
@@ -322,6 +402,7 @@ export function buildCalibration({
   corners,
   frameShape,
   halfCourt = false,
+  netSide = "near",
   videoReference = "video.mp4",
   ppm = 40,
 }) {
@@ -343,7 +424,9 @@ export function buildCalibration({
     );
   }
 
-  const byId = Object.fromEntries(referencePoints(halfCourt).map((p) => [p.id, p]));
+  const byId = Object.fromEntries(
+    referencePoints(halfCourt, netSide).map((p) => [p.id, p])
+  );
 
   // Correspondencias píxel → espacio-cancha (vía interpolación bilineal).
   const src = [];
@@ -352,7 +435,7 @@ export function buildCalibration({
     const rp = byId[m.id];
     if (!rp) throw new Error(`Punto de referencia desconocido: ${m.id}`);
     src.push([m.x, m.y]);
-    dst.push(courtPointUV(halfCourt, ppm, rp.s, rp.t));
+    dst.push(courtPointUV(halfCourt, ppm, rp.s, rp.t, netSide));
   }
 
   const H = solveHomography(src, dst);
@@ -365,11 +448,11 @@ export function buildCalibration({
   // rotación cíclica, no reflexión.) Si la esquina se marcó, usa el píxel real;
   // si no, se extrapola proyectando la esquina de espacio-cancha con H⁻¹.
   const markById = Object.fromEntries(marks.map((m) => [m.id, m]));
-  const pixel_corners = PIXEL_CORNER_ORDER.map((id) => {
+  const pixel_corners = pixelCornerOrder(halfCourt, netSide).map((id) => {
     const m = markById[id];
     if (m) return [Math.round(m.x), Math.round(m.y)];
     const rp = byId[id];
-    const uv = courtPointUV(halfCourt, ppm, rp.s, rp.t);
+    const uv = courtPointUV(halfCourt, ppm, rp.s, rp.t, netSide);
     const [px, py] = projectPoint(Hinv, uv[0], uv[1]);
     return [Math.round(px), Math.round(py)];
   });
@@ -415,6 +498,14 @@ export function buildCalibration({
     max_person_width_ratio: 0.4,
     marked_points,
   };
+  // Media cancha: registra dónde estaba la red EN LA IMAGEN (auditable) y
+  // net_y en METROS de espacio-cancha. Los mapeos far/left/right normalizan
+  // la red a y=0; solo "near" (histórico) la deja en y=courtH. Para el motor:
+  // con near usa --net-side near; con el resto, --net-side far.
+  if (halfCourt) {
+    cal.net_side = netSide;
+    cal.net_y = netSide === "near" ? courtH : 0.0;
+  }
   // Solo se agrega cuando hay puntos no-esquina, para que el caso clásico de
   // 4 esquinas produzca exactamente el mismo JSON de antes.
   if (reference_points.length) cal.reference_points = reference_points;
@@ -426,7 +517,7 @@ export function buildCalibration({
  * dibujarlas de vuelta sobre el frame como verificación visual.
  * Devuelve segmentos [[x1,y1],[x2,y2]] en coordenadas de cancha.
  */
-export function courtLines(halfCourt = false, ppm = 40) {
+export function courtLines(halfCourt = false, ppm = 40, netSide = "near") {
   const courtW = 9 * ppm;
   const courtH = (halfCourt ? 9 : 18) * ppm;
   const lines = [];
@@ -437,9 +528,11 @@ export function courtLines(halfCourt = false, ppm = 40) {
   lines.push([[0, courtH], [0, 0]]);
 
   if (halfCourt) {
-    // Convención canónica: y = profundidad (cercana → y=courtH). Una línea de
-    // ataque a 3 m de la red. (La red queda en y=0 ó y=courtH según net_side.)
-    lines.push([[0, courtH - 3 * ppm], [courtW, courtH - 3 * ppm]]);
+    // La línea de ataque va a 3 m DE LA RED. En espacio-cancha la red queda
+    // en y=0 con todos los mapeos salvo "near" (histórico: y=courtH) — ver
+    // courtPointUV. Así que: near → ataque en y=courtH-3m; resto → y=3m.
+    const yAtaque = netSide === "near" ? courtH - 3 * ppm : 3 * ppm;
+    lines.push([[0, yAtaque], [courtW, yAtaque]]);
   } else {
     // Convención CANÓNICA de CLARA (NO transpuesta): x = ancho (izq↔der), y =
     // profundidad (cercana↔lejana). La red es HORIZONTAL a media profundidad y
