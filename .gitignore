@@ -95,3 +95,6 @@ mira/node_modules/
 mira/.next/
 mira/out/
 mira/public/clara/
+
+# Videos de scouting (GB, viven solo local)
+data/videos/

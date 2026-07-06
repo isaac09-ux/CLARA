@@ -1,8 +1,17 @@
 """
 video_preprocessor.py — Pre-procesamiento automático de video para CLARA.
 
-Escala videos de alta resolución (>4K) a 4K preservando aspect ratio antes de
-entrar al pipeline de inferencia. Usa ffprobe/ffmpeg vía subprocess.
+La ADUANA de video del pipeline: todo video pasa por aquí antes de la
+inferencia y sale listo para OpenCV/YOLO/SAM3/OCR. Dos correcciones
+automáticas (una pasada de ffmpeg aunque apliquen ambas):
+
+  - HDR → SDR: los teléfonos graban HEVC 10-bit HDR10/HLG (BT.2020/PQ) y
+    OpenCV lo decodifica LAVADO — mata contraste de balón, líneas y dorsales.
+    Se tonemapea a BT.709 8-bit (zscale+hable, receta validada frame a frame
+    con el scouting del ISSSTE 2026-07-05).
+  - >4K → 4K: escala preservando aspect ratio (límite del pipeline).
+
+Usa ffprobe/ffmpeg vía subprocess.
 
 Uso principal:
     from video_preprocessor import prepare_for_clara
@@ -24,6 +33,11 @@ _FALLBACK_FPS = 30.0
 _DURATION_TOLERANCE_S = 0.5
 _MIN_FREE_SPACE_RATIO = 2.0   # advertir si el disco libre es < 2x el tamaño original
 _CLARA_SUFFIX = "_clara.mp4"
+
+# Tonemap HDR→SDR (BT.2020/PQ o HLG → BT.709 8-bit). hable conserva sombras y
+# no quema los ventanales del gimnasio; desat=0 evita lavar los uniformes.
+_HDR_TONEMAP_FILTER = ("zscale=t=linear:npl=100,tonemap=hable:desat=0,"
+                       "zscale=p=bt709:t=bt709:m=bt709,format=yuv420p")
 
 
 def _format_timedelta(seconds: float) -> str:
@@ -159,6 +173,16 @@ def get_video_info(video_path: Path) -> dict:
     bitrate_str = probe.get("format", {}).get("bit_rate")
     bitrate = int(bitrate_str) if bitrate_str else None
 
+    # HDR: transferencia PQ (HDR10) o HLG; fallback conservador para archivos
+    # sin metadata de transferencia: primarias BT.2020 + pixel format de 10 bits.
+    pix_fmt = video_stream.get("pix_fmt") or ""
+    color_transfer = video_stream.get("color_transfer")
+    color_primaries = video_stream.get("color_primaries")
+    is_hdr = (
+        color_transfer in ("smpte2084", "arib-std-b67")
+        or (color_primaries == "bt2020" and "10" in pix_fmt)
+    )
+
     return {
         "width": width,
         "height": height,
@@ -167,6 +191,10 @@ def get_video_info(video_path: Path) -> dict:
         "codec": codec,
         "size_mb": size_mb,
         "bitrate": bitrate,
+        "pix_fmt": pix_fmt or None,
+        "color_transfer": color_transfer,
+        "color_primaries": color_primaries,
+        "is_hdr": is_hdr,
     }
 
 
@@ -174,24 +202,42 @@ def get_video_info(video_path: Path) -> dict:
 #  DETECCIÓN DE NECESIDAD DE PRE-PROCESAMIENTO
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def needs_preprocessing(video_path: Path) -> bool:
-    """Determina si el video requiere escalado antes de la inferencia.
+def _preprocess_reasons(info: dict, target_width: int = 3840) -> list:
+    """Motivos (lista de str) por los que un video debe pre-procesarse.
 
-    El pipeline admite hasta 4K nativo (3840 px de ancho). Cualquier video
-    con ancho mayor a 3840 (8K, 6K, etc.) debe ser pre-procesado.
-
-    Args:
-        video_path: Ruta al video.
-
-    Returns:
-        True si width > 3840.
+    Vacía = el video entra directo al pipeline. Motivos posibles:
+      - "hdr": transferencia HDR (PQ/HLG) — OpenCV lo decodifica lavado.
+      - "escala": ancho mayor al límite del pipeline (4K).
     """
-    info = get_video_info(video_path)
+    reasons = []
+    if info.get("is_hdr"):
+        reasons.append("hdr")
     width = info.get("width")
     if width is None:
-        logger.warning("No se pudo determinar el ancho del video; asumiendo que NO necesita pre-procesamiento.")
-        return False
-    return width > 3840
+        logger.warning("No se pudo determinar el ancho del video; asumiendo "
+                       "que NO necesita escalado.")
+    elif width > target_width:
+        reasons.append("escala")
+    return reasons
+
+
+def needs_preprocessing(video_path: Path) -> bool:
+    """Determina si el video requiere pre-proceso antes de la inferencia
+    (>4K de ancho, o HDR que hay que tonemapear a SDR)."""
+    return bool(_preprocess_reasons(get_video_info(video_path)))
+
+
+def _build_filter_chain(info: dict, target_width: int = 3840) -> str:
+    """Cadena -vf según los motivos: tonemap HDR→SDR y/o escalado a 4K.
+    Devuelve "" si el video no necesita nada (pura, testeable sin ffmpeg)."""
+    reasons = _preprocess_reasons(info, target_width)
+    parts = []
+    if "hdr" in reasons:
+        parts.append(_HDR_TONEMAP_FILTER)
+    if "escala" in reasons:
+        # height=-2: ffmpeg calcula la altura a múltiplo de 2 (libx264)
+        parts.append(f"scale={target_width}:-2")
+    return ",".join(parts)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -227,7 +273,8 @@ def preprocess_video(
     crf: int = 18,
     preset: str = "fast",
 ) -> Path:
-    """Escala un video a target_width preservando aspect ratio con ffmpeg.
+    """Corrige un video para el pipeline con UNA pasada de ffmpeg: tonemap
+    HDR→SDR si es HDR, y/o escalado a target_width si excede 4K.
 
     El archivo de salida se guarda como {nombre_original}_clara.mp4 en el mismo
     directorio. Si ya existe un archivo procesado con la misma duración (dentro
@@ -283,22 +330,17 @@ def preprocess_video(
     if info.get("size_mb") is not None:
         _check_disk_space(video_path, info["size_mb"])
 
-    # ── Calcular dimensiones de salida preservando aspect ratio ───────────
+    # ── Cadena de filtros según lo que el video necesite ──────────────────
     orig_w = info.get("width", 1920)
     orig_h = info.get("height", 1080)
-    if orig_w and orig_w <= target_width:
+    vf_chain = _build_filter_chain(info, target_width)
+    if not vf_chain:
         logger.info(
-            "[preprocessor] El video ya está en %d px de ancho (≤ %d). "
-            "No se necesita escalado.",
-            orig_w,
+            "[preprocessor] El video ya es SDR y ≤ %d px de ancho. "
+            "No necesita pre-proceso.",
             target_width,
         )
         return video_path  # devolver el original; no necesita _clara.mp4
-
-    scale_w = target_width
-    # height = -2 le dice a ffmpeg que calcule la altura automáticamente
-    # y la redondee a múltiplo de 2 (requerido por libx264)
-    scale_filter = f"scale={scale_w}:-2"
 
     # ── Comando ffmpeg ────────────────────────────────────────────────────
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -313,8 +355,9 @@ def preprocess_video(
     cmd = [
         ffmpeg_bin,
         "-y",                           # sobrescribir si existe
+        "-v", "error",                  # solo errores a stderr (va fusionado)
         "-i", str(video_path),
-        "-vf", scale_filter,
+        "-vf", vf_chain,
         "-c:v", "libx264",
         "-crf", str(crf),
         "-preset", preset,
@@ -327,11 +370,13 @@ def preprocess_video(
     ]
 
     logger.info(
-        "🎬 [preprocessor] Iniciando escalado: %dx%d → %d px de ancho "
-        "(CRF=%d, preset=%s).\n    Origen:  %s\n    Destino: %s",
+        "🎬 [preprocessor] Pre-proceso (%s): %dx%d %s (CRF=%d, preset=%s).\n"
+        "    Origen:  %s\n    Destino: %s",
+        " + ".join(_preprocess_reasons(info, target_width)),
         orig_w,
         orig_h,
-        target_width,
+        f"[{info.get('color_transfer') or info.get('pix_fmt') or '?'}]"
+        if info.get("is_hdr") else "",
         crf,
         preset,
         video_path.name,
@@ -339,10 +384,17 @@ def preprocess_video(
     )
 
     try:
+        # stderr FUSIONADO a stdout: con stderr=PIPE sin drenar, ffmpeg se
+        # bloquea al llenarse el buffer del pipe (deadlock visto en vivo con
+        # el tonemap HDR) — el padre solo leía stdout. Se guarda una cola de
+        # líneas no-progreso para reportar errores.
+        from collections import deque
+        stderr_tail = deque(maxlen=40)
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
             text=True,
         )
 
@@ -350,6 +402,8 @@ def preprocess_video(
         last_pct = -1
         for line in process.stdout:
             line = line.strip()
+            if line and "=" not in line:
+                stderr_tail.append(line)
             if line.startswith("out_time_us="):
                 try:
                     time_us = int(line.split("=")[1])
@@ -372,10 +426,10 @@ def preprocess_video(
             sys.stdout.flush()
 
         if process.returncode != 0:
-            stderr_output = process.stderr.read() if process.stderr else ""
             raise RuntimeError(
                 f"ffmpeg falló con código {process.returncode} al procesar "
-                f"{video_path.name}.\nstderr: {stderr_output.strip()[:1000]}"
+                f"{video_path.name}.\nstderr: "
+                f"{' | '.join(stderr_tail)[:1000]}"
             )
 
         # ── Verificar que el archivo de salida sea válido ─────────────────
@@ -387,7 +441,7 @@ def preprocess_video(
 
         output_info = get_video_info(output_path)
         logger.info(
-            "✓ [preprocessor] Escalado completado: %dx%d@%.1ffps → "
+            "✓ [preprocessor] Pre-proceso completado: %dx%d@%.1ffps → "
             "%dx%d@%.1ffps | %.1f MB (orig %.1f MB) | %s",
             orig_w,
             orig_h,
@@ -481,13 +535,21 @@ def prepare_for_clara(video_path: Path, skip_preprocess: bool = False) -> dict:
     processed_path = video_path
     was_processed = False
 
+    reasons = _preprocess_reasons(info)
     if skip_preprocess:
-        logger.info("[preprocessor] --skip-preprocess activo: se omite el escalado.")
-    elif needs_preprocessing(video_path):
+        logger.info("[preprocessor] --skip-preprocess activo: se omite el pre-proceso.")
+        if "hdr" in reasons:
+            logger.warning(
+                "⚠ [preprocessor] El video es HDR (%s) y NO se tonemapeará: "
+                "OpenCV lo decodificará lavado (balón/líneas/dorsales con "
+                "menos contraste).",
+                info.get("color_transfer") or info.get("pix_fmt"),
+            )
+    elif reasons:
         logger.info(
-            "[preprocessor] Video %s (%d px) excede 4K. Iniciando escalado...",
+            "[preprocessor] Video %s necesita pre-proceso (%s). Iniciando...",
             video_path.name,
-            width,
+            " + ".join(reasons),
         )
         try:
             processed_path = preprocess_video(video_path)
@@ -505,14 +567,15 @@ def prepare_for_clara(video_path: Path, skip_preprocess: bool = False) -> dict:
                 )
         except RuntimeError as e:
             logger.warning(
-                "⚠ [preprocessor] Falló el escalado: %s. Continuando con el "
-                "video original.",
+                "⚠ [preprocessor] Falló el pre-proceso: %s. Continuando con "
+                "el video original.",
                 e,
             )
             # Conservar original y continuar
     else:
         logger.info(
-            "[preprocessor] Video dentro del límite 4K (%d px). No necesita escalado.",
+            "[preprocessor] Video SDR y dentro del límite 4K (%d px). "
+            "No necesita pre-proceso.",
             width,
         )
 

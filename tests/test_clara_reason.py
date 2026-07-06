@@ -213,6 +213,76 @@ class TestOllamaChat(unittest.TestCase):
             self.assertEqual(out, '{"ok":1}')
 
 
+class TestLMStudioChat(unittest.TestCase):
+    def _fake_response(self, payload):
+        class R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R(json.dumps(payload).encode())
+
+    def test_payload_normal_devuelve_contenido(self):
+        with mock.patch.object(cr.urllib.request, "urlopen",
+                               return_value=self._fake_response(
+                                   {"choices": [{"message": {
+                                       "content": "{\"ok\":1}"}}]})):
+            out = cr.lmstudio_chat("http://x", None, "m",
+                                   [{"role": "user", "content": "hola"}])
+            self.assertEqual(out, '{"ok":1}')
+
+    def test_payload_sin_choices_aborta_con_snippet(self):
+        with mock.patch.object(cr.urllib.request, "urlopen",
+                               return_value=self._fake_response(
+                                   {"error": "sin modelo cargado"})):
+            with self.assertRaises(SystemExit) as cm:
+                cr.lmstudio_chat("http://x", None, "m",
+                                 [{"role": "user", "content": "hola"}])
+            self.assertIn("sin modelo cargado", str(cm.exception))
+
+    def test_schema_viaja_como_response_format(self):
+        capturado = {}
+
+        def fake_urlopen(req, timeout=None):
+            capturado["body"] = json.loads(req.data)
+            return self._fake_response(
+                {"choices": [{"message": {"content": "{}"}}]})
+
+        with mock.patch.object(cr.urllib.request, "urlopen", fake_urlopen):
+            cr.lmstudio_chat("http://x", None, "m",
+                             [{"role": "user", "content": "hola"}],
+                             schema={"type": "object"})
+        rf = capturado["body"]["response_format"]
+        self.assertEqual(rf["type"], "json_schema")
+        self.assertEqual(rf["json_schema"]["schema"], {"type": "object"})
+
+    def test_modelo_cargado_filtra_por_state(self):
+        with mock.patch.object(cr.urllib.request, "urlopen",
+                               return_value=self._fake_response(
+                                   {"data": [
+                                       {"id": "emb", "type": "embeddings",
+                                        "state": "loaded"},
+                                       {"id": "qwen3.5", "type": "llm",
+                                        "state": "loaded"},
+                                       {"id": "gemma-4-12b", "type": "vlm",
+                                        "state": "not-loaded"}]})):
+            self.assertEqual(cr.lmstudio_modelo_cargado("http://x"),
+                             ("qwen3.5", "llm"))
+
+
+class TestStripThink(unittest.TestCase):
+    def test_quita_bloque_think(self):
+        raw = "<think>hmm dorsales...</think>\n{\"ok\": 1}"
+        self.assertEqual(cr._try_parse_json(raw), {"ok": 1})
+
+    def test_think_sin_cierre_no_revienta(self):
+        self.assertIsNone(cr._try_parse_json("<think>a medias"))
+
+    def test_sin_think_intacto(self):
+        self.assertEqual(cr._strip_think('{"ok": 1}'), '{"ok": 1}')
+
+
 class TestGateVision(unittest.TestCase):
     def test_keyframes_con_default_de_texto_aborta(self):
         with self.assertRaises(SystemExit):

@@ -64,8 +64,9 @@ def _make_fake_subprocess_run(stdout: str = "", returncode: int = 0, stderr: str
 
 def _ffprobe_output(width=1920, height=1080, duration="8.0", fps_str="30/1",
                     codec="h264", size_bytes="10485760", bitrate="5000000",
-                    codec_type="video"):
-    """Genera un JSON de ffprobe sintético."""
+                    codec_type="video", **stream_extra):
+    """Genera un JSON de ffprobe sintético. stream_extra: campos adicionales
+    del stream de video (pix_fmt, color_transfer, color_primaries...)."""
     return json.dumps({
         "streams": [
             {
@@ -76,6 +77,7 @@ def _ffprobe_output(width=1920, height=1080, duration="8.0", fps_str="30/1",
                 "avg_frame_rate": fps_str,
                 "r_frame_rate": fps_str,
                 "codec_name": codec,
+                **stream_extra,
             }
         ],
         "format": {
@@ -84,6 +86,64 @@ def _ffprobe_output(width=1920, height=1080, duration="8.0", fps_str="30/1",
             "bit_rate": bitrate,
         },
     })
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Tests: HDR (detección y cadena de filtros)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestHDR(unittest.TestCase):
+    """Detección de HDR y decisión tonemap/escala (el caso real: scouting de
+    teléfono en HEVC 10-bit HDR10 que OpenCV decodifica lavado)."""
+
+    def _info(self, **stream_extra):
+        with mock.patch("video_preprocessor.shutil.which",
+                        return_value="/usr/bin/ffprobe"), \
+             mock.patch("video_preprocessor.subprocess.run",
+                        return_value=mock.MagicMock(
+                            returncode=0, stderr="",
+                            stdout=_ffprobe_output(**stream_extra))), \
+             mock.patch.object(Path, "exists", return_value=True):
+            return vp.get_video_info(Path("/fake/video.mp4"))
+
+    def test_hdr10_pq(self):
+        """El formato de los videos reales del ISSSTE (2026-07-05)."""
+        info = self._info(codec="hevc", pix_fmt="yuv420p10le",
+                          color_transfer="smpte2084", color_primaries="bt2020")
+        self.assertTrue(info["is_hdr"])
+        self.assertEqual(vp._preprocess_reasons(info), ["hdr"])
+        self.assertIn("tonemap", vp._build_filter_chain(info))
+        self.assertNotIn("scale=3840", vp._build_filter_chain(info))
+
+    def test_hlg(self):
+        info = self._info(color_transfer="arib-std-b67")
+        self.assertTrue(info["is_hdr"])
+
+    def test_bt2020_10bit_sin_transfer(self):
+        """Fallback: sin metadata de transferencia pero BT.2020 + 10 bits."""
+        info = self._info(pix_fmt="yuv420p10le", color_primaries="bt2020")
+        self.assertTrue(info["is_hdr"])
+
+    def test_sdr_no_marca_hdr(self):
+        info = self._info(pix_fmt="yuv420p", color_transfer="bt709")
+        self.assertFalse(info["is_hdr"])
+        self.assertEqual(vp._preprocess_reasons(info), [])
+        self.assertEqual(vp._build_filter_chain(info), "")
+
+    def test_10bit_sin_bt2020_no_es_hdr(self):
+        """10 bits solos (p.ej. grabación pro SDR) NO disparan tonemap."""
+        info = self._info(pix_fmt="yuv420p10le")
+        self.assertFalse(info["is_hdr"])
+
+    def test_hdr_y_8k_combina_filtros(self):
+        info = self._info(width=7680, height=4320,
+                          color_transfer="smpte2084")
+        self.assertEqual(vp._preprocess_reasons(info), ["hdr", "escala"])
+        chain = vp._build_filter_chain(info)
+        self.assertIn("tonemap", chain)
+        self.assertIn("scale=3840:-2", chain)
+        # tonemap primero, escala después
+        self.assertLess(chain.index("tonemap"), chain.index("scale=3840"))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

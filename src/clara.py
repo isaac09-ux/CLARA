@@ -2308,6 +2308,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="CLARA v0.8 — multimodal scouting")
     p.add_argument("video", nargs="?",
                    help="Video de entrada (.mp4). Omitible solo con --device-check.")
+    p.add_argument("--no-preprocess", action="store_true",
+                   help="salta la aduana de video (tonemap HDR→SDR y escalado "
+                        ">4K). Úsalo solo si el video YA está corregido.")
     p.add_argument("--calibration", default=None,
                    help="cal.json manual (de MIRA). Opcional si se usa "
                         "--court-model.")
@@ -2524,6 +2527,23 @@ if __name__ == "__main__":
     if a.video is None:
         p.error("se requiere el argumento 'video' (u omítelo solo con "
                 "--device-check)")
+    # ADUANA DE VIDEO: HDR→SDR (tonemap) y >4K→4K automáticos ANTES de todo
+    # (MIRA, calibración y run reciben el video ya corregido). Sin esto, un
+    # HDR del teléfono entra lavado a OpenCV y degrada balón/líneas/dorsales.
+    # video_preprocessor vive en la raíz del repo, no en src/.
+    if not a.no_preprocess:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from video_preprocessor import prepare_for_clara
+        try:
+            _prep = prepare_for_clara(a.video)
+        except (RuntimeError, FileNotFoundError) as e:
+            print(f"[preprocessor] ⚠ aduana de video falló ({e}); sigo con "
+                  "el original.", file=sys.stderr)
+        else:
+            if str(_prep["processed_path"]) != str(a.video):
+                print(f"[preprocessor] Video corregido para el pipeline: "
+                      f"{_prep['processed_path']}")
+            a.video = str(_prep["processed_path"])
     if (a.calibration is None and a.court_model is None and
             a.court_seg_model is None and not a.court_motion
             and a.court_sam is None and not a.court_consensus
