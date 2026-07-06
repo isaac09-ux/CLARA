@@ -339,15 +339,23 @@ def torch_accelerators():
 
 def setup_runtime_env():
     """
-    Configura variables de entorno para evitar picos de CPU y colisiones de hilos.
-    Evita que las librerías de álgebra lineal (BLAS/MKL) lancen demasiados hilos
-    internos que compitan con nuestro ThreadPool de inferencia.
+    Configura variables de entorno para acotar los hilos de las librerías de
+    álgebra lineal (BLAS/MKL/OMP) y que no colisionen con nuestro ThreadPool.
+
+    El tope histórico era 2 — MUY conservador cuando TODO el torch path corre
+    en CPU (deja núcleos ociosos: medido 2-3 de 12 hilos en un Ryzen 5625U).
+    Default nuevo: la mitad de los hilos lógicos (≈ núcleos físicos), con piso
+    de 2. Override explícito con CLARA_CPU_THREADS.
     """
     import os
-    os.environ["OMP_NUM_THREADS"] = "2"
-    os.environ["MKL_NUM_THREADS"] = "2"
-    os.environ["NUMEXPR_NUM_THREADS"] = "2"
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "2"
+    n = os.environ.get("CLARA_CPU_THREADS")
+    if not n:
+        import multiprocessing
+        n = str(max(2, multiprocessing.cpu_count() // 2))
+    os.environ["OMP_NUM_THREADS"] = n
+    os.environ["MKL_NUM_THREADS"] = n
+    os.environ["NUMEXPR_NUM_THREADS"] = n
+    os.environ["VECLIB_MAXIMUM_THREADS"] = n
 
 
 def pick_torch_device(prefer=None):
