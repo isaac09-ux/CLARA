@@ -1444,7 +1444,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "bbox": [float(x1), float(y1), float(x2), float(y2)],
                         }
                         raw_tracks[tid].append(sample)
-                        if pose_estimator or vit_embedder:
+                        # OJO: el identificador de jersey TAMBIÉN consume esta
+                        # lista. Condicionarla solo a pose/ViT hacía que
+                        # --identify sin --pose diera 0 dorsales EN SILENCIO
+                        # (bug histórico, cazado 2026-07-06 con el embudo).
+                        if pose_estimator or vit_embedder or identifier:
                             valid_persons.append((tid, sample,
                                                   [float(x1), float(y1),
                                                    float(x2), float(y2)]))
