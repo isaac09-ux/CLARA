@@ -1,5 +1,5 @@
 """
-clara_reason.py — Capa de RAZONAMIENTO de CLARA, vía Ollama (local o cloud).
+clara_reason.py — Capa de RAZONAMIENTO de CLARA (LM Studio u Ollama).
 
 POR QUÉ EXISTE
 --------------
@@ -10,11 +10,13 @@ números en scouting táctico accionable para el coach.
 
 CLARA-VLM (rama Gemini) hacía ese razonamiento "mirando el video" — caro y
 temporal. Este módulo hace el razonamiento sobre lo que CLARA YA midió, con un
-LLM de **Ollama**:
+LLM local (o cloud):
 
-  - LOCAL  (gratis): un modelo de texto en tu CPU/iGPU (llama3.1, qwen2.5...).
-  - CLOUD  (clave de API): un modelo grande sin cargar tu máquina
-           (glm-4.6:cloud, gpt-oss:120b...), misma API.
+  - LM STUDIO (--lmstudio, NUESTRO CAMINO): API OpenAI-style en localhost:1234.
+    Sin --model usa el modelo que YA está cargado en el server (qwen3.5,
+    gemma-4-12b-qat...).
+  - OLLAMA local (--local) u OLLAMA cloud (clave de API): la API original de
+    este módulo, se conserva por compatibilidad.
 
 NO usa Gemini. NO necesita el video: razona sobre el JSON métrico. Por eso es
 rápido aunque corra en CPU (un LLM de texto vuela comparado con un VLM-video).
@@ -35,13 +37,17 @@ narrativa en métricas + imágenes. Un mismo VLM cubre texto e imágenes en una
 sola llamada.
 
 CONFIG (variables de entorno, para no pegar la clave en el comando):
+  LMSTUDIO_HOST   default http://localhost:1234 (server local de LM Studio)
   OLLAMA_HOST     default https://ollama.com (cloud). Local: http://localhost:11434
-  OLLAMA_API_KEY  clave de Ollama Cloud (no hace falta en local)
+  OLLAMA_API_KEY  clave de Ollama Cloud (no hace falta en local ni en LM Studio)
 
 Uso:
-  # local (servidor en localhost, sin clave):
+  # LM Studio (nuestro caso): usa el MODELO YA CARGADO en el server si no se
+  # pasa --model (p.ej. qwen3.5 / gemma-4-12b-qat):
+  python src/clara_reason.py out/full_run/scouting_data.json --lmstudio
+  # Ollama local:
   python src/clara_reason.py out/full_run/scouting_data.json --local --model qwen2.5
-  # cloud (export OLLAMA_API_KEY=...):
+  # Ollama cloud (export OLLAMA_API_KEY=...):
   python src/clara_reason.py out/full_run/scouting_data.json --model glm-4.6:cloud
 """
 import argparse
@@ -55,6 +61,7 @@ from pathlib import Path
 
 DEFAULT_CLOUD_HOST = "https://ollama.com"
 DEFAULT_LOCAL_HOST = "http://localhost:11434"
+DEFAULT_LMSTUDIO_HOST = "http://localhost:1234"
 DEFAULT_MODEL = "glm-4.6:cloud"
 
 SYSTEM = (
@@ -393,7 +400,7 @@ def validar_modelo_vision(model, keyframes, model_explicit):
 
 
 def ollama_chat(host, api_key, model, messages, images=None, schema=None,
-                is_local=False, temperature=0.3):
+                is_local=False, temperature=0.3, timeout=300):
     """Llama a {host}/api/chat de Ollama (local o cloud).
 
     Sin dependencias externas: HTTP plano por urllib. images = lista de rutas a
@@ -428,7 +435,7 @@ def ollama_chat(host, api_key, model, messages, images=None, schema=None,
         req.add_header("Authorization", "Bearer " + api_key)
 
     try:
-        with urllib.request.urlopen(req, timeout=300) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             payload = json.loads(r.read())
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]
@@ -447,8 +454,124 @@ def ollama_chat(host, api_key, model, messages, images=None, schema=None,
     return payload.get("message", {}).get("content", "")
 
 
+def lmstudio_modelo_cargado(host):
+    """Devuelve (id, tipo) del modelo YA CARGADO en LM Studio, o (None, None).
+
+    Consulta /api/v0/models (REST nativo de LM Studio, trae "state" y "type")
+    y toma el primer LLM/VLM con state=loaded. /v1/models NO sirve para esto:
+    lista todo lo descargado sin distinguir qué está en memoria. El tipo
+    ("vlm" = acepta imágenes) alimenta el gate de --keyframes con dato real.
+    """
+    try:
+        with urllib.request.urlopen(
+                host.rstrip("/") + "/api/v0/models", timeout=10) as r:
+            data = json.loads(r.read())
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return None, None
+    for m in data.get("data", []):
+        # "loading" también vale: LM Studio encola el chat hasta que termine.
+        if (m.get("state") in ("loaded", "loading")
+                and m.get("type") in ("llm", "vlm")):
+            return m.get("id"), m.get("type")
+    return None, None
+
+
+def lmstudio_chat(host, api_key, model, messages, images=None, schema=None,
+                  is_local=True, temperature=0.3, timeout=300):
+    """Llama a {host}/v1/chat/completions (API OpenAI-style de LM Studio).
+
+    Misma firma que ollama_chat para que chat_json despache indistinto.
+    Diferencias de dialecto:
+      - imágenes: content multiparte con data-URIs (no campo "images")
+      - salida estructurada: response_format {"type":"json_schema", ...}
+        (LM Studio local siempre la acepta; is_local se ignora)
+      - respuesta: choices[0].message.content
+    """
+    if images:
+        import base64
+        partes = [{"type": "text", "text": messages[-1]["content"]}]
+        for p in images:
+            with open(p, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+            partes.append({"type": "image_url",
+                           "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        messages = [dict(m) for m in messages]
+        messages[-1]["content"] = partes
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "temperature": temperature,
+    }
+    if schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "clara_reason", "schema": schema},
+        }
+
+    req = urllib.request.Request(
+        host.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    if api_key:
+        req.add_header("Authorization", "Bearer " + api_key)
+
+    # LM Studio devuelve 400 "Model reloaded." / 503 transitorios si el chat
+    # llega mientras el modelo (re)carga — se reintenta en vez de abortar.
+    import time
+    for intento in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            dl = detail.lower()
+            transitorio = e.code == 503 or (
+                e.code == 400 and any(s in dl for s in (
+                    "reload", "unload", "loading", "no model")))
+            if transitorio and intento < 3:
+                print(f"[clara_reason] ⚠ LM Studio {e.code} transitorio "
+                      f"({detail.strip()}); reintento {intento}/2 en 10s...",
+                      file=sys.stderr)
+                time.sleep(10)
+                continue
+            raise SystemExit(f"[clara_reason] LM Studio HTTP {e.code}: {detail}")
+        except (urllib.error.URLError, OSError) as e:
+            # URLError = no conecta; OSError cubre RemoteDisconnected y demás
+            # cortes a media petición (server caído/reiniciado).
+            razon = getattr(e, "reason", e)
+            raise SystemExit(
+                f"[clara_reason] Se perdió la conexión con LM Studio en "
+                f"{host} ({razon}). ¿Está corriendo el server (Developer → "
+                "Start Server) y con un modelo cargado?")
+    choices = resp.get("choices") or []
+    if not choices or "message" not in choices[0]:
+        raise SystemExit(
+            "[clara_reason] Respuesta de LM Studio sin 'choices' — payload: "
+            f"{json.dumps(resp, ensure_ascii=False)[:400]}")
+    return choices[0]["message"].get("content", "")
+
+
+ENGINES = {"ollama": ollama_chat, "lmstudio": lmstudio_chat}
+
+
+def _strip_think(raw):
+    """Quita el bloque <think>...</think> que emiten los modelos razonadores
+    (Qwen 3.5 con thinking ON). Sin cierre, corta todo hasta el final."""
+    if not isinstance(raw, str) or "<think>" not in raw:
+        return raw
+    ini = raw.find("<think>")
+    fin = raw.find("</think>")
+    resto = raw[fin + len("</think>"):] if fin != -1 else ""
+    return (raw[:ini] + resto).strip()
+
+
 def _try_parse_json(raw):
-    """Parsea JSON tolerando envoltura ```json. Devuelve dict o None."""
+    """Parsea JSON tolerando envoltura ```json y <think> de razonadores.
+    Devuelve dict o None."""
+    raw = _strip_think(raw)
     cands = [raw]
     try:
         cands.append(raw.strip().removeprefix("```json").removeprefix("```")
@@ -466,8 +589,8 @@ def _try_parse_json(raw):
 
 
 def chat_json(host, api_key, model, messages, images=None, schema=None,
-              is_local=False, retries=2):
-    """ollama_chat + parse robusto con reintentos. Devuelve (dict, raw).
+              is_local=False, retries=2, engine="ollama", timeout=300):
+    """chat del engine + parse robusto con reintentos. Devuelve (dict, raw).
 
     1er intento determinista (temperature 0 si hay schema). Si el parse falla,
     REINTENTA re-enviando los mismos mensajes MÁS la respuesta mala + un pedido de
@@ -476,18 +599,24 @@ def chat_json(host, api_key, model, messages, images=None, schema=None,
     solo aborta tras agotar los reintentos.
     """
     temp = 0.0 if schema is not None else 0.3
+    chat = ENGINES[engine]
     msgs = list(messages)
     last_raw = ""
     for intento in range(retries + 1):
-        raw = ollama_chat(host, api_key, model, msgs, images=images,
-                          schema=schema, is_local=is_local, temperature=temp)
+        raw = chat(host, api_key, model, msgs, images=images,
+                   schema=schema, is_local=is_local, temperature=temp,
+                   timeout=timeout)
         last_raw = raw
         obj = _try_parse_json(raw)
         if obj is not None:
             return obj, raw
         if intento < retries:
+            # El snippet crudo va al warning: diagnosticar SIN re-correr minutos
+            # de inferencia (una respuesta vacía delata p.ej. un razonador que
+            # gastó todo en reasoning_content).
             print(f"[clara_reason] ⚠ respuesta no-JSON (intento {intento + 1}/"
-                  f"{retries + 1}); reintento pidiendo JSON válido...",
+                  f"{retries + 1}): {(raw or '<vacía>')[:200]!r}\n"
+                  "  reintento pidiendo JSON válido...",
                   file=sys.stderr)
             msgs = list(messages) + [
                 {"role": "assistant", "content": (raw or "")[:2000]},
@@ -613,7 +742,7 @@ def regrabar_confianza(data, scouting):
 def main():
     ap = argparse.ArgumentParser(
         description="CLARA-REASON: razona sobre las metricas de CLARA-CV con "
-                    "Ollama (local/cloud), sin Gemini.")
+                    "un LLM local (LM Studio u Ollama), sin Gemini.")
     ap.add_argument("scouting_json",
                     help="scouting_data.json de CLARA-CV (si existe el "
                          "*_enriched.json hermano de touch_machine, se usa "
@@ -623,9 +752,13 @@ def main():
                          "glm-4.6:cloud, gpt-oss:120b; local: qwen2.5, llama3.1. "
                          "Con --keyframes DEBE ser un modelo de VISIÓN explícito.")
     ap.add_argument("--local", action="store_true",
-                    help="usa el server local (localhost:11434) sin API key")
+                    help="usa el server local de OLLAMA (localhost:11434)")
+    ap.add_argument("--lmstudio", action="store_true",
+                    help="usa LM STUDIO (localhost:1234, API OpenAI-style). "
+                         "Sin --model toma el modelo YA CARGADO en el server.")
     ap.add_argument("--host", default=None,
-                    help="override del host de Ollama (si no, $OLLAMA_HOST)")
+                    help="override del host (si no: $LMSTUDIO_HOST con "
+                         "--lmstudio, $OLLAMA_HOST en el resto)")
     ap.add_argument("--keyframes", type=int, default=0, metavar="N",
                     help="HIBRIDO: adjunta N frames del video (requiere --video "
                          "y un MODELO DE VISION explícito en --model)")
@@ -640,21 +773,51 @@ def main():
                     help="roster.json {players:{num:nombre}} para etiquetar "
                          "los toques con dorsal/nombre (requiere que la "
                          "corrida de clara haya usado --identify)")
+    ap.add_argument("--timeout", type=int, default=300, metavar="S",
+                    help="segundos de espera por respuesta del LLM (default "
+                         "300; súbelo para razonadores lentos con thinking ON)")
     ap.add_argument("--out", default=None, help="ruta de salida del JSON")
     args = ap.parse_args()
 
     model_explicit = args.model is not None
-    model = args.model or DEFAULT_MODEL
 
-    host = (args.host or os.environ.get("OLLAMA_HOST")
-            or (DEFAULT_LOCAL_HOST if args.local else DEFAULT_CLOUD_HOST))
-    api_key = None if args.local else os.environ.get("OLLAMA_API_KEY")
-    if not args.local and not api_key and "localhost" not in host:
-        # Antes solo avisaba y seguía hacia un 401 críptico de la API.
-        raise SystemExit(
-            "[clara_reason] ✗ Host cloud sin OLLAMA_API_KEY. Exporta la clave "
-            "(setx OLLAMA_API_KEY ... / export OLLAMA_API_KEY=...) o corre "
-            "con --local contra tu servidor de Ollama.")
+    if args.lmstudio:
+        engine = "lmstudio"
+        host = (args.host or os.environ.get("LMSTUDIO_HOST")
+                or DEFAULT_LMSTUDIO_HOST)
+        api_key = None  # LM Studio local no pide clave
+        model, tipo = (args.model, None) if model_explicit \
+            else lmstudio_modelo_cargado(host)
+        if model is None:
+            raise SystemExit(
+                f"[clara_reason] ✗ LM Studio en {host} no reporta ningún "
+                "modelo CARGADO. Carga uno en el server (o pásalo con "
+                "--model para que LM Studio lo cargue al vuelo).")
+        if not model_explicit:
+            print(f"[clara_reason] LM Studio: usando el modelo cargado "
+                  f"'{model}' (tipo={tipo})")
+            if args.keyframes and tipo != "vlm":
+                raise SystemExit(
+                    f"[clara_reason] ✗ --keyframes: el modelo cargado "
+                    f"'{model}' es de TEXTO según LM Studio (type={tipo}); "
+                    "no puede mirar imágenes. Carga un modelo de visión "
+                    "(p.ej. gemma-4-12b) o pásalo con --model.")
+            # Detectado y validado contra el server: cuenta como explícito
+            # para el gate genérico de visión.
+            model_explicit = True
+    else:
+        engine = "ollama"
+        model = args.model or DEFAULT_MODEL
+        host = (args.host or os.environ.get("OLLAMA_HOST")
+                or (DEFAULT_LOCAL_HOST if args.local else DEFAULT_CLOUD_HOST))
+        api_key = None if args.local else os.environ.get("OLLAMA_API_KEY")
+        if not args.local and not api_key and "localhost" not in host:
+            # Antes solo avisaba y seguía hacia un 401 críptico de la API.
+            raise SystemExit(
+                "[clara_reason] ✗ Host cloud sin OLLAMA_API_KEY. Exporta la "
+                "clave (setx OLLAMA_API_KEY ... / export OLLAMA_API_KEY=...), "
+                "corre con --local contra tu Ollama, o usa --lmstudio "
+                "contra LM Studio.")
     if args.keyframes and not args.video:
         raise SystemExit(
             "[clara_reason] ✗ --keyframes necesita --video (de dónde sacar "
@@ -693,17 +856,20 @@ def main():
         prompt = PROMPT_TMPL.format(metrics=metrics_json)
         modo = "hibrido" if images else "metricas"
 
-    print(f"[clara_reason] Razonando con {model} en {host} (modo={modo})...")
+    print(f"[clara_reason] Razonando con {model} en {host} "
+          f"(engine={engine}, modo={modo})...")
     # Structured outputs (schema) SOLO para host local en el modo MÉTRICAS base
     # (Ollama Cloud rechaza format=schema; destilación/híbrido usan otra forma).
-    is_local = bool(args.local) or "localhost" in host or "127.0.0.1" in host
+    is_local = (bool(args.local) or args.lmstudio
+                or "localhost" in host or "127.0.0.1" in host)
     schema = _reason_schema() if (is_local and vlm is None and not images) else None
     try:
         scouting, raw = chat_json(
             host, api_key, model,
             [{"role": "system", "content": SYSTEM},
              {"role": "user", "content": prompt}],
-            images=images or None, schema=schema, is_local=is_local)
+            images=images or None, schema=schema, is_local=is_local,
+            engine=engine, timeout=args.timeout)
     finally:
         # Los keyframes son temporales (se escriben junto al video); sin esto
         # se acumulaban _kf_*.jpg en cada corrida con --keyframes.
@@ -742,7 +908,7 @@ def main():
         "source": "CLARA-REASON",
         "clip_id": data.get("video", src.stem),
         "metadata": {
-            "engine": "ollama",
+            "engine": engine,
             "model": model,
             "host": host,
             "modo": modo,
