@@ -47,3 +47,13 @@
 ## Hallazgo condicional (2026-07-07)
 
 - imgsz 640 es seguro SOLO con bbox mediana >220px (vistas cercanas: Tokio 7.8 y Kyoto 6.4 jugadoras simultáneas de 6 esperadas). En vistas de tilt alto degrada cobertura (Athenas 5.0, GoldenCUU 4.0) — MEDIDO: +27% detecciones a 960. Regla: medir bboxes del video antes de elegir imgsz. Athenas/GoldenCUU quedan candidatas a re-run a 960.
+
+## A/B PP-OCRv5 vs cascada (2026-07-07, medido — PR #67)
+
+Sobre 90 crops reales (embudo Tokio): PARSeq 49ms / PP-OCRv5 79ms / GLM
+2,634ms por crop. Consistencia por track: GLM es el ÚNICO que converge fuerte
+(t8: '44'×4/9 con conf 1.00); PP-OCR da confianzas 0.14-0.35 en crops
+difíciles y discrepa de GLM donde importa. VEREDICTO: PP-OCR NO reemplaza la
+cascada ni mejora el pre-filtro (49→79ms sin ganancia de convergencia). La
+palanca del OCR sigue siendo GLM→Vulkan/GGUF o selección de crops de calidad
+en línea. Crudos: out/scout_134010/ppocr_ab_test.json.
