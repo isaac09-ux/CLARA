@@ -22,7 +22,7 @@
 | # | Optimización | Estado | Ganancia estimada | Costo |
 |---|---|---|---|---|
 | 7 | `--vballnet-stride 2` (balón cada 2do frame; el Kalman interpola a 60fps) | 🟡 en `lanzar_run_optimizado.ps1`, por medir | ~15-20% | flag |
-| 8 | Flujo óptico del `--track-court` cada 2do frame | ✅ APLICADA (PR #65), por medir en batalla | ~10-15% | hecho |
+| 8 | Flujo óptico del `--track-court` cada 2do frame | ✅ APLICADA y MEDIDA en batalla: run 960+palancas dio 1.36 fps sostenidos donde 960 solo daría ~0.9 (recuperación ~40-50% del combo #7+#8+#9+#13) | ~10-15% | hecho |
 | 9 | OMP 6 → 8 hilos | 🟡 en `lanzar_run_optimizado.ps1`, por medir | ~5% | env |
 | 10 | Re-encode de proxies SDR a 30fps para análisis — POR VALIDAR: afecta ByteTrack/balón | ⬜ | hasta ~2x | experimento |
 | 11 | GLM-OCR cuantizado | ❌ INT8 torchao YA probado en este CPU: MÁS LENTO (sin kernels INT8; cuantizar visión rompe OCR — ver jersey_id.py). Camino vivo: GGUF/Vulkan en LM Studio (con Isaac) | OCR 3-5x si Vulkan | investigación |
