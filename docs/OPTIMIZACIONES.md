@@ -1,0 +1,42 @@
+# Inventario de optimizaciones — cazadas en hardware chico
+
+> Filosofía: CLARA corre en fierro modesto A PROPÓSITO. La lentitud es el
+> microscopio: aquí duele (y se ve) lo que en una GPU grande se pagaría como
+> factura invisible. Cada entrada lleva impacto MEDIDO, no adivinado.
+> Referencia de hardware: Ryzen 5 5625U (6C/12T), Radeon iGPU (DirectML),
+> 15.3 GB RAM, video 1080p60 ~10 min (~35k frames).
+
+## Aplicadas (2026-07-05/06)
+
+| # | Optimización | Antes → Después | Dónde |
+|---|---|---|---|
+| 1 | Tope de hilos BLAS/OMP era 2 fijo | 2-3 → 9.1 núcleos efectivos | `device_utils.setup_runtime_env` (`CLARA_CPU_THREADS`) |
+| 2 | onnxruntime CPU pisaba a -directml (DML muerto) | VballNet/RTMPose de CPU → iGPU | receta en `requirements.txt` |
+| 3 | OCR de jersey corría en CADA muestra (`--id-stride 1`) | id-stride 12: ~0.33 → ~1.0 fps equiv. | flag CLI |
+| 4 | YOLO a imgsz 1280 en CPU | imgsz 640: ~2x en detección (vista lateral aguanta: jugadoras 200-300px) | flag CLI |
+| 5 | Sin observabilidad de avance (stdout bufferizado) | `progress.json` + log flusheado — habilitó TODO el tuning | `clara.py` loop |
+| 6 | Combo 3+4 sin pose | 0.33 → 2.45-2.65 fps (7-8x) | receta de runs |
+
+## Identificadas, pendientes de aplicar
+
+| # | Optimización | Ganancia estimada | Costo |
+|---|---|---|---|
+| 7 | `--vballnet-stride 2` (balón cada 2do frame; el Kalman interpola a 60fps) | ~15-20% | flag existente, sin código |
+| 8 | Flujo óptico del `--track-court` cada 2do frame (la cámara se mueve lento; reusar H del frame previo) | ~10-15% en runs con track-court | cambio chico en `clara.py` |
+| 9 | OMP 6 → 8 hilos (dejamos margen de sistema) | ~5% | env var |
+| 10 | Re-encode de proxies SDR a 30fps para análisis (¿el tracking necesita 60?) — POR VALIDAR: afecta ByteTrack/balón | hasta ~2x | experimento controlado |
+| 11 | GLM-OCR: cuantizar / ONNX-DML (hoy torch CPU, 3-5s/crop difícil) | OCR ~3-5x | investigación |
+| 12 | Batch de crops OCR (hoy uno por uno) | menor | `jersey_id` |
+
+## Qué cambia con hardware grande (anotado, NO es la respuesta a la lentitud)
+
+- GPU discreta: YOLO/SAM/GLM a GPU → runs de ~6h pasan a ~20-30 min.
+- Los ítems 1-9 SIGUEN valiendo ahí: son eficiencia estructural, no parches
+  — en GPU se traducen en más streams paralelos / menor costo por partido.
+
+## Método
+
+1. Medir con `progress.json` (fps efectivos) antes y después de cada palanca.
+2. Un cambio a la vez; validar calidad (dorsales/toques/quality_score) además
+   de velocidad — velocidad que degrada datos no es optimización.
+3. Documentar aquí con números; lo no medido no se anota como logro.

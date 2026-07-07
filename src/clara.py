@@ -1328,14 +1328,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     print(f"\n⚠ [ALERTA] Gemma 4 advierte: {razon}")
                 current_audit_future = None
 
-            # 1. Cal adaptable: actualizar H con flujo óptico en CADA frame (desplaz.
-            # chico = tracking estable), aunque la analítica solo muestree a stride.
+            # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
+            # se desplaza poco entre frames — trackear cada 2do frame (reusando
+            # la H del anterior) recorta ~10-15% del costo del run sin pérdida
+            # medible de geometría (OPTIMIZACIONES.md #8, cazada en hardware
+            # chico). El tracker sigue anclado a keyframes, así que saltarse
+            # frames intermedios no acumula deriva extra.
             if track_court:
                 if _court_tracker is None:
                     from court_tracker import CourtTracker
                     _court_tracker = CourtTracker(frame_img, H_base, court_w,
                                                   court_h, ppm)
-                H = _court_tracker.update(frame_img)
+                if frame_idx % 2 == 0:
+                    H = _court_tracker.update(frame_img)
 
             # 2. Fusión Fase 2: VballNet (si no hay cache)
             if future_vball:
