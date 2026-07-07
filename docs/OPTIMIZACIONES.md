@@ -26,7 +26,7 @@
 | 9 | OMP 6 → 8 hilos | 🟡 en `lanzar_run_optimizado.ps1`, por medir | ~5% | env |
 | 10 | Re-encode de proxies SDR a 30fps para análisis — POR VALIDAR: afecta ByteTrack/balón | ⬜ | hasta ~2x | experimento |
 | 11 | GLM-OCR cuantizado | ❌ INT8 torchao YA probado en este CPU: MÁS LENTO (sin kernels INT8; cuantizar visión rompe OCR — ver jersey_id.py). Camino vivo: GGUF/Vulkan en LM Studio (con Isaac) | OCR 3-5x si Vulkan | investigación |
-| 11b | PARSeq GRANDE (menos escaladas a GLM: quality→speed) | 🟡 arnés `bench_ocr_parseq.py` listo, corre con CPU libre | cascada ~2x si acepta más | benchmark |
+| 11b | PARSeq GRANDE | ❌ MEDIDO 2026-07-07: acepta 6.7% vs 4.4% del small — GLM carga con ~95% igual; ahorro 1.5% (389→383 s/100 crops). La palanca real: GLM-Vulkan o selección de crops en línea | — | descartada |
 | 12 | Batch de crops OCR (hoy uno por uno) | ⬜ scoped | menor | `jersey_id` |
 | 13 | VballNet FP16 para iGPU DML (INT8 no acelera en 780M-class, sin S8S8) | 🟡 convertido (`*_fp16.onnx`, 144KB), veredicto pixel-a-pixel pendiente | balón ~1.5-2x en iGPU | hecho conversión |
 
@@ -42,3 +42,8 @@
 2. Un cambio a la vez; validar calidad (dorsales/toques/quality_score) además
    de velocidad — velocidad que degrada datos no es optimización.
 3. Documentar aquí con números; lo no medido no se anota como logro.
+
+
+## Hallazgo condicional (2026-07-07)
+
+- imgsz 640 es seguro SOLO con bbox mediana >220px (vistas cercanas: Tokio 7.8 y Kyoto 6.4 jugadoras simultáneas de 6 esperadas). En vistas de tilt alto degrada cobertura (Athenas 5.0, GoldenCUU 4.0) — MEDIDO: +27% detecciones a 960. Regla: medir bboxes del video antes de elegir imgsz. Athenas/GoldenCUU quedan candidatas a re-run a 960.
