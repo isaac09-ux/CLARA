@@ -19,14 +19,16 @@
 
 ## Identificadas, pendientes de aplicar
 
-| # | Optimización | Ganancia estimada | Costo |
-|---|---|---|---|
-| 7 | `--vballnet-stride 2` (balón cada 2do frame; el Kalman interpola a 60fps) | ~15-20% | flag existente, sin código |
-| 8 | Flujo óptico del `--track-court` cada 2do frame (la cámara se mueve lento; reusar H del frame previo) | ~10-15% en runs con track-court | cambio chico en `clara.py` |
-| 9 | OMP 6 → 8 hilos (dejamos margen de sistema) | ~5% | env var |
-| 10 | Re-encode de proxies SDR a 30fps para análisis (¿el tracking necesita 60?) — POR VALIDAR: afecta ByteTrack/balón | hasta ~2x | experimento controlado |
-| 11 | GLM-OCR: cuantizar / ONNX-DML (hoy torch CPU, 3-5s/crop difícil) | OCR ~3-5x | investigación |
-| 12 | Batch de crops OCR (hoy uno por uno) | menor | `jersey_id` |
+| # | Optimización | Estado | Ganancia estimada | Costo |
+|---|---|---|---|---|
+| 7 | `--vballnet-stride 2` (balón cada 2do frame; el Kalman interpola a 60fps) | 🟡 en `lanzar_run_optimizado.ps1`, por medir | ~15-20% | flag |
+| 8 | Flujo óptico del `--track-court` cada 2do frame | ✅ APLICADA (PR #65), por medir en batalla | ~10-15% | hecho |
+| 9 | OMP 6 → 8 hilos | 🟡 en `lanzar_run_optimizado.ps1`, por medir | ~5% | env |
+| 10 | Re-encode de proxies SDR a 30fps para análisis — POR VALIDAR: afecta ByteTrack/balón | ⬜ | hasta ~2x | experimento |
+| 11 | GLM-OCR cuantizado | ❌ INT8 torchao YA probado en este CPU: MÁS LENTO (sin kernels INT8; cuantizar visión rompe OCR — ver jersey_id.py). Camino vivo: GGUF/Vulkan en LM Studio (con Isaac) | OCR 3-5x si Vulkan | investigación |
+| 11b | PARSeq GRANDE (menos escaladas a GLM: quality→speed) | 🟡 arnés `bench_ocr_parseq.py` listo, corre con CPU libre | cascada ~2x si acepta más | benchmark |
+| 12 | Batch de crops OCR (hoy uno por uno) | ⬜ scoped | menor | `jersey_id` |
+| 13 | VballNet FP16 para iGPU DML (INT8 no acelera en 780M-class, sin S8S8) | 🟡 convertido (`*_fp16.onnx`, 144KB), veredicto pixel-a-pixel pendiente | balón ~1.5-2x en iGPU | hecho conversión |
 
 ## Qué cambia con hardware grande (anotado, NO es la respuesta a la lentitud)
 
