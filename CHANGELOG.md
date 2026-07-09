@@ -1,5 +1,54 @@
 # Changelog
 
+## 2026-07-05 → 2026-07-08 — Torneo ISSSTE de punta a punta (PRs #61-#68)
+
+Primer torneo real procesado completo: **5 videos → CLARA → dorsales → LUCIA →
+agente respondiendo**. Entregable en `out/torneo_2026-07-05/` (REPORTE con
+hallazgos de coach, bitácora, artefactos, zip).
+
+### Added
+- **Aduana de video automática** (`video_preprocessor.py` + gate en `clara.py`):
+  detecta HDR10 (BT.2020/PQ) y genera proxy SDR tonemapeado (zscale+hable) —
+  OpenCV decodificaba los originales lavados. `--no-preprocess` para saltar.
+- **Adaptador LM Studio** en `clara_reason.py` (`--lmstudio`): auto-detección
+  del modelo cargado, structured output, reintentos ante recargas JIT.
+- **MIRA lateral**: red en los 4 lados (near/far/left/right) con rotación
+  propia del mapeo, mini-mapa de orientación clickeable y galería de frames —
+  los videos reales se graban desde gradas (banda), no desde el fondo.
+- **Auto-cal por líneas de color** (`scratchpad/cal_por_lineas.py`, Motor C):
+  máscara HSV amarilla en cascada + Hough + intersecciones analíticas. Recetas
+  del gimnasio ISSSTE documentadas (vóley amarillo/basket blanco, central
+  blanca como ancla de red, cuerda tensora y reflejos como trampas).
+- **Marcador de progreso**: `out/<run>/progress.json` cada 2s (frame, pct,
+  fps efectivo, ETA) + log flusheado — habilitó todo el tuning posterior.
+- **`docs/OPTIMIZACIONES.md`**: inventario de perf con impacto MEDIDO
+  (filosofía: el hardware chico es el microscopio). 6 palancas aplicadas
+  (0.33 → 2.6 fps acumulado), condicionales documentadas y derrotas incluidas
+  (GLM-int8, PARSeq grande, PP-OCRv5 — todas medidas antes de descartar).
+- **`scratchpad/reid_offline.py`**: re-identificación offline por crops de
+  CALIDAD sobre raw_tracks — complementa (no compite con) la identificación
+  en línea; el flujo ganador es en-línea + refuerzo offline.
+- **`scratchpad/lanzar_run_optimizado.ps1`**: lanzador desacoplado con todas
+  las palancas (vballnet-stride 2, OMP 8, VballNet FP16 iGPU, track-court 30Hz).
+- Docs de continuidad: `docs/RESUME_2026-07-07.md` (estado canónico) y
+  `docs/HANDOFF_IA_2026-07-07.md` (para retomar sin contexto).
+
+### Fixed
+- **BUG HISTÓRICO del OCR**: `valid_persons` solo se poblaba con pose/ViT →
+  `--identify` sin pose daba **0 dorsales EN SILENCIO** (la razón de que los
+  clips de validación "funcionaran" y los videos reales no). Fix de 1 línea
+  (`or identifier`); la identificación en línea pasó a 6-9 dorsales/equipo.
+- Deadlock de ffmpeg en el preprocessor (stderr=PIPE sin drenar).
+- Tope de hilos BLAS fijo en 2 → núcleos físicos (2.5→9.1 efectivos,
+  override `CLARA_CPU_THREADS`).
+- onnxruntime CPU pisando a -directml (receta en requirements.txt).
+
+### Changed
+- `--track-court` (cal adaptable por flujo óptico) ahora trackea cada 2do
+  frame (~10-15% menos costo, sin deriva — ancla a keyframes).
+- Regla de `--imgsz` CONDICIONAL medida: 640 solo con bbox mediana >220px;
+  en vistas de tilt alto 960 da +27% de detecciones.
+
 ## Unreleased
 
 - **Hardening del Kalman del balón: limpieza, invariantes y cierre validado con
