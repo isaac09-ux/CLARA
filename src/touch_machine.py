@@ -384,6 +384,58 @@ def group_into_rallies(touches, fps, gap_seconds=RALLY_GAP_SECONDS):
     return rallies
 
 
+# ─── Fase C1 (Minerva, 2026-07-08): labels FIVB geométricos, solo los seguros ──
+# Heurística por POSICIÓN, no clasificador ML: el primer toque del rally
+# ejecutado desde la zona de saque (a menos de SERVE_ZONE_M de una línea de
+# fondo) es un saque; el toque SIGUIENTE por OTRA jugadora es la recepción.
+# Todo lo demás queda SIN label (la cascada de LUCIA sigue con su heurística
+# de secuencia) — mejor pocos labels ciertos que muchos inventados. Cada label
+# lleva label_source='heuristic_pos' para que aguas abajo se sepa su origen.
+# VALIDAR contra touch_gt antes de creerse (los encuadres amateur a veces
+# dejan la línea de fondo fuera de cámara: entonces esto NO etiqueta nada).
+SERVE_ZONE_M = 2.5
+
+
+def label_touches_geometricos(touches, court_size, net_y=None):
+    court_w, court_l = court_size
+    # ¿Qué extremos son LÍNEA DE FONDO? En cancha completa (court_l > 9.5),
+    # ambos. En MEDIA cancha uno de los extremos es la RED (net_y de la
+    # calibración: 0 en los mapeos laterales, court_l en el 'near' histórico)
+    # — etiquetar saques pegados a la red sería veneno. Sin net_y en media
+    # cancha: no se etiqueta nada (honestidad > cobertura).
+    if court_l > 9.5:
+        fondos = [0.0, court_l]
+    elif net_y is not None:
+        fondos = [court_l if float(net_y) <= court_l / 2 else 0.0]
+    else:
+        return 0
+    n = 0
+    por_rally = defaultdict(list)
+    for t in touches:
+        if t.get("rally_id") is not None:
+            por_rally[t["rally_id"]].append(t)
+    for rally in por_rally.values():
+        rally.sort(key=lambda t: t.get("seq_in_rally", 0))
+        primero = rally[0]
+        cy = primero.get("court_y")
+        if cy is None:
+            continue
+        cerca_fondo = any(abs(cy - f) <= SERVE_ZONE_M for f in fondos)
+        if not cerca_fondo:
+            continue
+        primero["label"] = "serve"
+        primero["label_source"] = "heuristic_pos"
+        n += 1
+        if len(rally) > 1:
+            segundo = rally[1]
+            if (segundo.get("track_id") is not None
+                    and segundo.get("track_id") != primero.get("track_id")):
+                segundo["label"] = "reception"
+                segundo["label_source"] = "heuristic_pos"
+                n += 1
+    return n
+
+
 def _finalize_rally(touches_in_rally, rid, fps):
     by_player = defaultdict(int)
     for t in touches_in_rally:
@@ -591,6 +643,15 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
 
     rallies = group_into_rallies(touches, fps)
     print(f"▸ rallies:  {len(rallies)}")
+
+    # net_y: top-level (runs nuevos) o dentro de calibration (compat)
+    net_y = data.get("net_y")
+    if net_y is None:
+        net_y = (data.get("calibration") or {}).get("net_y")
+    n_labels = label_touches_geometricos(touches, court_size, net_y=net_y)
+    if n_labels:
+        print(f"▸ labels geométricos (C1): {n_labels} serve/reception "
+              f"(label_source=heuristic_pos)")
 
     data["touch_machine_version"] = VERSION
     data["touches"] = touches
