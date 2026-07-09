@@ -1816,6 +1816,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "samples_processed": samples_processed,
         "court_size_m": [court_w, court_h],
         "half_court": half_court,
+        # net_y de la calibración: los post-procesadores lo necesitan para
+        # geometría de saque (touch_machine C1 — sin él, en media cancha no
+        # se sabe qué extremo es la RED y no se etiqueta nada, a propósito)
+        "net_y": net_y,
         # 3 ejes ortogonales (ruleset/encuadre, NO geometría) — auto-descriptivo
         # para reportes y trazabilidad: qué categoría/conteo se usó.
         "category": category,
