@@ -57,3 +57,20 @@ difíciles y discrepa de GLM donde importa. VEREDICTO: PP-OCR NO reemplaza la
 cascada ni mejora el pre-filtro (49→79ms sin ganancia de convergencia). La
 palanca del OCR sigue siendo GLM→Vulkan/GGUF o selección de crops de calidad
 en línea. Crudos: out/scout_134010/ppocr_ab_test.json.
+
+## Prototipos de canibalización (2026-07-09, medidos)
+
+- **volleyball_analytics (YOLOv8 6 acciones)**: NEGATIVO en nuestro footage —
+  0 detecciones de acción sobre frames de toques reales (full-frame Y crops,
+  conf hasta 0.05). Brecha de dominio fatal: broadcast profesional cerrado vs
+  amateur lateral ancho. Camino C2 real: fine-tune con footage propio
+  (VolleyVision como cantera) o juez visual post-GPU. El gamestate (VideoMAE
+  957MB) queda SIN probar (mismo riesgo, costo CPU alto).
+- **sportsreid OSNet_x1_0 (re-id, checkpoint SoccerNet)**: DIRECCIONAL pero no
+  concluyente — la #21 de Kyoto-p1 vs p2 da la similitud MAS ALTA de todos los
+  pares (0.614, rank 1/6) pero el margen sobre el mejor control (0.575, la #1
+  del mismo equipo) no supera el umbral prerregistrado (+0.05). Causa: el
+  uniforme domina el embedding; distinguir COMPANERAS es lo dificil. El modelo
+  si corre comodo en CPU (2.2M params). Siguiente palanca: seleccion de crops
+  por CALIDAD (grandes/quietos, como reid_offline) + matching por mejor-par en
+  vez de media-de-medias. Script: scratchpad/proto_reid_cruzado.py.
