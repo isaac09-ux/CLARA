@@ -402,13 +402,17 @@ def render_video(data, out_path, fps=None, scale_px_per_m=SCALE_PX_PER_M):
 
 # ─── Heatmap de densidad (scouting) ─────────────────────────────────────────
 
-def render_heatmap(data, out_path=None, source="ball", scale_px_per_m=SCALE_PX_PER_M):
+def render_heatmap(data, out_path=None, source="ball", scale_px_per_m=SCALE_PX_PER_M,
+                   track_ids=None):
     """Heatmap cenital de densidad sobre la cancha (zonas de ataque/recepción).
 
     Acumula posiciones del balón (source='ball') o de las jugadoras
     (source='players') en una rejilla, la suaviza y la pinta con colormap sobre
     el dibujo de la cancha. Útil para ver dónde se concentra el juego. Devuelve
-    la imagen BGR; si out_path, la guarda como PNG."""
+    la imagen BGR; si out_path, la guarda como PNG.
+
+    `track_ids` (fase M3 de Minerva, 2026-07-08): con source='players', filtra
+    a esos tracks — heatmap POR JUGADORA (rival por dorsal). None = todas."""
     court_w, court_l, half, net_y = _court_dims(data)
     base_canvas, world_to_px = draw_court([court_w, court_l], scale_px_per_m,
                                           half, net_y)
@@ -417,7 +421,10 @@ def render_heatmap(data, out_path=None, source="ball", scale_px_per_m=SCALE_PX_P
     # Junta posiciones válidas en coords de cancha.
     pts = []
     if source == "players":
-        for _, samples in _iter_track_samples(data):
+        quiero = set(track_ids) if track_ids is not None else None
+        for tid, samples in _iter_track_samples(data):
+            if quiero is not None and tid not in quiero:
+                continue
             for s in samples:
                 if s.get("court_x") is not None and s.get("court_y") is not None:
                     pts.append((s["court_x"], s["court_y"]))
