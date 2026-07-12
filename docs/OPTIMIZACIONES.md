@@ -74,3 +74,21 @@ en línea. Crudos: out/scout_134010/ppocr_ab_test.json.
   si corre comodo en CPU (2.2M params). Siguiente palanca: seleccion de crops
   por CALIDAD (grandes/quietos, como reid_offline) + matching por mejor-par en
   vez de media-de-medias. Script: scratchpad/proto_reid_cruzado.py.
+
+## Sustrato biomecánico — hallazgos de la aduana (2026-07-12, medidos)
+
+Cadena construida: pose quirúrgica en toques (2,635 poses/12min) → vocabulario
+v1 (4 métricas geométricas) → ADUANA de doble compuerta (momento: dist balón
+<=1.5m; identidad: OSNet rank-1 vs galerías por dorsal). En Athenas purgó 95
+momentos muertos + 24 cuerpos ajenos de 273 contactos.
+
+Hallazgos que definen el techo actual:
+1. La atribución de identidad al contacto es el eslabón débil (QC de VANESA:
+   esqueletos perfectos sobre cuerpos equivocados) — la aduana lo mitiga pero
+   deja pocas muestras verificadas (galerías requieren conf>=0.7).
+2. SESGO DEL DETECTOR DE TOQUES: por umbral de aceleración, ve contactos
+   DUROS; la colocada (el toque más suave) queda sub-representada — VANESA
+   acomodadora dio 16% manos-arriba en verificados y NO es error de pose ni
+   de timing (probado en ±5 frames): es la muestra. El vocabulario mide
+   "contactos detectables", no todos. Camino: fusión de audio (onsets suaves)
+   o deflexión de trayectoria del balón para recuperar toques suaves.

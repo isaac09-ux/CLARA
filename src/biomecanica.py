@@ -99,8 +99,22 @@ def procesar(scout_dir):
               f"pose_en_toques primero")
         return None
     datos = json.loads(src.read_text(encoding="utf-8"))
+
+    # ADUANA (si corrió): solo contactos con momento real e identidad
+    # verificada entran al vocabulario — el sustrato manda (QC de VANESA).
+    aduana_path = scout / "identidad_contactos.json"
+    aprobados = None
+    if aduana_path.exists():
+        ad = json.loads(aduana_path.read_text(encoding="utf-8"))
+        aprobados = {v["toque_idx"] for v in ad.get("veredictos", [])
+                     if str(v.get("veredicto", "")).startswith("aprobado")}
+        print(f"[biomecanica] aduana activa: {len(aprobados)} contactos "
+              f"aprobados de {len(ad.get('veredictos', []))}")
+
     por_contacto = []
     for p in datos.get("poses", []):
+        if aprobados is not None and p["toque_idx"] not in aprobados:
+            continue
         centro = (p.get("muestras") or {}).get("0") or (p.get("muestras") or {}).get(0)
         if not centro or not centro.get("usable", True):
             continue
