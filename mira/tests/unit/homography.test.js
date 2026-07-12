@@ -483,6 +483,44 @@ describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () 
     expect(pixelCornerOrder(true, "right")[0]).toBe("cercana_der");
   });
 
+  test("cancha COMPLETA lateral: rotación propia, red al centro, winding canónico", () => {
+    // El caso REAL de scouting (Isaac 2026-07-12): cámara desde las bandas
+    // (líneas largas), cancha completa, red vertical al centro.
+    // 1) rotación, no reflexión
+    const p00 = courtPointUV(false, 40, 0, 0, "lateral");
+    const p10 = courtPointUV(false, 40, 1, 0, "lateral");
+    const p01 = courtPointUV(false, 40, 0, 1, "lateral");
+    const ds = [p10[0] - p00[0], p10[1] - p00[1]];
+    const dt = [p01[0] - p00[0], p01[1] - p00[1]];
+    expect(ds[0] * dt[1] - ds[1] * dt[0]).toBeGreaterThan(0);
+    // 2) la red (s=1/2) cae a media profundidad del espacio-cancha (y=ch/2)
+    expect(courtPointUV(false, 40, 0.5, 0, "lateral")[1]).toBe(360); // 9m·40
+    // 3) cal completo: winding canónico + net explícita
+    const cal = buildCalibration({
+      points: [
+        { id: "cercana_izq", x: 0, y: 100 },
+        { id: "cercana_der", x: 200, y: 100 },
+        { id: "lejana_der", x: 200, y: 0 },
+        { id: "lejana_izq", x: 0, y: 0 },
+      ],
+      frameShape: [110, 210],
+      halfCourt: false,
+      netSide: "lateral",
+      videoReference: "lateral_completa.mp4",
+      ppm: 40,
+    });
+    expect(pixelCornerOrder(false, "lateral")[0]).toBe("lejana_izq");
+    expect(cal.pixel_corners[0]).toEqual([0, 0]);     // lejana_izq → TL
+    expect(cal.pixel_corners[1]).toEqual([0, 100]);   // cercana_izq → TR
+    expect(cal.net_side).toBe("lateral");
+    expect(cal.net_y).toBe(9);                        // 18 m / 2, en metros
+    expect(cal.court_size_m).toEqual([9, 18]);
+    // 4) el catálogo lateral trae red y ataques donde el video los ve
+    const ids = referencePoints(false, "lateral").map((p) => p.id);
+    expect(ids).toContain("central_cerca");
+    expect(ids).toContain("ataque_izq_cerca");
+  });
+
   test("net_y histórico se conserva con red cercana", () => {
     const cal = buildCalibration({
       points: [

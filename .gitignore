@@ -98,3 +98,5 @@ mira/public/clara/
 
 # Videos de scouting (GB, viven solo local)
 data/videos/
+mira/dev.log
+mira/dev.err

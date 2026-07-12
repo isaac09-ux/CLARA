@@ -54,7 +54,10 @@ export default function Calibrator({
   // MEDIA cancha: en qué extremo está la RED ("near" = línea cercana a la
   // cámara, "far" = al fondo). Cambia etiquetas Y geometría (la línea de
   // ataque va a 3 m de la red). El scouting real se graba con la red al fondo.
-  const [netSide, setNetSide] = useState("near");
+  // Default LATERAL: la mayoría de los videos del club se graban desde las
+  // gradas, del lado de las BANDAS (las líneas largas) — la vista profunda
+  // desde el fondo es la excepción, no la regla (Isaac, 2026-07-12).
+  const [netSide, setNetSide] = useState("lateral");
   // Se incrementa al cambiar el frame base (galería): el <canvas> depende de
   // esto para redibujar, porque imgRef es un ref y no dispara el efecto.
   const [frameVersion, setFrameVersion] = useState(0);
@@ -194,7 +197,8 @@ export default function Calibrator({
         if (cancelled || !s.active) return;
         setClaraSession(s);
         if (typeof s.halfCourt === "boolean") setHalfCourt(s.halfCourt);
-        if (s.netSide === "far" || s.netSide === "near") setNetSide(s.netSide);
+        if (["far", "near", "left", "right", "lateral"].includes(s.netSide))
+          setNetSide(s.netSide);
         if (s.frameUrl) {
           const resp = await fetch(s.frameUrl);
           const blob = await resp.blob();
@@ -651,6 +655,10 @@ export default function Calibrator({
   const changeCourt = (half) => {
     if (half === halfCourt) return;
     setHalfCourt(half);
+    // El netSide válido depende del tipo de cancha; al cambiar, cae al caso
+    // real más común: lateral (grabando desde las bandas), con la red a la
+    // derecha en media cancha.
+    setNetSide(half ? "right" : "lateral");
     setMarks([]);
     setDragId(null);
     setSelectedId("cercana_izq");
@@ -937,6 +945,31 @@ export default function Calibrator({
                 Media 9×9
               </button>
             </div>
+            {!halfCourt && (
+              <>
+                <div className="field" style={{ marginTop: 10 }}>
+                  <label>¿Desde dónde grabas?</label>
+                </div>
+                <div className="seg">
+                  <button
+                    className={netSide === "lateral" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("lateral")}
+                  >
+                    Banda (lateral) — lo normal
+                  </button>
+                  <button
+                    className={netSide !== "lateral" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("near")}
+                  >
+                    Fondo (profundo)
+                  </button>
+                </div>
+                <p className="muted tiny">
+                  Lateral = cámara del lado de las líneas LARGAS (gradas): la
+                  red se ve vertical al centro y los dos fondos a los lados.
+                </p>
+              </>
+            )}
             {halfCourt && (
               <>
                 <div className="field" style={{ marginTop: 10 }}>
@@ -1596,7 +1629,9 @@ export default function Calibrator({
  * Resuelve el "¿cuál esquina es la 1?" sin adivinar con el ángulo del video.
  */
 function CourtMap({ catalog, markById, selectedId, halfCourt, netSide, onSelect }) {
-  const lateralView = halfCourt && (netSide === "left" || netSide === "right");
+  const lateralView =
+    (halfCourt && (netSide === "left" || netSide === "right")) ||
+    (!halfCourt && netSide === "lateral");
   // Trapecio como LO VE LA CÁMARA:
   // - vista de fondo (far/near): cancha "a lo profundo" — angosta arriba.
   // - vista LATERAL (desde las gradas, el caso real): cancha PANORÁMICA — la
@@ -1622,9 +1657,10 @@ function CourtMap({ catalog, markById, selectedId, halfCourt, netSide, onSelect 
     <line key={key} className={cls}
           x1={xAt(s, 0)} y1={yAt(0)} x2={xAt(s, 1)} y2={yAt(1)} />
   );
-  // Red: media cancha → el lado elegido; completa → horizontal al centro.
-  const lateral = halfCourt && (netSide === "left" || netSide === "right");
-  const sRed = netSide === "left" ? 0 : 1;
+  // Red: media cancha lateral → el lado elegido; completa lateral →
+  // VERTICAL al centro; vistas profundas → horizontal.
+  const lateral = lateralView;
+  const sRed = !halfCourt ? 0.5 : netSide === "left" ? 0 : 1;
   const tRed = halfCourt ? (netSide === "far" ? 1 : 0) : 0.5;
   // Líneas de ataque (a 3 m de la red) según el catálogo vigente.
   const ataques = catalog.filter((c) => c.id.startsWith("ataque"));
@@ -1656,7 +1692,7 @@ function CourtMap({ catalog, markById, selectedId, halfCourt, netSide, onSelect 
         <text className="cmap-net-label" x={redLabelPos.x} y={redLabelPos.y}>
           RED
         </text>
-        {lateral && (
+        {lateral && halfCourt && (
           <text
             className="cmap-side-label"
             x={xAt(sRed === 0 ? 1 : 0, 0.5) + (sRed === 0 ? 2 : -2)}
@@ -1665,6 +1701,18 @@ function CourtMap({ catalog, markById, selectedId, halfCourt, netSide, onSelect 
           >
             FONDO
           </text>
+        )}
+        {lateral && !halfCourt && (
+          <>
+            <text className="cmap-side-label" x={xAt(0, 0.5) - 2}
+                  y={yAt(0.5)} textAnchor="end">
+              FONDO
+            </text>
+            <text className="cmap-side-label" x={xAt(1, 0.5) + 2}
+                  y={yAt(0.5)} textAnchor="start">
+              FONDO
+            </text>
+          </>
         )}
         {lateral && (
           <text className="cmap-side-label" x={100} y={yAt(0) + 10}
