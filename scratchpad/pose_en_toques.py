@@ -32,6 +32,9 @@ import numpy as np
 OFFSETS = (-5, 0, 5)      # frames alrededor del contacto
 MARGEN = 0.15             # expansión del bbox
 MIN_BBOX_H = 60           # crops más chicos no tienen pose confiable
+MIN_SCORE_FANTASMA = 0.35 # debajo de esto es pose de piso vacío: NI SE ESCRIBE
+MIN_SCORE_USABLE = 0.5    # la aduana del vocabulario (Isaac vio los fantasmas
+                          # de 0.22/0.24 en el QC: bbox sin cuerpo)
 
 ESQUELETO = [(5, 7), (7, 9), (6, 8), (8, 10), (5, 6), (5, 11), (6, 12),
              (11, 12), (11, 13), (13, 15), (12, 14), (14, 16)]
@@ -95,9 +98,10 @@ def main(scout_dir, video):
                 mejor, mejor_d = cand, d2
         if mejor is None:
             return None
-        # el punto del toque debe caer razonablemente cerca del cuerpo
+        # el punto del toque debe caer ENCIMA del cuerpo, no en el mismo
+        # código postal (media diagonal: los fantasmas venían de aquí)
         diag2 = (mejor[2] - mejor[0]) ** 2 + (mejor[3] - mejor[1]) ** 2
-        return mejor if mejor_d <= diag2 else None
+        return mejor if mejor_d <= diag2 * 0.25 else None
 
     from rtmlib import Body
     body = Body(mode="balanced", backend="onnxruntime", device="cpu")
@@ -132,11 +136,15 @@ def main(scout_dir, video):
         if len(kpts) == 0:
             continue
         k, s = kpts[0], scores[0]
+        score = round(float(np.mean(s)), 3)
+        if score < MIN_SCORE_FANTASMA:
+            continue  # fantasma: pose de piso vacío, ni se persiste
         resultados[idx][off] = {
             "frame": frame_obj,
             "keypoints": [[round(float(x), 1), round(float(y), 1)]
                           for x, y in k],
-            "score_medio": round(float(np.mean(s)), 3),
+            "score_medio": score,
+            "usable": score >= MIN_SCORE_USABLE,
             "bbox": [x1, y1, x2, y2],
         }
         hechas += 1
