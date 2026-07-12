@@ -319,6 +319,28 @@ export const REFERENCE_POINTS_HALF_RIGHT = [
   { id: "fondo_medio", label: "Medio del fondo", short: "F", s: 0, t: 1 / 2, corner: null },
 ];
 
+// ── Cancha COMPLETA vista LATERAL (desde las gradas/bandas) ────────────────
+// El caso REAL de scouting: la cámara está del lado de las LÍNEAS LARGAS.
+// En imagen: banda cercana ancha abajo, banda lejana arriba, los DOS fondos
+// a izquierda y derecha, y la RED vertical al centro. s corre a lo LARGO de
+// la cancha (18 m, fondo izq → fondo der) y t a lo PROFUNDO (9 m, banda
+// cercana → lejana). El mapeo (s,t)→cancha se rota (det>0, jamás reflexión)
+// en courtPointUV para caer en la convención canónica del gate de CLARA.
+export const REFERENCE_POINTS_FULL_LATERAL = [
+  { id: "cercana_izq", label: "Fondo IZQ ∩ banda cercana (abajo-izq)", short: "1", s: 0, t: 0, corner: 0 },
+  { id: "cercana_der", label: "Fondo DER ∩ banda cercana (abajo-der)", short: "2", s: 1, t: 0, corner: 1 },
+  { id: "lejana_der", label: "Fondo DER ∩ banda lejana (arriba-der)", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "lejana_izq", label: "Fondo IZQ ∩ banda lejana (arriba-izq)", short: "4", s: 0, t: 1, corner: 3 },
+  { id: "central_cerca", label: "RED (central) ∩ banda cercana", short: "Rc", s: 1 / 2, t: 0, corner: null },
+  { id: "central_lejos", label: "RED (central) ∩ banda lejana", short: "Rl", s: 1 / 2, t: 1, corner: null },
+  { id: "ataque_izq_cerca", label: "Ataque IZQ ∩ banda cercana", short: "Aic", s: 1 / 3, t: 0, corner: null },
+  { id: "ataque_der_cerca", label: "Ataque DER ∩ banda cercana", short: "Adc", s: 2 / 3, t: 0, corner: null },
+  { id: "ataque_izq_lejos", label: "Ataque IZQ ∩ banda lejana", short: "Ail", s: 1 / 3, t: 1, corner: null },
+  { id: "ataque_der_lejos", label: "Ataque DER ∩ banda lejana", short: "Adl", s: 2 / 3, t: 1, corner: null },
+  { id: "fondo_izq_medio", label: "Medio del fondo IZQ", short: "Fi", s: 0, t: 1 / 2, corner: null },
+  { id: "fondo_der_medio", label: "Medio del fondo DER", short: "Fd", s: 1, t: 1 / 2, corner: null },
+];
+
 const HALF_CATALOGS = {
   near: REFERENCE_POINTS_HALF,
   far: REFERENCE_POINTS_HALF_FAR,
@@ -327,7 +349,11 @@ const HALF_CATALOGS = {
 };
 
 export function referencePoints(halfCourt = false, netSide = "near") {
-  if (!halfCourt) return REFERENCE_POINTS_FULL;
+  if (!halfCourt) {
+    return netSide === "lateral"
+      ? REFERENCE_POINTS_FULL_LATERAL
+      : REFERENCE_POINTS_FULL;
+  }
   return HALF_CATALOGS[netSide] || REFERENCE_POINTS_HALF;
 }
 
@@ -362,6 +388,12 @@ export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
     // Rotación -90° propia: la red (s=1 en imagen) cae en y=0.
     return [t * cw, (1 - s) * ch];
   }
+  if (!halfCourt && netSide === "lateral") {
+    // Cancha COMPLETA lateral: s corre a lo largo (18 m → y), t a lo
+    // profundo (9 m → x). Rotación propia (det = +cw·ch > 0): la banda
+    // cercana (t=0) cae en x=cw, la red (s=1/2) queda en y=ch/2.
+    return [(1 - t) * cw, s * ch];
+  }
   // near/far y cancha completa: mapeo histórico (x=ancho, y=profundidad).
   // far: la red (t=1) cae en y=0; near: la red (t=0) cae en y=ch.
   return [s * cw, (1 - t) * ch];
@@ -374,6 +406,10 @@ export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
  * esquina de cancha CAMBIA — usar el orden fijo produciría un cal rechazado.
  */
 export function pixelCornerOrder(halfCourt = false, netSide = "near") {
+  if (!halfCourt && netSide === "lateral")
+    // Mismo mapeo rotado que half-left: TL(0,0)=lejana_izq, TR(cw,0)=
+    // cercana_izq, BR(cw,ch)=cercana_der, BL(0,ch)=lejana_der.
+    return ["lejana_izq", "cercana_izq", "cercana_der", "lejana_der"];
   if (!halfCourt || netSide === "near" || netSide === "far")
     return PIXEL_CORNER_ORDER;
   return netSide === "left"
@@ -505,6 +541,12 @@ export function buildCalibration({
   if (halfCourt) {
     cal.net_side = netSide;
     cal.net_y = netSide === "near" ? courtH : 0.0;
+  } else if (netSide === "lateral") {
+    // Cancha completa lateral: la red (vertical al centro de la imagen) cae
+    // en y = mitad de la profundidad del espacio-cancha. Explícito para el
+    // motor (touch_machine/zonas), igual que en media cancha.
+    cal.net_side = "lateral";
+    cal.net_y = courtH / 2;
   }
   // Solo se agrega cuando hay puntos no-esquina, para que el caso clásico de
   // 4 esquinas produzca exactamente el mismo JSON de antes.
