@@ -308,6 +308,7 @@ class GlmOcrEngine:
             ) from e
 
         self._torch = torch
+        self.model_id = model_id
         self.max_new_tokens = max_new_tokens
         # Reparto vendor-agnóstico GPU integrada/discreta + CPU (device_utils).
         #   - NVIDIA discreta/Jetson y AMD discreta (ROCm: Linux y Windows RDNA4
@@ -389,6 +390,18 @@ class GlmOcrEngine:
         """Device torch resuelto ('cuda'|'mps'|'xpu'|'cpu' u objeto DirectML)."""
         return self._device
 
+    def identidad(self):
+        """Identidad ESTABLE del checkpoint (bloque `run`, 2026-07-12):
+        model id de HF + revision (commit del snapshot). Si transformers no
+        trae la revision, cae al sha de los pesos en memoria — lento (GB)
+        pero determinado; jamás 'desconocido'."""
+        rev = getattr(self._model.config, "_commit_hash", None)
+        if rev:
+            return {"modelo": self.model_id, "revision": rev}
+        from run_provenance import sha256_state_dict
+        return {"modelo": self.model_id,
+                "ckpt_sha256": sha256_state_dict(self._model)}
+
     def read(self, pil_img):
         """Corre GLM-OCR sobre una imagen PIL. Devuelve (texto, confianza)."""
         torch = self._torch
@@ -456,6 +469,7 @@ class ParseqEngine:
         # trust_repo=True evita el prompt interactivo de torch.hub.
         model = torch.hub.load("baudm/parseq", model_name, pretrained=True,
                                trust_repo=True)
+        self.model_name = model_name
         self._model = model.eval().to(self._device)
         self._tokenizer = model.tokenizer
         img_size = tuple(getattr(model.hparams, "img_size", (32, 128)))
@@ -474,6 +488,14 @@ class ParseqEngine:
     def device(self):
         """Device torch resuelto ('cuda'|'mps'|'xpu'|'cpu')."""
         return self._device
+
+    def identidad(self):
+        """Identidad ESTABLE del checkpoint (bloque `run`, 2026-07-12):
+        hub + entrypoint + sha de los PESOS en memoria (inmune a renombres
+        del cache de torch.hub)."""
+        from run_provenance import sha256_state_dict
+        return {"hub": "baudm/parseq", "modelo": self.model_name,
+                "ckpt_sha256": sha256_state_dict(self._model)}
 
     def read(self, pil_img):
         """Corre PARSeq sobre una imagen PIL. Devuelve (texto, confianza)."""
@@ -654,6 +676,23 @@ class JerseyIdentifier:
     def engines(self):
         """Nombres de los motores OCR activos (para logging)."""
         return [e.name for e in (self._fast, self._strong) if e is not None]
+
+    def identidades(self):
+        """Identidad estable de CADA motor activo (bloque `run`). Un motor
+        sin identidad (p.ej. inyectado en tests sin .identidad()) LANZA —
+        un checkpoint sin identidad estable no se acepta (regla dura)."""
+        from run_provenance import RunProvenanceError
+        out = {"engine_mode": self.engine_mode}
+        for e in (self._fast, self._strong):
+            if e is None:
+                continue
+            fn = getattr(e, "identidad", None)
+            if fn is None:
+                raise RunProvenanceError(
+                    f"[run] motor OCR '{e.name}' sin identidad() — checkpoint "
+                    "sin identidad estable, no se acepta")
+            out[e.name] = fn()
+        return out
 
     def _is_valid(self, num):
         """¿Es `num` un dorsal aceptable? Conjunto cerrado (roster) u open-set."""

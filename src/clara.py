@@ -872,7 +872,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         ball_physics_gate=True,
         save_diagnostic=True,
         birdseye=False,
-        audio=False):
+        audio=False,
+        visual_qc=None):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -947,6 +948,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             cal = auto_cal
             cal_src = "auto-calibración"
             (out / "cal_auto.json").write_text(json.dumps(cal, indent=2))
+            cal_artefacto = out / "cal_auto.json"
             print(f"[•] Auto-calibracion OK — guardada en {out/'cal_auto.json'}")
             if not auto_cal.get("pixel_corners"):
                 # court_keypoints puede omitir pixel_corners con esquinas
@@ -961,6 +963,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print("[•] Auto-calibracion fallo — usando cal.json manual.")
             cal = json.loads(Path(calibration_path).read_text())
             cal_src = str(calibration_path)
+            cal_artefacto = Path(calibration_path)
         else:
             raise RuntimeError(
                 "Auto-calibracion fallo y no se dio --calibration manual. "
@@ -974,6 +977,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
         cal = json.loads(Path(calibration_path).read_text())
         cal_src = str(calibration_path)
+        cal_artefacto = Path(calibration_path)
     # Frame representativo para el gate geométrico (alineación de líneas + umbral
     # de reproyección escalado al frame). Si no se puede leer, el gate corre en
     # modo shape+reproyección, sin alineación de líneas.
@@ -994,8 +998,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # singular/mal condicionada, court_size↔half_court inconsistente, esquinas
     # que no reproyectan) — antes esto era un KeyError críptico o, peor, datos
     # basura silenciosos en el marco de coordenadas equivocado.
-    validate_calibration(cal, source=cal_src, frame=gate_frame,
-                         max_reproj_px=max_reproj)
+    cal_gate = validate_calibration(cal, source=cal_src, frame=gate_frame,
+                                    max_reproj_px=max_reproj)
     # Fin de la fase de calibración. Suelta la VRAM que reservaron SAM3 /
     # LocateAnything (el caching allocator de torch la retiene aunque el modelo
     # ya salió de scope) para que el tracking arranque con la GPU limpia — clave
@@ -1209,6 +1213,83 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             vballnet_predictor = VballNetPredictor(vballnet_model,
                                                    threshold=vballnet_threshold)
             print(f"[VballNet] Iniciando predictor para fusión en tiempo real...")
+
+    # ── Bloque `run`: RÉGIMEN DE PERCEPCIÓN (Isaac, 2026-07-12) ─────────────
+    # Se construye AQUÍ, con todos los modelos ya cargados y ANTES del loop:
+    # si el régimen no se puede determinar completo, el run muere AHORA con
+    # exit≠0 (regla dura) y no después de horas de cómputo. Un enriched sin
+    # run completo no debe existir.
+    from run_provenance import (RegistroRun, RunProvenanceError,
+                                sha256_archivo)
+    try:
+        registro = RegistroRun()
+        _vp = Path(video_path)
+        # CLARA hashea el archivo que REALMENTE lee; si es proxy SDR y el
+        # original convive en disco, se registran ambos.
+        _orig = (_vp.with_name(_vp.name.replace("_sdr", ""))
+                 if "_sdr" in _vp.stem else None)
+        registro.fuente(_vp, video_original=(
+            _orig if (_orig is not None and _orig.exists()) else None))
+        registro.resolucion(eff_imgsz)
+
+        _yolo_ckpt = getattr(person_model, "ckpt_path", None) or "yolo26m.pt"
+        registro.modelo("deteccion", nombre="YOLO26m",
+                        checkpoint=Path(str(_yolo_ckpt)).name,
+                        checkpoint_sha256=sha256_archivo(_yolo_ckpt))
+        import ultralytics
+        registro.modelo(
+            "tracking", nombre="ByteTrack (ultralytics)",
+            version=getattr(ultralytics, "__version__", None),
+            config=Path(tracker_arg).name,
+            config_sha256=(sha256_archivo(tracker_arg)
+                           if Path(tracker_arg).is_file() else None))
+
+        if ball_detector == "vballnet":
+            registro.modelo("ball", nombre="VballNet",
+                            checkpoint=Path(str(vballnet_model)).name,
+                            checkpoint_sha256=sha256_archivo(vballnet_model))
+        elif ball_detector == "yolo" and ball_model_path:
+            registro.modelo("ball", nombre="YOLO (ball)",
+                            checkpoint=Path(str(ball_model_path)).name,
+                            checkpoint_sha256=sha256_archivo(ball_model_path))
+        elif ball_detector == "yolo":
+            registro.modelo("ball",
+                            nombre="YOLO26m clase sports-ball (checkpoint de "
+                                   "deteccion)",
+                            checkpoint_sha256=sha256_archivo(_yolo_ckpt))
+        else:
+            registro.modelo("ball", habilitado=False)
+
+        if pose_estimator is not None:
+            import rtmlib
+            _rtm_v = getattr(rtmlib, "__version__", None)
+            if _rtm_v is None:
+                raise RunProvenanceError(
+                    "[run] rtmlib sin __version__ — pose sin identidad "
+                    "estable, no se acepta")
+            registro.modelo("pose", nombre="RTMPose (rtmlib)",
+                            version=_rtm_v, mode="balanced")
+        else:
+            registro.modelo("pose", habilitado=False)
+
+        if identifier is not None:
+            registro.modelo(
+                "ocr", nombre=f"cascade({'+'.join(identifier.engines)})",
+                **identifier.identidades())
+        else:
+            registro.modelo("ocr", habilitado=False)
+
+        registro.calibracion(
+            cal_artefacto,
+            gate_score=json.loads(json.dumps(cal_gate, default=str)),
+            visual_qc=visual_qc)
+        run_block = registro.bloque()
+        print(f"[run] régimen completo — run_id={run_block['run_id']} "
+              f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}, "
+              f"visual_qc={run_block['calibracion']['visual_qc']})")
+    except RunProvenanceError as e:
+        print(f"✗ {e}")
+        raise SystemExit(2)
 
     # (Modo industrial v2.0 retirado de clara.py: la rama estaba rota —referenciaba
     #  un `args` inexistente en el scope de run()— y sin tests. Para el motor
@@ -1793,6 +1874,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     import run_signature
     metrics = {
         "clara_version": "0.8",
+        # Bloque `run` (2026-07-12): el RÉGIMEN bajo el que se produjo esta
+        # salida — fuente hasheada, commit, cada modelo con checkpoint, imgsz,
+        # calibración con gate y visual_qc, y run_id determinista. Construido
+        # ANTES del loop con regla dura (sin régimen completo no hay salida);
+        # touch_machine se NIEGA a escribir un enriched sin él.
+        "run": run_block,
         # Firma reproducible de la corrida: commit de git, modelos (ruta+hash+tamaño),
         # parámetros que mandan y versiones de libs. Reproducibilidad + cazar
         # train-serve skew (¿el ONNX servido es el que entrenaste?). build_run_signature
@@ -2527,6 +2614,10 @@ if __name__ == "__main__":
                         "lado mayor del frame, cap 1280. Subirlo mejora el recall "
                         "de jugadoras LEJANAS/chicas (vista frontal); bajarlo "
                         "acelera en CPU a costa de recall lejano.")
+    p.add_argument("--visual-qc", choices=["true", "false"], default=None,
+                   help="Resultado del QC VISUAL de la calibración (alguien "
+                        "miró el overlay con zoom). Sin flag = null en el "
+                        "bloque run: 'nadie miró'. NUNCA se defaultea a true.")
     # --- Categoría / ruleset (3 ejes ortogonales) ---
     p.add_argument("--category", default=None,
                    help="Categoría de categories.yaml (centellas/minis/chispitas/"
@@ -2670,7 +2761,8 @@ if __name__ == "__main__":
             category=category,
             ball_physics_gate=not a.no_ball_gate,
             birdseye=a.birdseye,
-            audio=a.audio)
+            audio=a.audio,
+            visual_qc={"true": True, "false": False}.get(a.visual_qc))
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.
