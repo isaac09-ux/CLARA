@@ -52,11 +52,27 @@
 
 Sobre 90 crops reales (embudo Tokio): PARSeq 49ms / PP-OCRv5 79ms / GLM
 2,634ms por crop. Consistencia por track: GLM es el ÚNICO que converge fuerte
-(t8: '44'×4/9 con conf 1.00); PP-OCR da confianzas 0.14-0.35 en crops
-difíciles y discrepa de GLM donde importa. VEREDICTO: PP-OCR NO reemplaza la
-cascada ni mejora el pre-filtro (49→79ms sin ganancia de convergencia). La
-palanca del OCR sigue siendo GLM→Vulkan/GGUF o selección de crops de calidad
-en línea. Crudos: out/scout_134010/ppocr_ab_test.json.
+(t8: '44'×4/9, conf de los '44' en 0.753-0.998 — el conf 1.00 de ese track
+es de un '26' ERRÓNEO en el primer crop; el "conf 1.00" del mensaje del
+commit 85a9d43 es impreciso, el crudo manda); PP-OCR da confianzas 0.14-0.35
+en crops difíciles y discrepa de GLM donde importa. VEREDICTO: PP-OCR NO
+reemplaza la cascada ni mejora el pre-filtro (49→79ms sin ganancia de
+convergencia). La palanca del OCR sigue siendo GLM→Vulkan/GGUF o selección
+de crops de calidad en línea. Crudos: out/scout_134010/ppocr_ab_test.json.
+
+## Regla de paro GLM por acuerdo entre crops (2026-07-11, medido OFFLINE)
+
+Simulación sobre el mismo JSON (cero GPU, cero llamadas nuevas): parar GLM
+tras k lecturas consecutivas idénticas en el track.
+- k=2: ahorra 28/90 llamadas (31%) pero VOLTEA 3/10 veredictos (t8 caería
+  en '266', 1643 en '99', 636 en '6') → NEGATIVO, no usar.
+- k=3: ahorra 6/90 (7%) con 0 veredictos cambiados → seguro pero marginal.
+Lección: la conf por crop NO discrimina (los crops engañosos de t8 van al
+INICIO con conf 0.98-1.00); el paro tiene que ser por ACUERDO, y aún así
+la ganancia real está en presupuestar/ordenar crops por legibilidad antes
+de gastar GLM, no en cortar la cola. Producción hoy (src/jersey_id.py):
+tope de 12 escaladas GLM por track (max_strong_per_track), sin regla de
+paro — la urna cierra en resolve(). Crudos: out/scout_134010/ppocr_ab_test.json.
 
 ## Prototipos de canibalización (2026-07-09, medidos)
 
