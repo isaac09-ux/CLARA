@@ -108,3 +108,30 @@ Hallazgos que definen el techo actual:
    de timing (probado en ±5 frames): es la muestra. El vocabulario mide
    "contactos detectables", no todos. Camino: fusión de audio (onsets suaves)
    o deflexión de trayectoria del balón para recuperar toques suaves.
+
+## A/B Gemini vs cascada OCR (2026-07-12, medido — 90 crops del embudo)
+
+Gemini `flash-lite-latest` sobre los MISMOS 90 crops de ppocr_ab_test.json,
+dos brazos: CIEGO (crop por crop, mismo examen que los locales) y JUEZ (los
+9 crops del track + las lecturas de PARSeq/GLM en el prompt). Crudos:
+out/scout_134010/gemini_ocr_ab.json.
+
+- Tiempos: Gemini 1,498 ms/crop (red incluida) vs GLM 2,634 local — 1.76x.
+  Leyó algo en 58/90. Costo: centavos (free tier con paciencia de 429).
+- Calidad ciego: EMPATE SUCIO con GLM — cada uno engañado distinto por los
+  mismos crops. El JUEZ con contexto corrige a su propio ciego (t876:
+  ciego 7 → juez 4, alineado con PARSeq 5/9).
+- REVELACIÓN (ojo humano sobre los crops de t8): el dorsal vive tapado por
+  el cabello y los crops traen CUERPOS AJENOS — el '26' conf 1.00 es de la
+  compañera; y '44' NO existe en el roster de Tokio (foto 2026-07-12):
+  el "44 convergencia fuerte de GLM" era casi seguro la #4 leída doble.
+  PARSeq (mayoría 4) tenía razón y nadie le creyó.
+- VEREDICTO: ningún motor arregla crops contaminados — tercera confirmación
+  independiente de que el techo es LEGIBILIDAD, no el motor. El roster
+  cerrado mata los '44'; el crop multi-cuerpo es la herida real (palanca:
+  filtrar por un-solo-torso antes de gastar OCR). Gemini: no reemplaza la
+  cascada; candidato a JUEZ de casos difíciles post-run.
+- Operativo cloud: los alias `-latest` son la puerta estable del free tier
+  (2.5-flash-lite directo da 404 'no longer available'); checkpoint
+  incremental por crop o el rate limit te quema el experimento (pagado con
+  ~100 llamadas perdidas).
