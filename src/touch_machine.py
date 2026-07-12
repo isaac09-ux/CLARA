@@ -518,6 +518,18 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     import device_utils
     device_utils.enable_utf8_stdout()
     scouting_path = Path(scouting_path)
+    # REGLA DURA (Isaac, 2026-07-12): un enriched sin bloque `run` (régimen de
+    # percepción completo: fuente hasheada, commit, modelos, imgsz, cal) no
+    # debe existir. Se verifica ANTES que cualquier otra validación de
+    # formato. Cero backfill: los scouting viejos se RE-DERIVAN con la CLARA
+    # actual, no se rellenan aquí.
+    with open(scouting_path) as _f:
+        if "run" not in json.load(_f):
+            raise SystemExit(
+                "[touch_machine] scouting_data.json SIN bloque 'run' — me "
+                "niego a escribir un enriched sin régimen de percepción. "
+                "Re-corre CLARA (>= commit del bloque run, 2026-07-12); los "
+                "viejos se re-derivan, no se backfillean.")
     data, ball_track, tracks = load_scouting(scouting_path)
 
     # fps: preferir el que emite clara.py (v0.8.2+). El fallback viejo lo
