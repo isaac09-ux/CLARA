@@ -162,6 +162,47 @@ def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None)
     return m
 
 
+def refit_homography_from_marks(cal):
+    """Re-estima la homografía EN PYTHON (cv2, error geométrico) desde los
+    clics reales del usuario, si la cal los trae con su coordenada de cancha
+    (marked_points[].court_px — MIRA >= 2026-07-12). Se adopta SOLO si baja
+    el RMS de reproyección; si no mejora o faltan datos, la cal queda igual.
+    Con 4 puntos el ajuste es exacto en ambos lados (no cambia nada); la
+    ganancia real es con 5+ puntos, donde el DLT algebraico de JS reparte el
+    error distinto que el refinamiento LM de cv2."""
+    marks = cal.get("marked_points") or []
+    pares = [(m["pixel"], m["court_px"]) for m in marks
+             if isinstance(m, dict) and m.get("pixel") and m.get("court_px")]
+    if len(pares) < 5:
+        return cal
+    src = np.array([p for p, _ in pares], dtype=np.float64)
+    dst = np.array([c for _, c in pares], dtype=np.float64)
+
+    def _rms(H):
+        proy = cv2.perspectiveTransform(
+            src.reshape(-1, 1, 2), np.asarray(H, dtype=np.float64)
+        ).reshape(-1, 2)
+        return float(np.sqrt(((proy - dst) ** 2).sum(axis=1).mean()))
+
+    try:
+        rms_orig = _rms(cal["homography_matrix"])
+        H_py, _ = cv2.findHomography(src, dst, 0)   # LSQ + refinamiento LM
+        if H_py is None:
+            return cal
+        rms_py = _rms(H_py)
+    except (cv2.error, ValueError, KeyError):
+        return cal
+    if rms_py < rms_orig:
+        cal["homography_matrix_original"] = cal["homography_matrix"]
+        cal["homography_matrix"] = H_py.tolist()
+        cal["refit"] = {"por": "cv2.findHomography+LM", "n_puntos": len(pares),
+                        "rms_antes": round(rms_orig, 2),
+                        "rms_despues": round(rms_py, 2)}
+        print(f"[cal] H re-ajustada en PYTHON (cv2/LM, {len(pares)} puntos): "
+              f"RMS {rms_orig:.2f} → {rms_py:.2f} px de cancha")
+    return cal
+
+
 def project(H, x, y):
     """Proyecta un solo punto usando la homografía H (numpy 3x3).
     Optimizado con aritmética directa para evitar el overhead de cv2 y la
@@ -994,6 +1035,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             max_reproj = court_constants.reproj_threshold_px(gate_frame.shape)
     except Exception:
         gate_frame = None
+    # RE-AJUSTE EN PYTHON (Isaac, 2026-07-12): si la cal trae marked_points
+    # con court_px (MIRA nueva), cv2 re-estima la homografía con refinamiento
+    # GEOMÉTRICO (Levenberg-Marquardt) — igual o mejor que el DLT de JS,
+    # siempre. MIRA marca, Python calcula. Solo se adopta si MEJORA el RMS.
+    cal = refit_homography_from_marks(cal)
     # Falla claro y temprano si la cal es inválida (clave faltante, homografía
     # singular/mal condicionada, court_size↔half_court inconsistente, esquinas
     # que no reproyectan) — antes esto era un KeyError críptico o, peor, datos
