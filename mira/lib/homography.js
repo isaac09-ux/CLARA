@@ -515,9 +515,23 @@ export function buildCalibration({
   // no marcadas van EXTRAPOLADAS (proyectadas con H⁻¹), así que medir cobertura
   // sobre pixel_corners mentiría (siempre da cancha completa). cal_diagnose usa
   // marked_points para saber cuánto del campo abarcan tus clics de verdad.
+  // Cada marca viaja TAMBIÉN con su coordenada de espacio-cancha (px), para
+  // que el MOTOR (Python/cv2) pueda RE-AJUSTAR la homografía con refinamiento
+  // geométrico sin conocer los catálogos de MIRA: MIRA marca, Python calcula
+  // (Isaac, 2026-07-12: "asegúrate de que calcule de forma correcta con
+  // Python" — el refit de cv2 es igual o mejor que el DLT de JS, siempre).
   const marked_points = marks
     .filter((m) => byId[m.id])
-    .map((m) => ({ name: m.id, pixel: [Math.round(m.x), Math.round(m.y)] }));
+    .map((m) => {
+      const rp = byId[m.id];
+      const cuv = courtPointUV(halfCourt, ppm, rp.s, rp.t, netSide);
+      return {
+        name: m.id,
+        pixel: [Math.round(m.x), Math.round(m.y)],
+        court_px: [Math.round(cuv[0] * 100) / 100,
+                   Math.round(cuv[1] * 100) / 100],
+      };
+    });
 
   const cal = {
     _comment:
