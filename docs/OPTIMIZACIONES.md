@@ -109,6 +109,23 @@ Hallazgos que definen el techo actual:
    "contactos detectables", no todos. Camino: fusión de audio (onsets suaves)
    o deflexión de trayectoria del balón para recuperar toques suaves.
 
+## Partido 2026-07-12 en el gimnasio naranja (medido en batalla)
+
+- **Fusión audio→toques: NEGATIVO en este gimnasio.** Auto-descalificada
+  (`offset_unreliable`, peak_z 1.85, 132 onsets): paredes negras + eco no
+  dan correlación audio/video estable. 0 confirmados, 0 rescatados, 0
+  contaminación del canónico — el auto-diagnóstico pagó su diseño. Camino
+  para colocadas sigue abierto (acústica mejor o deflexión de trayectoria).
+- **Pose quirúrgica con cámara ELEVADA: 98-99% usable, score ~0.77-0.78**
+  (765 y 187 poses; 337 ms/pose). vs torneo con cámara baja: los fantasmas
+  casi desaparecen — la altura de cámara es palanca de calidad de pose.
+- **Refit cv2/LM de la cal (PR #80) en producción**: marcado bueno de Isaac
+  (6 puntos) dio RMS 2.99-3.43 y el refit solo pudo rascar 0.01-0.02 px —
+  cuando el marcado es consistente no hay nada que rescatar; el refit es
+  red de seguridad, no muleta.
+- **Velocidad del run**: 1.04 fps sostenidos a 960 en cancha completa
+  lateral (31k y 11.4k frames) — mismo ritmo que media cancha del torneo.
+
 ## A/B Gemini vs cascada OCR (2026-07-12, medido — 90 crops del embudo)
 
 Gemini `flash-lite-latest` sobre los MISMOS 90 crops de ppocr_ab_test.json,
