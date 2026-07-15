@@ -621,6 +621,12 @@ class JerseyIdentifier:
         self._votes = defaultdict(lambda: defaultdict(float))
         self._obs = defaultdict(int)
         self._strong_obs = defaultdict(int)
+        # Peso RESPALDADO POR PARSEQ por número (bug del dígito doblado,
+        # 2026-07-14): GLM duplica dígitos bajo blur ('4'→'44', tres
+        # avistamientos documentados). En resolve(), un 'dd' que SOLO GLM vio
+        # se pliega al 'd' respaldado por PARSeq; un 44/99 real conserva su
+        # respaldo (PARSeq también lo lee) y NO se pliega.
+        self._votes_parseq = defaultdict(lambda: defaultdict(float))
 
         want_fast = engine in ("cascade", "parseq")
         want_strong = engine in ("cascade", "glm")
@@ -800,8 +806,9 @@ class JerseyIdentifier:
                 # camino barato: PARSeq seguro -> vota y listo (sin gastar GLM)
                 # El peso se escala por crop_weight: un crop diminuto vota
                 # proporcionalmente menos.
-                self._votes[tid][num_fast] += (
-                    conf_fast * self.fast_weight * crop_weight)
+                w = conf_fast * self.fast_weight * crop_weight
+                self._votes[tid][num_fast] += w
+                self._votes_parseq[tid][num_fast] += w
                 return
 
         # ── Etapa 2: escalar al adjudicador fuerte (GLM-OCR) ──
@@ -836,6 +843,8 @@ class JerseyIdentifier:
                     if agreement:       # bono de acuerdo PARSeq + GLM
                         w += (conf_fast * self.fast_weight * self.agreement_bonus
                               * crop_weight)
+                        # PARSeq confirmó ESTE número en ESTE crop
+                        self._votes_parseq[tid][num_strong] += w
                     self._votes[tid][num_strong] += w
                     return
 
@@ -843,8 +852,28 @@ class JerseyIdentifier:
         # débil de PARSeq si al menos superó el mínimo. La votación por track la
         # entierra si estaba mal. ──
         if num_fast is not None and conf_fast >= self.ocr_conf_min:
-            self._votes[tid][num_fast] += (
-                conf_fast * self.fast_weight * 0.5 * crop_weight)
+            w = conf_fast * self.fast_weight * 0.5 * crop_weight
+            self._votes[tid][num_fast] += w
+            self._votes_parseq[tid][num_fast] += w
+
+    @staticmethod
+    def _plegar_dobles(tv, tv_parseq):
+        """Bug del dígito doblado (2026-07-14, tercera vez cazado): GLM lee
+        'dd' donde el jersey dice 'd' (blur/ghosting: '4'→'44', '26'→'266').
+        REGLA basada en evidencia, no en prohibir números: si en la urna de un
+        track conviven d y su doble dd (11,22,...,99) y el dd NO tiene ni un
+        voto respaldado por PARSeq mientras el d SÍ, el peso del dd se pliega
+        al d. Un 44/99 REAL queda protegido: PARSeq también lo lee y su doble
+        conserva respaldo. Devuelve (urna_plegada, [dobles_plegados])."""
+        plegados = []
+        for d in range(1, 10):
+            dd = d * 11
+            if (dd in tv and d in tv
+                    and tv_parseq.get(dd, 0.0) <= 0.0
+                    and tv_parseq.get(d, 0.0) > 0.0):
+                tv[d] += tv.pop(dd)
+                plegados.append(dd)
+        return tv, plegados
 
     def resolve(self, aliases=None):
         """Cierra la votación. Devuelve {tid: identidad}.
@@ -861,11 +890,16 @@ class JerseyIdentifier:
 
         # Pliega votos y observaciones de los tracks fusionados al superviviente.
         votes = defaultdict(lambda: defaultdict(float))
+        votes_parseq = defaultdict(lambda: defaultdict(float))
         obs = defaultdict(int)
         for tid, vd in self._votes.items():
             s = aliases.get(tid, tid)
             for num, w in vd.items():
                 votes[s][num] += w
+        for tid, vd in self._votes_parseq.items():
+            s = aliases.get(tid, tid)
+            for num, w in vd.items():
+                votes_parseq[s][num] += w
         for tid, n in self._obs.items():
             s = aliases.get(tid, tid)
             obs[s] += n
@@ -873,6 +907,8 @@ class JerseyIdentifier:
         out = {}
         for tid, n_obs in obs.items():
             tv = votes.get(tid, {})
+            # dígito doblado: 'dd' solo-GLM se pliega al 'd' con respaldo PARSeq
+            tv, dobles = self._plegar_dobles(dict(tv), votes_parseq.get(tid, {}))
             total = sum(tv.values())
             if not tv or total <= 0:
                 out[tid] = {"number": None, "name": "desconocida",
@@ -895,6 +931,9 @@ class JerseyIdentifier:
                 "votes": n_obs,
                 "weight": round(best_w, 2),
             }
+            if dobles:
+                # auditable: qué dobles solo-GLM se plegaron en este track
+                out[tid]["dobles_plegados"] = dobles
         return out
 
 
