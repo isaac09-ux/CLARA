@@ -158,6 +158,10 @@ class TestRallies(unittest.TestCase):
 class TestRunEndToEnd(unittest.TestCase):
     def test_full_pipeline_writes_enriched_json(self):
         scouting = {
+            # Bloque run minimo: la regla dura (2026-07-12) hace SystemExit
+            # sin el — estos fixtures se escribieron antes de esa regla y
+            # quedaron rotos en silencio.
+            "run": {"run_id": "test000000000000"},
             "duration_s": 2.0,
             "ball_track": mk_ball_track(),
             "track_samples": [
@@ -197,6 +201,7 @@ class TestRunEndToEnd(unittest.TestCase):
         clara_rallies = [{"start_frame": 0, "end_frame": 100,
                           "duration_s": 1.7, "serve_side": "A"}]
         scouting = {
+            "run": {"run_id": "test000000000000"},
             "duration_s": 2.0,
             "fps": 60.0,
             "rallies": clara_rallies,

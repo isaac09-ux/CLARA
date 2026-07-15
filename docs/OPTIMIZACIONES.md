@@ -179,3 +179,37 @@ al clip y se corrigió). Crudos: out/scout_20260712_p1/careo_juez_video.json.
   muestras). Pendiente de diseño: cómo entran sus hallazgos al enriched
   sin romper la frontera dura (candidato: touches con label_source=
   'video_judge' + verificación, como los heuristic_seq).
+- RESUELTO (2026-07-15): diseño por panel 3×3 en docs/touch_video_fusion.md
+  e implementado como touch_video_fusion v0.1 + video_judge v0.1. El
+  candidato original (emitir label_source='video_judge') se DESCARTÓ en el
+  panel: LUCIA ir.py:702-704 asciende cualquier label presente a señal
+  fuerte e ignora el label_source entrante — v0.1 no emite label; la acción
+  viaja como sustrato vjudge_action (reservado para v0.2 coordinado).
+
+## Integración del juez de video (2026-07-15, medido — touch_video_fusion v0.1)
+
+Implementación del diseño (docs/touch_video_fusion.md): los hallazgos entran
+como filas source='video_recovered' con track_id=null, tras 3 candados
+fail-closed (run_mismatch, sensitivity_low por partido, verificación humana
+de muestra s/n/d). El juez NUNCA descarta; sin label ni contact_confidence.
+
+- NO-REGRESIÓN byte a byte REAL: touch_machine (rama nueva, sin flag) sobre
+  scouting_data.json de p1 → enriched IDÉNTICO al canónico de 637 toques
+  (sha256 8524e2e36caac58b, régimen 750f5464fa0a0398). Divergencias: cero.
+- EQUIVALENCIA de selección: video_judge.py reproduce EXACTAMENTE las 7
+  sondas del careo histórico (f2395/6010/6405/7305/8310/9775/15710) y ahora
+  propaga el sustrato que el scratchpad tiraba: ball_court_x/y + candidatos
+  (p.ej. f2395: track 9 a 0.34 m) → vjudge_nearest_* en la fila recuperada.
+- 35/35 tests (candados, contrato de fila, invariante toque_idx, anti-doble
+  conteo ±0.2s, max_add, idempotencia por window_id). De paso: los 2 tests
+  end-to-end de touch_machine llevaban rotos desde la regla dura del bloque
+  run (2026-07-12) — fixtures sin `run`; reparados y declarados.
+- Bug cazado en auto-revisión (los agentes de revisión chocaron con el
+  límite de sesión): el resume del checkpoint conservaba el dictamen pagado
+  pero TIRABA la marca review de Isaac — una ventana 'd' (dudosa) re-entraba
+  a la fusión tras reanudar. Además: si el lote crece tras un --review, la
+  human_verification previa se INVALIDA sola (el gate valida lotes, no
+  ventanas sueltas).
+- El careo_juez_video.json histórico NO es fusible (sin audited_run_id ni
+  candidatos): para fusionar p1 se re-audita con video_judge.py (centavos).
+- Pendiente de estreno con API key: auditar p1 → --review (Isaac) → fusión.

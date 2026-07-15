@@ -34,7 +34,9 @@ Uso:
 """
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 from collections import defaultdict
 
@@ -499,6 +501,25 @@ def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path):
 
 # ─── 7. Orquestación ────────────────────────────────────────────────────
 
+def _avisar_flags_previos(out_path, audio_fusion):
+    """La corrida de fusión de video RE-ESCRIBE el enriched desde el scouting:
+    si el enriched previo se produjo con flags que esta invocación no trae
+    (p.ej. --audio-fusion), sus claves se PERDERÍAN en silencio. Se detecta
+    por presencia de claves en el enriched existente y se avisa ruidoso."""
+    try:
+        p = Path(out_path)
+        if not p.exists():
+            return
+        with open(p, encoding="utf-8") as f:
+            previo = json.load(f)
+        if previo.get("touch_audio_fusion_version") and not audio_fusion:
+            print("⚠⚠  el enriched previo tenía fusión de AUDIO y esta corrida "
+                  "no trae --audio-fusion: sus claves audio_* se perderán. "
+                  "Re-corre añadiendo los flags del run original.")
+    except Exception:
+        pass
+
+
 def _find_raw_tracks(scouting_path, explicit):
     """Ubica raw_tracks.json para la guarda espacial: el argumento explícito o el
     hermano del scouting JSON. Devuelve None si no existe (la guarda se omite y el
@@ -512,7 +533,7 @@ def _find_raw_tracks(scouting_path, explicit):
 
 def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         inpaint=False, audio_fusion=False, audio_recover=False,
-        audio_discard=False):
+        audio_discard=False, video_fusion=None, video_max_add=10):
     # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
     # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
     import device_utils
@@ -665,6 +686,40 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         print(f"▸ labels geométricos (C1): {n_labels} serve/reception "
               f"(label_source=heuristic_pos)")
 
+    # ─── Fusión juez de video ⟷ toques (touch_video_fusion, opt-in) ───
+    # Inserta los hallazgos del juez (video_judge.py) como toques
+    # source='video_recovered' con track_id=None. Va DESPUÉS de rallies y
+    # labels (divergencia declarada vs audio: darles seq re-numeraría los seq
+    # existentes y cambiaría los heuristic_seq de LUCIA entre partidos ya
+    # ingestados). Triple candado fail-closed dentro del módulo: run_mismatch,
+    # sensitivity_low y verificación humana de muestra. Los toques
+    # preexistentes quedan byte-idénticos. Ver docs/touch_video_fusion.md.
+    video_diag = None
+    if video_fusion:
+        try:
+            import touch_video_fusion
+            vf_bytes = Path(video_fusion).read_bytes()
+            findings = json.loads(vf_bytes)
+            touches, video_diag = touch_video_fusion.fuse_video_touches(
+                touches, findings, fps,
+                run_id=(data.get("run") or {}).get("run_id"),
+                rallies=rallies, enable=True, max_add=video_max_add,
+                findings_sha256=hashlib.sha256(vf_bytes).hexdigest())
+            print(f"▸ fusión video: reliable={video_diag.get('reliable')} · "
+                  f"sensibilidad={video_diag.get('sensibilidad_controles')} · "
+                  f"{video_diag.get('n_recuperados', 0)} recuperados · "
+                  f"{video_diag.get('n_confirmados', 0)} controles confirmados "
+                  f"({video_diag.get('reason')})")
+            if video_diag.get("reason") == "run_mismatch":
+                print("⚠⚠  el findings audita OTRO régimen "
+                      f"(findings={video_diag.get('audited_run_id')} vs "
+                      f"run={(data.get('run') or {}).get('run_id')}) — "
+                      "0 filas; re-corre video_judge.py sobre ESTE enriched.")
+            _avisar_flags_previos(out_path or scouting_path.with_name(
+                scouting_path.stem + "_enriched.json"), audio_fusion)
+        except Exception as e:
+            print(f"⚠ touch_video_fusion no aplicado ({e}); sigo sin fusión de video")
+
     data["touch_machine_version"] = VERSION
     data["touches"] = touches
     if fuse_diag is not None:
@@ -678,11 +733,20 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     if gate_summary is not None:
         data["touch_gate_version"] = gate_summary["version"]
         data["touch_gate_summary"] = gate_summary
+    if video_diag is not None:
+        import touch_video_fusion
+        data["touch_video_fusion_version"] = touch_video_fusion.VERSION
+        data["touch_video_fusion"] = video_diag
 
     if out_path is None:
         out_path = scouting_path.with_name(scouting_path.stem + "_enriched.json")
-    with open(out_path, "w") as f:
+    # Escritura atómica: el watcher de LUCIA re-ingesta por sha cada 10 min —
+    # no debe poder leer un enriched a medias.
+    out_path = Path(out_path)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    with open(tmp_path, "w") as f:
         json.dump(data, f, indent=2)
+    os.replace(tmp_path, out_path)
     print(f"✓ {out_path}")
 
     if plot:
@@ -729,11 +793,20 @@ def main():
     p.add_argument("--audio-discard", action="store_true",
                    help="con --audio-fusion: descarta toques visuales débiles NO "
                         "corroborados por audio (triple-gateado)")
+    p.add_argument("--video-fusion", default=None, metavar="FINDINGS_JSON",
+                   help="inserta los hallazgos del juez de video "
+                        "(video_judge_findings.json de video_judge.py) como "
+                        "toques source='video_recovered' — triple candado "
+                        "fail-closed; ver docs/touch_video_fusion.md")
+    p.add_argument("--max-add", type=int, default=10,
+                   help="con --video-fusion: techo de toques recuperados por "
+                        "partido (freno de contaminación)")
     args = p.parse_args()
     run(args.scouting_json, args.out, args.plot,
         raw_tracks=args.raw_tracks, gate=not args.no_gate, inpaint=args.inpaint,
         audio_fusion=args.audio_fusion, audio_recover=args.audio_recover,
-        audio_discard=args.audio_discard)
+        audio_discard=args.audio_discard, video_fusion=args.video_fusion,
+        video_max_add=args.max_add)
 
 
 if __name__ == "__main__":
