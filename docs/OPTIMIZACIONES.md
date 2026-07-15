@@ -152,3 +152,26 @@ out/scout_134010/gemini_ocr_ab.json.
   (2.5-flash-lite directo da 404 'no longer available'); checkpoint
   incremental por crop o el rate limit te quema el experimento (pagado con
   ~100 llamadas perdidas).
+
+## Careo del JUEZ DE VIDEO (2026-07-14, medido — Gemini flash-lite sobre clips)
+
+Diseño: 15 CONTROLES (clips de 3s centrados en toques detectados) + sondas
+HONESTAS (balón a <=1.5m de jugadora SIN toque detectado en ±1.5s — la
+exclusión iguala al clip; la v1 con exclusión de ±0.5s fugaba toques vecinos
+al clip y se corrigió). Crudos: out/scout_20260712_p1/careo_juez_video.json.
+
+- SENSIBILIDAD: 14/15 controles confirmados (93%), clasificación sensata
+  (saque/recepción/colocada/ataque coherentes con seq_in_rally).
+- SONDAS: 7/7 con contacto según el juez — TODOS eventos a >1.5s de
+  cualquier toque registrado. 2 COLOCADAS (f9775, f15710; frames
+  consistentes a ojo: balón sobre zona de colocadora) + 5 duros.
+- HALLAZGO MAYOR: el detector de aceleración pierde MÁS de lo documentado —
+  no solo colocadas: ataques y saques enteros (f7305 verificado a ojo:
+  balón en vuelo post-remate sin registro). Sospecha: huecos del ball-track
+  sobre las ZONAS NEGRAS del piso naranja (riesgo fichado al ver la cancha).
+- Costo: ~37 clips × ~1-3s de API, centavos. 3.2s/clip de latencia.
+- VEREDICTO: el juez de video FUNCIONA como auditor post-run quirúrgico
+  (Python elige ventanas de sonda; el juez dictamina; el humano verifica
+  muestras). Pendiente de diseño: cómo entran sus hallazgos al enriched
+  sin romper la frontera dura (candidato: touches con label_source=
+  'video_judge' + verificación, como los heuristic_seq).
