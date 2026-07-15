@@ -170,6 +170,10 @@ al clip y se corrigió). Crudos: out/scout_20260712_p1/careo_juez_video.json.
   balón en vuelo post-remate sin registro). Sospecha: huecos del ball-track
   sobre las ZONAS NEGRAS del piso naranja (riesgo fichado al ver la cancha).
 - Costo: ~37 clips × ~1-3s de API, centavos. 3.2s/clip de latencia.
+- VEREDICTO HUMANO (Isaac, 2026-07-14): 2/2 contactos suaves REALES
+  confirmados (1 colocada de ABA + 1 pase de la líbero que el juez llamó
+  colocada) — contact/softness FIABLE; la etiqueta de acción es APROXIMADA
+  (nivel heuristic_seq, declararla así en la integración).
 - VEREDICTO: el juez de video FUNCIONA como auditor post-run quirúrgico
   (Python elige ventanas de sonda; el juez dictamina; el humano verifica
   muestras). Pendiente de diseño: cómo entran sus hallazgos al enriched
