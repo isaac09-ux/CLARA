@@ -252,3 +252,24 @@ Flujo completo auditoría → review humano → fusión, pagado y verificado:
   --marcar: veredictos en batch POR LA HERRAMIENTA (reviewer+fecha), clips
   vistos por chat. El checkpoint por respuesta pagó su diseño en el primer
   intento (interrupción sin pérdida).
+
+## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
+
+¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
+del acomodo (+0.2s, sin ver el ataque)? Diseño falsable: 15 jugadas de p1
+con acomodo y ataque medidos; zona de red (cercana/centro/lejana, orientación
+derivada de corr(img_y, court_x)=+0.55 del propio partido); verdad = tercio
+court_x del contacto de ataque (seq 3). Crudos: out/scout_20260712_p1/
+careo_adivino.json; script: scratchpad/careo_adivino.py.
+
+- ADIVINO (gemini-flash-lite): 5/15 = 33% — EXACTAMENTE azar. Nunca predijo
+  'centro' (0/15) contra 5 centros reales; sesgo fuerte a 'cercana' (10/15).
+- Baseline moda local: 6/15 (40%). El único predictor que ha ganado al azar
+  sigue siendo la FRECUENCIA MEDIDA (Kyoto 75-89% al tercio derecho en 2
+  partidos de torneo — scratchpad/predictor_acomodos.py, 2026-07-15).
+- VEREDICTO: la anticipación táctica NO está en el VLM barato con este
+  diseño (n=15, un partido, zonas gruesas, sin baseline humano — límites
+  declarados). La predicción de acomodos con evidencia vive en las
+  frecuencias longitudinales (Minerva) alimentadas por touch_video_fusion +
+  el nacional. Cierra el arco del veredicto de Cosmos: los world models
+  tampoco eran el camino; los datos propios sí.
