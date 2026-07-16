@@ -324,7 +324,11 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
 
 
 # ─── Verificación humana de muestra ──────────────────────────────────────
-def revisar(out_dir, salida, max_review, reviewer):
+def revisar(out_dir, salida, max_review, reviewer, marcas=None):
+    """Verificación humana de muestra. Interactiva por default; con `marcas`
+    ({window_id: 's'|'n'|'d'}) aplica veredictos en batch — para cuando Isaac
+    vio los clips por otro canal (chat, teléfono) y dicta: la marca sigue
+    entrando POR LA HERRAMIENTA con reviewer/fecha, nunca editando el JSON."""
     if not salida.exists():
         sys.exit(f"no existe {salida} (corre la auditoría primero)")
     findings = json.loads(salida.read_text(encoding="utf-8"))
@@ -334,6 +338,20 @@ def revisar(out_dir, salida, max_review, reviewer):
                  and "error" not in w["juez"] and w["juez"].get("contact")]
     if not hallazgos:
         sys.exit("0 hallazgos que revisar (ninguna sonda con contacto)")
+
+    if marcas:
+        por_id = {w["window_id"]: w for w in hallazgos}
+        desconocidas = sorted(set(marcas) - set(por_id))
+        if desconocidas:
+            sys.exit(f"ventanas desconocidas o sin hallazgo: {desconocidas}")
+        malas = {k: v for k, v in marcas.items() if v not in ("s", "n", "d")}
+        if malas:
+            sys.exit(f"veredictos inválidos (usa s/n/d): {malas}")
+        for wid, v in marcas.items():
+            por_id[wid]["review"] = v
+        _escribir(findings, salida)
+        _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir)
+        return
 
     # todos los soft + N_HARD_REVIEW hard muestreados uniformemente, tope.
     # Las ventanas que YA traen marca (sesión interrumpida, re-review tras
@@ -382,11 +400,15 @@ def revisar(out_dir, salida, max_review, reviewer):
         _escribir(findings, salida)         # checkpoint: una respuesta pagada
                                             # (en atención) no se re-pide
 
-    # Criterio de paso: n_fail == 0 sobre TODAS las marcas (muestra nueva +
-    # previas conservadas). El juez viene de 7/7 y 14/15 — UN falso positivo
-    # confirmado señala que este partido/gimnasio se sale del régimen validado
-    # y tumba el LOTE. Un 'dudoso' no tumba: solo excluye ESA ventana de la
-    # inserción (la fusión lo respeta).
+    _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir)
+
+
+def _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir):
+    """Estampa human_verification con TODAS las marcas (muestra nueva +
+    previas conservadas). Criterio de paso: n_fail == 0 — el juez viene de
+    7/7 y 14/15; UN falso positivo confirmado señala que este partido/
+    gimnasio se sale del régimen validado y tumba el LOTE. Un 'dudoso' no
+    tumba: solo excluye ESA ventana de la inserción (la fusión lo respeta)."""
     marcas = [(w["window_id"], w["review"]) for w in hallazgos
               if "review" in w]
     n_ok = sum(1 for _, r in marcas if r == "s")
@@ -423,6 +445,10 @@ def main():
     p.add_argument("--model", default=MODELO_DEFAULT)
     p.add_argument("--review", action="store_true",
                    help="verificación humana de muestra (abre clips, s/n/d)")
+    p.add_argument("--marcar", default=None, metavar="ID=V,ID=V",
+                   help="con --review: veredictos en batch cuando los clips "
+                        "se vieron por otro canal, p.ej. "
+                        "'sonda_f9775=s,sonda_f2395=d'")
     p.add_argument("--max-review", type=int, default=MAX_REVIEW)
     p.add_argument("--reviewer", default=os.environ.get("USERNAME", "isaac"))
     args = p.parse_args()
@@ -430,7 +456,12 @@ def main():
     out_dir = Path(args.out_dir)
     salida = out_dir / "video_judge_findings.json"
     if args.review:
-        revisar(out_dir, salida, args.max_review, args.reviewer)
+        marcas = None
+        if args.marcar:
+            marcas = dict(par.split("=", 1) for par in
+                          args.marcar.replace(" ", "").split(",") if par)
+        revisar(out_dir, salida, args.max_review, args.reviewer,
+                marcas=marcas)
     else:
         auditar(out_dir, args.video, args.model, args.controls, args.probes,
                 salida)
