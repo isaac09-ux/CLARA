@@ -212,4 +212,43 @@ de muestra s/n/d). El juez NUNCA descarta; sin label ni contact_confidence.
   ventanas sueltas).
 - El careo_juez_video.json histórico NO es fusible (sin audited_run_id ni
   candidatos): para fusionar p1 se re-audita con video_judge.py (centavos).
-- Pendiente de estreno con API key: auditar p1 → --review (Isaac) → fusión.
+- Revisión adversarial (2ª pasada, 17 agentes con repro ejecutable): 10
+  raíces confirmadas, todas corregidas — candado enriched_mismatch (el
+  run_id no cambia al re-correr con otros flags; el sha del enriched
+  auditado ahora SÍ se verifica), anti-doble-conteo por VENTANA DE
+  SELECCIÓN (±1.5s, no ±0.2s: un audio-recover a 0.5s de la sonda duplicaba
+  el contacto), ventanas derivadas del fps real (90f fijos rompían la
+  exclusión a 120fps), clips segregados por run+fingerprint del video,
+  resume que re-intenta errores 429, review con checkpoint por respuesta y
+  marcas 'n' previas contando en el veredicto del lote.
+
+## ESTRENO del juez de video en p1 (2026-07-16, medido en vivo)
+
+Flujo completo auditoría → review humano → fusión, pagado y verificado:
+
+- Auditoría: 22 ventanas (15 controles + 7 sondas — la selección determinista
+  reprodujo EXACTAMENTE las 7 del careo histórico). Sensibilidad por partido:
+  13/15 (86.7%) — pasa el gate ≥0.8; NOTA: el careo histórico dio 14/15 y
+  esta corrida volteó f13488 a falso negativo → varianza real del alias
+  gemini-flash-lite-latest entre corridas; el gate por partido existe
+  exactamente para esto.
+- Candado en vivo: fusión SIN review → sample_not_verified, 0 filas, 637
+  toques byte-intactos, diag declarado. "El código procesa, Isaac decide"
+  demostrado con datos reales.
+- Review humano (Isaac, por chat con --marcar): 5/5 contactos reales (2
+  colocadas + saque + 2 remates). MATIZ DE ISAAC en f6010: contacto real
+  pero BALÓN MUERTO (pase antes del saque, no jugada) — el juez acertó el
+  contacto y erró el contexto. El diseño lo declara solo: f6010 quedó SIN
+  rally_id (cayó entre rallies), la marca de balón-muerto es la AUSENCIA de
+  esa clave. LIMITACIÓN FICHADA: las sondas no distinguen juego de balón
+  muerto (balón cerca de jugadora es el único criterio); los consumidores
+  deben tratar video_recovered sin rally_id como contacto fuera-de-jugada.
+- Fusión real (a archivo de estreno, canónico intacto pendiente de decisión
+  de Isaac): reliable=True, 7 recuperados → 644 toques; las 2 colocadas
+  invisibles (f9775, f15710) YA EXISTEN en un enriched con procedencia
+  completa (vjudge_*, candidato espacial, human_verified=true). El hueco de
+  colocadas del detector tiene su primer parche medido.
+- El review interactivo no tiene stdin en sesión de Claude Code → nació
+  --marcar: veredictos en batch POR LA HERRAMIENTA (reviewer+fecha), clips
+  vistos por chat. El checkpoint por respuesta pagó su diseño en el primer
+  intento (interrupción sin pérdida).
