@@ -83,6 +83,7 @@ def mk_findings(*, run_id=RUN_ID, n_controls=12, sens_ok=True,
     ]
     f = {"video_judge_version": "0.1", "model": "gemini-flash-lite-latest",
          "prompt_version": "v2", "audited_run_id": run_id,
+         "audited_enriched_sha256": "sha_del_enriched_auditado",
          "params": {"radio_m": 1.5, "ventana_f": 90, "sep_min_f": 240,
                     "max_probes": 15},
          "windows": windows}
@@ -206,12 +207,14 @@ class TestInsercion(unittest.TestCase):
 
     def test_rally_id_por_lookup(self):
         f = mk_findings()
+        # 995: dentro del rally 1 [850,1000] y a >=90f (ventana de selección)
+        # del toque en 900 — el anti-doble-conteo por ventana no lo excluye.
         f["windows"].append(
-            {"window_id": "sonda_f950", "tipo": "sonda", "frame": 950,
+            {"window_id": "sonda_f995", "tipo": "sonda", "frame": 995,
              "juez": {"contact": True, "contact_type": "soft", "action": "set",
                       "description": "y", "ms": 100}})
         out, _ = fuse(findings=f)
-        r = next(t for t in out if t.get("vjudge_window_id") == "sonda_f950")
+        r = next(t for t in out if t.get("vjudge_window_id") == "sonda_f995")
         self.assertEqual(r["rally_id"], 1)      # dentro de [850, 1000]
 
     def test_preexistentes_intactos_e_invariante_toque_idx(self):
@@ -273,10 +276,61 @@ class TestExclusiones(unittest.TestCase):
              "juez": {"contact": True, "contact_type": "hard",
                       "action": "attack", "description": "z", "ms": 100}})
         out, diag = fuse(findings=f)
-        # 905 está a 5 frames (<0.2s*60=12) del toque existente en 900.
+        # 905 está a 5 frames del toque existente en 900: dentro de la
+        # ventana de selección (params.ventana_f=90).
         ids = {t.get("vjudge_window_id") for t in out}
         self.assertNotIn("sonda_f905", ids)
         self.assertEqual(diag["n_omitidas_spacing"], 1)
+
+    def test_spacing_usa_la_ventana_de_seleccion_completa(self):
+        """El escenario de la revisión adversarial: un toque NUEVO (p.ej.
+        audio-recover) a 0.5s del centro de la sonda apunta al MISMO contacto.
+        El viejo ±0.2s lo dejaba pasar; la ventana de selección (±90f) no."""
+        touches = mk_touches()
+        touches.append({"frame": 2030, "track_id": 7, "img_x": 1.0,
+                        "img_y": 1.0, "accel": 4.0, "accel_z": 1.2,
+                        "is_interpolated": True,
+                        "source": "audio_recovered"})
+        out, diag = fuse(touches=touches)
+        # la sonda f2000 está a 30 frames (0.5s) del recuperado por audio.
+        ids = {t.get("vjudge_window_id") for t in out}
+        self.assertNotIn("sonda_f2000", ids)
+        self.assertGreaterEqual(diag["n_omitidas_spacing"], 1)
+
+    def test_enriched_mismatch(self):
+        """El run_id no cambia al re-correr touch_machine con otros flags —
+        el sha del enriched auditado sí. Si el caller lo aporta y difiere,
+        candado cerrado."""
+        orig = mk_touches()
+        out, diag = fuse(copy.deepcopy(orig),
+                         enriched_sha256="OTRO_sha_post_reflags")
+        self.assertEqual(out, orig)
+        self.assertEqual(diag["reason"], "enriched_mismatch")
+        self.assertEqual(diag["n_recuperados"], 0)
+        # con el sha correcto, procede
+        _, diag2 = fuse(enriched_sha256="sha_del_enriched_auditado")
+        self.assertEqual(diag2["reason"], "ok")
+
+    def test_controles_no_reanotan_filas_recuperadas(self):
+        """Un control cuyo frame casa con una fila video_recovered NO la pisa
+        (sería el juez validándose a sí mismo y rompería su procedencia)."""
+        touches = mk_touches()
+        touches.append({"frame": 5000, "track_id": None,
+                        "is_interpolated": True, "source": "video_recovered",
+                        "video_recovered": True,
+                        "vjudge_window_id": "sonda_f5000",
+                        "vjudge_contact_type": "soft"})
+        f = mk_findings()
+        f["windows"].append(
+            {"window_id": "control_f5000", "tipo": "control", "frame": 5000,
+             "juez": {"contact": True, "contact_type": "hard",
+                      "action": "attack", "description": "circular",
+                      "ms": 100}})
+        out, _ = fuse(touches=touches, findings=f)
+        fila = next(t for t in out if t.get("frame") == 5000)
+        self.assertEqual(fila["vjudge_window_id"], "sonda_f5000")  # intacta
+        self.assertEqual(fila["vjudge_contact_type"], "soft")
+        self.assertNotIn("vjudge_confirmed", fila)
 
     def test_max_add(self):
         out, diag = fuse(max_add=1)
@@ -305,6 +359,58 @@ class TestExclusiones(unittest.TestCase):
         self.assertEqual(diag["n_descartados"], 0)
         previos = [t for t in out if t.get("source") != "video_recovered"]
         self.assertEqual(len(previos), len(orig))
+
+
+class TestSeleccionVentanas(unittest.TestCase):
+    """seleccionar_ventanas de video_judge: ventanas derivadas del fps real y
+    controles SOLO de toques medidos (sin circularidad juez-contra-juez)."""
+
+    def _enriched(self, fps):
+        # balón presente en un rango largo con court coords; una jugadora
+        # trackeada cerca; un toque detectado a 100 frames de la zona de sonda.
+        ball = [{"frame": f, "court_x": 4.0, "court_y": 9.0}
+                for f in range(0, 2000, 5)]
+        return {
+            "fps": fps,
+            "touches": [{"frame": 1000, "track_id": 3, "accel": 5.0},
+                        {"frame": 1100, "track_id": None,
+                         "source": "video_recovered",
+                         "vjudge_window_id": "sonda_f1100"}],
+            "ball_track": ball,
+            "track_samples": [{"id": 9, "samples": [
+                {"frame": f, "court_x": 4.2, "court_y": 9.3}
+                for f in range(0, 2000, 5)]}],
+        }
+
+    def test_ventana_derivada_del_fps(self):
+        import video_judge as vj
+        _, p60 = vj.seleccionar_ventanas(self._enriched(60.0), 0, 5, 60.0)
+        _, p120 = vj.seleccionar_ventanas(self._enriched(120.0), 0, 5, 120.0)
+        self.assertEqual(p60["ventana_f"], 90)      # ceil(1.5*60): criterio v2
+        self.assertEqual(p120["ventana_f"], 180)    # a 120fps la exclusión
+        self.assertEqual(p120["sep_min_f"], 480)    # sigue igualando al clip
+
+    def test_exclusion_iguala_al_clip_a_120fps(self):
+        """A 120fps, un toque a 100 frames (0.83s) del centro cae DENTRO del
+        clip de 3s: la sonda no debe seleccionarse (a 90f fijos se colaba)."""
+        import video_judge as vj
+        for fps in (60.0, 120.0):
+            windows, params = vj.seleccionar_ventanas(
+                self._enriched(fps), 0, 50, fps)
+            medio_clip_f = (vj.CLIP_S / 2) * fps
+            t_frames = [1000, 1100]
+            for w in windows:
+                dist = min(abs(w["frame"] - t) for t in t_frames)
+                self.assertGreater(
+                    dist, medio_clip_f,
+                    f"sonda f{w['frame']} con toque dentro del clip a {fps}fps")
+
+    def test_controles_solo_de_toques_medidos(self):
+        import video_judge as vj
+        windows, _ = vj.seleccionar_ventanas(self._enriched(60.0), 10, 0, 60.0)
+        ctrl = [w for w in windows if w["tipo"] == "control"]
+        self.assertTrue(ctrl)
+        self.assertEqual([w["frame"] for w in ctrl], [1000])  # nunca la f1100
 
 
 class TestIntegracionTouchMachine(unittest.TestCase):
