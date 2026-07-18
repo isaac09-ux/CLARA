@@ -362,6 +362,26 @@ Lote paralelo pre-nacional (scripts en scratchpad/, crudos junto a cada uno):
    ya está cableado); Super/Ultra quedan como respaldos VALIDADOS a $0.
    Crudos: scratchpad/careo_narradores_resultados.json.
 
+### v2 en borrador (2026-07-18, fixes aplicados y re-medidos)
+
+- **Contra-plan v2 (checador de citas por código)**: validado retroactivo
+  sobre los datos v1 — cachó EXACTAMENTE los dorsales inventados #9/#12 y
+  rechazó R5 por código. Corrida fresca: 0 invenciones (la invención de
+  ultra es NO determinista: 1 de 2 corridas — por eso el checador se queda).
+  HALLAZGO EXTRA: el refutador LLM es INCONSISTENTE — con los MISMOS hechos
+  dictaminó R1 'débil' en v1 y 'sostenida' en v2 (5/5 sostenidas en v2 vs
+  1/5 en v1). El código es la única puerta estable; el refutador aporta
+  matices, no veredictos. Falta declarado: emparejamiento dorsal↔n.
+- **Analista v2 (agregados precomputados + prohibición de calcular)**:
+  citas directas 117/117 (100%, antes 61/62); las sumas multi-término (la
+  clase que fallaba 9/13) DESAPARECIERON. Matiz honesto: la prohibición no
+  frenó la derivación (23 cifras propias, nunca dijo 'no precomputado') —
+  la MOVIÓ a una clase segura (divisiones de un paso, 23/23 correctas).
+  Lección: al LLM no se le prohíbe calcular; se le quita el motivo
+  precomputando TODO, ratios incluidos. chars/2.1 validado (error 1.9% vs
+  -46% de chars/4). Queda 1 claim cualitativo falso (7 vs 6 dorsales en
+  ambas fechas) — el auditor post-hoc automático es el siguiente candado.
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
