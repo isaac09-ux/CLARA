@@ -277,6 +277,35 @@ costo ~medio centavo, crudos en out/scout_20260712_p1/careo_mimo_juez.json).
   corridas). Un ENSAMBLE de dos jueces recuperaría los falsos negativos de
   cada uno. Fichado para v2 del careo triple post-León.
 
+## Liga de jueces (2026-07-18, medido — careo multi-modelo sobre p1)
+
+Con $5 de OpenRouter (Isaac) + cuenta Xiaomi + key Gemini: 5 jueces más
+medidos con LA MISMA VARA del titular (22 ventanas del estreno; crudos en
+out/scout_20260712_p1/careo_or_juez.json y careo_35flash_nativo.json):
+
+| juez | vía | sens | sondas | nota |
+|---|---|---|---|---|
+| flash-lite (TITULAR) | nativa | 13/15 87% | 7/7 | estable, 3s/clip |
+| nemotron-omni-30b | OpenRouter GRATIS | 12/13 92%* | 4/6 | *3/22 rotas |
+| mimo-v2.5 | Xiaomi directo | 10/12 83% | 6/7 | suplente |
+| gemini-3.5-flash | NATIVA | 8/15 53% | 5/7 | REPROBADO |
+| gemini-3.5-flash | OpenRouter | 7/15 47% | 3/7 | reprobado + submuestreo |
+| qwen3.5-flash | OpenRouter | n=1 falló | — | 88 s/clip, fuera |
+
+- HALLAZGO 1: el "líder de video" (3.5 Flash, I/O 2026) REPRUEBA nuestro
+  gate por 30+ puntos INCLUSO por API nativa — su hermano chico lo dobla.
+  Tercera confirmación del patrón PARSeq-grande/GPT-5.6-OCR: más nuevo y
+  más caro ≠ mejor en el nicho; solo el careo lo sabe.
+- HALLAZGO 2 (tubería): OpenRouter entrega ~200 tokens de video por clip
+  (≈1 frame) vs ~700-1000 del API nativo/Xiaomi — medir SIEMPRE la vía,
+  no solo el modelo ("el balón está suspendido en el aire" = dictamen
+  sobre una foto).
+- HALLAZGO 3 (el gordo): los errores de flash-lite (f13488, f16134),
+  nemotron (f27026, f2395, f7305) y mimo NO SE TRASLAPAN. Unión
+  flash-lite + nemotron-GRATIS = 15/15 controles. El ensamble de 2 jueces
+  pasó de idea a caso medido — v2 del juez de video.
+- Gasto total del careo: ~$0.25. gemma-4:free quedó rate-limited (pend).
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
