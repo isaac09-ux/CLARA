@@ -352,6 +352,16 @@ Lote paralelo pre-nacional (scripts en scratchpad/, crudos junto a cada uno):
    el bundle. Plomería: nemotron tokeniza español/markdown a ~2.1
    chars/token (no 4) — presupuestar 2× al estimar contexto.
 
+5. **Careo de narradores (MiMo vs Super vs Ultra, vara =
+   narration_is_grounded)** — 9/9 narraciones (3 jugadoras Kyoto × 3
+   modelos) con CERO violaciones de grounding en los tres: el rol de
+   narrador está COMMODITIZADO cuando los facts y el prompt de producción
+   mandan. La vara no coronó calidad (empate limpio); coronó costo y
+   latencia: nemotron-super :free narra igual de grounded que MiMo, GRATIS
+   y 2× más rápido (8.5s vs 14.2s). Producción no cambia (MiMo funciona y
+   ya está cableado); Super/Ultra quedan como respaldos VALIDADOS a $0.
+   Crudos: scratchpad/careo_narradores_resultados.json.
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
