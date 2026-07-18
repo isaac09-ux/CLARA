@@ -304,7 +304,20 @@ out/scout_20260712_p1/careo_or_juez.json y careo_35flash_nativo.json):
   nemotron (f27026, f2395, f7305) y mimo NO SE TRASLAPAN. Unión
   flash-lite + nemotron-GRATIS = 15/15 controles. El ensamble de 2 jueces
   pasó de idea a caso medido — v2 del juez de video.
-- Gasto total del careo: ~$0.25. gemma-4:free quedó rate-limited (pend).
+- Gasto total del careo: ~$0.25. gemma-4-31b:free se saturó (429 eterno);
+  completado por la vía de PAGO del mismo modelo (~1 centavo):
+  | gemma-4-31b-it | OpenRouter pago | 11/15 73% | 6/7 | 0 rotas, REPRUEBA |
+  Cachó f13488 (el fallo del titular) pero falló 4 controles. IMPLICACIÓN:
+  73% es el TECHO del linaje Gemma-4 con video completo → el careo del
+  12B QAT local (frames) queda DESPRIORIZADO: difícilmente pasa el gate
+  que su hermano 2.6× más grande reprueba. El candidato local serio sigue
+  siendo Cosmos-Reason1-7B (afinado para juzgar video, post-León).
+- Tubería OpenRouter: OK para gemma/nemotron (~600-800 tokens de video);
+  el submuestreo (~200) fue específico del proveedor de Gemini ahí.
+- KIMI K3 por FRAMES (imagen-only, 8 fotogramas): clavó la colocada f9775
+  que 3.5 Flash falló con video completo — tubería de frames VALIDADA
+  (habilita jueces imagen-only), pero K3 como juez NO conviene
+  (~$0.02-0.04/clip por razonamiento a $15/M + 45-70s/clip).
 
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
