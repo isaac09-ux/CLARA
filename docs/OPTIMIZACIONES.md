@@ -253,6 +253,30 @@ Flujo completo auditoría → review humano → fusión, pagado y verificado:
   vistos por chat. El checkpoint por respuesta pagó su diseño en el primer
   intento (interrupción sin pérdida).
 
+## Careo de jueces: MiMo v2.5 vs Gemini flash-lite (2026-07-18, medido)
+
+Hallazgo previo del sondeo (scratchpad/sondeo_openrouter.py): Muse Spark de
+Meta DESCARTADO con fail-fast real (403 "only available in the United
+States" desde México); el endpoint DIRECTO de Xiaomi (api.xiaomimimo.com,
+el mismo del narrador de LUCIA) SÍ acepta video → mini-careo de MiMo como
+juez sobre las 22 ventanas del estreno de p1 (scratchpad/careo_mimo_juez.py,
+costo ~medio centavo, crudos en out/scout_20260712_p1/careo_mimo_juez.json).
+
+- MiMo: sensibilidad 10/12 (83%, pasa el gate raspando) · sondas 6/7 (perdió
+  f7305, el remate verificado a ojo) · etiquetas de acción RUIDOSAS (llamó
+  'reception' a la colocada f9775, 'block' a f15710, 'attack' al saque) ·
+  3/22 respuestas rotas aun con max_tokens de razonador · ~14s/clip.
+- LECCIÓN de plomería: mimo-v2.5 es RAZONADOR — con max_tokens=300 el
+  pensamiento se come el presupuesto y el content llega vacío (19/22 rotas
+  en el primer intento); presupuestar >=2000.
+- VEREDICTO: SUPLENTE calificado, no destrona al titular (Gemini flash-lite:
+  87%, 7/7, estable, 3s/clip). Valor real: respaldo operativo en cuenta ya
+  fondeada y proveedor independiente de Google.
+- PERLA: los errores de ambos jueces NO se traslapan — MiMo vio bien f13488
+  y f16134 (los falsos negativos de Gemini, incluido el histórico de ambas
+  corridas). Un ENSAMBLE de dos jueces recuperaría los falsos negativos de
+  cada uno. Fichado para v2 del careo triple post-León.
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
