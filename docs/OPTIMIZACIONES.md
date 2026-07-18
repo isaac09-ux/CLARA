@@ -319,6 +319,39 @@ out/scout_20260712_p1/careo_or_juez.json y careo_35flash_nativo.json):
   (habilita jueces imagen-only), pero K3 como juez NO conviene
   (~$0.02-0.04/clip por razonamiento a $15/M + 45-70s/clip).
 
+## Cinco ocurrencias de modelos de texto (2026-07-18, todas medidas)
+
+Lote paralelo pre-nacional (scripts en scratchpad/, crudos junto a cada uno):
+
+1. **Auditor de secuencias (Python determinista, 0 LLM)** — 6 reglas de
+   voleibol sobre rallies. VEREDICTO MATIZADO: las reglas intra-rally solas
+   cubren 1/7 de las sondas confirmadas del juez; con la regla de FRONTERAS
+   entre rallies: 7/7, pero gruesa (20 ventanas, ≤30% precisión). El
+   selector espacial de video_judge sigue más quirúrgico (7/7 en 7). Camino:
+   COMPONER — fronteras+gaps como ranking encima del filtro espacial. BONUS:
+   41 ventanas 'misma_jugadora consecutiva' en p1 = lote de sondas jamás
+   explorado. p1: 123 anomalías; p2: 54. Tests 5/5.
+2. **Parser de rosters 100% LOCAL (gemma-4-12b-qat)** — 15/16 dorsales y
+   15/15 nombres en rosters sintéticos; distractores ignorados. El único
+   fallo: '#1' encimado a líneas de bracket leído '11' (la lección
+   dorsal-dígito-doblado reaparece en papel). LATENCIA BRUTAL en esta
+   máquina: 8.5-15 MIN por imagen (fierro grande: segundos). Usable para
+   León con --confirmar humano; pendiente foto real.
+3. **Contra-plan adversarial (Ultra genera, Super refuta)** — corrió
+   end-to-end sobre Kyoto: 5 recomendaciones, 1 SOSTENIDA, 4 DÉBIL, 0
+   refutadas. HALLAZGO MAYOR: el generador INVENTÓ dorsales (#9, #12
+   inexistentes) y el refutador NO lo cachó — lo detectó la auditoría
+   DETERMINISTA de código. LLM-vs-LLM no basta: el contra-plan necesita su
+   propio narration_is_grounded (checador de citas por código) antes de
+   usarse en León. El patrón LUCIA se confirma fuera de LUCIA.
+4. **Analista longitudinal (bundle lucia.db → Ultra free)** — la
+   confirmación más limpia de la doctrina jamás medida: citas DIRECTAS del
+   bundle 61/62 correctas (98%); cifras que el modelo CALCULÓ él mismo:
+   4/13 (31%). El LLM copia bien y calcula mal — 'el LLM no calcula' deja
+   de ser doctrina y pasa a ser dato. Fix: precomputar TODA agregación en
+   el bundle. Plomería: nemotron tokeniza español/markdown a ~2.1
+   chars/token (no 4) — presupuestar 2× al estimar contexto.
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
