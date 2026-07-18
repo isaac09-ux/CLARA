@@ -16,8 +16,14 @@ candados fail-closed (en orden):
 
   1. run_mismatch        el findings debe declarar audited_run_id == run.run_id
                          del scouting que se enriquece (el juez auditó ESTE
-                         régimen; sus sondas están a >1.5s de los toques de
-                         ESTE detector — sin esto, duplicados).
+                         régimen de percepción).
+  1b. enriched_mismatch  el run_id NO cambia al re-correr touch_machine con
+                         otros flags (--audio-recover, --inpaint): si el sha
+                         del enriched auditado difiere del que está en disco,
+                         los toques contra los que se eligieron las sondas ya
+                         no son los actuales → 0 inserciones (cazado en
+                         revisión adversarial 2026-07-15; para esto estampa
+                         video_judge el audited_enriched_sha256).
   2. sensitivity_low     los controles se re-corren en CADA partido: si la
                          sensibilidad < min_sensitivity o hay pocos controles,
                          0 inserciones (defensa contra deriva del alias del
@@ -100,8 +106,8 @@ def _rally_id_de(frame, rallies):
 
 def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
                        enable=False, max_add=10, min_sensitivity=0.8,
-                       min_controls=10, min_spacing_s=0.20,
-                       findings_sha256=None):
+                       min_controls=10, min_spacing_s=None,
+                       findings_sha256=None, enriched_sha256=None):
     """Fusiona los dictámenes del juez de video con los toques. → (touches, diag).
 
     Aditivo y opt-in: enable=False o sin findings → COPIA idéntica + diag.
@@ -109,6 +115,13 @@ def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
     el careo_juez_video.json histórico del scratchpad NO es fusible — le faltan
     audited_run_id, candidatos y verificación; se re-audita, no se parcha).
     rallies: lista de group_into_rallies (para el lookup de rally_id).
+    min_spacing_s: None (default) = derivar el anti-doble-conteo de la
+    GARANTÍA DE SELECCIÓN (params.ventana_f del findings, fallback 1.5 s):
+    la sonda se eligió sin toque detectado en esa ventana, así que cualquier
+    toque actual dentro de ella (audio-recover, inpaint, gate distinto) es
+    candidato al MISMO contacto — la sonda cae a n_omitidas_spacing.
+    enriched_sha256: sha256 del enriched auditado tal como está HOY en disco;
+    si difiere de findings.audited_enriched_sha256 → enriched_mismatch.
     """
     diag = {"enabled": bool(enable), "applied": False, "reliable": False,
             "reason": None, "judge_model": None, "prompt_version": None,
@@ -139,10 +152,17 @@ def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
     diag["params"] = dict(findings.get("params") or {}, max_add=max_add)
 
     # 1. CANDADO run_mismatch: el juez debe haber auditado ESTE régimen. Sus
-    # sondas se eligieron a >1.5s de los toques de ESTE detector; un findings
+    # sondas se eligieron a >1.5s de los toques de ESE enriched; un findings
     # de otra corrida inyectaría duplicados con cara de hallazgo.
     if run_id is None or findings.get("audited_run_id") != run_id:
         return _passthrough(touches, diag, "run_mismatch")
+
+    # 1b. CANDADO enriched_mismatch: el run_id no cambia al re-correr
+    # touch_machine con otros flags — el sha del enriched auditado sí. Si el
+    # caller lo aporta y no casa, los toques actuales NO son los auditados.
+    if enriched_sha256 is not None and \
+            findings.get("audited_enriched_sha256") != enriched_sha256:
+        return _passthrough(touches, diag, "enriched_mismatch")
 
     # 2. CANDADO sensitivity_low: re-validación del juez por partido.
     sens, n_ctrl = _sensibilidad_controles(windows)
@@ -163,9 +183,13 @@ def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
 
     # 4. ANOTAR CONTROLES: solo claves nuevas sobre toques existentes (match
     # por frame exacto — el control se centró en ese toque). Un
-    # vjudge_confirmed=false es dato, no sentencia: NUNCA descarta.
+    # vjudge_confirmed=false es dato, no sentencia: NUNCA descarta. Las filas
+    # video_recovered quedan FUERA: un control sobre ellas sería el juez
+    # validándose a sí mismo, y anotarlas pisaría su vjudge_* (procedencia).
     por_frame = {}
     for t in out:
+        if t.get("source") == "video_recovered":
+            continue
         por_frame.setdefault(t.get("frame"), t)
     n_conf = 0
     for w in windows:
@@ -189,13 +213,19 @@ def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
     #      'd' (dudoso: no tumba el lote pero ESA ventana no entra).
     #    - dedupe por vjudge_window_id contra toques ya presentes (idempotencia:
     #      fusionar dos veces el mismo findings no duplica).
-    #    - anti-doble-conteo ±min_spacing_s contra CUALQUIER toque existente
-    #      (mismo spacing del detector; el candado run_mismatch ya lo garantiza
-    #      por construcción — esto lo convierte en garantía verificada).
+    #    - anti-doble-conteo contra CUALQUIER toque existente, con la VENTANA
+    #      DE SELECCIÓN completa (params.ventana_f, ±1.5s por default): la
+    #      sonda se eligió sin toque en esa ventana, así que un toque actual
+    #      dentro de ella (audio-recover, inpaint, otro gate) apunta al mismo
+    #      contacto. El ±0.2s del detector NO bastaba (revisión 2026-07-15).
     #    - techo max_add (freno de presupuesto/contaminación, independiente
     #      del número de sondas del careo).
     ya_ins = {t.get("vjudge_window_id") for t in out if t.get("vjudge_window_id")}
-    spacing = max(1, int(round(min_spacing_s * fps)))
+    if min_spacing_s is not None:
+        spacing = max(1, int(round(min_spacing_s * fps)))
+    else:
+        vf = (findings.get("params") or {}).get("ventana_f")
+        spacing = int(vf) if vf else max(1, int(round(1.5 * fps)))
     ocupados = sorted(t["frame"] for t in out)
     reviewed = set(hv.get("reviewed_window_ids") or [])
 

@@ -501,21 +501,79 @@ def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path):
 
 # ─── 7. Orquestación ────────────────────────────────────────────────────
 
-def _avisar_flags_previos(out_path, audio_fusion):
+def _replace_con_retry(tmp_path, out_path, intentos=6):
+    """os.replace con reintentos: en Windows falla con PermissionError si otro
+    proceso tiene el destino abierto en ese instante (el watcher de LUCIA
+    hasheando el enriched, antivirus). El backoff total (~3 s) cubre de sobra
+    la ventana de ms del lector; si aun así no se puede, el .tmp se conserva
+    y se dice dónde quedó (re-correr es barato; perder la corrida no)."""
+    import time
+    for i in range(intentos):
+        try:
+            os.replace(tmp_path, out_path)
+            return
+        except PermissionError:
+            if i == intentos - 1:
+                print(f"⚠⚠  no pude reemplazar {out_path} (¿abierto por el "
+                      f"watcher/antivirus?); el resultado quedó en {tmp_path}"
+                      " — re-corre o reemplaza a mano")
+                raise
+            time.sleep(0.1 * (2 ** i))
+
+
+def _flags_de_enriched(previo):
+    """Set de flags CLI con los que (se infiere) se produjo un enriched.
+
+    Fuente de verdad: touch_machine_flags si existe (corridas nuevas lo
+    persisten cuando algún opt-in está activo). Fallback best-effort por
+    presencia de claves — declarado: --audio-recover con 0 recuperados y
+    --audio-discard con 0 descartados son INDETECTABLES en enriched viejos."""
+    mf = previo.get("touch_machine_flags")
+    if mf:
+        mapa = {"inpaint": "--inpaint", "audio_fusion": "--audio-fusion",
+                "audio_recover": "--audio-recover",
+                "audio_discard": "--audio-discard"}
+        return {flag for k, flag in mapa.items() if mf.get(k)}
+    flags = set()
+    if previo.get("touch_audio_fusion_version"):
+        flags.add("--audio-fusion")
+        dv = previo.get("touch_audio_fusion") or {}
+        if dv.get("n_recuperados", 0) > 0 or any(
+                t.get("source") == "audio_recovered"
+                for t in previo.get("touches") or []):
+            flags.add("--audio-recover")
+        if dv.get("n_descartados", 0) > 0:
+            flags.add("--audio-discard")
+    return flags
+
+
+def _avisar_flags_previos(enriched_ref, scouting_path, video_fusion,
+                          flags_actuales):
     """La corrida de fusión de video RE-ESCRIBE el enriched desde el scouting:
     si el enriched previo se produjo con flags que esta invocación no trae
-    (p.ej. --audio-fusion), sus claves se PERDERÍAN en silencio. Se detecta
-    por presencia de claves en el enriched existente y se avisa ruidoso."""
+    (p.ej. --audio-recover), sus toques/claves se PERDERÍAN en silencio y el
+    watcher de LUCIA re-ingestaría un partido con menos toques. Se reconstruye
+    el set de flags del previo y se imprime SIEMPRE el comando reproducible
+    (mitigación fijada en docs/touch_video_fusion.md, Paso 3)."""
     try:
-        p = Path(out_path)
+        p = Path(enriched_ref)
         if not p.exists():
             return
         with open(p, encoding="utf-8") as f:
             previo = json.load(f)
-        if previo.get("touch_audio_fusion_version") and not audio_fusion:
-            print("⚠⚠  el enriched previo tenía fusión de AUDIO y esta corrida "
-                  "no trae --audio-fusion: sus claves audio_* se perderán. "
-                  "Re-corre añadiendo los flags del run original.")
+        flags_previos = _flags_de_enriched(previo)
+        comando = (f"python src/touch_machine.py {scouting_path} "
+                   + " ".join(sorted(flags_previos | set(flags_actuales)))
+                   + f" --video-fusion {video_fusion}")
+        faltantes = flags_previos - set(flags_actuales)
+        if faltantes:
+            print(f"⚠⚠  el enriched previo se produjo con {sorted(faltantes)} "
+                  "y esta corrida NO los trae: esos toques/claves se "
+                  "perderían y el watcher de LUCIA re-ingestaría un partido "
+                  "más pobre. Comando completo sugerido:")
+        else:
+            print("▸ comando reproducible de esta fusión:")
+        print(f"    {comando}")
     except Exception:
         pass
 
@@ -700,11 +758,24 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
             import touch_video_fusion
             vf_bytes = Path(video_fusion).read_bytes()
             findings = json.loads(vf_bytes)
+            # El sha del enriched AUDITADO tal como está hoy en disco: el
+            # candado enriched_mismatch detecta re-corridas con otros flags
+            # (el run_id no cambia con --audio-recover/--inpaint; el sha sí).
+            enriched_ref = scouting_path.with_name(
+                scouting_path.stem + "_enriched.json")
+            sha_previo = (hashlib.sha256(enriched_ref.read_bytes()).hexdigest()
+                          if enriched_ref.exists() else None)
+            if sha_previo is None:
+                print("⚠ no existe el enriched auditado junto al scouting — "
+                      "no puedo verificar audited_enriched_sha256 (el "
+                      "anti-doble-conteo por ventana de selección sigue "
+                      "activo)")
             touches, video_diag = touch_video_fusion.fuse_video_touches(
                 touches, findings, fps,
                 run_id=(data.get("run") or {}).get("run_id"),
                 rallies=rallies, enable=True, max_add=video_max_add,
-                findings_sha256=hashlib.sha256(vf_bytes).hexdigest())
+                findings_sha256=hashlib.sha256(vf_bytes).hexdigest(),
+                enriched_sha256=sha_previo)
             print(f"▸ fusión video: reliable={video_diag.get('reliable')} · "
                   f"sensibilidad={video_diag.get('sensibilidad_controles')} · "
                   f"{video_diag.get('n_recuperados', 0)} recuperados · "
@@ -715,8 +786,16 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
                       f"(findings={video_diag.get('audited_run_id')} vs "
                       f"run={(data.get('run') or {}).get('run_id')}) — "
                       "0 filas; re-corre video_judge.py sobre ESTE enriched.")
-            _avisar_flags_previos(out_path or scouting_path.with_name(
-                scouting_path.stem + "_enriched.json"), audio_fusion)
+            elif video_diag.get("reason") == "enriched_mismatch":
+                print("⚠⚠  el findings auditó OTRO enriched (¿re-corrida con "
+                      "flags/código distintos?) — 0 filas; re-corre "
+                      "video_judge.py sobre el enriched actual.")
+            flags_actuales = [f for f, on in (
+                ("--inpaint", inpaint), ("--audio-fusion", audio_fusion),
+                ("--audio-recover", audio_recover),
+                ("--audio-discard", audio_discard)) if on]
+            _avisar_flags_previos(enriched_ref, scouting_path, video_fusion,
+                                  flags_actuales)
         except Exception as e:
             print(f"⚠ touch_video_fusion no aplicado ({e}); sigo sin fusión de video")
 
@@ -737,6 +816,16 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         import touch_video_fusion
         data["touch_video_fusion_version"] = touch_video_fusion.VERSION
         data["touch_video_fusion"] = video_diag
+    # Los flags de ESTA corrida, persistidos SOLO cuando algún opt-in está
+    # activo (el camino default queda byte-idéntico): fuente de verdad para
+    # que la corrida de fusión reproduzca los flags del run original sin
+    # inferencias (_flags_de_enriched).
+    if inpaint or audio_fusion or audio_recover or audio_discard or video_fusion:
+        data["touch_machine_flags"] = {
+            "inpaint": bool(inpaint), "audio_fusion": bool(audio_fusion),
+            "audio_recover": bool(audio_recover),
+            "audio_discard": bool(audio_discard),
+            "video_fusion": bool(video_fusion)}
 
     if out_path is None:
         out_path = scouting_path.with_name(scouting_path.stem + "_enriched.json")
@@ -746,7 +835,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     with open(tmp_path, "w") as f:
         json.dump(data, f, indent=2)
-    os.replace(tmp_path, out_path)
+    _replace_con_retry(tmp_path, out_path)
     print(f"✓ {out_path}")
 
     if plot:

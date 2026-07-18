@@ -212,4 +212,173 @@ de muestra s/n/d). El juez NUNCA descarta; sin label ni contact_confidence.
   ventanas sueltas).
 - El careo_juez_video.json histórico NO es fusible (sin audited_run_id ni
   candidatos): para fusionar p1 se re-audita con video_judge.py (centavos).
-- Pendiente de estreno con API key: auditar p1 → --review (Isaac) → fusión.
+- Revisión adversarial (2ª pasada, 17 agentes con repro ejecutable): 10
+  raíces confirmadas, todas corregidas — candado enriched_mismatch (el
+  run_id no cambia al re-correr con otros flags; el sha del enriched
+  auditado ahora SÍ se verifica), anti-doble-conteo por VENTANA DE
+  SELECCIÓN (±1.5s, no ±0.2s: un audio-recover a 0.5s de la sonda duplicaba
+  el contacto), ventanas derivadas del fps real (90f fijos rompían la
+  exclusión a 120fps), clips segregados por run+fingerprint del video,
+  resume que re-intenta errores 429, review con checkpoint por respuesta y
+  marcas 'n' previas contando en el veredicto del lote.
+
+## ESTRENO del juez de video en p1 (2026-07-16, medido en vivo)
+
+Flujo completo auditoría → review humano → fusión, pagado y verificado:
+
+- Auditoría: 22 ventanas (15 controles + 7 sondas — la selección determinista
+  reprodujo EXACTAMENTE las 7 del careo histórico). Sensibilidad por partido:
+  13/15 (86.7%) — pasa el gate ≥0.8; NOTA: el careo histórico dio 14/15 y
+  esta corrida volteó f13488 a falso negativo → varianza real del alias
+  gemini-flash-lite-latest entre corridas; el gate por partido existe
+  exactamente para esto.
+- Candado en vivo: fusión SIN review → sample_not_verified, 0 filas, 637
+  toques byte-intactos, diag declarado. "El código procesa, Isaac decide"
+  demostrado con datos reales.
+- Review humano (Isaac, por chat con --marcar): 5/5 contactos reales (2
+  colocadas + saque + 2 remates). MATIZ DE ISAAC en f6010: contacto real
+  pero BALÓN MUERTO (pase antes del saque, no jugada) — el juez acertó el
+  contacto y erró el contexto. El diseño lo declara solo: f6010 quedó SIN
+  rally_id (cayó entre rallies), la marca de balón-muerto es la AUSENCIA de
+  esa clave. LIMITACIÓN FICHADA: las sondas no distinguen juego de balón
+  muerto (balón cerca de jugadora es el único criterio); los consumidores
+  deben tratar video_recovered sin rally_id como contacto fuera-de-jugada.
+- Fusión real (a archivo de estreno, canónico intacto pendiente de decisión
+  de Isaac): reliable=True, 7 recuperados → 644 toques; las 2 colocadas
+  invisibles (f9775, f15710) YA EXISTEN en un enriched con procedencia
+  completa (vjudge_*, candidato espacial, human_verified=true). El hueco de
+  colocadas del detector tiene su primer parche medido.
+- El review interactivo no tiene stdin en sesión de Claude Code → nació
+  --marcar: veredictos en batch POR LA HERRAMIENTA (reviewer+fecha), clips
+  vistos por chat. El checkpoint por respuesta pagó su diseño en el primer
+  intento (interrupción sin pérdida).
+
+## Careo de jueces: MiMo v2.5 vs Gemini flash-lite (2026-07-18, medido)
+
+Hallazgo previo del sondeo (scratchpad/sondeo_openrouter.py): Muse Spark de
+Meta DESCARTADO con fail-fast real (403 "only available in the United
+States" desde México); el endpoint DIRECTO de Xiaomi (api.xiaomimimo.com,
+el mismo del narrador de LUCIA) SÍ acepta video → mini-careo de MiMo como
+juez sobre las 22 ventanas del estreno de p1 (scratchpad/careo_mimo_juez.py,
+costo ~medio centavo, crudos en out/scout_20260712_p1/careo_mimo_juez.json).
+
+- MiMo: sensibilidad 10/12 (83%, pasa el gate raspando) · sondas 6/7 (perdió
+  f7305, el remate verificado a ojo) · etiquetas de acción RUIDOSAS (llamó
+  'reception' a la colocada f9775, 'block' a f15710, 'attack' al saque) ·
+  3/22 respuestas rotas aun con max_tokens de razonador · ~14s/clip.
+- LECCIÓN de plomería: mimo-v2.5 es RAZONADOR — con max_tokens=300 el
+  pensamiento se come el presupuesto y el content llega vacío (19/22 rotas
+  en el primer intento); presupuestar >=2000.
+- VEREDICTO: SUPLENTE calificado, no destrona al titular (Gemini flash-lite:
+  87%, 7/7, estable, 3s/clip). Valor real: respaldo operativo en cuenta ya
+  fondeada y proveedor independiente de Google.
+- PERLA: los errores de ambos jueces NO se traslapan — MiMo vio bien f13488
+  y f16134 (los falsos negativos de Gemini, incluido el histórico de ambas
+  corridas). Un ENSAMBLE de dos jueces recuperaría los falsos negativos de
+  cada uno. Fichado para v2 del careo triple post-León.
+
+## Liga de jueces (2026-07-18, medido — careo multi-modelo sobre p1)
+
+Con $5 de OpenRouter (Isaac) + cuenta Xiaomi + key Gemini: 5 jueces más
+medidos con LA MISMA VARA del titular (22 ventanas del estreno; crudos en
+out/scout_20260712_p1/careo_or_juez.json y careo_35flash_nativo.json):
+
+| juez | vía | sens | sondas | nota |
+|---|---|---|---|---|
+| flash-lite (TITULAR) | nativa | 13/15 87% | 7/7 | estable, 3s/clip |
+| nemotron-omni-30b | OpenRouter GRATIS | 12/13 92%* | 4/6 | *3/22 rotas |
+| mimo-v2.5 | Xiaomi directo | 10/12 83% | 6/7 | suplente |
+| gemini-3.5-flash | NATIVA | 8/15 53% | 5/7 | REPROBADO |
+| gemini-3.5-flash | OpenRouter | 7/15 47% | 3/7 | reprobado + submuestreo |
+| qwen3.5-flash | OpenRouter | n=1 falló | — | 88 s/clip, fuera |
+
+- HALLAZGO 1: el "líder de video" (3.5 Flash, I/O 2026) REPRUEBA nuestro
+  gate por 30+ puntos INCLUSO por API nativa — su hermano chico lo dobla.
+  Tercera confirmación del patrón PARSeq-grande/GPT-5.6-OCR: más nuevo y
+  más caro ≠ mejor en el nicho; solo el careo lo sabe.
+- HALLAZGO 2 (tubería): OpenRouter entrega ~200 tokens de video por clip
+  (≈1 frame) vs ~700-1000 del API nativo/Xiaomi — medir SIEMPRE la vía,
+  no solo el modelo ("el balón está suspendido en el aire" = dictamen
+  sobre una foto).
+- HALLAZGO 3 (el gordo): los errores de flash-lite (f13488, f16134),
+  nemotron (f27026, f2395, f7305) y mimo NO SE TRASLAPAN. Unión
+  flash-lite + nemotron-GRATIS = 15/15 controles. El ensamble de 2 jueces
+  pasó de idea a caso medido — v2 del juez de video.
+- Gasto total del careo: ~$0.25. gemma-4-31b:free se saturó (429 eterno);
+  completado por la vía de PAGO del mismo modelo (~1 centavo):
+  | gemma-4-31b-it | OpenRouter pago | 11/15 73% | 6/7 | 0 rotas, REPRUEBA |
+  Cachó f13488 (el fallo del titular) pero falló 4 controles. IMPLICACIÓN:
+  73% es el TECHO del linaje Gemma-4 con video completo → el careo del
+  12B QAT local (frames) queda DESPRIORIZADO: difícilmente pasa el gate
+  que su hermano 2.6× más grande reprueba. El candidato local serio sigue
+  siendo Cosmos-Reason1-7B (afinado para juzgar video, post-León).
+- Tubería OpenRouter: OK para gemma/nemotron (~600-800 tokens de video);
+  el submuestreo (~200) fue específico del proveedor de Gemini ahí.
+- KIMI K3 por FRAMES (imagen-only, 8 fotogramas): clavó la colocada f9775
+  que 3.5 Flash falló con video completo — tubería de frames VALIDADA
+  (habilita jueces imagen-only), pero K3 como juez NO conviene
+  (~$0.02-0.04/clip por razonamiento a $15/M + 45-70s/clip).
+
+## Cinco ocurrencias de modelos de texto (2026-07-18, todas medidas)
+
+Lote paralelo pre-nacional (scripts en scratchpad/, crudos junto a cada uno):
+
+1. **Auditor de secuencias (Python determinista, 0 LLM)** — 6 reglas de
+   voleibol sobre rallies. VEREDICTO MATIZADO: las reglas intra-rally solas
+   cubren 1/7 de las sondas confirmadas del juez; con la regla de FRONTERAS
+   entre rallies: 7/7, pero gruesa (20 ventanas, ≤30% precisión). El
+   selector espacial de video_judge sigue más quirúrgico (7/7 en 7). Camino:
+   COMPONER — fronteras+gaps como ranking encima del filtro espacial. BONUS:
+   41 ventanas 'misma_jugadora consecutiva' en p1 = lote de sondas jamás
+   explorado. p1: 123 anomalías; p2: 54. Tests 5/5.
+2. **Parser de rosters 100% LOCAL (gemma-4-12b-qat)** — 15/16 dorsales y
+   15/15 nombres en rosters sintéticos; distractores ignorados. El único
+   fallo: '#1' encimado a líneas de bracket leído '11' (la lección
+   dorsal-dígito-doblado reaparece en papel). LATENCIA BRUTAL en esta
+   máquina: 8.5-15 MIN por imagen (fierro grande: segundos). Usable para
+   León con --confirmar humano; pendiente foto real.
+3. **Contra-plan adversarial (Ultra genera, Super refuta)** — corrió
+   end-to-end sobre Kyoto: 5 recomendaciones, 1 SOSTENIDA, 4 DÉBIL, 0
+   refutadas. HALLAZGO MAYOR: el generador INVENTÓ dorsales (#9, #12
+   inexistentes) y el refutador NO lo cachó — lo detectó la auditoría
+   DETERMINISTA de código. LLM-vs-LLM no basta: el contra-plan necesita su
+   propio narration_is_grounded (checador de citas por código) antes de
+   usarse en León. El patrón LUCIA se confirma fuera de LUCIA.
+4. **Analista longitudinal (bundle lucia.db → Ultra free)** — la
+   confirmación más limpia de la doctrina jamás medida: citas DIRECTAS del
+   bundle 61/62 correctas (98%); cifras que el modelo CALCULÓ él mismo:
+   4/13 (31%). El LLM copia bien y calcula mal — 'el LLM no calcula' deja
+   de ser doctrina y pasa a ser dato. Fix: precomputar TODA agregación en
+   el bundle. Plomería: nemotron tokeniza español/markdown a ~2.1
+   chars/token (no 4) — presupuestar 2× al estimar contexto.
+
+5. **Careo de narradores (MiMo vs Super vs Ultra, vara =
+   narration_is_grounded)** — 9/9 narraciones (3 jugadoras Kyoto × 3
+   modelos) con CERO violaciones de grounding en los tres: el rol de
+   narrador está COMMODITIZADO cuando los facts y el prompt de producción
+   mandan. La vara no coronó calidad (empate limpio); coronó costo y
+   latencia: nemotron-super :free narra igual de grounded que MiMo, GRATIS
+   y 2× más rápido (8.5s vs 14.2s). Producción no cambia (MiMo funciona y
+   ya está cableado); Super/Ultra quedan como respaldos VALIDADOS a $0.
+   Crudos: scratchpad/careo_narradores_resultados.json.
+
+## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
+
+¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
+del acomodo (+0.2s, sin ver el ataque)? Diseño falsable: 15 jugadas de p1
+con acomodo y ataque medidos; zona de red (cercana/centro/lejana, orientación
+derivada de corr(img_y, court_x)=+0.55 del propio partido); verdad = tercio
+court_x del contacto de ataque (seq 3). Crudos: out/scout_20260712_p1/
+careo_adivino.json; script: scratchpad/careo_adivino.py.
+
+- ADIVINO (gemini-flash-lite): 5/15 = 33% — EXACTAMENTE azar. Nunca predijo
+  'centro' (0/15) contra 5 centros reales; sesgo fuerte a 'cercana' (10/15).
+- Baseline moda local: 6/15 (40%). El único predictor que ha ganado al azar
+  sigue siendo la FRECUENCIA MEDIDA (Kyoto 75-89% al tercio derecho en 2
+  partidos de torneo — scratchpad/predictor_acomodos.py, 2026-07-15).
+- VEREDICTO: la anticipación táctica NO está en el VLM barato con este
+  diseño (n=15, un partido, zonas gruesas, sin baseline humano — límites
+  declarados). La predicción de acomodos con evidencia vive en las
+  frecuencias longitudinales (Minerva) alimentadas por touch_video_fusion +
+  el nacional. Cierra el arco del veredicto de Cosmos: los world models
+  tampoco eran el camino; los datos propios sí.
