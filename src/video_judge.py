@@ -45,7 +45,10 @@ from datetime import date
 from pathlib import Path
 
 VERSION = "0.1"
-MODELO_DEFAULT = "gemini-flash-lite-latest"
+# PINNEADO explícito (no alias): los -latest derivan de generación sin
+# avisar (gemini-flash-latest ya apunta a 3.5, que REPRUEBA esta tarea:
+# 8/15 vs 15/15 del 3.1 pensando — OPTIMIZACIONES 2026-07-19).
+MODELO_DEFAULT = "gemini-3.1-flash-lite"
 
 # Criterio v2 del careo (la exclusión IGUALA al clip; la v1 con ±0.5s fugaba
 # toques vecinos al clip y se corrigió — OPTIMIZACIONES 2026-07-14). Las
