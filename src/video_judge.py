@@ -151,15 +151,23 @@ def cortar_clip(video, frame, fps, destino, ffmpeg="ffmpeg"):
     return False, (r.stderr or b"").decode(errors="replace")[-200:]
 
 
-def juzgar_clip(ruta, modelo, api_key, reintentos=5):
+def juzgar_clip(ruta, modelo, api_key, reintentos=5, thinking="off"):
+    """thinking: 'off' (budget 0, el modo histórico), 'default' (el modelo
+    decide) o 'high' (thinkingLevel high — MEDIDO 2026-07-19: llevó a
+    gemini-3.1-flash-lite de 14/15 a 15/15 + 7/7, la primera vara perfecta,
+    a ~4s/clip). El gate de sensibilidad por partido vigila igual."""
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{modelo}:generateContent")
     b64 = base64.b64encode(ruta.read_bytes()).decode()
+    cfg = {"temperature": 0.2}
+    if thinking == "high":
+        cfg["thinkingConfig"] = {"thinkingLevel": "high"}
+    elif thinking != "default":
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
     body = {"contents": [{"parts": [
         {"inline_data": {"mime_type": "video/mp4", "data": b64}},
         {"text": PROMPT}]}],
-        "generationConfig": {"temperature": 0.2,
-                             "thinkingConfig": {"thinkingBudget": 0}}}
+        "generationConfig": cfg}
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  method="POST",
                                  headers={"Content-Type": "application/json",
@@ -201,7 +209,8 @@ def _video_fingerprint(video):
     ).hexdigest()[:8]
 
 
-def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
+def auditar(out_dir, video, modelo, n_controls, n_probes, salida,
+            thinking="off"):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         sys.exit("falta GEMINI_API_KEY")
@@ -297,7 +306,8 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
         if not ok:
             w["juez"] = {"error": f"corte falló: {err}"}
         else:
-            w["juez"] = juzgar_clip(clip, modelo, api_key)
+            w["juez"] = juzgar_clip(clip, modelo, api_key,
+                                    thinking=thinking)
         n_nuevas += 1
         # El LOTE cambió: una verificación humana previa ya no lo cubre — el
         # gate de la fusión valida el lote entero, no ventanas sueltas.
@@ -443,6 +453,10 @@ def main():
     p.add_argument("--video", default=None,
                    help="video a recortar (default: run.source_video_path)")
     p.add_argument("--model", default=MODELO_DEFAULT)
+    p.add_argument("--thinking", default="off",
+                   choices=("off", "default", "high"),
+                   help="razonamiento del juez (high: 15/15+7/7 "
+                        "medido con gemini-3.1-flash-lite)")
     p.add_argument("--review", action="store_true",
                    help="verificación humana de muestra (abre clips, s/n/d)")
     p.add_argument("--marcar", default=None, metavar="ID=V,ID=V",
@@ -464,7 +478,7 @@ def main():
                 marcas=marcas)
     else:
         auditar(out_dir, args.video, args.model, args.controls, args.probes,
-                salida)
+                salida, thinking=args.thinking)
 
 
 if __name__ == "__main__":

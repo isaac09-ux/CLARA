@@ -406,6 +406,32 @@ Con la key NUEVA (rotada ✓) sobre la misma vara de 22 ventanas, API nativa
 - 3.5 Flash reprodujo EXACTO su 8/15 y 5/7 del jueves con otra key: el 53%
   es su nivel real aquí, no varianza.
 
+### El pensamiento del juez (pregunta de Isaac: "¿3.5 tiene niveles de
+### thinking?") — LA VARA PERFECTA
+
+Todos los careos corrían con thinkingBudget=0 (pensamiento APAGADO,
+heredado del careo original). A/B con razonamiento encendido:
+
+| modelo@modo | sens | sondas | latencia |
+|---|---|---|---|
+| **gemini-3.1-flash-lite@high** | **15/15** | **7/7** | ~4s |
+| gemini-3.1-flash-lite (off) | 14/15 | 7/7 | 2.4s |
+| gemini-3.5-flash@default (pensando) | 9/15 | 5/7 | ~5s |
+| gemini-3.5-flash (off) | 8/15 | 5/7 | — |
+
+- **PRIMERA VARA PERFECTA de la liga**: el titular con thinkingLevel=high
+  barrió 22/22, incluido f16134 — el control que ningún Gemini había
+  acertado JAMÁS (2 careos + estreno). Costo extra: ~2s/clip y centavos.
+- La hipótesis "3.5 estaba lobotomizado" se RECHAZA: pensando solo subió
+  8→9. El pensamiento no arregla a un modelo débil en el nicho; le saca el
+  máximo al fuerte.
+- video_judge.py gana --thinking {off,default,high} (6 líneas). RECETA DE
+  LEÓN: `--model gemini-3.1-flash-lite --thinking high`. Cautela declarada:
+  un pleno con n=22 no es garantía eterna — el gate por partido sigue
+  siendo el juez del juez.
+- Regla para la vara v2: cada juez se careé en su MODO ÓPTIMO (los careos
+  previos evaluaron a todos con el pensamiento apagado — asterisco fichado).
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
