@@ -382,6 +382,30 @@ Lote paralelo pre-nacional (scripts en scratchpad/, crudos junto a cada uno):
   -46% de chars/4). Queda 1 claim cualitativo falso (7 vs 6 dorsales en
   ambas fechas) — el auditor post-hoc automático es el siguiente candado.
 
+## Careo de los Gemini premium (2026-07-19, fondeo de Isaac ~$10.6; gastado ~$0.5)
+
+Con la key NUEVA (rotada ✓) sobre la misma vara de 22 ventanas, API nativa
+(crudos: out/scout_20260712_p1/careo_gemini_chidos.json):
+
+| modelo | sens | sondas | latencia | veredicto |
+|---|---|---|---|---|
+| **gemini-3.1-flash-lite** | **14/15 93%** | **7/7** | 2.4s | **NUEVO TITULAR** |
+| gemini-3-flash-preview | 10/15 | 6/7 | 3s | reprueba |
+| gemini-omni-flash-preview | — | — | — | 22×HTTP 400 (endpoint distinto) |
+| gemini-pro-latest | 6/15 40% | 3/7 | 8-10s | EL PEOR MEDIDO |
+| gemini-3.5-flash (re-run, key nueva) | 8/15 | 5/7 | — | REPRODUCIDO EXACTO vs jueves |
+
+- CAMBIO DE TITULAR para León: fijar `--model gemini-3.1-flash-lite`
+  (explícito, sin alias movedizo) — 14/15 + 7/7, colocadas como soft set
+  exactas, mismos centavos. Red de seguridad intacta: gate de sensibilidad
+  por partido + MiMo suplente + alias viejo de tercera.
+- gemini-pro-latest (el más caro del catálogo) es el peor juez jamás medido
+  en esta vara: 40%, falló la colocada verificada y 9 saques/remates que
+  hasta los :free aciertan, a 4× la latencia. Quinta confirmación del
+  patrón precio≠rendimiento-en-nicho, y la más ruidosa.
+- 3.5 Flash reprodujo EXACTO su 8/15 y 5/7 del jueves con otra key: el 53%
+  es su nivel real aquí, no varianza.
+
 ## Careo del ADIVINO (2026-07-16, medido — NEGATIVO)
 
 ¿Un VLM anticipa a dónde saldrá el ataque viendo el clip HASTA el contacto
