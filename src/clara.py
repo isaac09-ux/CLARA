@@ -877,10 +877,82 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
 
 
 # ============================================================
+#  RÉGIMEN DE ESCALA (R1 2026-07-22)
+# ============================================================
+def regime_metrics(fragment_lens, sample_heights_px, person_confs_prefilter,
+                   n_person_prefilter, n_person_postconf, samples_processed,
+                   eff_imgsz, frame_max_side):
+    """Bloque `regime`: bajo qué régimen de ESCALA corrió el tracking.
+
+    La métrica rectora es el bbox en píxeles DE ENTRADA AL DETECTOR (YOLO
+    letterboxea por el lado mayor): bracket medido en León 2026-07 —
+    input ~55-73px → 0 tracks limpios; ~101px → 73 tracks. El régimen
+    FÍSICO (fullframe) y la dificultad de DETECCIÓN (detector_input) se
+    reportan por separado: con un crop/imgsz distinto divergen.
+
+    Función pura sobre listas planas — testeable sin video
+    (tests/test_regime_metrics.py). Informativa: NO entra en run_signature.
+    """
+    escala = eff_imgsz / frame_max_side if frame_max_side else None
+    if not sample_heights_px:
+        return {"classification": "no_data",
+                "median_bbox_px_fullframe": None,
+                "median_bbox_px_detector_input": None,
+                "eff_imgsz": eff_imgsz, "frame_max_side": frame_max_side,
+                "dets_per_sample": 0.0,
+                "n_fragments": len(fragment_lens),
+                "median_fragment_samples": (
+                    float(np.median(fragment_lens)) if fragment_lens else None),
+                "person_conf_p10": None, "person_conf_p50": None,
+                "samples_before_person_conf_filter": n_person_prefilter,
+                "samples_after_person_conf_filter": n_person_postconf}
+    med_full = float(np.median(sample_heights_px))
+    med_input = med_full * escala if escala else None
+    dets = len(sample_heights_px) / max(1, samples_processed)
+    chico = (med_input is not None and med_input < 90) or dets < 3
+    return {
+        "classification": "small" if chico else "ok",
+        "median_bbox_px_fullframe": round(med_full, 1),
+        "median_bbox_px_detector_input": (
+            round(med_input, 1) if med_input is not None else None),
+        "eff_imgsz": eff_imgsz, "frame_max_side": frame_max_side,
+        "dets_per_sample": round(dets, 2),
+        "n_fragments": len(fragment_lens),
+        "median_fragment_samples": (
+            float(np.median(fragment_lens)) if fragment_lens else None),
+        "person_conf_p10": (
+            round(float(np.percentile(person_confs_prefilter, 10)), 3)
+            if person_confs_prefilter else None),
+        "person_conf_p50": (
+            round(float(np.percentile(person_confs_prefilter, 50)), 3)
+            if person_confs_prefilter else None),
+        "samples_before_person_conf_filter": n_person_prefilter,
+        "samples_after_person_conf_filter": n_person_postconf,
+    }
+
+
+def signature_params(ball_detector, vballnet_threshold, stride,
+                     vballnet_stride, ball_conf, person_conf,
+                     min_track_samples=15):
+    """Params que entran a run_signature. Los campos NUEVOS solo aparecen
+    cuando difieren de su default — así una corrida con defaults produce
+    una firma byte-idéntica a la de versiones previas (contrato de
+    equivalencia, plan R1)."""
+    p = {"ball_detector": ball_detector,
+         "vballnet_threshold": vballnet_threshold,
+         "stride": stride, "vballnet_stride": vballnet_stride,
+         "ball_conf": ball_conf, "person_conf": person_conf}
+    if min_track_samples != 15:
+        p["min_track_samples"] = min_track_samples
+    return p
+
+
+# ============================================================
 #  PIPELINE PRINCIPAL
 # ============================================================
 def run(video_path, calibration_path, output_dir="out", stride=5,
         person_conf=0.4, ball_conf=0.10,
+        min_track_samples=15,
         ball_detector="yolo", ball_model_path=None, vballnet_model=None,
         vballnet_stride=1,
         vballnet_threshold=0.5,
@@ -1193,6 +1265,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     rejected_counts = defaultdict(int)
     ball_detections = []
     samples_processed = 0
+    # Acumuladores del bloque `regime` (R1): población de personas con track
+    # ANTES del re-filtro person_conf, para medir cuánto mata ese filtro y
+    # dónde vive la confianza en este régimen de escala.
+    regime_confs = []
+    regime_n_prefilter = 0
+    regime_n_postconf = 0
 
     # Validar los modelos de balón ANTES del tracking (la parte cara): un
     # --ball-model con typo se saltaba EN SILENCIO (y classes_to_track ya
@@ -1556,6 +1634,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     court_y = float(cy_m) / ppm
 
                     if c == 0:
+                        if tid is not None:
+                            regime_n_prefilter += 1
+                            regime_confs.append(float(conf))
+                            if conf >= person_conf:
+                                regime_n_postconf += 1
                         if conf < person_conf or tid is None:
                             continue
                         status, _ = classify_detection(
@@ -1699,6 +1782,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Si un track termina donde/cuando otro empieza, y la posicion es
     # coherente, son la misma jugadora -> se unen.
     n_tracks_before_stitch = len(raw_tracks)
+    # Largos de fragmento PRE-cosido: la fragmentación es la firma del
+    # régimen chico (mediana 5-6 samples en Hormigas vs tracks sanos) y el
+    # cosido la enmascara — se mide aquí o no se mide.
+    regime_fragment_lens = [len(s) for s in raw_tracks.values()]
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
     (out / "raw_tracks.json").write_text(json.dumps(
@@ -1751,7 +1838,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                   f"separación={team_sep:.2f} · gate={gate}")
 
     # ─── Filtrado de tracks ───
-    min_samples = 15
+    # Configurable vía --min-track-samples (R1); default 15 = comportamiento
+    # histórico. Bajarlo es la palanca de R3 para régimen chico — con A/B,
+    # no a ciegas.
+    min_samples = min_track_samples
     filtered = {}
     zone_visits = defaultdict(int)
     zone_first = defaultdict(int)
@@ -1933,10 +2023,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "run_signature": run_signature.build_run_signature(
             models={"vballnet": vballnet_model, "ball_yolo": ball_model_path,
                     "calibration": calibration_path},
-            params={"ball_detector": ball_detector,
-                    "vballnet_threshold": vballnet_threshold,
-                    "stride": stride, "vballnet_stride": vballnet_stride,
-                    "ball_conf": ball_conf, "person_conf": person_conf}),
+            params=signature_params(
+                ball_detector, vballnet_threshold, stride, vballnet_stride,
+                ball_conf, person_conf,
+                min_track_samples=min_track_samples)),
         "video": Path(video_path).name,
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
@@ -1968,6 +2058,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
         "filtered_tracks": len(filtered),
+        "min_track_samples": min_track_samples,
+        # Bloque `regime` (R1): escala efectiva del tracking en ESTA corrida.
+        # Alturas post-cosido (idénticas a las pre-cosido: stitch no toca
+        # bboxes); fragmentos medidos ANTES del cosido.
+        "regime": regime_metrics(
+            fragment_lens=regime_fragment_lens,
+            sample_heights_px=[s["bbox"][3] - s["bbox"][1]
+                               for ss in raw_tracks.values() for s in ss
+                               if s.get("bbox")],
+            person_confs_prefilter=regime_confs,
+            n_person_prefilter=regime_n_prefilter,
+            n_person_postconf=regime_n_postconf,
+            samples_processed=samples_processed,
+            eff_imgsz=eff_imgsz,
+            frame_max_side=max(int(W), int(Hf))),
         "rejected_detections": dict(rejected_counts),
         "ball_detections_oncourt": len(ball_clean),
         "ball_frames_oncourt": ball_frames_oncourt,
@@ -2598,6 +2703,11 @@ if __name__ == "__main__":
                    help="Confianza mínima de detección de jugadoras (default 0.4)")
     p.add_argument("--ball-conf", type=float, default=0.10,
                    help="Confianza mínima de detección de balón (default 0.10)")
+    p.add_argument("--min-track-samples", type=int, default=15,
+                   help="Mínimo de samples para que un track sobreviva el "
+                        "filtrado (default 15 = histórico). Palanca de régimen "
+                        "chico (R3) — bajar solo con A/B; con default la "
+                        "run_signature queda idéntica a versiones previas")
     p.add_argument("--ball-detector", choices=["yolo", "vballnet"], default="yolo",
                    help="Detector de balón: yolo (clase 32 del base, o "
                         "--ball-model) o vballnet (motion-based, requiere "
@@ -2775,6 +2885,7 @@ if __name__ == "__main__":
     try:
         run(a.video, a.calibration, a.out, a.stride,
             a.person_conf, a.ball_conf,
+            min_track_samples=a.min_track_samples,
             ball_detector=a.ball_detector,
             ball_model_path=a.ball_model,
             vballnet_model=a.vballnet_model,
