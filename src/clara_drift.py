@@ -38,6 +38,7 @@ def _load(path):
     sig = d.get("run_signature") or {}
     models = sig.get("models") or {}
     vb = models.get("vballnet") or {}
+    reg = d.get("regime") or {}
     return {
         "path": os.path.relpath(path),
         "video": d.get("video"),
@@ -47,6 +48,10 @@ def _load(path):
         "quality": d.get("quality_score"),
         "tracks": f"{d.get('filtered_tracks','?')}/{d.get('expected_tracks','?')}",
         "fps": d.get("fps"),
+        # Bloque regime (R1 2026-07-22): la métrica rectora del tracking es
+        # el bbox en px de ENTRADA AL DETECTOR (bracket: <90 muerto, ~101 sano).
+        "bbox_in": reg.get("median_bbox_px_detector_input"),
+        "regime": reg.get("classification"),
         "commit": sig.get("git_commit"),
         "dirty": sig.get("git_dirty"),
         "thr": (sig.get("params") or {}).get("vballnet_threshold"),
@@ -65,15 +70,17 @@ def report(paths):
     if not rows:
         print("no hay scouting_data.json válidos"); return
     print(f"\n{'clip':<34}{'detector':<10}{'ball_rate':>10}{'ball_frm':>9}"
-          f"{'qual':>6}{'tracks':>8}{'thr':>5}{'commit':>9}")
-    print("─" * 91)
+          f"{'qual':>6}{'tracks':>8}{'bbox_in':>8}{'regime':>7}"
+          f"{'thr':>5}{'commit':>9}")
+    print("─" * 106)
     for r in rows:
         commit = (r["commit"] or "—") + ("*" if r["dirty"] else "")
         print(f"{(r['video'] or r['path'])[:33]:<34}{str(r['detector'])[:9]:<10}"
               f"{_fnum(r['ball_rate'])}{str(r['ball_frames'] or '—'):>9}"
               f"{_fnum(r['quality'],6,1)}{r['tracks']:>8}"
+              f"{_fnum(r['bbox_in'],8,1)}{str(r['regime'] or '—'):>7}"
               f"{str(r['thr'] or '—'):>5}{commit:>9}")
-    print("─" * 91)
+    print("─" * 106)
 
     # ── Banderas ──
     rates = [r["ball_rate"] for r in rows if isinstance(r["ball_rate"], (int, float))]
@@ -84,6 +91,11 @@ def report(paths):
         print(f"  • ball_detection_rate: min={min(rates):.2f} max={max(rates):.2f} "
               f"spread={spread:.2f} → {msg}"
               f"{'  (re-calibra umbral / fine-tune para el gym flojo)' if spread>0.30 else ''}")
+    chicos = [r for r in rows if r["regime"] == "small"]
+    if chicos:
+        print(f"  • {len(chicos)} corrida(s) en RÉGIMEN CHICO (bbox_in <90px "
+              f"o <3 dets/muestra) → tracks no confiables ahí: "
+              f"{', '.join((r['video'] or r['path'])[:24] for r in chicos)}")
     n_sig = sum(1 for r in rows if r["has_sig"])
     print(f"  • run_signature presente: {n_sig}/{len(rows)} "
           f"{'(corre con CLARA v0.8.3+ para reproducibilidad)' if n_sig < len(rows) else ''}")
