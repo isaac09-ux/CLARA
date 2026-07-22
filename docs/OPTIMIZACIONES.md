@@ -498,3 +498,82 @@ Resultado: **ball_rate 23.8% (vs 71.4% con ancla ancha), bbox mediana 95px,
 - Estado seg2 (set 2 parcial de Kioto-Halcones): queda en tier BALL-ONLY
   con el run de ancla ancha (ball 71.4%): rallies/tempo sí, identidades no.
   Honesto y declarado; el set 1 (seg1) está completo y cerrado.
+
+
+## Identidades SIN tracks: OCR sobre detecciones crudas — y auditoría de caídas con clamp (2026-07-22)
+
+El régimen chico mató los tracks de Hormigas, pero raw_tracks.json conserva
+las detecciones con bbox + court_x/y proyectados. El "como sí":
+
+- Selección lado cercano (court_y≥9, en cancha) con diversidad temporal
+  (12 ventanas × 2 bboxes más altas), torso 12-55% de la bbox, upscale ×3.
+- 48 crops (segE/segC, h 268-593px) → gemini-3.1-flash-lite como OCR
+  multi-jugadora (todos los dorsales legibles por crop, color + texto).
+- **44 avistamientos de números del roster Kyoto en blanco (2,4,6,11,16,18,
+  21,23), cero naranjas** → mapeo lado↔equipo RESUELTO sin tracks: Kioto =
+  cercano en los 4 segmentos (la cámara sigue a Kioto). Bonus: #18 en
+  LAVANDA ×2 (jersey de líbero). Costo: ~48 requests de flash-lite.
+- Límite honesto: segA/B no tienen detecciones EN cancha en raw_tracks
+  (todas bench/grada, mediana court_x≈-6) — el acantilado de detección se
+  comió a las jugadoras chicas ANTES de ByteTrack; ahí el mapeo salió por
+  inspección visual de frames (#21/#16 CHIHUAHUA cercanas).
+
+Auditoría del reporte ball-only que esto destapó:
+
+- Las "caídas" v1 NO acotaban a cancha: proyecciones de balón AÉREO
+  (court_y hasta 174) contaban como "cercano/der". Solo 30-47% eran
+  en-cancha. Lección: **todo conteo por zona lleva clamp a
+  [-0.5,9.5]×[-0.5,18.5] — el piso valida la proyección, el aire no**.
+- Convención court_y≥9=cercano verificada por física en los 4 segmentos
+  (img_y mediana de caídas cercanas 890-997 vs lejanas 680-730).
+- El hallazgo SOBREVIVE y se afila: set 1 carga centro-der de Kioto
+  (196 caídas, cierre 67% der), set 2 volteo a izq 97% (59/61). Presión
+  total 344 vs 62 (5.5:1) sobre la cancha de Kioto.
+
+
+## Tracking por COLOR de la líbero + scoreboard como fuente de verdad (2026-07-22)
+
+Teoría de Isaac ("la líbero es inconsistente") testeada sin tracks, con dos
+técnicas nuevas del tier ball-only:
+
+1. **Localización por color**: el jersey de líbero (lavanda, hue~155 S30-95)
+   es una firma HSV única en cancha → máscara + blobs tamaño-jugadora + pie
+   estimado (fondo del blob + 1.2×alto) + proyección con la **H del run
+   recuperada por RANSAC de las correspondencias img↔court del ball_track**
+   (las cals de los out dirs fueron refiteadas post-run y NO reproducen la
+   convención almacenada — err 1-108m; la H recuperada: 1-2cm). Rendimiento:
+   posición de la líbero en 40-79% de las muestras, QC visual verificado.
+2. **Scoreboard SportCam como estructura del partido**: crops del overlay
+   inicio/fin por segmento + mosaico cada 15s → corrigió la segmentación:
+   segA+B+E = SET 1 completo (3-5→20-25), segC = interludio (~150s de
+   warmup que contaminaba los conteos) + inicio del set 2 (muere en 3-5).
+
+Hallazgo táctico (Hormigas): la carga NO fue a la líbero — fue al espejo.
+Set 1: líbero en izq, muertes centro-der 86% (cierre: dist mediana líbero↔
+muerte 7.0m). Set 2: líbero a centro, muertes izq 15/16. OCR de la
+defensora más cercana a cada muerte: **#16 en la zona de muerte 7 veces en
+5 caídas del cierre del set 1** — la castigada tiene dorsal. El pipeline
+completo (crops → OCR → cruce) costó ~110 requests de flash-lite.
+
+## R0 crop-region: gates NEGATIVOS en Hormigas — y el pivote a detector-input (2026-07-22)
+
+Preflight del rescate crop (plan R0) sobre segA/B/E de Kioto-Hormigas, con
+la validación aérea instituida tras seg2b:
+
+- **El balón usa TODO el ancho**: p99_x = 1879-1885 de 1920, máximos 1906-1912.
+- **Jugadoras en los bordes**: border_touch_ratio 3.8-5.4% (gate < 2%).
+- Ventana resultante = frame completo → **gain de detector 1.00x. El crop no
+  tiene de dónde cortar en estas posiciones de cámara** (cancha ancha, poco
+  zoom — el caso que los gates de tiles anticipaban).
+- Valor del preflight: 5 minutos de cómputo evitaron 9 horas de re-runs
+  destinados al mismo 0. Los gates pagan.
+
+PIVOTE (misma teoría, otra palanca): la métrica rectora es
+bbox_px_DETECTOR_INPUT = bbox_fullframe × (imgsz sobre 1920):
+- intentos previos: 110px con imgsz 960 → 55px input (muerto); con 1280 →
+  73px (muerto). Nadie ha probado input ≥ 90px en estos partidos.
+- **Sonda en curso**: segE full-frame con imgsz 1920 → input = 110px nativo =
+  el punto dulce de seg1 (202px con 960 = 101px input). Costo 4× por frame
+  (~3h el segmento corto). Si da tracks: teoría validada y la decisión pasa
+  a ser costo (imgsz alto) vs tiles (R2). Si no: tiles directo.
+
