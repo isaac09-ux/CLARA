@@ -104,6 +104,49 @@ def _rally_id_de(frame, rallies):
     return None
 
 
+def validar_human_verification(findings):
+    """P0.3 (plan 2026-07-21): el resumen human_verification NO se cree — se
+    RECALCULA desde las ventanas y se coteja campo por campo. → (ok, razón).
+    Findings sin review_policy (v1, pre-2026-07-21) no son fusibles: se
+    re-abren con --review para estampar política v2 (legacy declarado, no
+    conversión automática)."""
+    hv = findings.get("human_verification")
+    if not isinstance(hv, dict):
+        return False, "sin_bloque"
+    hallazgos = [w for w in findings.get("windows", [])
+                 if w.get("tipo") == "sonda"
+                 and isinstance(w.get("juez"), dict)
+                 and "error" not in w["juez"] and w["juez"].get("contact")]
+    con_review = [w for w in hallazgos if "review" in w]
+    ids_reales = [w["window_id"] for w in con_review]
+    ids_estampados = hv.get("reviewed_window_ids") or []
+    if len(set(ids_estampados)) != len(ids_estampados):
+        return False, "ids_duplicados"
+    if sorted(ids_estampados) != sorted(ids_reales):
+        return False, "ids_no_coinciden"
+    n_ok = sum(1 for w in con_review if w.get("review") == "s")
+    n_fail = sum(1 for w in con_review if w.get("review") == "n")
+    n_dud = sum(1 for w in con_review if w.get("review") == "d")
+    if n_ok + n_fail + n_dud != len(con_review):
+        return False, "marcas_invalidas"
+    if (hv.get("n_ok"), hv.get("n_fail"), hv.get("n_dudoso")) != \
+            (n_ok, n_fail, n_dud):
+        return False, "contadores_no_coinciden"
+    policy = findings.get("review_policy")
+    if not isinstance(policy, dict):
+        return False, "review_policy_ausente_v1"
+    if policy.get("version") != "v2":
+        return False, "review_policy_desconocida"
+    requeridas = set(policy.get("required_window_ids") or [])
+    if not requeridas:
+        return False, "required_vacio"
+    if not requeridas <= set(ids_reales):
+        return False, "muestra_incompleta"
+    if bool(hv.get("sample_pass")) != (n_fail == 0):
+        return False, "sample_pass_incoherente"
+    return True, "ok"
+
+
 def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
                        enable=False, max_add=10, min_sensitivity=0.8,
                        min_controls=10, min_spacing_s=None,
@@ -131,8 +174,8 @@ def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
             "n_recuperados": 0, "n_confirmados": 0, "n_descartados": 0,
             "n_excluidas_review": 0, "n_omitidas_spacing": 0,
             "n_omitidas_max_add": 0,
-            "human_verification": None, "params": None,
-            "warning": WARNING_ACTION}
+            "human_verification": None, "review_contract": None,
+            "params": None, "warning": WARNING_ACTION}
 
     # 0. GUARDAS de forma: passthrough garantizado (claves y orden idénticos).
     if not enable:
@@ -177,6 +220,14 @@ def fuse_video_touches(touches, findings, fps, *, run_id=None, rallies=None,
         return _passthrough(touches, diag, "sample_not_verified")
     if not hv.get("sample_pass"):
         return _passthrough(touches, diag, "human_sample_failed")
+
+    # 3b. CANDADO review_contract_invalid (P0.3): el resumen no se cree —
+    # se recalcula desde las ventanas. Contadores editados, IDs fantasma,
+    # muestra obligatoria incompleta o política desconocida ⇒ 0 filas.
+    ok_rc, razon_rc = validar_human_verification(findings)
+    diag["review_contract"] = razon_rc
+    if not ok_rc:
+        return _passthrough(touches, diag, "review_contract_invalid")
 
     out = copy.deepcopy(touches)
     diag["reliable"] = True
