@@ -36,6 +36,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import time
@@ -44,8 +45,14 @@ import urllib.request
 from datetime import date
 from pathlib import Path
 
-VERSION = "0.1"
-MODELO_DEFAULT = "gemini-flash-lite-latest"
+from rally_intervals import (construir_intervalos_auditables,
+                             dentro_de_intervalo)
+
+VERSION = "0.2"
+# Pineado explícito (lección 2026-07-19: alias = deriva; flash-lite-latest se
+# movió 14/15→13/15 entre corridas). El titular ratificado y su config viven
+# en la receta: gemini-3.1-flash-lite --thinking high.
+MODELO_DEFAULT = "gemini-3.1-flash-lite"
 
 # Criterio v2 del careo (la exclusión IGUALA al clip; la v1 con ±0.5s fugaba
 # toques vecinos al clip y se corrigió — OPTIMIZACIONES 2026-07-14). Las
@@ -69,10 +76,55 @@ PROMPT = (
 # (¿hubo contacto?), no la etiqueta de acción (declarada aproximada).
 MAX_REVIEW = 8
 N_HARD_REVIEW = 3
+REVIEW_POLICY_VERSION = "v2"
+
+# ─── Contrato del dictamen (P0.1, plan 2026-07-21) ───────────────────────
+# El juez devuelve JSON libre; sin este contrato, {"contact": "false"} (string
+# truthy) contaría como contacto. Nada se normaliza en silencio: dictamen
+# inválido = juez.error reintentable (el checkpoint no conserva errores).
+CONTACT_TYPES = {"hard", "soft", "none"}
+ACTIONS = {"serve", "reception", "set", "attack", "block", "dig", "none"}
+HTTP_REINTENTABLES = {429, 500, 502, 503, 504}
+
+
+def validar_dictamen(value):
+    """→ (dictamen, None) si cumple el contrato; (None, razón) si no."""
+    if not isinstance(value, dict):
+        return None, "dictamen_no_es_objeto"
+    if type(value.get("contact")) is not bool:
+        return None, "contact_no_booleano"
+    if value.get("contact_type") not in CONTACT_TYPES:
+        return None, "contact_type_invalido"
+    if value.get("action") not in ACTIONS:
+        return None, "action_invalida"
+    if not isinstance(value.get("description"), str):
+        return None, "description_invalida"
+    if not value["contact"] and (value["contact_type"] != "none"
+                                 or value["action"] != "none"):
+        return None, "dictamen_inconsistente_sin_contacto"
+    return value, None
+
+
+def _extraer_json_de_respuesta(d):
+    """Primer JSON parseable en TODAS las parts textuales (no solo parts[0]:
+    con thinking, la primera part puede ser razonamiento sin JSON)."""
+    candidatos = d.get("candidates") or [{}]
+    partes = ((candidatos[0].get("content") or {}).get("parts")) or []
+    for p in partes:
+        texto = p.get("text") or ""
+        j = texto[texto.find("{"):texto.rfind("}") + 1]
+        if not j:
+            continue
+        try:
+            return json.loads(j)
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 # ─── Selección de ventanas (Python elige; el juez solo dictamina) ────────
-def seleccionar_ventanas(enriched, n_controls, n_probes, fps):
+def seleccionar_ventanas(enriched, n_controls, n_probes, fps,
+                         probe_scope="legacy", intervalos=None):
     """[windows] con window_id, tipo, frame y — en sondas — el sustrato medido
     que el scratchpad descartaba: ball_court_x/y y candidates (track_id+dist
     de toda jugadora a <=RADIO_M en ese frame, la más cercana primero).
@@ -81,7 +133,17 @@ def seleccionar_ventanas(enriched, n_controls, n_probes, fps):
     afirmativo de source, convención del repo): un control sobre una fila
     video_recovered sería el juez validándose a sí mismo — circularidad en el
     candado de sensibilidad. La exclusión de sondas sí usa TODOS los toques
-    (un contacto ya recuperado no se re-sondea)."""
+    (un contacto ya recuperado no se re-sondea).
+
+    probe_scope (P1, plan 2026-07-21; el hallazgo: 11/11 sondas de seg1 eran
+    botes ENTRE rallies):
+      - "legacy": selector histórico, byte-idéntico (determinismo con lo ya
+        auditado).
+      - "shadow": selección IGUAL a legacy (lo pagado no cambia) + anotación
+        shadow_in_rally por sonda y contadores en params.probe_diag.
+      - "in-rally": solo sondas dentro de `intervalos` (rally_intervals);
+        el predicado de rally va ANTES de la separación temporal (P1.4) y
+        `ultimo` solo avanza con sondas aceptadas."""
     ventana_f = math.ceil((CLIP_S / 2) * fps)
     sep_min_f = max(1, int(round(SEP_MIN_S * fps)))
     touches = sorted(enriched.get("touches") or [], key=lambda t: t["frame"])
@@ -104,15 +166,31 @@ def seleccionar_ventanas(enriched, n_controls, n_probes, fps):
                 jugadoras.setdefault(s["frame"], []).append(
                     (tid, s["court_x"], s["court_y"]))
 
+    ivs = intervalos or []
+    diag = {"n_ball_frames_seen": 0, "n_outside_rally": 0,
+            "n_rejected_outside_rally": 0, "n_rejected_near_touch": 0,
+            "n_rejected_without_candidate": 0, "n_probes_selected": 0,
+            "n_shadow_selected_outside": 0}
+
     n_sondas, ultimo = 0, -10 ** 9
     for b in enriched.get("ball_track") or []:
         if n_sondas >= n_probes:
             break
         f, bx, by = b.get("frame"), b.get("court_x"), b.get("court_y")
-        if f is None or bx is None or f - ultimo < sep_min_f:
+        if f is None or bx is None:
+            continue
+        diag["n_ball_frames_seen"] += 1
+        en_rally = dentro_de_intervalo(f, ivs) if ivs else None
+        if en_rally is False:
+            diag["n_outside_rally"] += 1
+        if probe_scope == "in-rally" and not en_rally:
+            diag["n_rejected_outside_rally"] += 1
+            continue                       # P1.4: antes de la separación
+        if f - ultimo < sep_min_f:
             continue
         i = bisect.bisect_left(t_frames, f - ventana_f)
         if i < len(t_frames) and t_frames[i] <= f + ventana_f:
+            diag["n_rejected_near_touch"] += 1
             continue                       # hay toque detectado en la ventana
         cand = []
         for tid, px, py in jugadoras.get(f, []):
@@ -120,19 +198,27 @@ def seleccionar_ventanas(enriched, n_controls, n_probes, fps):
             if d2 <= RADIO_M ** 2:
                 cand.append({"track_id": tid, "dist_m": round(d2 ** 0.5, 2)})
         if not cand:
+            diag["n_rejected_without_candidate"] += 1
             continue
         cand.sort(key=lambda c: c["dist_m"])
-        windows.append({"window_id": f"sonda_f{f}", "tipo": "sonda", "frame": f,
-                        "ball_court_x": round(float(bx), 2),
-                        "ball_court_y": round(float(by), 2),
-                        "candidates": cand})
+        w = {"window_id": f"sonda_f{f}", "tipo": "sonda", "frame": f,
+             "ball_court_x": round(float(bx), 2),
+             "ball_court_y": round(float(by), 2),
+             "candidates": cand}
+        if probe_scope == "shadow":
+            w["shadow_in_rally"] = en_rally
+            if en_rally is False:
+                diag["n_shadow_selected_outside"] += 1
+        windows.append(w)
         n_sondas += 1
         ultimo = f
+    diag["n_probes_selected"] = n_sondas
     # los valores EFECTIVOS (derivados del fps) se estampan en el findings:
     # la fusión deriva su anti-doble-conteo de ventana_f, y el humano ve qué
-    # se usó de verdad.
+    # se usó de verdad. probe_diag es aditivo (P1.5).
     return windows, {"radio_m": RADIO_M, "ventana_f": ventana_f,
-                     "sep_min_f": sep_min_f, "fps": fps, "clip_s": CLIP_S}
+                     "sep_min_f": sep_min_f, "fps": fps, "clip_s": CLIP_S,
+                     "probe_scope": probe_scope, "probe_diag": diag}
 
 
 # ─── Clips + juez (idénticos al careo, con checkpoint por window_id) ─────
@@ -151,15 +237,22 @@ def cortar_clip(video, frame, fps, destino, ffmpeg="ffmpeg"):
     return False, (r.stderr or b"").decode(errors="replace")[-200:]
 
 
-def juzgar_clip(ruta, modelo, api_key, reintentos=5):
+def juzgar_clip(ruta, modelo, api_key, reintentos=5, thinking="off"):
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{modelo}:generateContent")
     b64 = base64.b64encode(ruta.read_bytes()).decode()
+    # thinking "high" = thinkingLevel high (config del careo 2026-07-17 que
+    # dio 15/15+7/7 con gemini-3.1-flash-lite); "off" = thinkingBudget 0.
+    t_cfg = ({"thinkingLevel": "high"} if thinking == "high"
+             else {"thinkingBudget": 0})
+    # responseMimeType JSON (P0.1): pide formato a la API pero la validación
+    # local manda — la sensibilidad por partido re-mide cualquier deriva.
     body = {"contents": [{"parts": [
         {"inline_data": {"mime_type": "video/mp4", "data": b64}},
         {"text": PROMPT}]}],
         "generationConfig": {"temperature": 0.2,
-                             "thinkingConfig": {"thinkingBudget": 0}}}
+                             "responseMimeType": "application/json",
+                             "thinkingConfig": t_cfg}}
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  method="POST",
                                  headers={"Content-Type": "application/json",
@@ -169,17 +262,22 @@ def juzgar_clip(ruta, modelo, api_key, reintentos=5):
         try:
             with urllib.request.urlopen(req, timeout=180) as r:
                 d = json.loads(r.read())
-            texto = d["candidates"][0]["content"]["parts"][0]["text"]
-            ms = int((time.time() - t0) * 1000)
-            j = texto[texto.find("{"):texto.rfind("}") + 1]
-            return {**json.loads(j), "ms": ms}
         except urllib.error.HTTPError as e:
-            if e.code == 429 and i < reintentos - 1:
-                time.sleep(15 * (i + 1))
+            # backoff exponencial con jitter para los transitorios (P0.1);
+            # el 503 de 2026-07-20 moría a la primera con el retry 429-only.
+            if e.code in HTTP_REINTENTABLES and i < reintentos - 1:
+                time.sleep(min(60, 5 * (2 ** i)) + random.uniform(0, 3))
                 continue
             return {"error": f"HTTP {e.code}"}
         except Exception as ex:
             return {"error": str(ex)[:100]}
+        crudo = _extraer_json_de_respuesta(d)
+        if crudo is None:
+            return {"error": "sin_json_en_respuesta"}
+        dictamen, razon = validar_dictamen(crudo)
+        if dictamen is None:
+            return {"error": f"dictamen_invalido:{razon}"}
+        return {**dictamen, "ms": int((time.time() - t0) * 1000)}
     return {"error": "reintentos agotados"}
 
 
@@ -191,17 +289,32 @@ def _escribir(findings, salida):
 
 
 # ─── Auditoría ───────────────────────────────────────────────────────────
-def _video_fingerprint(video):
-    """Identidad barata del archivo de video (path+size+mtime): liga los clips
-    cacheados al video del que salieron — reusar un clip cortado de OTRO
-    video/fps haría dictaminar al juez sobre el instante equivocado."""
-    st = Path(video).stat()
-    return hashlib.sha256(
-        f"{Path(video).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()
-    ).hexdigest()[:8]
+FINGERPRINT_VERSION = "sampled-v2"
 
 
-def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
+def _video_fingerprint(video, bloque=1 << 20):
+    """Identidad por CONTENIDO muestreado (P0.4): tamaño + sha256 de bloque
+    inicial/central/final. Liga los clips cacheados al video del que salieron.
+    v2: mover el archivo NO invalida clips (la ruta es diagnóstico, no
+    identidad); reemplazar su contenido SÍ. El prefijo 'sv2-' garantiza que
+    findings v1 (8 hex de path+size+mtime) jamás casen con v2."""
+    p = Path(video)
+    st = p.stat()
+    h = hashlib.sha256(f"{st.st_size}|".encode())
+    with open(p, "rb") as f:
+        h.update(f.read(bloque))
+        if st.st_size > 2 * bloque:
+            f.seek(st.st_size // 2 - bloque // 2)
+            h.update(f.read(bloque))
+        if st.st_size > bloque:
+            f.seek(max(0, st.st_size - bloque))
+            h.update(f.read(bloque))
+    return "sv2-" + h.hexdigest()[:12]
+
+
+def auditar(out_dir, video, modelo, n_controls, n_probes, salida,
+            thinking="off", probe_scope="shadow", pad_serve_s=3.0,
+            allow_legacy_probes=False):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         sys.exit("falta GEMINI_API_KEY")
@@ -230,7 +343,32 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
     video = Path(video)
     fingerprint = _video_fingerprint(video)
 
-    windows, params = seleccionar_ventanas(enriched, n_controls, n_probes, fps)
+    # P1: fronteras de rally para el scope de sondas. Sin fuente confiable:
+    # jamás fallback silencioso — in-rally degrada a CERO sondas declarado
+    # (controles siguen), salvo --allow-legacy-probes deliberado.
+    fronteras = construir_intervalos_auditables(enriched,
+                                                pad_serve_s=pad_serve_s)
+    scope = probe_scope
+    unavailable = (probe_scope != "legacy" and fronteras["source"] == "none")
+    if unavailable:
+        if allow_legacy_probes:
+            print("[probe-scope] sin fronteras confiables — LEGACY deliberado "
+                  "(--allow-legacy-probes)", flush=True)
+            scope = "legacy"
+        elif probe_scope == "in-rally":
+            print("[probe-scope] probe_scope_unavailable: sin fronteras "
+                  "confiables — controles sí, CERO sondas", flush=True)
+            n_probes = 0
+    print(f"[probe-scope] {scope} · fronteras: {fronteras['source']} "
+          f"({len(fronteras['intervalos'])} intervalos)", flush=True)
+
+    windows, params = seleccionar_ventanas(enriched, n_controls, n_probes, fps,
+                                           probe_scope=scope,
+                                           intervalos=fronteras["intervalos"])
+    params["rally_boundary_source"] = fronteras["source"]
+    params["rally_boundary_version"] = fronteras["version"]
+    params["rally_boundary_diag"] = fronteras["diagnostics"]
+    params["probe_scope_unavailable"] = unavailable and not allow_legacy_probes
     if not windows:
         sys.exit("0 ventanas seleccionadas (¿enriched sin touches/ball_track?)")
 
@@ -240,9 +378,12 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
     clips_dirname = f"clips_judge/{run_id[:8]}_{fingerprint}"
     findings = {"video_judge_version": VERSION, "model": modelo,
                 "prompt_version": PROMPT_VERSION,
+                "generation": {"thinking": thinking,
+                               "response_mime": "application/json"},
                 "audited_run_id": run_id,
                 "audited_enriched_sha256": hashlib.sha256(raw).hexdigest(),
                 "video_path": str(video), "video_fingerprint": fingerprint,
+                "video_fingerprint_version": FINGERPRINT_VERSION,
                 "clips_dir": clips_dirname,
                 "params": dict(params, max_probes=n_probes,
                                n_controls=n_controls),
@@ -297,7 +438,8 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
         if not ok:
             w["juez"] = {"error": f"corte falló: {err}"}
         else:
-            w["juez"] = juzgar_clip(clip, modelo, api_key)
+            w["juez"] = juzgar_clip(clip, modelo, api_key,
+                                    thinking=thinking)
         n_nuevas += 1
         # El LOTE cambió: una verificación humana previa ya no lo cubre — el
         # gate de la fusión valida el lote entero, no ventanas sueltas.
@@ -324,11 +466,27 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida):
 
 
 # ─── Verificación humana de muestra ──────────────────────────────────────
+def seleccionar_muestra_review(hallazgos, max_review=MAX_REVIEW,
+                               n_hard_review=N_HARD_REVIEW):
+    """IDs OBLIGATORIOS de review (P0.2): todos los soft + n_hard_review hard
+    muestreados uniformemente, tope max_review. Determinista sobre el LOTE,
+    no sobre el estado de review — la muestra requerida no se encoge porque
+    alguien haya contestado a medias."""
+    soft = [w for w in hallazgos if w["juez"].get("contact_type") == "soft"]
+    hard = [w for w in hallazgos if w not in soft]
+    paso = max(1, len(hard) // n_hard_review) if hard else 1
+    muestra = (soft + hard[::paso][:n_hard_review])[:max_review]
+    return [w["window_id"] for w in muestra]
+
+
 def revisar(out_dir, salida, max_review, reviewer, marcas=None):
     """Verificación humana de muestra. Interactiva por default; con `marcas`
     ({window_id: 's'|'n'|'d'}) aplica veredictos en batch — para cuando Isaac
     vio los clips por otro canal (chat, teléfono) y dicta: la marca sigue
-    entrando POR LA HERRAMIENTA con reviewer/fecha, nunca editando el JSON."""
+    entrando POR LA HERRAMIENTA con reviewer/fecha, nunca editando el JSON.
+    P0.2: el veredicto SOLO se estampa con la muestra obligatoria completa
+    (review_policy v2 persistida); el avance parcial es checkpoint declarado,
+    nunca un lote aprobado."""
     if not salida.exists():
         sys.exit(f"no existe {salida} (corre la auditoría primero)")
     findings = json.loads(salida.read_text(encoding="utf-8"))
@@ -338,6 +496,13 @@ def revisar(out_dir, salida, max_review, reviewer, marcas=None):
                  and "error" not in w["juez"] and w["juez"].get("contact")]
     if not hallazgos:
         sys.exit("0 hallazgos que revisar (ninguna sonda con contacto)")
+
+    requeridas = seleccionar_muestra_review(hallazgos, max_review)
+    findings["review_policy"] = {
+        "version": REVIEW_POLICY_VERSION, "max_review": max_review,
+        "n_hard_review": N_HARD_REVIEW,
+        "required_window_ids": requeridas}
+    _escribir(findings, salida)
 
     if marcas:
         por_id = {w["window_id"]: w for w in hallazgos}
@@ -350,27 +515,27 @@ def revisar(out_dir, salida, max_review, reviewer, marcas=None):
         for wid, v in marcas.items():
             por_id[wid]["review"] = v
         _escribir(findings, salida)
-        _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir)
+        _cerrar_o_reportar(findings, hallazgos, requeridas, salida,
+                           reviewer, out_dir)
         return
 
-    # todos los soft + N_HARD_REVIEW hard muestreados uniformemente, tope.
-    # Las ventanas que YA traen marca (sesión interrumpida, re-review tras
-    # crecer el lote) no se re-preguntan: su marca cuenta en el veredicto —
-    # un 'n' previo sigue tumbando el lote aunque quede fuera de la muestra
-    # nueva (revisión adversarial 2026-07-15).
-    pendientes_rev = [w for w in hallazgos if "review" not in w]
-    soft = [w for w in pendientes_rev
-            if w["juez"].get("contact_type") == "soft"]
-    hard = [w for w in pendientes_rev if w not in soft]
-    paso = max(1, len(hard) // N_HARD_REVIEW) if hard else 1
-    muestra = (soft + hard[::paso][:N_HARD_REVIEW])[:max_review]
-    previas = [w for w in hallazgos if "review" in w]
-    if previas:
-        print(f"{len(previas)} marcas previas se conservan y cuentan en el "
+    # Interactivo: se preguntan las OBLIGATORIAS sin marca. Las ventanas que
+    # YA traen marca (sesión interrumpida, re-review tras crecer el lote) no
+    # se re-preguntan: su marca cuenta en el veredicto — un 'n' previo sigue
+    # tumbando el lote aunque quede fuera de la muestra nueva (revisión
+    # adversarial 2026-07-15).
+    con_marca = {w["window_id"] for w in hallazgos if "review" in w}
+    muestra = [w for w in hallazgos
+               if w["window_id"] in requeridas
+               and w["window_id"] not in con_marca]
+    n_soft = sum(1 for w in hallazgos
+                 if w["juez"].get("contact_type") == "soft")
+    if con_marca:
+        print(f"{len(con_marca)} marcas previas se conservan y cuentan en el "
               "veredicto", flush=True)
 
     clips = out_dir / findings.get("clips_dir", "clips_judge")
-    print(f"{len(muestra)} clips a revisar ({len(soft)} soft de {len(hallazgos)}"
+    print(f"{len(muestra)} clips a revisar ({n_soft} soft de {len(hallazgos)}"
           f" hallazgos). Solo se pregunta si HUBO CONTACTO (la parte fiable);"
           f" la etiqueta de acción ya está declarada aproximada.", flush=True)
     for i, w in enumerate(muestra):
@@ -400,6 +565,27 @@ def revisar(out_dir, salida, max_review, reviewer, marcas=None):
         _escribir(findings, salida)         # checkpoint: una respuesta pagada
                                             # (en atención) no se re-pide
 
+    _cerrar_o_reportar(findings, hallazgos, requeridas, salida, reviewer,
+                       out_dir)
+
+
+def _cerrar_o_reportar(findings, hallazgos, requeridas, salida, reviewer,
+                       out_dir):
+    """P0.2: estampa el veredicto SOLO si la muestra obligatoria está
+    completa; si no, declara el avance y el lote queda NO verificable (una
+    sola marca 's' ya no puede producir sample_pass)."""
+    con_review = {w["window_id"] for w in hallazgos if "review" in w}
+    faltan = [wid for wid in requeridas if wid not in con_review]
+    if faltan:
+        if findings.pop("human_verification", None):
+            print("[!] había un veredicto previo y la muestra requerida ya "
+                  "no está cubierta: se invalida", flush=True)
+        _escribir(findings, salida)
+        print(f"\n{len(requeridas) - len(faltan)}/{len(requeridas)} ventanas "
+              f"obligatorias marcadas · checkpoint guardado · lote todavía "
+              f"NO verificable")
+        print("faltan: " + ", ".join(faltan))
+        return
     _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir)
 
 
@@ -408,16 +594,19 @@ def _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir):
     previas conservadas). Criterio de paso: n_fail == 0 — el juez viene de
     7/7 y 14/15; UN falso positivo confirmado señala que este partido/
     gimnasio se sale del régimen validado y tumba el LOTE. Un 'dudoso' no
-    tumba: solo excluye ESA ventana de la inserción (la fusión lo respeta)."""
+    tumba: solo excluye ESA ventana de la inserción (la fusión lo respeta).
+    Solo se llama con la muestra obligatoria completa (_cerrar_o_reportar)."""
     marcas = [(w["window_id"], w["review"]) for w in hallazgos
               if "review" in w]
     n_ok = sum(1 for _, r in marcas if r == "s")
     n_fail = sum(1 for _, r in marcas if r == "n")
     n_dudoso = sum(1 for _, r in marcas if r == "d")
     findings["human_verification"] = {
+        "review_policy_version": REVIEW_POLICY_VERSION,
         "reviewed_window_ids": [wid for wid, _ in marcas],
         "n_ok": n_ok, "n_fail": n_fail,
-        "n_dudoso": n_dudoso, "sample_pass": n_fail == 0,
+        "n_dudoso": n_dudoso, "sample_complete": True,
+        "sample_pass": n_fail == 0,
         "reviewer": reviewer, "date": date.today().isoformat()}
     _escribir(findings, salida)
     veredicto = "PASA" if n_fail == 0 else "FALLA (0 filas entrarán)"
@@ -432,6 +621,30 @@ def _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir):
               "offset_unreliable del audio).")
 
 
+def _parsear_marcas(texto):
+    """Parser estricto de --marcar (P0.2): 'id=v,id=v'. Rechaza pares sin
+    '=', IDs duplicados y valores fuera de {s,n,d} — el dict() anterior
+    deduplicaba en silencio y un typo se tragaba una marca."""
+    marcas = {}
+    for par in texto.replace(" ", "").split(","):
+        if not par:
+            continue
+        if "=" not in par:
+            sys.exit(f"--marcar: par sin '=': {par!r} (formato id=s,id=n)")
+        wid, _, v = par.partition("=")
+        if not wid:
+            sys.exit(f"--marcar: par sin id: {par!r}")
+        if v not in ("s", "n", "d"):
+            sys.exit(f"--marcar: veredicto inválido {v!r} en {par!r} "
+                     "(usa s/n/d)")
+        if wid in marcas:
+            sys.exit(f"--marcar: id duplicado {wid!r}")
+        marcas[wid] = v
+    if not marcas:
+        sys.exit("--marcar vacío")
+    return marcas
+
+
 def main():
     p = argparse.ArgumentParser(description=f"video_judge v{VERSION}")
     p.add_argument("out_dir", help="carpeta del run (p.ej. out/scout_20260712_p1)")
@@ -443,6 +656,21 @@ def main():
     p.add_argument("--video", default=None,
                    help="video a recortar (default: run.source_video_path)")
     p.add_argument("--model", default=MODELO_DEFAULT)
+    p.add_argument("--thinking", choices=["off", "high"], default="off",
+                   help="thinkingConfig del juez: 'high' = thinkingLevel high "
+                        "(la config del careo 15/15+7/7); default 'off' "
+                        "(thinkingBudget 0, la conducta previa)")
+    p.add_argument("--probe-scope", choices=["legacy", "shadow", "in-rally"],
+                   default="shadow",
+                   help="P1: 'shadow' (default) selecciona como siempre pero "
+                        "anota qué sondas caen fuera de rally; 'in-rally' "
+                        "solo sondea durante juego; 'legacy' = histórico.")
+    p.add_argument("--pad-serve-s", type=float, default=3.0,
+                   help="pad pre-saque (s) al usar touch_rallies como "
+                        "frontera (el saque no detectado vive 1-3s antes).")
+    p.add_argument("--allow-legacy-probes", action="store_true",
+                   help="con in-rally sin fronteras confiables: corre legacy "
+                        "DELIBERADO en vez de 0 sondas.")
     p.add_argument("--review", action="store_true",
                    help="verificación humana de muestra (abre clips, s/n/d)")
     p.add_argument("--marcar", default=None, metavar="ID=V,ID=V",
@@ -456,15 +684,14 @@ def main():
     out_dir = Path(args.out_dir)
     salida = out_dir / "video_judge_findings.json"
     if args.review:
-        marcas = None
-        if args.marcar:
-            marcas = dict(par.split("=", 1) for par in
-                          args.marcar.replace(" ", "").split(",") if par)
+        marcas = _parsear_marcas(args.marcar) if args.marcar else None
         revisar(out_dir, salida, args.max_review, args.reviewer,
                 marcas=marcas)
     else:
         auditar(out_dir, args.video, args.model, args.controls, args.probes,
-                salida)
+                salida, thinking=args.thinking, probe_scope=args.probe_scope,
+                pad_serve_s=args.pad_serve_s,
+                allow_legacy_probes=args.allow_legacy_probes)
 
 
 if __name__ == "__main__":

@@ -81,16 +81,23 @@ def mk_findings(*, run_id=RUN_ID, n_controls=12, sens_ok=True,
          "juez": {"contact": False, "contact_type": "none", "action": "none",
                   "description": "nada", "ms": 900}},
     ]
-    f = {"video_judge_version": "0.1", "model": "gemini-flash-lite-latest",
+    f = {"video_judge_version": "0.2", "model": "gemini-3.1-flash-lite",
          "prompt_version": "v2", "audited_run_id": run_id,
          "audited_enriched_sha256": "sha_del_enriched_auditado",
          "params": {"radio_m": 1.5, "ventana_f": 90, "sep_min_f": 240,
                     "max_probes": 15},
+         # P0.2: la política de review viaja en el findings; la fusión valida
+         # cobertura contra ELLA (no re-deriva la muestra: eso es del review).
+         "review_policy": {"version": "v2", "max_review": 8,
+                           "n_hard_review": 3,
+                           "required_window_ids": ["sonda_f2000"]},
          "windows": windows}
     if verificado:
-        f["human_verification"] = {"reviewed_window_ids": ["sonda_f2000"],
+        f["human_verification"] = {"review_policy_version": "v2",
+                                   "reviewed_window_ids": ["sonda_f2000"],
                                    "n_ok": 1, "n_fail": 0 if sample_pass else 1,
-                                   "n_dudoso": 0, "sample_pass": sample_pass,
+                                   "n_dudoso": 0, "sample_complete": True,
+                                   "sample_pass": sample_pass,
                                    "reviewer": "test", "date": "2026-07-14"}
     return f
 
@@ -261,7 +268,9 @@ class TestExclusiones(unittest.TestCase):
         for w in f["windows"]:
             if w["window_id"] == "sonda_f2000":
                 w["review"] = "d"                # dudoso: no entra, no tumba
+        # contadores coherentes con la marca (P0.3 los recalcula y coteja)
         f["human_verification"]["n_dudoso"] = 1
+        f["human_verification"]["n_ok"] = 0
         out, diag = fuse(findings=f)
         self.assertEqual(diag["reason"], "ok")
         ids = {t.get("vjudge_window_id") for t in out}
@@ -359,6 +368,78 @@ class TestExclusiones(unittest.TestCase):
         self.assertEqual(diag["n_descartados"], 0)
         previos = [t for t in out if t.get("source") != "video_recovered"]
         self.assertEqual(len(previos), len(orig))
+
+
+class TestReviewContract(unittest.TestCase):
+    """P0.3: la fusión RECALCULA el contrato humano desde las ventanas; el
+    resumen estampado no se cree. Cada manipulación ⇒ review_contract_invalid
+    con passthrough idéntico."""
+
+    def _assert_invalid(self, f, detalle):
+        orig = mk_touches()
+        out, diag = fuse(copy.deepcopy(orig), findings=f)
+        self.assertEqual(out, orig)
+        self.assertEqual(diag["reason"], "review_contract_invalid")
+        self.assertEqual(diag["review_contract"], detalle)
+        self.assertEqual(diag["n_recuperados"], 0)
+
+    def test_contrato_valido_pasa(self):
+        _, diag = fuse()
+        self.assertEqual(diag["reason"], "ok")
+        self.assertEqual(diag["review_contract"], "ok")
+
+    def test_contadores_manipulados(self):
+        f = mk_findings()
+        f["human_verification"]["n_ok"] = 5      # editado a mano
+        self._assert_invalid(f, "contadores_no_coinciden")
+
+    def test_ids_fantasma(self):
+        f = mk_findings()
+        f["human_verification"]["reviewed_window_ids"] = [
+            "sonda_f2000", "sonda_inventada"]
+        self._assert_invalid(f, "ids_no_coinciden")
+
+    def test_ids_duplicados(self):
+        f = mk_findings()
+        f["human_verification"]["reviewed_window_ids"] = [
+            "sonda_f2000", "sonda_f2000"]
+        self._assert_invalid(f, "ids_duplicados")
+
+    def test_muestra_obligatoria_incompleta(self):
+        # la política exige una ventana que nadie revisó: una sola marca 's'
+        # ya no puede aprobar el lote (el hueco de --marcar, cerrado).
+        f = mk_findings()
+        f["review_policy"]["required_window_ids"] = [
+            "sonda_f2000", "sonda_f3000"]
+        self._assert_invalid(f, "muestra_incompleta")
+
+    def test_sample_pass_editado(self):
+        f = mk_findings()
+        for w in f["windows"]:
+            if w["window_id"] == "sonda_f2000":
+                w["review"] = "n"
+        f["human_verification"]["n_ok"] = 0
+        f["human_verification"]["n_fail"] = 1
+        f["human_verification"]["sample_pass"] = True   # mentira editada
+        # gate 3 ve sample_pass=True y sigue; 3b caza la incoherencia.
+        self._assert_invalid(f, "sample_pass_incoherente")
+
+    def test_findings_v1_sin_politica_no_fusible(self):
+        f = mk_findings()
+        del f["review_policy"]                   # legacy pre-2026-07-21
+        self._assert_invalid(f, "review_policy_ausente_v1")
+
+    def test_politica_desconocida(self):
+        f = mk_findings()
+        f["review_policy"]["version"] = "v9"
+        self._assert_invalid(f, "review_policy_desconocida")
+
+    def test_marca_invalida_en_ventana(self):
+        f = mk_findings()
+        for w in f["windows"]:
+            if w["window_id"] == "sonda_f2000":
+                w["review"] = "x"                # valor fuera de {s,n,d}
+        self._assert_invalid(f, "marcas_invalidas")
 
 
 class TestSeleccionVentanas(unittest.TestCase):

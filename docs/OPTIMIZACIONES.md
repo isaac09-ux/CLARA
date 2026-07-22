@@ -382,3 +382,119 @@ careo_adivino.json; script: scratchpad/careo_adivino.py.
   frecuencias longitudinales (Minerva) alimentadas por touch_video_fusion +
   el nacional. Cierra el arco del veredicto de Cosmos: los world models
   tampoco eran el camino; los datos propios sí.
+
+## Careo relámpago: Grok 4.5 como juez de video (2026-07-20, medido)
+
+Contexto: lanzado 2026-07-08 ("clase Opus" según xAI, $2/$6 vía OpenRouter),
+Isaac pidió probarlo YA. No acepta video en OpenRouter (input: text, image,
+file) → corrió por la TUBERÍA DE FRAMES del sondeo Kimi (8 frames a 640px
+por ventana), la misma que usaría cualquier juez imagen-only (Cosmos-Reason
+local incluido). Vara completa de p1: 15 controles + 7 sondas. Crudos:
+out/scout_20260712_p1/careo_grok_frames.json; script:
+scratchpad/careo_grok_frames.py.
+
+- **Grok 4.5 (frames): sens 10/15 · sondas 3/7 = 13/22 (59%)** · 0 rotas ·
+  $0.21 total · ~25s/dictamen (con ~1,100 tokens de razonamiento cada uno).
+- Falló f16134 (el control que solo el titular con thinking high acierta) y
+  f9775 (la colocada, 2 veces: sondeo + careo). SÍ vio 3 colocadas soft
+  (f6405, f7305, f15710) — la tubería de frames no es ciega a los toques
+  suaves per se.
+- Referencias: titular gemini-3.1-flash-lite --thinking high = 22/22 pleno
+  (vía clips); MiMo directo 83% (clips); 3.5-flash 8/15 (reprobado).
+- VEREDICTO: 6ª confirmación de que el precio/hype no predice el nicho — el
+  "clase Opus" de código queda a 59% donde el flash-lite barato saca pleno.
+  Sin asiento. CAVEAT declarado: frames ≠ clips; para aislar el costo de la
+  tubería, FICHADO para careo v3: correr al TITULAR por frames (mismo
+  modelo, dos tuberías) — si el titular por frames también cae, la tubería
+  carga la culpa; si no, es el modelo.
+
+## A/B imgsz 960 vs 1280 en video estabilizado por relevo (2026-07-21, NEGATIVO medido)
+
+Contexto: seg2 de Kioto-Halcones (posición B de SportCam, con zooms) warpeado
+al ancla ancha. Run a 960: ball 71.4% pero 0 tracks limpios (680 crudos,
+mediana 6 muestras, bbox mediana 106px — bajo el umbral "mediana <220px").
+Hipótesis: subir imgsz recupera a las jugadoras chicas.
+
+- **1280: detecciones ×2 (17,731 vs 8,710) — el recall de DETECCIÓN sí sube.**
+- **Pero tracking igual de pulverizado: 1,133 crudos, mediana 6, 0 limpios.**
+  bbox mediana 101px (bajó: el 1280 caza gente aún más chica, corre la mediana).
+- Costo: 6.96h (0.77 fps) vs 4.1h (1.31 fps) — +70% de tiempo para 0 tracks.
+- LECCIÓN: imgsz arregla recall, NO arregla resolución que el warp tiró. El
+  ancla ancha de un segmento con zooms encoge a las jugadoras por debajo de
+  lo trackeable; la palanca correcta es la RESOLUCIÓN DEL LIENZO, no la del
+  detector. Rutas fichadas: (a) re-estabilizar a ancla más apretada que aún
+  contenga la cancha (cal se transforma algebraicamente, sin re-marcado) o
+  (b) crop+upscale de la región de cancha antes de detectar.
+- seg1 (posición A, sin zooms fuertes: bbox 202px) NO sufrió esto: 73 tracks.
+  El contraste 202px→73 tracks vs 101px→0 tracks acota el umbral real de
+  tracking en este régimen entre 101 y 202px.
+
+## Careo de SUCESIÓN del juez (2026-07-21, medido) — los herederos REPRUEBAN
+
+Contexto: Google lanzó gemini-3.6-flash y gemini-3.5-flash-lite ("token-
+efficient, lower-cost", email a Isaac 2026-07-21). El titular del juez es
+gemini-3.1-flash-lite pineado → el reloj de deprecación corre. Careo
+inmediato en la vara de p1 (22 ventanas, modo @high del titular), API
+nativa, checkpoint acumulado en careo_gemini_chidos.json:
+
+| modelo | sens | sondas |
+|---|---|---|
+| **gemini-3.1-flash-lite@high (titular)** | **15/15** | **7/7** |
+| gemini-3.5-flash-lite@high (heredero del nombre) | 7/15 | 5/7 |
+| gemini-3.6-flash@high | 6/15 | 3/7 |
+| (referencias: 3.5-flash 8/15 · 3-flash-preview 10/15 · pro-latest 6/15) |
+
+- El heredero DIRECTO del nombre (3.5-flash-lite) rinde PEOR que su hermano
+  grande reprobado. El 3.6-flash empata con el peor juez medido (pro-latest).
+- 7ª confirmación: precio/novedad no predicen el nicho. La generación
+  "eficiente" nueva pierde exactamente la retención multi-frame que el juez
+  necesita.
+- PLAN DE SUCESIÓN (cuando deprequen al 3.1): (a) sostener 3.1 pineado
+  mientras exista; (b) ensamble flash-lite+nemotron omni :free (unión 15/15
+  ya medida); (c) juez LOCAL (Cosmos-Reason1-7B, careo v3 post-León) =
+  soberanía, sin reloj de deprecación ajeno. NO migrar dentro de la familia
+  Gemini sin careo que lo gane.
+
+## Adenda careo por frames: Kimi K3 = "el juez tartamudo" (2026-07-21, medido)
+
+Lanzamiento oficial de kimi-k3 (2.8T, visión nativa, $0.30/M in cacheado ·
+$15/M out). Misma vara por frames que Grok (22 ventanas de p1), checkpoint +
+1 retry. Crudos: out/scout_20260712_p1/careo_frames_kimi-k3.json.
+
+- **sens 8/15 · sondas 4/7 · ROTAS 8 (36%) · costo $0.71** (2 pasadas).
+- El dato fino: cuando CONTESTA, acierta 12/14 (86%) — mejor tasa que Grok
+  (59%) e incluye colocadas suaves (f6405/f7305/f8310). Pero ENMUDECE
+  reproduciblemente (2 pasadas, mismas ventanas): se hunde en su propio
+  razonamiento hasta agotar max_tokens y devuelve vacío — sesgado a las
+  ventanas DIFÍCILES (f9775 la colocada, f15710, f27026). Mismo vicio
+  medido el 2026-07-18 (1,997/2,000 tokens pensando, content=None).
+- VEREDICTO: inaceptable como juez operativo (mudez del 36% concentrada
+  donde importa; a $15/M cada mudez cuesta más que un dictamen del titular).
+  FICHADO para ensamble v2 post-León: probar `reasoning_effort: low` (la
+  perilla que el propio vendor documenta para esto) — si arregla la mudez
+  conservando el 86%, sería tercer voto de calidad.
+
+## El techo de FOV del ancla apretada (2026-07-21, NEGATIVO medido — 3er punto del bracket)
+
+Rescate seg2b: re-estabilizar al ancla más apretada que contuviera los
+puntos de cancha (t=484, escala x1.46, relevo 99.9%) + run a 1280 (7.04h).
+Resultado: **ball_rate 23.8% (vs 71.4% con ancla ancha), bbox mediana 95px,
+0 tracks** — PEOR en todo.
+
+- CAUSA: el criterio de selección del ancla validó cobertura del PISO
+  (puntos marcados de la cal) pero no del AIRE. El voleibol vuela: el balón
+  sale del encuadre apretado constantemente (ball_rate se desploma) y las
+  jugadoras clipean en los bordes (menos detecciones, bboxes truncadas).
+- LECCIÓN: la "escalera de escala por ancla" tiene TECHO DE FOV — el
+  criterio correcto habría sido proyectar el ball_track medido (71.4% de
+  posiciones) al ancla candidata y exigir ~95% dentro de cuadro; con ese
+  criterio la escala viable queda ~x1.1-1.2 → bbox ~115px, aún bajo el
+  umbral de tracking. CONCLUSIÓN: el eje ancla no alcanza; la palanca real
+  para segmentos con zoom es CROP-REGION en detección (procesar la región
+  de cancha a resolución efectiva mayor, cal intacta) — fichada post-León.
+- Bracket de tracking en régimen estabilizado (3 puntos): 95-106px → 0
+  tracks · 202px → 73 tracks. El umbral vive entre 106 y 202; sin datos
+  intermedios aún.
+- Estado seg2 (set 2 parcial de Kioto-Halcones): queda en tier BALL-ONLY
+  con el run de ancla ancha (ball 71.4%): rallies/tempo sí, identidades no.
+  Honesto y declarado; el set 1 (seg1) está completo y cerrado.
