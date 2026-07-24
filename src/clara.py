@@ -1386,11 +1386,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
         if pose_estimator is not None:
             import rtmlib
+            # rtmlib no expone __version__ como atributo del módulo; la
+            # versión instalada vive en la metadata de la distribución.
             _rtm_v = getattr(rtmlib, "__version__", None)
             if _rtm_v is None:
+                try:
+                    import importlib.metadata
+                    _rtm_v = importlib.metadata.version("rtmlib")
+                except importlib.metadata.PackageNotFoundError:
+                    _rtm_v = None
+            if _rtm_v is None:
                 raise RunProvenanceError(
-                    "[run] rtmlib sin __version__ — pose sin identidad "
-                    "estable, no se acepta")
+                    "[run] rtmlib sin versión (ni __version__ ni metadata) "
+                    "— pose sin identidad estable, no se acepta")
             registro.modelo("pose", nombre="RTMPose (rtmlib)",
                             version=_rtm_v, mode="balanced")
         else:
