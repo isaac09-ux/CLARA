@@ -306,6 +306,51 @@ def attribute_touches(touches, tracks, ball_track_by_frame,
     return out
 
 
+def rescue_attribution_pixel(touches, raw_tracks, fps, ratio_max=0.9):
+    """Rescate de atribución en ESPACIO DE PÍXELES (2026-07-25).
+
+    La atribución en metros pierde 65-69% de toques en régimen chico: el
+    balón en contacto vuela a 2-3 m y su proyección de piso cae lejos de
+    quien lo tocó (misma física que motivó touch_gate). Este rescate toma
+    SOLO los toques que quedaron sin jugadora (track_id None) y busca la
+    candidata por distancia balón→silueta EN PÍXELES (keypoints+bbox de
+    raw_tracks, normalizada por estatura — las mismas varas del gate).
+
+    ratio_max=0.9 estaturas: más laxo que el accept del gate (0.5) porque
+    esto PROPONE y el gate DISPONE — cada rescatado pasa después por
+    gate_attributed_touches, que lo clasifica real/suspect o lo tumba.
+    NO toca atribuciones existentes (las de metros quedan idénticas).
+    Devuelve el nº de rescatados; anota attribution_mode/attribution_ratio.
+    """
+    import touch_gate
+    win = touch_gate.match_window_frames(fps)
+    rescued = 0
+    for t in touches:
+        if t.get("track_id") is not None:
+            continue
+        bx, by = t.get("img_x"), t.get("img_y")
+        f = t.get("frame")
+        if bx is None or by is None or f is None:
+            continue
+        best_tid, best_ratio = None, ratio_max
+        for tid, samples in raw_tracks.items():
+            got = touch_gate.pose_bbox_at(raw_tracks, tid, f, win)
+            if got is None:
+                continue
+            kp, sc, bbox = got
+            d = touch_gate.ball_to_body_px((bx, by), kp, bbox, kp_conf=sc)
+            s = touch_gate.body_scale_px(kp, bbox, kp_conf=sc)
+            r = d / s if s > 0 else float("inf")
+            if r < best_ratio:
+                best_ratio, best_tid = r, tid
+        if best_tid is not None:
+            t["track_id"] = int(best_tid)
+            t["attribution_mode"] = "pixel_rescue"
+            t["attribution_ratio"] = round(best_ratio, 3)
+            rescued += 1
+    return rescued
+
+
 def _ball_court_at_frame(frame, ball_by_frame, court_size=(9.0, 18.0)):
     """(court_x, court_y) PLAUSIBLE del balón en el frame (o vecino), o None.
 
@@ -591,7 +636,8 @@ def _find_raw_tracks(scouting_path, explicit):
 
 def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         inpaint=False, audio_fusion=False, audio_recover=False,
-        audio_discard=False, video_fusion=None, video_max_add=10):
+        audio_discard=False, video_fusion=None, video_max_add=10,
+        attribution="court"):
     # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
     # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
     import device_utils
@@ -667,6 +713,25 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     attributed = sum(1 for t in touches if t["track_id"] is not None)
     print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
 
+    # ─── Rescate en PÍXELES (--attribution pixel-rescue, opt-in) ───
+    # Solo toques huérfanos; propone por balón→silueta en píxeles y el gate
+    # de abajo dispone. Con default "court" este bloque no corre: salida
+    # byte-idéntica al comportamiento histórico.
+    pixel_rescued = 0
+    rt_compartido = None
+    if attribution == "pixel-rescue":
+        rt_path = _find_raw_tracks(scouting_path, raw_tracks)
+        if rt_path is not None:
+            import touch_gate
+            rt_compartido = touch_gate.load_raw_tracks(rt_path)
+            pixel_rescued = rescue_attribution_pixel(
+                touches, rt_compartido, fps)
+            print(f"▸ rescate en píxeles: +{pixel_rescued} toques atribuidos "
+                  f"({attributed + pixel_rescued} / {len(touches)})")
+        else:
+            print("⚠ --attribution pixel-rescue sin raw_tracks.json — "
+                  "rescate omitido (comportamiento = court)")
+
     # ─── Guarda espacial (touch_gate) ───
     # La atribución de arriba mide en METROS al centroide; con perspectiva el
     # balón en contacto (2-3 m de altura) proyecta lejos de los pies, así que
@@ -680,7 +745,8 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         if rt_path is not None:
             try:
                 import touch_gate
-                rt = touch_gate.load_raw_tracks(rt_path)
+                rt = (rt_compartido if rt_compartido is not None
+                      else touch_gate.load_raw_tracks(rt_path))
                 gate_summary = touch_gate.gate_attributed_touches(
                     touches, rt, fps)
                 c = gate_summary["counts"]
@@ -820,12 +886,17 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     # activo (el camino default queda byte-idéntico): fuente de verdad para
     # que la corrida de fusión reproduzca los flags del run original sin
     # inferencias (_flags_de_enriched).
-    if inpaint or audio_fusion or audio_recover or audio_discard or video_fusion:
+    if (inpaint or audio_fusion or audio_recover or audio_discard
+            or video_fusion or attribution != "court"):
         data["touch_machine_flags"] = {
             "inpaint": bool(inpaint), "audio_fusion": bool(audio_fusion),
             "audio_recover": bool(audio_recover),
             "audio_discard": bool(audio_discard),
             "video_fusion": bool(video_fusion)}
+        if attribution != "court":
+            # solo con el flag activo: el default sigue byte-idéntico
+            data["touch_machine_flags"]["attribution"] = attribution
+            data["touch_machine_flags"]["pixel_rescued"] = pixel_rescued
 
     if out_path is None:
         out_path = scouting_path.with_name(scouting_path.stem + "_enriched.json")
@@ -890,12 +961,18 @@ def main():
     p.add_argument("--max-add", type=int, default=10,
                    help="con --video-fusion: techo de toques recuperados por "
                         "partido (freno de contaminación)")
+    p.add_argument("--attribution", choices=("court", "pixel-rescue"),
+                   default="court",
+                   help="court (default, histórico) o pixel-rescue: los "
+                        "toques SIN jugadora se rescatan midiendo "
+                        "balón→silueta en PÍXELES (raw_tracks); el gate "
+                        "valida cada rescatado. Palanca del régimen chico")
     args = p.parse_args()
     run(args.scouting_json, args.out, args.plot,
         raw_tracks=args.raw_tracks, gate=not args.no_gate, inpaint=args.inpaint,
         audio_fusion=args.audio_fusion, audio_recover=args.audio_recover,
         audio_discard=args.audio_discard, video_fusion=args.video_fusion,
-        video_max_add=args.max_add)
+        video_max_add=args.max_add, attribution=args.attribution)
 
 
 if __name__ == "__main__":
