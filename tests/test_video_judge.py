@@ -63,6 +63,29 @@ class TestValidarDictamen(unittest.TestCase):
         _, razon = vj.validar_dictamen("hubo contacto")
         self.assertEqual(razon, "dictamen_no_es_objeto")
 
+    # ── visibility (prompt v3, reforma judicial 2026-07-26) ──
+    def test_visibility_valida(self):
+        for vis in ("clear", "partial", "poor"):
+            v, razon = vj.validar_dictamen(self._d(visibility=vis))
+            self.assertIsNone(razon)
+            self.assertEqual(v["visibility"], vis)
+
+    def test_visibility_invalida_rechazada(self):
+        _, razon = vj.validar_dictamen(self._d(visibility="borroso"))
+        self.assertEqual(razon, "visibility_invalida")
+
+    def test_visibility_ausente_compat_v2(self):
+        # findings v2 (sin visibility) siguen validando — compat de replays
+        v, razon = vj.validar_dictamen(self._d())
+        self.assertIsNone(razon)
+        self.assertNotIn("visibility", v)
+
+    def test_prompt_v3_pregunta_toque_de_juego(self):
+        self.assertEqual(vj.PROMPT_VERSION, "v3")
+        self.assertIn("TOQUE DE JUEGO", vj.PROMPT)
+        self.assertIn("botes pre-saque", vj.PROMPT)
+        self.assertIn("visibility", vj.PROMPT)
+
     def test_description_invalida(self):
         _, razon = vj.validar_dictamen(self._d(description=None))
         self.assertEqual(razon, "description_invalida")
