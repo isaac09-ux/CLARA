@@ -62,13 +62,24 @@ RADIO_M = 1.5          # cercanía balón-jugadora (el criterio de la aduana)
 SEP_MIN_S = 4.0        # sondas separadas >=4s (no re-pagar la misma jugada)
 CLIP_S = 3             # la exclusión es ceil(CLIP_S/2 * fps): >= al clip siempre
 
-PROMPT_VERSION = "v2"
+# PROMPT v3 (reforma judicial 2026-07-26, batería humana de Isaac): la
+# pregunta v2 era LITERAL ("¿hace contacto?") — agarrar el balón, botes
+# pre-saque y toques de red contaban como acierto; la vara vieja premiaba
+# el sesgo al sí (8/15 controles eran chatarra). v3 pregunta por TOQUE DE
+# JUEGO con la chatarra excluida explícita + visibility (la honestidad de
+# "no distingo" antes estaba prohibida por el contrato).
+PROMPT_VERSION = "v3"
 PROMPT = (
-    "Clip de voleibol de 3 segundos. Hacia la MITAD del clip, ¿alguna "
-    "jugadora hace contacto con el balón? Responde SOLO este JSON: "
+    "Clip de voleibol de 3 segundos. Pregunta: hacia la MITAD del clip, "
+    "¿alguna jugadora ejecuta un TOQUE DE JUEGO del rally (saque, "
+    "recepción, acomodo/colocada, remate, bloqueo o defensa)? NO cuentan "
+    "como toque de juego: agarrar o cargar el balón, botes pre-saque, "
+    "balón tocando la red, patear un balón muerto, balón rodando, o "
+    "pasarse el balón entre rallies. Responde SOLO este JSON: "
     '{"contact": bool, "contact_type": "hard|soft|none", '
     '"action": "serve|reception|set|attack|block|dig|none", '
-    '"description": "una frase"}')
+    '"visibility": "clear|partial|poor", "description": "una frase"}')
+VISIBILITIES = {"clear", "partial", "poor"}
 
 # Política de la muestra humana: TODOS los hallazgos soft (los candidatos a
 # colocada — el hueco que motivó todo; son pocos) + hard muestreados, tope 8
@@ -99,6 +110,11 @@ def validar_dictamen(value):
         return None, "action_invalida"
     if not isinstance(value.get("description"), str):
         return None, "description_invalida"
+    # visibility (prompt v3): OPCIONAL para compatibilidad con findings v2
+    # replays, pero si viene debe ser del enum — nada se normaliza en
+    # silencio (mismo espíritu que el resto del contrato).
+    if "visibility" in value and value["visibility"] not in VISIBILITIES:
+        return None, "visibility_invalida"
     if not value["contact"] and (value["contact_type"] != "none"
                                  or value["action"] != "none"):
         return None, "dictamen_inconsistente_sin_contacto"
