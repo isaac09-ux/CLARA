@@ -52,7 +52,13 @@ VERSION = "0.2"
 # Pineado explícito (lección 2026-07-19: alias = deriva; flash-lite-latest se
 # movió 14/15→13/15 entre corridas). El titular ratificado y su config viven
 # en la receta: gemini-3.1-flash-lite --thinking high.
-MODELO_DEFAULT = "gemini-3.1-flash-lite"
+# CAMBIO DE TRONO (2026-07-26, reforma judicial): 3.5-flash-lite ganó el
+# careo en AMBAS modalidades contra la batería HUMANA de Isaac (22 ventanas
+# 11 JUEGO/11 CHATARRA, prompt v3): video+thinking 18/22 vs 10/22 (6 rotas)
+# del 3.1; frames flat 18/22 vs 14/22. El 3.1 quedó como máquina-de-sí
+# (CHATARRA 1/11) — su corona 22/22 era artefacto de la pregunta literal.
+# Regla de la casa cumplida: jamás migrar sin careo ganado.
+MODELO_DEFAULT = "gemini-3.5-flash-lite"
 
 # Criterio v2 del careo (la exclusión IGUALA al clip; la v1 con ±0.5s fugaba
 # toques vecinos al clip y se corrigió — OPTIMIZACIONES 2026-07-14). Las
