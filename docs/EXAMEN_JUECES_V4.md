@@ -115,6 +115,28 @@ Notas de método: n=22 → ±2 pts es ruido; thinking NO mejora en frames
 resolución. La corona vieja del 3.1 ("22/22") era artefacto de la
 pregunta literal + verdad-del-detector podrida (8/15 controles chatarra).
 
+## Anexo: fichas de candidatos SOLO-TEXTO (R6 sin pasar por R2)
+
+Un modelo sin visión no entra a la tabla del juez, pero el diagnóstico
+vocacional aplica igual (ejes de texto: narrador, refutador, analista).
+
+### ling-3.0-flash (Ant Group, 124B MoE 5.1B act.) — medido 2026-07-26
+Encontrado por Isaac en una noticia el MISMO día que se documentó este
+examen (estreno del protocolo). OpenRouter `:free`, solo texto → R1 lo
+elimina para juez. Diagnóstico ($0, arnés scratchpad/diagnostico_ling.py):
+
+| Eje | Resultado | Lectura |
+|---|---|---|
+| Narrador (vara prod.) | 3/3 narraciones, 0 violaciones | 4º narrador validado (rol commoditizado) |
+| Refutador-trampa | **3/3 inventadas cazadas, 0 falsas alarmas** | PRIMER modelo que pasa la trampa — candidato al puesto VACANTE (hoy solo el código caza invenciones) |
+| Analista longitudinal | 15/15 citas puntuales exactas; 3/4 composiciones de agregados FALSAS (casó freeball-de-equipo con total-sin-dorsal) | utilizable solo con QA encima; el vicio no es inventar, es casar mal agregados |
+| Operación | 0 mudez en 5/5 · 3-15s · $0 | pendiente R7 (maratón) |
+
+Ironía de la ficha: el refutador-Ling tendría que cazar exactamente la
+clase de error que el analista-Ling comete. Siguiente paso si se quiere
+ascender: trampa DURA (invenciones incrustadas en prosa + composiciones
+cruzadas de agregados, no campos sueltos) y maratón R7.
+
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
 rondas y vencer al titular vigente para ascender. Mismas reglas para hijos
