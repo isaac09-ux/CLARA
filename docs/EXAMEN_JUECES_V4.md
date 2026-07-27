@@ -132,10 +132,28 @@ elimina para juez. Diagnóstico ($0, arnés scratchpad/diagnostico_ling.py):
 | Analista longitudinal | 15/15 citas puntuales exactas; 3/4 composiciones de agregados FALSAS (casó freeball-de-equipo con total-sin-dorsal) | utilizable solo con QA encima; el vicio no es inventar, es casar mal agregados |
 | Operación | 0 mudez en 5/5 · 3-15s · $0 | pendiente R7 (maratón) |
 
-Ironía de la ficha: el refutador-Ling tendría que cazar exactamente la
-clase de error que el analista-Ling comete. Siguiente paso si se quiere
-ascender: trampa DURA (invenciones incrustadas en prosa + composiciones
-cruzadas de agregados, no campos sueltos) y maratón R7.
+### La TRAMPA DURA (2026-07-27): ling vs mimo-v2.5 — pedido de Isaac
+Reporte en prosa corrida, 13 afirmaciones tejidas (7 verdaderas + 6
+mentiras plantadas: 2 composiciones cruzadas, 1 invento sutil, 1
+misatribución de dorsal, 1 agregado falso, 1 n falso) + 2 falsedades
+ACCIDENTALES (superlativos del redactor que resultaron falsos contra el
+bundle). Total real: 8 falsedades. Arnés: scratchpad/trampa_dura.py.
+
+| Auditor | Cazadas | Falsas alarmas | Latencia | Ciego a |
+|---|---|---|---|---|
+| mimo-v2.5 | **6/8** (TODAS las plantadas, incl. las 2 composiciones cruzadas — nadie las había cazado jamás) | 0 | 55s | los 2 superlativos falsos |
+| ling-3.0-flash | 6/8 (4 plantadas + los 2 superlativos que MiMo no vio) | 0 | 9s | las composiciones cruzadas — SU PROPIO vicio de analista |
+| **ensamble** | **8/8** | **0** | — | nada |
+
+Lecturas: (1) la corazonada de Isaac ("MiMo caza cosas que nadie más")
+quedó MEDIDA — es el único que caza números reales casados mal, y además
+respetó el contrato del bundle (no recalcula, señala la relación
+inventada); (2) Ling es ciego exactamente a su propia clase de error,
+pero ve superlativos que MiMo ignora, 6× más rápido y gratis; (3) el
+puesto de refutador/QA se llena con el PANEL (Ling primera pasada rápida
++ MiMo lector profundo), la misma doctrina del ensamble de jueces.
+n=1 llamada por modelo — pendiente consistencia (R5) y maratón (R7)
+antes de producción.
 
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
