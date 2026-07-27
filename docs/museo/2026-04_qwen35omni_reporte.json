@@ -1,0 +1,241 @@
+{
+  "match_metadata": {
+    "teams": [
+      "Equipo Azul",
+      "Equipo Negro"
+    ],
+    "sets_analyzed": [
+      1
+    ],
+    "video_quality_notes": "Cámara fija desde la tribuna. Audio ambiental con gritos de jugadoras y entrenador. Calidad suficiente para análisis táctico básico."
+  },
+  "rotational_analysis": {
+    "rotation_1": {
+      "formation_offense": "5-1 estándar con colocadora en zona 1 (detrás). Atacantes en zonas 2, 3, 4.",
+      "formation_defense": "Defensa en 'W' o semi-círculo profundo. Libero en zona 5/6 central.",
+      "setter_primary_target": {
+        "player": 10,
+        "zone": 4,
+        "frequency_estimate": "Alta"
+      },
+      "attack_distribution": [
+        {
+          "zone": 2,
+          "preference": "Media"
+        },
+        {
+          "zone": 3,
+          "preference": "Baja"
+        },
+        {
+          "zone": 4,
+          "preference": "Muy Alta"
+        }
+      ],
+      "serve_receive_system": "Sistema W con 3 receptoras principales (zonas 1, 6, 5) y dos atacantes liberados (zonas 2, 4).",
+      "structural_weakness": "La colocadora al estar en zona 1 (detrás), debe recorrer toda la cancha para llegar a la red, lo que ralentiza el tempo del ataque y limita las opciones de juego rápido por el centro.",
+      "actionable_exploit": "Forzar saques profundos y dirigidos a la zona 1 para mantener a la colocadora lejos de la red y obligarla a realizar un desplazamiento largo, reduciendo la calidad del armado.",
+      "confidence_score": 0.85
+    },
+    "rotation_2": {
+      "formation_offense": "no_identificado",
+      "formation_defense": "no_identificado",
+      "setter_primary_target": {
+        "player": 0,
+        "zone": 0,
+        "frequency_estimate": "no_identificado"
+      },
+      "attack_distribution": [],
+      "serve_receive_system": "no_identificado",
+      "structural_weakness": "no_identificado",
+      "actionable_exploit": "no_identificado",
+      "confidence_score": 0.0
+    },
+    "rotation_3": {
+      "formation_offense": "no_identificado",
+      "formation_defense": "no_identificado",
+      "setter_primary_target": {
+        "player": 0,
+        "zone": 0,
+        "frequency_estimate": "no_identificado"
+      },
+      "attack_distribution": [],
+      "serve_receive_system": "no_identificado",
+      "structural_weakness": "no_identificado",
+      "actionable_exploit": "no_identificado",
+      "confidence_score": 0.0
+    },
+    "rotation_4": {
+      "formation_offense": "no_identificado",
+      "formation_defense": "no_identificado",
+      "setter_primary_target": {
+        "player": 0,
+        "zone": 0,
+        "frequency_estimate": "no_identificado"
+      },
+      "attack_distribution": [],
+      "serve_receive_system": "no_identificado",
+      "structural_weakness": "no_identificado",
+      "actionable_exploit": "no_identificado",
+      "confidence_score": 0.0
+    },
+    "rotation_5": {
+      "formation_offense": "no_identificado",
+      "formation_defense": "no_identificado",
+      "setter_primary_target": {
+        "player": 0,
+        "zone": 0,
+        "frequency_estimate": "no_identificado"
+      },
+      "attack_distribution": [],
+      "serve_receive_system": "no_identificado",
+      "structural_weakness": "no_identificado",
+      "actionable_exploit": "no_identificado",
+      "confidence_score": 0.0
+    },
+    "rotation_6": {
+      "formation_offense": "no_identificado",
+      "formation_defense": "no_identificado",
+      "setter_primary_target": {
+        "player": 0,
+        "zone": 0,
+        "frequency_estimate": "no_identificado"
+      },
+      "attack_distribution": [],
+      "serve_receive_system": "no_identificado",
+      "structural_weakness": "no_identificado",
+      "actionable_exploit": "no_identificado",
+      "confidence_score": 0.0
+    }
+  },
+  "offensive_patterns": [
+    {
+      "pattern_name": "Ataque Exterior Alta (Zona 4)",
+      "trigger_condition": "Recepción estándar o imperfecta que no permite un juego rápido.",
+      "execution_timestamps": [
+        "00:00:05",
+        "00:01:03",
+        "00:02:16",
+        "00:03:07"
+      ],
+      "blocking_vulnerability": "El ataque es predecible y lento, permitiendo al bloqueo rival formar un doble bloqueo completo con tiempo.",
+      "counter_strategy": "Fortalecer el doble bloqueo en zona 4 y posicionar a los defensores de fondo para cubrir la línea y la diagonal corta, forzando el error o el toque al bloqueo.",
+      "exploitability_score": 0.9
+    },
+    {
+      "pattern_name": "Colocación a Zona 2 (Opuesto)",
+      "trigger_condition": "Recepción buena que permite a la colocadora moverse y buscar la opción del opuesto.",
+      "execution_timestamps": [
+        "00:00:37",
+        "00:02:27"
+      ],
+      "blocking_vulnerability": "Menos frecuente, pero cuando se ejecuta, a veces el bloqueo central no cierra a tiempo.",
+      "counter_strategy": "El bloqueador de zona 3 debe leer rápidamente la intención de la colocadora y cerrar el bloqueo doble en zona 2.",
+      "exploitability_score": 0.6
+    }
+  ],
+  "defensive_patterns": {
+    "block_scheme": "Doble bloqueo sistemático en las zonas de ataque (2 y 4). El central se mueve para formar el doble con el lateral correspondiente.",
+    "block_timing": "Salto reactivo, basado en la lectura del brazo del atacante más que en la anticipación a la colocadora. Tienden a saltar ligeramente tarde.",
+    "back_row_coverage": "Esquema de 3 defensoras en fondo. Una cubre la línea, otra la diagonal larga y la tercera (generalmente la libero) protege la zona corta y el 'dump' de la colocadora.",
+    "transition_speed": "Moderada. Tras la defensa, hay una pausa antes de que las jugadoras se organicen para el contraataque, perdiendo oportunidad de ataque rápido.",
+    "serve_receive_weakness": "La recepción tiende a ser inestable bajo presión de saques fuertes y dirigidos, especialmente hacia la unión entre receptoras.",
+    "counter_strategy": "Variar la dirección y potencia del saque para desestabilizar la recepción y forzar ataques previsibles y lentos desde fuera de la red."
+  },
+  "key_player_profiles": [
+    {
+      "jersey_number": 10,
+      "position": "Colocadora / Opuesto",
+      "technical_tendencies": [
+        "Armado alto y abierto preferentemente a zona 4",
+        "Ataque potente desde zona 2 cuando le toca atacar"
+      ],
+      "pressure_response": "Mantiene la calma, vocaliza instrucciones a sus compañeras ('¡vamos!', '¡bien!'). Simplifica el juego bajo presión, optando por la jugadora más segura.",
+      "psychological_pattern": "Líder vocal en la cancha. Muestra gestos de ánimo tras los puntos y errores.",
+      "exploitation_plan": "Presionar con saques fuertes a su posición de recepción (cuando está en zona 1) para dificultar su desplazamiento a la red y forzar un segundo toque improvisado.",
+      "confidence_score": 0.9
+    },
+    {
+      "jersey_number": 4,
+      "position": "Atacante Exterior (Punta)",
+      "technical_tendencies": [
+        "Principal receptora de balones en zona 4",
+        "Ataca con fuerza buscando la línea"
+      ],
+      "pressure_response": "Tiende a forzar el ataque incluso con un mal armado, lo que resulta en errores directos o balones fáciles de defender.",
+      "psychological_pattern": "Se muestra frustrada visualmente tras sus propios errores, pero se recupera rápidamente.",
+      "exploitation_plan": "Formar un doble bloqueo sólido en zona 4 y dejar la diagonal larga abierta para atraer su ataque a la defensa preparada.",
+      "confidence_score": 0.8
+    },
+    {
+      "jersey_number": 12,
+      "position": "Central",
+      "technical_tendencies": [
+        "Juego rápido por el centro (primera y segunda velocidad)",
+        "Bloqueo activo moviéndose lateralmente"
+      ],
+      "pressure_response": "Su participación ofensiva disminuye notablemente cuando la recepción es mala, convirtiéndose en un punto fijo de bloqueo.",
+      "psychological_pattern": "Jugadora más contenida, menos vocal que la #10. Se concentra en su ejecución técnica.",
+      "exploitation_plan": "Realizar fintas de ataque por los extremos para fijar su bloqueo y luego atacar rápido por el centro cuando esté descolocada.",
+      "confidence_score": 0.7
+    }
+  ],
+  "situational_behavior": {
+    "score_pressure_20_20": "En momentos de igualdad, el equipo tiende a simplificar aún más su juego, dependiendo casi exclusivamente del ataque por zona 4 de la jugadora #4.",
+    "after_timeout": "no_identificado",
+    "set_break_momentum": "no_identificado",
+    "substitution_impact": "no_identificado"
+  },
+  "actionable_intelligence": [
+    {
+      "insight_id": "AI_01",
+      "category": "Estrategia de Saque",
+      "finding": "La rotación con la colocadora en zona 1 es estructuralmente lenta y predecible.",
+      "exploitation_method": "Dirigir saques potentes y profundos a la zona 1 para mantener a la colocadora (#10) lejos de la red, obligándola a un recorrido largo y limitando sus opciones de ataque rápido.",
+      "risk_if_ignored": "Permitir que el equipo rival establezca su sistema ofensivo ideal, generando ataques variados y difíciles de bloquear.",
+      "priority": "alta"
+    },
+    {
+      "insight_id": "AI_02",
+      "category": "Estrategia de Bloqueo",
+      "finding": "El ataque principal del rival es predeciblemente por la zona 4 (punta).",
+      "exploitation_method": "Priorizar la formación de un doble bloqueo sólido y temprano en zona 4. Los defensores de fondo deben posicionarse para cubrir la diagonal y la línea, dejando el centro más despejado para atraer el ataque.",
+      "risk_if_ignored": "La atacante #4 dominará el partido, anotando puntos fácilmente o provocando toques de bloqueo fuera.",
+      "priority": "alta"
+    },
+    {
+      "insight_id": "AI_03",
+      "category": "Transición Defensa-Ataque",
+      "finding": "El equipo rival tiene una transición lenta después de defender un ataque.",
+      "exploitation_method": "Aprovechar cada defensa exitosa para lanzar un contraataque rápido, atacando antes de que el bloqueo rival esté organizado. Apuntar a las zonas vacías dejadas por las defensoras que aún se están incorporando.",
+      "risk_if_ignored": "Se perderán oportunidades claras de punto fácil y se permitirá al rival reorganizarse defensivamente.",
+      "priority": "media"
+    }
+  ],
+  "video_references": [
+    {
+      "timestamp": "00:00:05",
+      "tactical_label": "ataque_zona_4_predecible",
+      "description": "Recepción en zona 5, la colocadora (#10) arma un balón alto a la punta (#4) quien ataca siendo bloqueada por un doble.",
+      "reference_use": "Entrenamiento de bloqueo doble en zona 4."
+    },
+    {
+      "timestamp": "00:00:37",
+      "tactical_label": "ataque_zona_2_opuesto",
+      "description": "Buena recepción permite a la colocadora moverse y armar un ataque rápido a la zona 2 para la jugadora #10.",
+      "reference_use": "Análisis de opciones secundarias de ataque."
+    },
+    {
+      "timestamp": "00:01:03",
+      "tactical_label": "bloqueo_cierre_tarde",
+      "description": "El central del equipo azul tarda en cerrar el bloqueo en zona 4, llegando tarde al salto junto a su compañera.",
+      "reference_use": "Corrección de timing y movimiento del bloqueo central."
+    },
+    {
+      "timestamp": "00:03:07",
+      "tactical_label": "defensa_linea_zona_4",
+      "description": "La defensora de fondo del equipo azul cubre perfectamente la línea ante el ataque de la punta rival (#4).",
+      "reference_use": "Proyección de posicionamiento defensivo."
+    }
+  ]
+}
