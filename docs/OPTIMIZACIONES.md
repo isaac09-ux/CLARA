@@ -931,3 +931,29 @@ texto; (2) la mudez de Kimi era del CONTRATO JSON-sobre-frames, no del
 modelo; (3) plantilla del puesto de refutador/QA: kimi-k3 titular
 candidato, ensamble Ling+MiMo como alternativa $0. Pendiente R5/R7.
 Tabla completa en EXAMEN_JUECES_V4.md (anexo texto).
+
+
+## R5 del refutador: Kimi perfecto ×3, MiMo pierde su superpoder al barajar (2026-07-27)
+
+Consistencia sobre la trampa dura (pedido de Isaac): reporte A repetido
++ reporte B con las MISMAS 13 afirmaciones en otro orden. Tres corridas
+por auditor:
+
+- **kimi-k3: 8/8 en LAS TRES corridas, 0% flip, 0 falsas alarmas** — las
+  6 plantadas y los 2 superlativos, siempre. R5 aprobada con score
+  perfecto. Solo le falta R7 (maratón) para la silla de producción.
+- **ling: núcleo perfectamente estable** (4/6 idénticas ×3, 0% flip)
+  pero sus cacerías bonus de la corrida 1 (superlativos) no volvieron a
+  aparecer. Estable con techo conocido: barrido rápido gratis.
+- **mimo-v2.5: 33% flip** — cazó L1/L2 (composiciones cruzadas) dos
+  veces en el reporte A y las PERDIÓ en el barajado; a cambio, cazó en B
+  el superlativo que había ignorado en A. La inconsistencia del
+  refutador LLM (hallazgo genérico del 07-18) ahora tiene nombre y
+  apellido. Su titularidad real (narración en LUCIA) queda intocada.
+- Corolario: el ensamble "Ling+MiMo 8/8 a $0" NO sobrevivió R5 — en el
+  reporte barajado ambos fallan las mismas dos (unión 4/6). La
+  redundancia solo suma si los errores no están correlacionados con el
+  ORDEN del documento.
+
+Plantilla final: kimi-k3 candidato único consistente a refutador/QA.
+Tabla completa en EXAMEN_JUECES_V4.md (anexo texto, sección R5).

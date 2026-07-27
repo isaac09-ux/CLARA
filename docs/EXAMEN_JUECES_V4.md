@@ -156,9 +156,23 @@ ficha de posición" pagó su primera gran dividenda. (2) La corazonada de
 Isaac ("MiMo caza cosas que nadie más") quedó MEDIDA — caza las
 composiciones cruzadas respetando el contrato de no-recalcular. (3)
 Ling: ciego exactamente a su propia clase de error, pero rápido y
-gratis. (4) Plantilla del puesto: titular candidato kimi-k3; ensamble
-Ling (barrido gratis) + MiMo (profundo) como alternativa $0. n=1 por
-modelo — pendiente consistencia (R5) y maratón (R7) antes de producción.
+gratis.
+
+### R5 — consistencia (2026-07-27): 3 corridas (A, A repetido, B barajado)
+
+| Auditor | Plantadas por corrida | Flip-rate | Superlativos | Veredicto R5 |
+|---|---|---|---|---|
+| **kimi-k3** 👑 | 6/6 · 6/6 · 6/6 | **0%** | cazados en LAS TRES | **APROBADA con score perfecto (8/8 ×3, 0 FA)** |
+| ling-3.0-flash | 4/6 · 4/6 · 4/6 | 0% | solo corrida 1 | núcleo estable con techo conocido; extras volátiles |
+| mimo-v2.5 | 6/6 · 6/6 · **4/6** | **33%** | solo corrida B | REPROBADA para auditor: el barajado le borró las composiciones (L1/L2) |
+
+El ensamble Ling+MiMo "$0 y 8/8" NO sobrevivió R5: en el reporte
+barajado ambos fallan L1/L2 (unión 4/6). La inconsistencia del
+refutador LLM (medida genéricamente el 07-18) ahora tiene nombre: es de
+MiMo, no de todos. **Plantilla final del puesto: kimi-k3 candidato
+ÚNICO consistente** (~$0.07/auditoría); Ling barrido rápido gratis con
+techo estable; MiMo se queda en su titularidad real (narración en
+LUCIA, intocada). Pendiente solo R7 (maratón) para producción.
 
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
