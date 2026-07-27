@@ -908,3 +908,26 @@ intuición a medición. El puesto de refutador/QA (vacante desde el
 2026-07-18) tiene por fin plantilla candidata: Ling primera pasada
 rápida, MiMo lector profundo. Pendiente antes de producción: R5
 (consistencia) y R7 (maratón). n=1 por modelo, declarado.
+
+
+## La redención del mudo: kimi-k3 hace 8/8 SOLO en la trampa dura (2026-07-27)
+
+Pedido de Isaac: "¿y Kimi?". El reprobado de R1 en visión (mudez 36%,
+sin ficha en la tabla de jueces) resultó ser el MEJOR auditor de texto
+medido: 8/8 en la trampa dura — las 6 mentiras plantadas MÁS los 2
+superlativos accidentales que ni MiMo ni el marcador automático habían
+contado. 0 falsas alarmas, 86s, ~$0.07.
+
+Calidad de auditor, no solo puntería: sumó los componentes de la tabla
+por-partido para PROBAR la composición cruzada ("los freeball sin dorsal
+suman 494 = 76+216+61+141" — suma multi-término correcta, la clase donde
+los LLM fallaban 69% el 07-18) y auditó con precisión sub-frase (en
+"#18 medida en 3 partidos y sus 10 toques todos freeball" marcó lo falso
+Y defendió lo verdadero de la misma oración).
+
+Lecciones: (1) la doctrina "nadie se descarta sin ficha de posición"
+pagó su primera gran dividenda — el mudo de visión era el orfebre de
+texto; (2) la mudez de Kimi era del CONTRATO JSON-sobre-frames, no del
+modelo; (3) plantilla del puesto de refutador/QA: kimi-k3 titular
+candidato, ensamble Ling+MiMo como alternativa $0. Pendiente R5/R7.
+Tabla completa en EXAMEN_JUECES_V4.md (anexo texto).
