@@ -169,10 +169,19 @@ gratis.
 El ensamble Ling+MiMo "$0 y 8/8" NO sobrevivió R5: en el reporte
 barajado ambos fallan L1/L2 (unión 4/6). La inconsistencia del
 refutador LLM (medida genéricamente el 07-18) ahora tiene nombre: es de
-MiMo, no de todos. **Plantilla final del puesto: kimi-k3 candidato
-ÚNICO consistente** (~$0.07/auditoría); Ling barrido rápido gratis con
-techo estable; MiMo se queda en su titularidad real (narración en
-LUCIA, intocada). Pendiente solo R7 (maratón) para producción.
+MiMo, no de todos.
+
+**ASCENSO (2026-07-27, decisión de Isaac): kimi-k3 es el TITULAR del
+puesto de refutador/QA** — careo ganado (trampa dura 8/8 ×3, R5 con 0%
+flip y 0 falsas alarmas, único consistente; ~$0.07/auditoría). Pin
+aplicado en el arnés del contra-plan (MODELO_REFUTADOR). R7 (maratón)
+queda fichada para después del torneo. Ling: barrido rápido gratis con
+techo estable; MiMo conserva su titularidad real (narración en LUCIA).
+
+La regla que gobierna este anexo la dictó Isaac y nació en la cancha de
+las Chispas: **"ninguna niña es mala, solo está mal acomodada."** El
+diagnóstico vocacional (R6) es esa regla vuelta protocolo — kimi-k3, el
+"mudo" reprobado de la tabla de jueces, es su primera prueba viviente.
 
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
