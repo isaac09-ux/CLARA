@@ -141,19 +141,24 @@ bundle). Total real: 8 falsedades. Arnés: scratchpad/trampa_dura.py.
 
 | Auditor | Cazadas | Falsas alarmas | Latencia | Ciego a |
 |---|---|---|---|---|
-| mimo-v2.5 | **6/8** (TODAS las plantadas, incl. las 2 composiciones cruzadas — nadie las había cazado jamás) | 0 | 55s | los 2 superlativos falsos |
+| **kimi-k3** 👑 | **8/8 SOLO** (todas las plantadas + los 2 superlativos) | 0 | 86s · ~$0.07 | nada |
+| mimo-v2.5 | 6/8 (TODAS las plantadas, incl. las 2 composiciones cruzadas) | 0 | 55s | los 2 superlativos falsos |
 | ling-3.0-flash | 6/8 (4 plantadas + los 2 superlativos que MiMo no vio) | 0 | 9s | las composiciones cruzadas — SU PROPIO vicio de analista |
-| **ensamble** | **8/8** | **0** | — | nada |
+| ensamble Ling+MiMo | 8/8 | 0 | — | nada |
 
-Lecturas: (1) la corazonada de Isaac ("MiMo caza cosas que nadie más")
-quedó MEDIDA — es el único que caza números reales casados mal, y además
-respetó el contrato del bundle (no recalcula, señala la relación
-inventada); (2) Ling es ciego exactamente a su propia clase de error,
-pero ve superlativos que MiMo ignora, 6× más rápido y gratis; (3) el
-puesto de refutador/QA se llena con el PANEL (Ling primera pasada rápida
-+ MiMo lector profundo), la misma doctrina del ensamble de jueces.
-n=1 llamada por modelo — pendiente consistencia (R5) y maratón (R7)
-antes de producción.
+Lecturas: (1) **la redención del mudo**: kimi-k3, reprobado de R1 en
+visión (mudez 36%), es el MEJOR auditor de texto medido — hizo solo lo
+que el ensamble en pareja, con el trabajo más fino (sumó componentes
+para probar: "494 = 76+216+61+141", suma multi-término CORRECTA; y
+precisión por afirmación: marcó "3 partidos"→2 defendiendo que los 10
+freeball de la misma frase sí eran ciertos). "Nadie se descarta sin
+ficha de posición" pagó su primera gran dividenda. (2) La corazonada de
+Isaac ("MiMo caza cosas que nadie más") quedó MEDIDA — caza las
+composiciones cruzadas respetando el contrato de no-recalcular. (3)
+Ling: ciego exactamente a su propia clase de error, pero rápido y
+gratis. (4) Plantilla del puesto: titular candidato kimi-k3; ensamble
+Ling (barrido gratis) + MiMo (profundo) como alternativa $0. n=1 por
+modelo — pendiente consistencia (R5) y maratón (R7) antes de producción.
 
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
