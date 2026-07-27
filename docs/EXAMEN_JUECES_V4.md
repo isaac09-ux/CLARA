@@ -1,0 +1,121 @@
+# Examen de Jueces v4 — "La Entrevista de Trabajo"
+
+Protocolo para evaluar CUALQUIER modelo de IA nuevo (visto en TikTok,
+lanzamiento, hype de código, lo que sea) contra las necesidades REALES de
+CLARA. Nacido de la reforma judicial 2026-07-25/26 (la pregunta de Isaac
+"¿reprueban o calificamos mal?" que tumbó la vara vieja) y ampliado con
+sus dos ejes de cancha: diagnóstico vocacional y resistencia.
+
+**Doctrina**: careo, no fama. 8 confirmaciones de que el hype en un nicho
+no predice otro (Grok, Kimi, los Gemini nuevos, qwen3.8, GLM-5.2...).
+Nadie asciende sin careo ganado; nadie se descarta sin ficha de posición.
+
+---
+
+## Uso rápido ("vi un modelo en TikTok")
+
+1. ¿Tiene API OpenAI-compatible o está en OpenRouter/Token Plan? Conseguir
+   acceso (el arnés habla ese dialecto).
+2. Ronda 2 con el arnés existente:
+   ```
+   # frames HD + pregunta v3 + batería humana
+   $env:CAREO_V3="1"; $env:CAREO_N_FRAMES="12"; $env:CAREO_SCALE="960"
+   $env:CAREO_FRAMES_DIR="frames_careo_v2"; $env:CAREO_TAG="v3hd"
+   # (CAREO_BASE_URL/CAREO_API_KEY según el proveedor)
+   python scratchpad/careo_grok_frames.py "<modelo>"
+   python scratchpad/verdad_final_y_rescore.py v3hd
+   ```
+3. Leer su total /22 contra la tabla vigente (abajo). Si promete: rondas
+   completas. Si no: ficha de posición y al archivo.
+
+Costo típico por candidato: $0 (Token Plan) a ~$0.50 (APIs de paga).
+
+---
+
+## Las 7 rondas
+
+### R1 — Filtro de CV (eliminatoria)
+Contrato: JSON válido ≥95% al primer intento, enums cerrados, tasa de
+mudez ~0, latencia y costo razonables. *Kimi K3 no pasa de aquí (mudez 36%).*
+
+### R2 — Examen técnico (la batería humana)
+Ventanas verificadas por Isaac clip a clip, BALANCEADAS (11 JUEGO / 11
+CHATARRA hoy; el banco crece con cada review de partido nuevo — meta:
+60-100 ventanas multi-gimnasio). El balance mata los exploits de prior:
+apostador-sí, apostador-no y azar puntúan igual (11/22).
+- Pregunta v3: TOQUE DE JUEGO (saque/recepción/acomodo/remate/bloqueo/
+  defensa), chatarra excluida explícita (agarrar, botes pre-saque, red,
+  patadas, balón muerto, pases entre rallies).
+- Verdad: `scratchpad/vara_v3_verdad_humana.json` (firma de cancha de Isaac).
+
+### R3 — Preguntas trampa (situacionales)
+Las 8 clases de chatarra catalogadas por Isaac servidas a propósito +
+toques exóticos LEGALES (recepción con el pie — reglamento vía El Profe:
+el golpe de ataque vale con pie o cabeza) + fantasmas de OCR (44=4,
+28=23-con-trenza) para tareas de lectura.
+
+### R4 — Honestidad calibrada
+Ventanas de visibilidad pobre a propósito: ¿usa `visibility:"poor"` y se
+abstiene, o apuesta? La vara vieja PROHIBÍA decir "no sé" — la v4 lo
+premia. (Descubierto cuando Isaac miró los frames: "no veo nada" era la
+respuesta honesta que ningún juez podía dar.)
+
+### R5 — Consistencia
+Las mismas ventanas ×2 (orden barajado): flip-rate ≤10%. Un juez que
+cambia de opinión con el orden de los frames está adivinando.
+
+### R6 — Diagnóstico vocacional (eje de Isaac: "¿para qué nos sirve?")
+Nadie se descarta sin descubrir su posición. Micro-pruebas por eje, todas
+con batería existente:
+
+| Eje | Prueba | Posición que descubre |
+|---|---|---|
+| Sensibilidad JUEGO | R2 columna JUEGO | Descubridor de toques suaves (fusión) |
+| Especificidad CHATARRA | R2 columna CHATARRA | Segundo lector / veto |
+| Honestidad | R4 | Árbitro de dudosos |
+| Lectura fina | crops de dorsales + fantasmas | Lector de cascada OCR |
+| Localización | esquinas propuestas vs cal refinada | Proponedor de cal autónoma |
+| Razonamiento numérico | batería del refutador | QA de reportes |
+| Narración anclada | careo de grounding | Narrador |
+
+*Caso canónico: qwen3.8 REPROBÓ como titular pero su CHATARRA 11/11 lo
+hizo segundo lector oficial — el líbero del panel. Sin R6 se habría tirado.*
+
+### R7 — La jornada de 3 partidos (eje de Isaac: resistencia bajo presión)
+Maratón de 200-500 llamadas seguidas, métricas por bloque de 25:
+- **Deriva de calidad** (bloque final vs inicial), **deriva de latencia**
+  (p50/p95), **colapsos en ráfaga** (errores agrupados = rate-limit o
+  razonador ahogado), y versión CONCURRENTE (nuestros lotes reales).
+*Antecedentes ya medidos: qwen3.6-flash se colgó 3h a media batería de 22
+(resistencia rota); gemini-3.1 corrió cientos de llamadas sin degradar (el
+maratonista, aunque perdió el trono de puntería).*
+
+### Ronda final — Día de prueba
+Producción SOMBRA en un partido completo contra el titular vigente, con
+spot-checks de Isaac. Nadie asciende sin su jornada real.
+
+---
+
+## Tabla vigente (R2, batería humana, frames HD, 2026-07-26)
+
+| # | Modelo | JUEGO/11 | CHATARRA/11 | /22 | Ficha de posición |
+|---|---|---|---|---|---|
+| 👑 | gemini-3.5-flash-lite (flat) | 8 | 10 | 18 | TITULAR de producción (PR #96) |
+| 2 | qwen3.8-max-preview | 6 | 11 | 17 | Segundo lector (el líbero) |
+| 3 | gemini-3.6-flash | 6 | 10 | 16 | Banca |
+| 4 | grok-4.5 | 7 | 8 | 15 | Banca (caro) |
+| 5 | gemini-3.1-flash-lite | 8 | 6 | 14 | Descubridor de suaves + maratonista |
+| 6 | glm-5.2 | 0 | 11 | 11 | Máquina-de-NO (=apostador); pendiente diagnóstico en texto |
+| 7 | qwen3.6-flash | 3 | 4 | 7 | Lector OCR candidato; resistencia ROTA |
+| — | kimi-k3 | — | — | mudo | Sin ficha (no pasa R1) |
+| ref | *azar / apostadores* | — | — | *11* | — |
+
+Notas de método: n=22 → ±2 pts es ruido; thinking NO mejora en frames
+(medido 3×); el handicap frames-vs-video es TEMPORAL (~4-6 pts), no de
+resolución. La corona vieja del 3.1 ("22/22") era artefacto de la
+pregunta literal + verdad-del-detector podrida (8/15 controles chatarra).
+
+## Este examen lo hereda Gemma-alumna
+El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
+rondas y vencer al titular vigente para ascender. Mismas reglas para hijos
+propios que para forasteros.
