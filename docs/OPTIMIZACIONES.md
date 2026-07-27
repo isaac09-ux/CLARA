@@ -855,3 +855,28 @@ Normal. Sin motivo no hay crimen.
    intérprete real es hijo del Python312 base — no confundir con doble
    corrida; run.log en append preserva los cadáveres de corridas
    anteriores (la última línea de progreso fecha la muerte).
+
+
+## Estreno del examen v4 el mismo día: ling-3.0-flash (noticia → ficha en 1 hora) (2026-07-26)
+
+Isaac encontró la noticia (Ant Group, 124B MoE, hype de agentes) horas
+después de documentar el examen. Protocolo aplicado tal cual:
+
+- **R1**: OpenRouter lo lista `:free` pero SOLO TEXTO → eliminado para
+  juez sin gastar un centavo. 9ª confirmación de la regla del nicho
+  (benchmarks de agentes/código no hablan de nuestro core de visión).
+- **R6 (diagnóstico vocacional de texto, $0)**: narrador 3/3 sin
+  violaciones de grounding (vara de producción de LUCIA); **refutador-
+  trampa 3/3 invenciones cazadas con 0 falsas alarmas — PRIMER modelo
+  que la pasa** (el hueco medido 2026-07-18: ningún LLM cazaba
+  invenciones, solo el código); analista longitudinal con 15/15 citas
+  puntuales exactas PERO 3/4 composiciones de agregados falsas (casó el
+  freeball total-de-equipo con el total sin-dorsal — números reales,
+  relación inventada). 0 mudez en 5/5, latencias 3-15s.
+- **Ficha**: sin rol de visión; narrador de respaldo; candidato SERIO a
+  refutador/QA (puesto vacante) condicionado a trampa dura (invenciones
+  en prosa + composiciones cruzadas — exactamente el error que su propio
+  modo analista comete) y maratón R7. Anexo nuevo en EXAMEN_JUECES_V4.md.
+
+Lección de proceso: del TikTok a la ficha con evidencia en ~1 hora y $0.
+El examen documentado funciona como se diseñó.
