@@ -957,3 +957,21 @@ por auditor:
 
 Plantilla final: kimi-k3 candidato único consistente a refutador/QA.
 Tabla completa en EXAMEN_JUECES_V4.md (anexo texto, sección R5).
+
+
+## Ascenso: kimi-k3 TITULAR de refutador/QA — y la regla que lo hizo posible (2026-07-27)
+
+Decisión de Isaac: titular de una vez (careo ganado: trampa dura 8/8 en
+las 3 corridas de R5, 0% flip, 0 falsas alarmas, único consistente);
+R7 (maratón) fichada post-León. Pin aplicado en el arnés del contra-plan
+(MODELO_REFUTADOR = moonshotai/kimi-k3, ~$0.07/llamada). MiMo conserva
+su titularidad de narración en LUCIA; Ling queda de barrido rápido $0.
+
+Y la revelación de diseño: Isaac confesó que todo este arco (fichas de
+posición, la redención del mudo, MiMo medido en vez de descartado) fue
+él aplicando una regla nacida en la cancha de las Chispas: **"ninguna
+niña es mala, solo está mal acomodada."** El diagnóstico vocacional del
+examen v4 resulta ser esa regla vuelta protocolo — el scouting de
+modelos y el scouting de jugadoras son el mismo oficio. kimi-k3 (mudez
+36% en frames, 8/8 impecable en texto) es su primera prueba viviente:
+no era malo, estaba mal acomodado.
