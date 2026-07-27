@@ -807,3 +807,51 @@ balanceada, preguntas trampa, honestidad calibrada, consistencia,
 diagnostico vocacional y jornada de resistencia), tabla vigente, fichas
 de posicion y arnes con comandos. Regla eterna: nadie asciende sin careo
 ganado; nadie se descarta sin ficha de posicion.
+
+
+## El caso del "asesino de procesos": RESUELTO (2026-07-26/27)
+
+Un año de lore en una noche de forense. El asesino que mataba corridas
+de día (y jamás de noche), que cazaba hasta schtasks y no dejaba rastro,
+por fin tiene expediente completo:
+
+**Descartados con evidencia** (todos verificados en logs de Windows):
+batería (la laptop llevaba una semana entera en AC sin dormir — aunque
+las tareas SÍ tenían el gatillo StopIfGoingOnBatteries armado de fábrica,
+nunca disparó), suspensión, logoff, reinicios, crashes (0 WER), OOM
+(0 eventos), Defender (0 detecciones), triggers suicidas (IgnoreNew),
+fratricidio de scripts propios (0 kills en los .ps1), RAT/remoto
+(solo sesión de consola, 0 listeners, 0 eventos RDP).
+
+**La evidencia que cerró el caso**: dos muertes en días consecutivos a
+la MISMA hora de reloj (~15:15 y ~15:21) con duraciones de corrida
+distintas (5h vs 53min) = asesino por horario, no por duración. La tarea
+"Task Manager\Interactive" de Windows (se dispara al abrir el
+Administrador de Tareas) corrió a las 15:23:14, a ~1 min de la muerte
+estimada por velocidad de pared (0.85 u/s). Y los timestamps de los
+mensajes de Isaac muestran que AMBAS muertes caen exactamente dentro de
+huecos de 20-30 min entre sus mensajes — estaba en el escritorio,
+esperando respuestas largas, con la laptop al 100% de CPU sintiéndose
+trabada. Reflejo natural (y post-RAT, hasta correcto): Administrador de
+Tareas → python desconocido comiéndose 8 núcleos → finalizar tarea.
+
+**El veredicto**: el asesino era el reflejo humano ante una máquina que
+se siente muerta. La culpa era NUESTRA por correr al 100% con prioridad
+Normal. Sin motivo no hay crimen.
+
+**Fixes aplicados**:
+1. **DOCTRINA: todo python pesado corre BelowNormal** (lanzar con
+   start /b /wait /belownormal dentro del cmd; los hijos heredan la
+   clase). Misma velocidad con máquina sola; cede el paso al humano.
+   Aplicado en caliente al run vivo y al script de la cola.
+2. Gatillos de batería removidos de las 13 tareas CLARA en reposo
+   (pistola cargada para León si algún día se desconecta el cargador);
+   la cola en ejecución se parchea al terminar.
+3. La nana (watchdog 30 min) queda permanente — ahora sabemos de quién
+   nos protege.
+4. Lecciones de forense Windows fichadas: el log del Task Scheduler viene
+   DESHABILITADO (habilitarlo requiere admin; sin él no hay actas de
+   defunción de tareas); el venv python.exe es un lanzador (0 CPU) y el
+   intérprete real es hijo del Python312 base — no confundir con doble
+   corrida; run.log en append preserva los cadáveres de corridas
+   anteriores (la última línea de progreso fecha la muerte).
