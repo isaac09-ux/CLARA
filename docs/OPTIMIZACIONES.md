@@ -577,3 +577,233 @@ bbox_px_DETECTOR_INPUT = bbox_fullframe × (imgsz sobre 1920):
   (~3h el segmento corto). Si da tracks: teoría validada y la decisión pasa
   a ser costo (imgsz alto) vs tiles (R2). Si no: tiles directo.
 
+
+
+## Sonda imgsz-1920: veredicto — y la resurrección de segE/segC (2026-07-22)
+
+La sonda terminó (3.6h para 92s de video, vía tarea programada tras 3
+muertes de proceso en background). El A/B en segE trajo DOS sorpresas:
+
+1. **El disco corrigió a la memoria**: segE @960 ya tenía 28 tracks
+   filtrados y 6 identidades — la cola nocturna con cals refiteadas revivió
+   segE (bbox real 193px, input ~96px) y segC (63 tracks). El "0 tracks en
+   los 4 segmentos" era un dato viejo arrastrado por resumen de sesión.
+   **Lección: verificar el estado en disco antes de actuar sobre hechos
+   resumidos.** Los muertos reales son segA/segB (110px, bench-only).
+2. **A/B segE 960 vs 1920**: input 96→178px dio 28→32 tracks filtrados,
+   calidad 75→71, MENOS identidades (6→2), mismo ball 85.2%, a costo ~6×.
+   **NEGATIVO para upscaling en segmentos sanos**: pasado el umbral de
+   entrada, más resolución no compra nada. Bracket refinado: input ≤73px
+   muerto · ≥96px sano. El rescate de segA/B (110px full) a imgsz 1920
+   costaría 40-50h/segmento → **tiles (R2) confirmado como el camino** para
+   régimen muerto; el primer bloque `regime` R1 en producción clasificó
+   "ok" correctamente.
+
+Estreno de producción del juez endurecido (PR #90) sobre los resucitados:
+
+- segE: controles 5/10 · sondas 0/2. segC: controles 6/10 · sondas 2/8.
+- Contra 30/30 de seg1-Halcones: **los toques de régimen chico-marginal son
+  ~50% verificables — el juez como aduana de tier funcionando**: segE/segC
+  quedan en tier "tracks+identidades+balón" con toques BAJO REVISIÓN
+  (review de Isaac pendiente para el veredicto fino).
+- Operativo: schtask esquiva al asesino de procesos background (4 intentos:
+  3 muertos como hijos de sesión, 1 completado como tarea); el Add-Content
+  del wrapper no escribe en contexto schtask (bitácora por run.log).
+
+
+## Pose quirúrgica sobre los toques del nacional: NEGATIVO medido — y el cuello real es la ATRIBUCIÓN (2026-07-23)
+
+Pregunta de Isaac: ¿corrimos pose sobre los toques? No — receta estándar sin
+`--pose`, gate espacial en fallback bbox. Ruta quirúrgica ejecutada esa
+noche (RTMW-dw-l-m WHOLEBODY-133, manos/pies, modo performance): pose SOLO
+en las muestras que el gate casa (±0.3s del toque, 2 vecinas), inyectada a
+raw_tracks (backup .pre_pose), atribuciones bbox-rechazadas RESTAURADAS para
+re-evaluación justa, touch_gate standalone encima. ~103 poses, minutos de
+cómputo vs 6-8h del re-run completo.
+
+- **Veredictos: sin cambio neto.** seg1 (sombra, canónico intacto): 0
+  cambios. segC: 0 (los 19 rechazos bbox re-cayeron con keypoints). segE: 1
+  (suspect→reject). El gate bbox-only ya decidía bien a nivel veredicto —
+  la pose afina ratios (contactos reales quedan a 0.05-0.06 estaturas) y
+  confidences, no decisiones. **Pose sobre toques: fichado como mejora de
+  precisión fina, NO como palanca del 5-6/10 del juez.**
+- **El hallazgo que sí importa: la ATRIBUCIÓN es el cuello.** Toques sin
+  jugadora: seg1 40% · segE 69% · segC 68%. En régimen chico-marginal los
+  tracks ralos dejan al balón sin candidata a ≤3m — el juez confirma ~50%
+  de controles porque la mitad de lo "medido" es ruido de atribución, no
+  porque falten keypoints.
+- Bug fichado de paso: clara `--pose rtmlib` se auto-rechaza (guarda de
+  proveniencia: rtmlib sin `__version__`); fix pendiente vía
+  importlib.metadata. El run A/B completo de segE+pose murió ahí.
+- Datos quirúrgicos con proveniencia propia: bloque `pose_quirurgico` en
+  los enriched (modelo, versión rtmlib, poses, fecha).
+
+
+## Careo del ADIVINO: el VLM no ve el futuro — 5/15, puro azar (2026-07-23, NEGATIVO medido)
+
+La otra mitad del experimento de predicción (fichada 2026-07-15, corrida al
+llegar la key): gemini-3.1-flash-lite ve el clip HASTA el contacto del
+acomodo (+0.2s, sin ver el ataque) y predice la zona de red del ataque.
+15 jugadas K1-like de p1 (Kyoto-Tokio), 100% falsables contra el seq-3
+medido: **adivino 5/15 (33%) = azar de 3 zonas, DEBAJO del baseline moda
+local (6/15)**. Sesgo claro a "cercana" (10/15 de sus apuestas).
+
+Veredicto: la anticipación NO vive en el VLM — vive en la estadística
+longitudinal (predictor v0: Kyoto 75-89% al tercio derecho). El rol
+"adivino VLM" queda descartado; el predictor estadístico es el titular
+del futuro y LUCIA su casa.
+
+
+## Noche de calidad (directriz "mejor calidad a costo de tiempo"): segC pagó, segE en su techo, y el techo REAL de la atribución tiene nombre (2026-07-24)
+
+Re-runs nocturnos con pose balanced + --min-track-samples 8: segE a 960
+(57 min) y segC a **1280** (4h49m; su input estaba al filo: 92→114px).
+
+- **segC: la palanca correcta.** Tracks 63→79 (+25%), atribución NETA
+  post-gate 40→57 (+42%, los rechazos del gate cayeron de 19 a ~5),
+  identidades mucho más ricas (+4, +16, +18, +23×2). Re-ingerido a LUCIA
+  (Kyoto 43 / Hormigas 36 tracks vs 38/25 del run viejo).
+- **segE: plano** (attr 17→16, +2 ids distintas −2 otras) — ya estaba en su
+  techo a 960; el bracket predijo bien. NO se re-ingirió (el canónico queda).
+- **OCR dorsal-por-toque** (165 toques de segE+segC): 29 con dorsal confiable
+  (~18% — espaldas/oclusión limitan). Señal: la líbero #18 aparece tocando
+  7 veces (recepción) — coherente con su rol.
+- **El techo real de la atribución, con nombre**: subir tracks +25% movió la
+  atribución solo del 21→30%. La causa estructural es que touch_machine
+  atribuye en COORDS DE CANCHA y el balón en contacto vuela a 2-3m — su
+  proyección de piso cae a metros de quien lo tocó (mismo fenómeno que
+  motivó touch_gate en píxeles). **Palanca fichada: atribución en ESPACIO
+  DE PÍXELES** (balón img vs bbox/pose), no más fuerza bruta de tracking.
+- Gotcha del flujo LUCIA: `etiquetar-dual` procesa TODOS los pendientes del
+  video — el enriched viejo pisó al hp8 en la misma pasada; se forzó por
+  store.ingest_rival_match directo. Para upgrades: purgar/etiquetar el
+  pendiente correcto, no el video entero.
+- El asesino de procesos también caza schtasks (estab s1c) → defensa
+  definitiva: granularidad por unidad + reintento con éxito verificable en
+  disco (los 9 segmentos de Bizutec salieron así).
+
+
+## Dos techos rotos en un día: CAL AUTÓNOMA y atribución en píxeles (2026-07-25)
+
+**1. Cal autónoma (pedido de Isaac: "diseña una cal que puedas sacar tú").**
+Arquitectura de 3 escalones: retrieval de la biblioteca de anclas marcadas
+(ORB + transferencia) → imantación de líneas ICP (snap de las líneas del
+template proyectadas a las líneas blancas REALES, refit RANSAC, ×3 iter) →
+gates automedibles (calce de líneas ≥85%, residuo ≤2.5px, ojo propio en
+overlay). POS2 de Tokio-Bizutec: **calce 91%, residuo 1px, cero clicks
+humanos**; clara la aceptó con refit RMS 0.12px y los 3 segmentos POS2
+corren en producción con ella. Best-of-frames vence oclusión (s1f 84→89%).
+Contrato aprendido a golpe: la cal necesita court_size_m y pixels_per_meter
+o clara la rechaza. POS1 (cancha lejana/chica) resiste: imán cae en mínimo
+local (franjas de pasillo/cancha vecina, ~67%); pendiente el sistema de
+VOTOS multi-propuesta (idea de Isaac) + init VLM (timeouts en 1er intento).
+
+**2. Atribución en ESPACIO DE PÍXELES (PR #94)** — la palanca fichada ayer,
+ordenada por Isaac hoy ("intenta hacer esto de una vez"): rescate de toques
+huérfanos por distancia balón→silueta en píxeles (varas del gate, ratio
+≤0.9; el rescate propone, el gate dispone). Medido: **hp8_segC 33%→85%
+atribuidos (gate real 6→79, 3.1% caídos) · h_segE 31%→85%**. Default court
+byte-idéntico. Pendiente declarado: validación no-circular con el juez de
+video (el gate comparte geometría con el rescate).
+
+
+## Cal autónoma v2: certificado honesto — qué resuelve, qué rechaza y qué delega (2026-07-25)
+
+Directriz de Isaac ("hazla lo más precisa que puedas") ejecutada en
+`scratchpad/cal_autonoma.py` (graduable a src/ post-León):
+
+- **Ridge consciente de PERSPECTIVA**: el ancho esperado de la tape (5cm ×
+  escala local de la H) manda — de cerca 30px, de lejos 3. Mata al
+  distractor de franjas de pasillo y corrige el bug v2-temprano que
+  rechazaba las líneas verdaderas del campo cercano (ancho fijo 14px).
+- **Snap subpixel** (centroide ponderado del perfil, muestreo bilineal 0.5px)
+  + consistencia por LÍNEA progresiva (RANSAC por línea, laxa al arrancar y
+  estricta al cerrar — estricta desde iter 0 estrangula el arranque) +
+  región de confianza adaptativa (tope de salto ∝ mediana de offsets) +
+  pulido LM + sistema de VOTOS multi-init (idea de Isaac).
+- **Benchmark contra las cals HUMANAS** (9 perturbaciones × 3 anclas):
+  reveló que la verdad humana solo calza 51-70% en anclas close-up
+  ocluidas — el umbral de auto-aceptación (85%) es MÁS estricto que el
+  estándar humano. En close-ups el refinador aún no converge, pero
+  **0 falsos aceptados en todos los intentos fallidos**: el sistema
+  rechaza y delega, nunca traga basura.
+- **En producción**: POS2 Tokio-Bizutec (91% calce, 1px) + cals derivadas
+  s1e/s1f/ra (88-89%) corriendo la cola real; clara las aceptó con refit
+  RMS 0.12px. **Frontera declarada**: POS1 (vista lejana multi-cancha,
+  3 arquitecturas medidas: encadenado 67%, VLM-init con timeouts, v3 26%)
+  queda en MIRA humano — 1 cal de Isaac por partido difícil en vez de
+  todas: el cuello humano bajó ~75%.
+
+
+## LA REFORMA JUDICIAL (2026-07-25/26): la pregunta de Isaac que volteó el sistema de careos
+
+Arrancó con curiosidad ("¿de verdad reprueban o calificamos mal?") y terminó
+en refundación. Cronología de hallazgos, todos medidos:
+
+1. **Control nunca hecho**: el titular por la tubería de frames de los
+   retadores → pierde 4-6 pts (el handicap es TEMPORAL: el contacto cae
+   entre fotogramas; frames HD 960×12 no ayudaron a nadie).
+2. **Isaac miró los frames** ("no veo nada") → se detectó que el contrato
+   PROHIBÍA decir "no sé" y que el apostador "siempre-sí" sacaba 15/22.
+3. **Isaac auditó los 15 controles en clips nativos** (tras un fps-gate mío:
+   clips cortados a 30fps en video de 60 — ronda anulada y re-cortada):
+   **8/15 controles eran CHATARRA** (red, agarrado, botes, patadas, nada).
+   La "verdad del detector" estaba podrida a la mitad.
+4. **Las 7 sondas auditadas**: 4/7 contenían RALLIES ENTEROS con acomodos
+   que touch_machine nunca midió — el hueco de recall del detector,
+   cuantificado con verdad humana. Y el titular NO confabulaba en ellas:
+   veía colocadas reales (4/6 de sus "set" eran verdad).
+5. **Batería v3 final: 22 ventanas, 11 JUEGO / 11 CHATARRA** (balance que
+   mata todo exploit de prior), pregunta PRECISA de toque de juego,
+   verdad 100% humana (Isaac, clip por clip).
+
+RESULTADOS (vara vieja → humana-flat → humana-thinking, misma tubería HD):
+
+| juez | vieja | flat | think |
+|---|---|---|---|
+| gemini-3.5-flash-lite | 7/15 "REPROBADO" | **18/22** | 15/22 |
+| qwen3.8-max-preview | 8/22 "reprobado" | 17/22 (CHATARRA 11/11) | 16/22 |
+| gemini-3.6-flash | 6/15 "REPROBADO" | 16/22 | — |
+| grok-4.5 | 13/22 | 15/22 | — |
+| titular 3.1 (frames) | 18/22 | 14/22 | 14/22 |
+| titular 3.1 (VIDEO, prod) | "22/22" | **11/22 = moneda** | — |
+
+VEREDICTOS:
+- **La sucesión se invierte**: 3.5-flash-lite (flat, sin thinking = más
+  barato) es el mejor juez por frames; qwen3.8 subcampeón con chatarra
+  perfecta — ENSAMBLE complementario natural (uno fuerte en JUEGO, otro
+  perfecto en CHATARRA). Los "reprobados" eran honestos; la vara vieja
+  premiaba seguirle la corriente al detector.
+- **El thinking NO compra discriminación en frames** (flat ≈ think en los
+  3 medidos) — esfuerzo alto solo para video nativo si acaso.
+- **La corona 22/22 del titular era artefacto** de la pregunta literal
+  ("¿hay contacto?" — agarrar el balón ES contacto) + sesgo al sí. En su
+  DESCARGO: en producción su sí-a-todo recupera las colocadas reales de
+  las sondas (4 buenas de 7) y el review humano ya filtraba el resto — el
+  diseño con humano-en-el-lazo estaba compensando sin saberlo.
+- **Pendiente declarado**: examen v3 en VIDEO nativo (modalidad de
+  producción) antes de mover el pin del juez de producción; para careos
+  por frames y etiquetado del dataset Gemma, el pin nuevo es 3.5-lite
+  flat + qwen3.8 de segundo lector. n=22: diferencias de ±2 son ruido;
+  las brechas grandes no.
+- La batería (scratchpad/vara_v3_verdad_humana.json) es el examen de
+  titulación heredable — cada etiqueta con firma de cancha de Isaac.
+
+
+## Cierre de la reforma: trono decidido y examen v4 documentado (2026-07-26)
+
+El pendiente declarado arriba se saldó: examen v3 en VIDEO nativo +
+thinking sobre la bateria humana dio 3.5-flash-lite 18/22 (0 rotas) vs
+titular 3.1 10/22 (CHATARRA 1/11, 6 rotas) - careo ganado en AMBAS
+modalidades. gemini-3.5-flash-lite es el juez de produccion (PRs #95/#96:
+prompt v3 con visibility + MODELO_DEFAULT). Retadores posteriores:
+glm-5.2 = maquina-de-NO perfecta (0/11 JUEGO, 11/11 CHATARRA = 11/22 =
+apostador ciego, 8a confirmacion de la regla del nicho); qwen3.6-flash
+7/22 y ademas colgado 3h a media bateria (resistencia rota).
+
+El protocolo completo para medir CUALQUIER modelo nuevo quedo documentado
+en docs/EXAMEN_JUECES_V4.md: las 7 rondas (filtro de CV, bateria humana
+balanceada, preguntas trampa, honestidad calibrada, consistencia,
+diagnostico vocacional y jornada de resistencia), tabla vigente, fichas
+de posicion y arnes con comandos. Regla eterna: nadie asciende sin careo
+ganado; nadie se descarta sin ficha de posicion.
