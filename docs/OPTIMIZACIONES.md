@@ -880,3 +880,31 @@ después de documentar el examen. Protocolo aplicado tal cual:
 
 Lección de proceso: del TikTok a la ficha con evidencia en ~1 hora y $0.
 El examen documentado funciona como se diseñó.
+
+
+## La trampa dura del refutador: MiMo caza lo que nadie — y el ensamble hace 8/8 (2026-07-27)
+
+Siguiente episodio del estreno del examen v4 (pedido de Isaac: "córrele
+la trampa dura y mídelo contra MiMo"). Reporte en prosa corrida con 6
+mentiras plantadas de las clases difíciles (composiciones cruzadas de
+agregados, invento sutil, misatribución de dorsal, agregado falso, n
+falso) + 2 falsedades accidentales del redactor (superlativos que
+resultaron falsos contra el bundle) = 8 falsedades reales.
+
+- **mimo-v2.5: 6/8, 0 falsas alarmas** — cazó TODAS las plantadas,
+  incluidas las 2 composiciones cruzadas (números reales casados mal),
+  la clase que ningún modelo había cazado desde que se midió el hueco
+  (2026-07-18). Y con elegancia de contrato: no recalculó (el bundle lo
+  prohíbe), señaló la relación inventada. 55s (razonador).
+- **ling-3.0-flash: 6/8, 0 falsas alarmas** — 4 plantadas + los 2
+  superlativos falsos que MiMo ignoró. Ciego EXACTAMENTE a las
+  composiciones cruzadas: su propio vicio de analista. 9s y gratis.
+- **Ensamble Ling+MiMo: 8/8 con 0 falsas alarmas.** La doctrina del
+  panel (complementariedad > campeón único) se repite en texto igual
+  que en los jueces de video (3.5-lite JUEGO + qwen3.8 CHATARRA).
+
+La corazonada de Isaac sobre MiMo ("caza cosas que nadie más") pasó de
+intuición a medición. El puesto de refutador/QA (vacante desde el
+2026-07-18) tiene por fin plantilla candidata: Ling primera pasada
+rápida, MiMo lector profundo. Pendiente antes de producción: R5
+(consistencia) y R7 (maratón). n=1 por modelo, declarado.
