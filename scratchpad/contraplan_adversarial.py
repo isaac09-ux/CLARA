@@ -204,7 +204,7 @@ def prompt_generador(hechos):
             "HECHOS MEDIDOS del equipo rival ABA Kyoto (agregados anónimos, "
             "identidad = dorsal):\n\n" + "\n".join(hechos) +
             "\n\nGenera un CONTRA-PLAN de entre 4 y 6 recomendaciones tácticas "
-            "para jugar contra ABA Kyoto. Formato EXACTO por recomendación:\n"
+            f"para jugar contra {OPONENTE}. Formato EXACTO por recomendación:\n"
             "R1. [recomendación] — Base: [Hx, cita textual del hecho con su n]\n"
             "R2. ...\n"
             "Nada más que la lista de recomendaciones."

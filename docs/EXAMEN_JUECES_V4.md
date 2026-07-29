@@ -201,6 +201,30 @@ sino de carácter (FA repartidas parejo); (3) costo del examen completo:
 ~$4.2 (kimi) + $0.10 (mimo) + $0 (ling) ≈ **80 pesos por blindar el
 contrapeso antes de confiarle los lotes del nacional**.
 
+ADENDA (07-29): un disparo doble accidental del schtask completó las 100
+de kimi — **llamadas 51-100 TAMBIÉN perfectas (50/50, 6.00/6, 0 FA)**.
+R7 n=100 completo con score perfecto; costó ~$3.5 no planeados (lección
+de ops: borrar tareas ONCE tras dispararlas a mano — ya en doctrina).
+
+### Careo de GENERADORES (2026-07-29, pregunta de Isaac): el último puesto por fama
+
+Mismos hechos (Sakai), mismo prompt, Kimi de juez; n=1 declarado:
+
+| Generador | Recs | Citas inventadas | SOST/DÉBIL/REFUT (Kimi) | Lat |
+|---|---|---|---|---|
+| nemotron-ultra (titular) | 6 | 0 | 2/3/1 | 70s |
+| qwen3.8-max (Token Plan) | 6 | 0 | 2/4/0 | 117s |
+| glm-5.2 (Token Plan) | 6 | 0 | 1/4/1 | 71s |
+
+**EMPATE TÉCNICO** — el titular retiene por careo empatado (+gratis en
+OpenRouter); qwen suplente validado; **glm-5.2 salda su diagnóstico de
+texto: genera bien** (su ficha deja de decir "sin rol": banca de
+generadores). Bonus medido: Kimi refutó superlativos/unicidades falsas
+("la ÚNICA con ataques", "la MÁS versátil") — su clase probada — mientras
+el código cazaba 0 citas inventadas: defensa en profundidad operando.
+Con esto TODO el organigrama de texto está careado: narrador, refutador,
+analista y generador. Ya no queda ningún puesto por fama.
+
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
 rondas y vencer al titular vigente para ascender. Mismas reglas para hijos
