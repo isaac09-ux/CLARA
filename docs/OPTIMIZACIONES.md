@@ -998,3 +998,47 @@ llamadas — declarado).
 Costo total del blindaje: ~80 pesos. Antecedente de contraste:
 qwen3.6-flash se colgó 3h a media batería de 22 — por eso esta ronda
 existe. Acta cruda en scratchpad/r7_*.jsonl + r7_maraton.log.
+
+
+## La escala de inteligencia (madrugada 2026-07-29): LUCIA completa, higiene, y el estreno DOBLE del contrapeso
+
+Cerrada la cola 5/5 (~00:00), Isaac ordenó la escala completa. Bitácora:
+
+1. **Lados probados, no adivinados**: OCR-de-identidades vs roster (Kioto
+   = lado B en 14qm por su trío 18/16/23) + frames con mitad sombreada +
+   zoom de jerseys (pantera morada = Panteras; huddle CHIHUAHUA = Osaka).
+   Hallazgo de patrón: las 5 cámaras SportCam filman del lado ABA → ABA
+   siempre lado B (coincide con la era Tokio-Bizutec). La sospecha de
+   cambio-de-lado en 1Epg (dorsales duplicados en ambos lados) se
+   descartó con 3 sondas visuales (20/50/80%): era ruido de OCR lejano.
+2. **LUCIA al día: 27 equipo-partidos** — los 5 del SportCam ingestados
+   por etiquetar-dual explícito (fecha 2026-07-25 declarada como techo).
+   Gotcha replicado: etiquetar-dual requiere el pendiente del watcher
+   (corrió a mano para 1DGc).
+3. **Higiene**: fantasma Kyoto #44→#4 exorcizado (2 filas; #4 queda con
+   historia coherente 4+3+42 toques). Fantasmas de Tokio #6/#16/#26
+   (fuera de roster) ANOTADOS sin adivinar alias. Era-mixing: category
+   está vacía en toda la db — el fix es de código (filtro por fecha en
+   perfiles), fichado para luz de día; los planes de equipos nuevos no
+   lo sufren (un solo partido).
+4. **CAZA DEL DÍA — hecho envenenado en el contra-plan**: al parametrizar
+   el arnés (--oponente), la 1ª corrida vs Sakai heredó el H1 de KYOTO
+   (predictor 75/89% — encima refutado el 07-28 como sesgo de cámara) y
+   el refutador BENDIJO 3 recomendaciones apoyadas en el hecho ajeno.
+   Lección de arquitectura: el contrapeso NO defiende contra hechos de
+   entrada podridos — la corrección del constructor de hechos es
+   responsabilidad del código. H1 removido de raíz (no se reinyecta a
+   NADIE hasta el desempate de cámara opuesta).
+5. **Contra-plan limpio vs Sakai**: Kimi dictaminó 5/5 DÉBIL con crítica
+   estadística legítima (freeball≠recepción, n=2 ataques, 1 partido).
+   El sistema DICE "los datos no dan para tácticas fuertes" en vez de
+   inventar — eso es el contrapeso funcionando.
+6. **Estreno del PANEL (idea de Isaac, estilo Fusion): disparó a la
+   primera** — R3 EN DISPUTA: ambos ven la misma falla (freeball no mide
+   recepción) pero Kimi la gradúa DÉBIL y MiMo REFUTADA. La frontera de
+   severidad es la zona gris que escala al humano. n=1 plan; el
+   protocolo sigue (3-4 planes antes de veredicto del panel).
+7. **8 planes Minerva** generados (Sakai/Tigres/Durango/Hiroshima/
+   Panteras/Osaka/Orli/Kyoto) — deterministas, HTML, $0.
+
+Costo de la escala completa: ~$0.13 (2 corridas contra-plan Kimi) + $0.
