@@ -58,10 +58,21 @@ if "--oponente" in sys.argv:
     SALIDA_MD = rf"C:\Users\isaac\CLARA\scratchpad\contraplan_{_slug}.md"
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_KEY = os.environ.get(
-    "OPENROUTER_API_KEY",
-    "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",
-)
+def _key_registro(nombre):
+    """Key por env con fallback al registro HKCU (jamás hardcodeada —
+    lección del barrido gitleaks 2026-07-29)."""
+    v = os.environ.get(nombre)
+    if v:
+        return v
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as h:
+            return winreg.QueryValueEx(h, nombre)[0]
+    except OSError:
+        return None
+
+
+OPENROUTER_KEY = _key_registro("OPENROUTER_API_KEY")
 MODELO_GENERADOR = "nvidia/nemotron-3-ultra-550b-a55b:free"
 # TITULAR desde 2026-07-27 (decisión de Isaac): careo ganado en la trampa
 # dura (8/8 en las 3 corridas de R5, 0% flip, 0 falsas alarmas — único
