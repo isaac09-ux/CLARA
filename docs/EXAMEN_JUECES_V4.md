@@ -183,6 +183,24 @@ las Chispas: **"ninguna niña es mala, solo está mal acomodada."** El
 diagnóstico vocacional (R6) es esa regla vuelta protocolo — kimi-k3, el
 "mudo" reprobado de la tabla de jueces, es su primera prueba viviente.
 
+### R7 — jornada de resistencia (2026-07-28): el titular queda BLINDADO
+
+Maratón de auditorías seguidas alternando reportes A/B de la trampa dura
+(orden de Isaac: "vas a sacar casi todos los lotes"). 100 llamadas por
+modelo; kimi con guardia de créditos $4 (cortó en 50 — declarado).
+
+| Auditor | n | Exactitud por bloque (cazadas/6) | FA | Latencia p50 | Colapsos | Veredicto R7 |
+|---|---|---|---|---|---|---|
+| **kimi-k3** 👑 | 50 | **6.00 · 6.00 — PERFECTO en las 50** | **0** | 26s | 0 | **APROBADO — titular ratificado para lotes** |
+| ling | 100 | 4.56→4.88→4.92→5.08 (MEJORA en jornada) | 1 | 9s | racha 1 | APROBADO (barrendero incansable) |
+| mimo-v2.5 | 100 | 4.68 plano ×4 | **13** | 28→46s | 0 | resistencia mecánica OK; puntería ruidosa en jornada (consistente con su R5) |
+
+Notas: (1) kimi en maratón bajó su latencia p50 a 26s (vs 86s en frío —
+el prompt repetido cachea); (2) la deriva de MiMo no es de cansancio
+sino de carácter (FA repartidas parejo); (3) costo del examen completo:
+~$4.2 (kimi) + $0.10 (mimo) + $0 (ling) ≈ **80 pesos por blindar el
+contrapeso antes de confiarle los lotes del nacional**.
+
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
 rondas y vencer al titular vigente para ascender. Mismas reglas para hijos
