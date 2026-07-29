@@ -975,3 +975,26 @@ examen v4 resulta ser esa regla vuelta protocolo — el scouting de
 modelos y el scouting de jugadoras son el mismo oficio. kimi-k3 (mudez
 36% en frames, 8/8 impecable en texto) es su primera prueba viviente:
 no era malo, estaba mal acomodado.
+
+
+## R7 del contrapeso: Kimi 50/50 PERFECTAS — el titular queda blindado para lotes (2026-07-28)
+
+Orden de Isaac ("vamos a hacer la prueba de resistencia porque vas a
+sacar casi todos los lotes"). Maratón alternando reportes A/B de la
+trampa dura, bloques de 25, reintentos=2 (la resistencia registra
+fallas, no las esconde), kimi con guardia de créditos ($4, cortó en 50
+llamadas — declarado).
+
+- **kimi-k3: 6.00/6 de exactitud EN LAS 50 LLAMADAS** (ni una mentira
+  sin cazar, ni una falsa alarma, 0 colapsos, p50 26s — más rápido que
+  en frío por el cacheo del prompt). R7 aprobada con perfección; el
+  titular del contrapeso queda RATIFICADO para jornada de lotes.
+- **ling: 99/100 y MEJORÓ con la jornada** (4.56→5.08 por bloque, p50
+  9s clavado). El barrendero gratis es un reloj también en maratón.
+- **mimo: resistencia mecánica intachable** (100/100, 0 colapsos) pero
+  13 falsas alarmas repartidas parejo — su ruido de puntería (visto en
+  R5) es de carácter, no de cansancio. Narración intocada.
+
+Costo total del blindaje: ~80 pesos. Antecedente de contraste:
+qwen3.6-flash se colgó 3h a media batería de 22 — por eso esta ronda
+existe. Acta cruda en scratchpad/r7_*.jsonl + r7_maraton.log.
