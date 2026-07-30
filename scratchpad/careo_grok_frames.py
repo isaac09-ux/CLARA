@@ -1,0 +1,173 @@
+"""Careo de Grok 4.5 como juez de video — vara completa por FRAMES.
+
+Grok 4.5 no acepta video en OpenRouter (input: text, image, file — censo
+2026-07-20), así que va por la tubería de frames del sondeo Kimi: 8 frames
+a 640px por ventana. Misma vara que el titular: 22 ventanas de p1
+(15 controles = verdad del detector, 7 sondas = veredicto humano 5/5).
+
+CAVEAT declarado: frames muestreados ≠ clip completo — el careo mide al
+modelo EN ESTA TUBERÍA, la misma que usaría cualquier juez imagen-only
+(Cosmos-Reason local incluido). Primera sonda (f9775, colocada): FALLÓ.
+
+Checkpoint por ventana en careo_grok_frames.json; costo ~$0.011/dictamen.
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+# Override por env (2026-07-25): cualquier endpoint OpenAI-compatible
+# (Qwen Token Plan, etc.) via CAREO_BASE_URL + CAREO_API_KEY.
+KEY = (os.environ.get("CAREO_API_KEY") or os.environ.get("OPENROUTER_API_KEY")
+       or sys.exit("falta CAREO_API_KEY u OPENROUTER_API_KEY"))
+URL = (os.environ.get("CAREO_BASE_URL", "https://openrouter.ai/api/v1")
+       + "/chat/completions")
+# Modelo por argv (2026-07-21): el careo por frames ya es harness multi-juez.
+MODELO = sys.argv[1] if len(sys.argv) > 1 else "x-ai/grok-4.5"
+BASE = Path("out/scout_20260712_p1")
+# Lección Maverick (2026-07-30, regla v4.1 #2): la batería del examen debe
+# ser un SNAPSHOT CONGELADO — el findings vivo muta con cada corrida del
+# juez (la Fase D lo dejó en 15 ventanas y contaminó un examen). Default:
+# la batería congelada de 22; CAREO_FINDINGS la sobreescribe si hace falta.
+FINDINGS = Path(os.environ.get(
+    "CAREO_FINDINGS", "scratchpad/bateria_v3_congelada.json"))
+_slug = MODELO.split("/")[-1].replace(":", "_").replace(".", "")
+SALIDA = BASE / (f"careo_frames_{_slug}.json" if len(sys.argv) > 1
+                 else "careo_grok_frames.json")
+# Tuberia parametrizable (2026-07-25, experimento de honestidad de Isaac):
+# CAREO_N_FRAMES / CAREO_SCALE / CAREO_FRAMES_DIR / CAREO_TAG permiten medir
+# si los reprobados eran input-limited (frames 640x8 borrosos) o model-limited.
+FRAMES_BASE = BASE / os.environ.get("CAREO_FRAMES_DIR", "frames_careo_grok")
+N_FRAMES = int(os.environ.get("CAREO_N_FRAMES", "8"))
+_SCALE = os.environ.get("CAREO_SCALE", "640")
+_TAG = os.environ.get("CAREO_TAG", "")
+if _TAG:
+    SALIDA = SALIDA.with_name(SALIDA.stem + f"_{_TAG}.json")
+
+if os.environ.get("CAREO_V3"):
+    # EXAMEN v3 (2026-07-26, tras el barrido de verdad humana de Isaac):
+    # pregunta PRECISA de toque DE JUEGO — la vieja pregunta literal
+    # ("¿hace contacto?") contaba agarrar/botes/red como acierto.
+    PROMPT = (
+        f"Estos son {N_FRAMES} fotogramas consecutivos (en orden) de un "
+        "clip de voleibol de 3 segundos. Pregunta: hacia la MITAD de la "
+        "secuencia, ¿alguna jugadora ejecuta un TOQUE DE JUEGO del rally "
+        "(saque, recepción, acomodo/colocada, remate, bloqueo o defensa)? "
+        "NO cuentan como toque de juego: agarrar o cargar el balón, botes "
+        "pre-saque, balón tocando la red, patear un balón muerto, balón "
+        "rodando, o pasarse el balón entre rallies. Si no puedes "
+        "distinguirlo, dilo en visibility. Responde SOLO este JSON: "
+        '{"contact": bool, "contact_type": "hard|soft|none", '
+        '"action": "serve|reception|set|attack|block|dig|none", '
+        '"visibility": "clear|partial|poor", "description": "una frase"}')
+else:
+    PROMPT = (
+        f"Estos son {N_FRAMES} fotogramas consecutivos (en orden, ~0.4s entre "
+        "cada uno) de un clip de voleibol de 3 segundos. Hacia la MITAD de la "
+        "secuencia, ¿alguna jugadora hace contacto con el balón? Responde SOLO "
+        'este JSON: {"contact": bool, "contact_type": "hard|soft|none", '
+        '"action": "serve|reception|set|attack|block|dig|none", '
+        '"description": "una frase"}')
+
+
+def frames_de(clip, wid):
+    destino = FRAMES_BASE / wid
+    destino.mkdir(parents=True, exist_ok=True)
+    listos = sorted(destino.glob("f*.jpg"))
+    if len(listos) >= N_FRAMES:
+        return listos[:N_FRAMES]
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(clip), "-vf",
+         f"fps={N_FRAMES}/3,scale={_SCALE}:-2", "-q:v", "2",
+         str(destino / "f%02d.jpg")],
+        capture_output=True, check=True)
+    return sorted(destino.glob("f*.jpg"))[:N_FRAMES]
+
+
+def juzgar(clip, wid, reintentos=3):
+    parts = []
+    for f in frames_de(clip, wid):
+        b64 = base64.b64encode(f.read_bytes()).decode()
+        parts.append({"type": "image_url",
+                      "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    parts.append({"type": "text", "text": PROMPT})
+    body = {"model": MODELO,
+            "messages": [{"role": "user", "content": parts}],
+            "temperature": 0.2, "max_tokens": 6000}
+    # CAREO_REASONING=low|medium|high (2026-07-26): esfuerzo explicito.
+    # OpenAI-compat estandar (Google nativo y OpenRouter lo aceptan);
+    # endpoints que no lo soporten lo ignoran o 400ean — medir, no asumir.
+    _re = os.environ.get("CAREO_REASONING")
+    if _re:
+        body["reasoning_effort"] = _re
+    req = urllib.request.Request(
+        URL, data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {KEY}"})
+    for i in range(reintentos):
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                d = json.loads(r.read())
+            texto = d["choices"][0]["message"]["content"] or ""
+            j = texto[texto.find("{"):texto.rfind("}") + 1]
+            uso = d.get("usage", {})
+            return {**json.loads(j), "ms": int((time.time() - t0) * 1000),
+                    "cost": uso.get("cost")}
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and i < reintentos - 1:
+                time.sleep(20 * (i + 1))
+                continue
+            return {"error": f"HTTP {e.code}"}
+        except Exception as ex:
+            return {"error": str(ex)[:120]}
+    return {"error": "reintentos agotados"}
+
+
+def main():
+    findings = json.loads(FINDINGS.read_text(encoding="utf-8"))
+    clips_dir = BASE / findings["clips_dir"]
+    ventanas = [w for w in findings["windows"]
+                if isinstance(w.get("juez"), dict) and "error" not in w["juez"]]
+
+    estado = json.loads(SALIDA.read_text(encoding="utf-8")) if SALIDA.exists() else {}
+    casos = estado.setdefault("casos", {})
+
+    pend = [w for w in ventanas
+            if not (isinstance(casos.get(w["window_id"]), dict)
+                    and "error" not in casos[w["window_id"]])]
+    print(f"### {MODELO} por frames — {len(pend)} por juzgar", flush=True)
+    for i, w in enumerate(pend):
+        wid = w["window_id"]
+        casos[wid] = juzgar(clips_dir / f"{wid}.mp4", wid)
+        SALIDA.write_text(json.dumps(estado, ensure_ascii=False, indent=1),
+                          encoding="utf-8")
+        m = casos[wid]
+        print(f"  [{i + 1}/{len(pend)}] {wid} ({w['tipo']}): "
+              f"{m.get('contact')} {m.get('contact_type')} {m.get('action')} "
+              f"{m.get('error', '')}", flush=True)
+
+    ctrl = [w for w in ventanas if w["tipo"] == "control"]
+    snd = [w for w in ventanas if w["tipo"] == "sonda"]
+    ok = lambda w: (isinstance(casos.get(w["window_id"]), dict)
+                    and "error" not in casos[w["window_id"]])
+    sens = sum(1 for w in ctrl if ok(w) and casos[w["window_id"]].get("contact"))
+    hall = sum(1 for w in snd if ok(w) and casos[w["window_id"]].get("contact"))
+    rotas = sum(1 for w in ventanas if not ok(w))
+    costo = sum(c.get("cost") or 0 for c in casos.values()
+                if isinstance(c, dict))
+    print(f"\n=== {MODELO} (frames): sens {sens}/{len(ctrl)} · "
+          f"sondas {hall}/{len(snd)} · rotas {rotas} · costo ${costo:.3f} ===")
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    main()

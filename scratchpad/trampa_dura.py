@@ -125,6 +125,11 @@ MODELOS = [
      "base": "https://openrouter.ai/api/v1",
      "model": "inclusionai/ring-2.6-1t",
      "key": api_key("OPENROUTER_API_KEY")},
+    {"nombre": "mimo-pro",
+     "base": os.environ.get("LUCIA_LLM_BASE_URL",
+                            "https://api.xiaomimimo.com/v1"),
+     "model": "mimo-v2.5-pro",
+     "key": api_key("LUCIA_LLM_API_KEY")},
 ]
 
 # filtro opcional por argv: `trampa_dura.py kimi-k3` corre solo ese

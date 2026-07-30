@@ -1,0 +1,380 @@
+{
+ "video_judge_version": "0.1",
+ "model": "gemini-flash-lite-latest",
+ "prompt_version": "v2",
+ "audited_run_id": "750f5464fa0a0398",
+ "audited_enriched_sha256": "8524e2e36caac58b29d10d705acd4804edf5037c0c42042ba56d09326678bdd3",
+ "video_path": "data\\videos\\20260712_p1_kioto-izq_ensalada-der_clara.mp4",
+ "video_fingerprint": "b46b545d",
+ "clips_dir": "clips_judge/750f5464_b46b545d",
+ "params": {
+  "radio_m": 1.5,
+  "ventana_f": 90,
+  "sep_min_f": 240,
+  "fps": 59.988,
+  "clip_s": 3,
+  "max_probes": 15,
+  "n_controls": 15
+ },
+ "windows": [
+  {
+   "window_id": "control_f10",
+   "tipo": "control",
+   "frame": 10,
+   "seq": 0,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "Una jugadora realiza un saque por encima de la cabeza.",
+    "ms": 2379
+   }
+  },
+  {
+   "window_id": "control_f1422",
+   "tipo": "control",
+   "frame": 1422,
+   "seq": 42,
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "reception",
+    "description": "Una jugadora del equipo de negro recibe el balón tras el saque.",
+    "ms": 2138
+   }
+  },
+  {
+   "window_id": "control_f4088",
+   "tipo": "control",
+   "frame": 4088,
+   "seq": 17,
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "set",
+    "description": "Una jugadora realiza un toque de dedos para colocar el balón.",
+    "ms": 2005
+   }
+  },
+  {
+   "window_id": "control_f5830",
+   "tipo": "control",
+   "frame": 5830,
+   "seq": 59,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "Una jugadora realiza un saque por encima de la red.",
+    "ms": 2194
+   }
+  },
+  {
+   "window_id": "control_f8976",
+   "tipo": "control",
+   "frame": 8976,
+   "seq": 18,
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "set",
+    "description": "Una jugadora realiza un toque de dedos para colocar el balón.",
+    "ms": 2340
+   }
+  },
+  {
+   "window_id": "control_f11308",
+   "tipo": "control",
+   "frame": 11308,
+   "seq": 19,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "attack",
+    "description": "Una jugadora realiza un remate golpeando el balón hacia el campo contrario.",
+    "ms": 2241
+   }
+  },
+  {
+   "window_id": "control_f13488",
+   "tipo": "control",
+   "frame": 13488,
+   "seq": 35,
+   "juez": {
+    "contact": false,
+    "contact_type": "none",
+    "action": "none",
+    "description": "Las jugadoras están celebrando o caminando por la cancha y ninguna hace contacto con el balón.",
+    "ms": 2526
+   }
+  },
+  {
+   "window_id": "control_f16134",
+   "tipo": "control",
+   "frame": 16134,
+   "seq": 8,
+   "juez": {
+    "contact": false,
+    "contact_type": "none",
+    "action": "none",
+    "description": "Las jugadoras están caminando por la cancha y ninguna hace contacto con el balón.",
+    "ms": 2173
+   }
+  },
+  {
+   "window_id": "control_f18102",
+   "tipo": "control",
+   "frame": 18102,
+   "seq": 25,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "Una jugadora realiza un saque por encima de la cabeza.",
+    "ms": 2376
+   }
+  },
+  {
+   "window_id": "control_f19660",
+   "tipo": "control",
+   "frame": 19660,
+   "seq": 23,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "Una jugadora realiza un saque por encima de la red.",
+    "ms": 2485
+   }
+  },
+  {
+   "window_id": "control_f21444",
+   "tipo": "control",
+   "frame": 21444,
+   "seq": 65,
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "set",
+    "description": "una jugadora realiza un toque de colocación para elevar el balón.",
+    "ms": 2195
+   }
+  },
+  {
+   "window_id": "control_f23706",
+   "tipo": "control",
+   "frame": 23706,
+   "seq": 40,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "set",
+    "description": "Una jugadora realiza un toque de dedos para colocar el balón a su compañera.",
+    "ms": 2626
+   }
+  },
+  {
+   "window_id": "control_f25718",
+   "tipo": "control",
+   "frame": 25718,
+   "seq": 41,
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "set",
+    "description": "Una jugadora realiza un toque de dedos para colocar el balón.",
+    "ms": 2337
+   }
+  },
+  {
+   "window_id": "control_f27026",
+   "tipo": "control",
+   "frame": 27026,
+   "seq": 18,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "Una jugadora realiza un saque por encima de la cabeza.",
+    "ms": 2055
+   }
+  },
+  {
+   "window_id": "control_f29188",
+   "tipo": "control",
+   "frame": 29188,
+   "seq": 8,
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "Una jugadora realiza un saque por encima de la cabeza hacia el campo contrario.",
+    "ms": 2184
+   }
+  },
+  {
+   "window_id": "sonda_f2395",
+   "tipo": "sonda",
+   "frame": 2395,
+   "ball_court_x": 5.58,
+   "ball_court_y": 14.86,
+   "candidates": [
+    {
+     "track_id": 9,
+     "dist_m": 0.34
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "serve",
+    "description": "La jugadora realiza un saque potente hacia el campo contrario.",
+    "ms": 2179
+   },
+   "review": "s"
+  },
+  {
+   "window_id": "sonda_f6010",
+   "tipo": "sonda",
+   "frame": 6010,
+   "ball_court_x": 4.81,
+   "ball_court_y": 8.28,
+   "candidates": [
+    {
+     "track_id": 429,
+     "dist_m": 1.45
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "attack",
+    "description": "Una jugadora realiza un remate hacia el campo contrario.",
+    "ms": 1895
+   },
+   "review": "s"
+  },
+  {
+   "window_id": "sonda_f6405",
+   "tipo": "sonda",
+   "frame": 6405,
+   "ball_court_x": 5.43,
+   "ball_court_y": 8.58,
+   "candidates": [
+    {
+     "track_id": 215,
+     "dist_m": 0.59
+    },
+    {
+     "track_id": 429,
+     "dist_m": 1.33
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "attack",
+    "description": "Una jugadora realiza un remate hacia el campo contrario.",
+    "ms": 2542
+   },
+   "review": "s"
+  },
+  {
+   "window_id": "sonda_f7305",
+   "tipo": "sonda",
+   "frame": 7305,
+   "ball_court_x": 4.26,
+   "ball_court_y": 3.15,
+   "candidates": [
+    {
+     "track_id": 534,
+     "dist_m": 0.37
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "attack",
+    "description": "Una jugadora realiza un remate hacia el campo contrario.",
+    "ms": 2717
+   }
+  },
+  {
+   "window_id": "sonda_f8310",
+   "tipo": "sonda",
+   "frame": 8310,
+   "ball_court_x": 3.96,
+   "ball_court_y": 5.84,
+   "candidates": [
+    {
+     "track_id": 3,
+     "dist_m": 0.92
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "hard",
+    "action": "attack",
+    "description": "Una jugadora realiza un remate golpeando el balón con fuerza hacia el campo contrario.",
+    "ms": 2018
+   }
+  },
+  {
+   "window_id": "sonda_f9775",
+   "tipo": "sonda",
+   "frame": 9775,
+   "ball_court_x": 5.15,
+   "ball_court_y": 15.42,
+   "candidates": [
+    {
+     "track_id": 212,
+     "dist_m": 0.81
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "set",
+    "description": "Una jugadora realiza un toque de dedos para colocar el balón a su compañera.",
+    "ms": 2490
+   },
+   "review": "s"
+  },
+  {
+   "window_id": "sonda_f15710",
+   "tipo": "sonda",
+   "frame": 15710,
+   "ball_court_x": 8.43,
+   "ball_court_y": 13.38,
+   "candidates": [
+    {
+     "track_id": 719,
+     "dist_m": 1.03
+    }
+   ],
+   "juez": {
+    "contact": true,
+    "contact_type": "soft",
+    "action": "set",
+    "description": "Una jugadora realiza un toque de dedos para colocar el balón a su compañera.",
+    "ms": 2258
+   },
+   "review": "s"
+  }
+ ],
+ "human_verification": {
+  "reviewed_window_ids": [
+   "sonda_f2395",
+   "sonda_f6010",
+   "sonda_f6405",
+   "sonda_f9775",
+   "sonda_f15710"
+  ],
+  "n_ok": 5,
+  "n_fail": 0,
+  "n_dudoso": 0,
+  "sample_pass": true,
+  "reviewer": "isaac",
+  "date": "2026-07-16"
+ }
+}
