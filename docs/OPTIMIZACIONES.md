@@ -1075,3 +1075,44 @@ Moraleja repetida hasta ser ley: el claim de marketing dice dónde
 apuntar la báscula; la báscula decide. Y los mejores fichajes de la
 semana llegaron de Isaac scrolleando — el scouting de modelos también
 tiene su tribuna.
+
+
+## Plan touch_machine v3, primera noche: Fase A entregada + dos negativos que enseñan (2026-07-29)
+
+Plan aprobado con DOS revisiones línea-por-línea de Isaac (candados de
+persistencia de flags, controls>=10 del gate de fusión, matching en
+segundos, esquema loud-fail — todas trampas reales cazadas antes de
+tocar código).
+
+**Fase A (ENTREGADA)**: umbrales del detector como flags CLI
+(--accel-pct/--min-prominence/--min-spacing-s, default None = camino
+numérico EXACTO), --debug-detect, persistencia con VALOR en
+touch_machine_flags + bloque touch_machine_detector (solo con
+overrides), _flags_de_enriched y flags_actuales reconstruyen overrides
++ --attribution + --max-add (A-h1: sin esto un re-run de fusión perdía
+rescates en silencio). Candado byte-idéntico MEDIDO: A/A fresco sha256
+idéntico en p1 real + touches/touch_rallies calcados al enriched
+canónico del código viejo. Suite 76/76 — incluyendo la resurrección de
+2 fixtures de test_touch_gate rotos EN SILENCIO desde la regla dura del
+bloque run (2026-07-12): llevaban 2 semanas sin correr de verdad.
+
+**Fase D (sondas a escala en p1) — negativo instructivo doble**:
+1. Con --probe-scope in-rally p1 solo tiene 5 sondas elegibles (pedimos
+   20): el filtro de fronteras + separación es estricto. 15 clips, no 30.
+2. El juez confirmó 3/5 sondas (f9775 y f15710 = las ventanas-JUEGO de
+   la verdad humana ✓✓, f6405 = discrepancia con Isaac que va a review)
+   PERO la fusión se negó fail-closed: sensitivity_low (controles 6/10
+   = 60% < umbral del gate). Las confirmaciones quedan en findings como
+   evidencia; ningún toque entró solo. El triple candado funcionando.
+
+**Fase C (audio-recover en p1) — NEGATIVO VÁLIDO**: 139 hits de audio
+pero offset audio-video no fiable (peak_z 1.85 — la correlación
+onset↔toque visual no ancla). La fusión se negó limpiamente
+(offset_unreliable). Documentado como diseño: sin offset confiable no
+se inventan toques.
+
+Lectura: la maquinaria de recuperación existente es MUY conservadora
+por diseño — en p1 ninguna de las dos vías automáticas pasó sus propios
+candados. El recall de las 4 ventanas-juego queda apostado a la Fase B
+(calibración de umbrales con las etiquetas del maestro, ~10k ventanas,
+ejecuta al cerrar la ola). Costo de la noche: 15 clips de juez.

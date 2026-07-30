@@ -211,8 +211,17 @@ def _smooth_nan(arr, w):
 
 # ─── 3. Aceleración + picos = toques candidatos ────────────────────────
 
-def detect_touches(ball, fps):
-    """Devuelve lista de frames donde la trayectoria se quiebra."""
+def detect_touches(ball, fps, accel_pct=None, min_prominence=None,
+                   min_spacing_s=None):
+    """Devuelve lista de frames donde la trayectoria se quiebra.
+
+    Los umbrales son calibrables (plan touch_machine v3, 2026-07-29):
+    None → constante histórica del módulo, camino numérico EXACTO."""
+    accel_pct_eff = ACCEL_PCT_THRESHOLD if accel_pct is None else accel_pct
+    min_prominence_eff = (MIN_PEAK_PROMINENCE if min_prominence is None
+                          else min_prominence)
+    min_spacing_s_eff = (MIN_TOUCH_SPACING_S if min_spacing_s is None
+                         else min_spacing_s)
     x, y = ball["x"], ball["y"]
 
     # Velocidad (px/frame). El sign cambia abrupto en un toque, así que la
@@ -230,12 +239,12 @@ def detect_touches(ball, fps):
     if valid.sum() < 10:
         return [], accel, accel_frames
 
-    thresh = np.percentile(accel[valid], ACCEL_PCT_THRESHOLD)
+    thresh = np.percentile(accel[valid], accel_pct_eff)
     peaks, props = find_peaks(
         np.where(valid, accel, 0.0),
         height=thresh,
-        distance=max(1, int(round(MIN_TOUCH_SPACING_S * fps))),
-        prominence=MIN_PEAK_PROMINENCE,
+        distance=max(1, int(round(min_spacing_s_eff * fps))),
+        prominence=min_prominence_eff,
     )
 
     touches = []
@@ -501,7 +510,9 @@ def _finalize_rally(touches_in_rally, rid, fps):
 
 # ─── 6. Diagnóstico visual (opcional) ───────────────────────────────────
 
-def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path):
+def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path,
+                         accel_pct=None):
+    accel_pct_eff = ACCEL_PCT_THRESHOLD if accel_pct is None else accel_pct
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -527,9 +538,9 @@ def save_diagnostic_plot(ball, accel, accel_frames, touches, fps, out_path):
 
     ax2.plot(accel_frames, accel, color="#444", linewidth=0.6)
     if len(accel) and not np.isnan(accel).all():
-        thr = np.percentile(accel[~np.isnan(accel)], ACCEL_PCT_THRESHOLD)
+        thr = np.percentile(accel[~np.isnan(accel)], accel_pct_eff)
         ax2.axhline(thr, color="#888", linestyle="--", linewidth=0.7,
-                    label=f"thresh p{ACCEL_PCT_THRESHOLD}={thr:.1f}")
+                    label=f"thresh p{accel_pct_eff:g}={thr:.1f}")
     for tf in touch_frames:
         ax2.axvline(tf, color="#d33", linewidth=0.7, alpha=0.7)
     ax2.set_ylabel("|accel| (px/frame²)")
@@ -578,7 +589,21 @@ def _flags_de_enriched(previo):
         mapa = {"inpaint": "--inpaint", "audio_fusion": "--audio-fusion",
                 "audio_recover": "--audio-recover",
                 "audio_discard": "--audio-discard"}
-        return {flag for k, flag in mapa.items() if mf.get(k)}
+        flags = {flag for k, flag in mapa.items() if mf.get(k)}
+        # flags con VALOR (plan v3 + A-h1): atribución, max-add y los
+        # overrides de calibración — sin esto un re-run de fusión perdería
+        # rescates o umbrales en silencio
+        if mf.get("attribution"):
+            flags.add(f"--attribution {mf['attribution']}")
+        if "video_max_add" in mf:
+            flags.add(f"--max-add {mf['video_max_add']}")
+        if "accel_pct" in mf:
+            flags.add(f"--accel-pct {mf['accel_pct']:g}")
+        if "min_prominence" in mf:
+            flags.add(f"--min-prominence {mf['min_prominence']:g}")
+        if "min_spacing_s" in mf:
+            flags.add(f"--min-spacing-s {mf['min_spacing_s']:g}")
+        return flags
     flags = set()
     if previo.get("touch_audio_fusion_version"):
         flags.add("--audio-fusion")
@@ -637,7 +662,8 @@ def _find_raw_tracks(scouting_path, explicit):
 def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         inpaint=False, audio_fusion=False, audio_recover=False,
         audio_discard=False, video_fusion=None, video_max_add=10,
-        attribution="court"):
+        attribution="court", accel_pct=None, min_prominence=None,
+        min_spacing_s=None, debug_detect=False):
     # También como LIBRERÍA (tests, otros scripts): los ▸/⚠/✓ de los prints
     # revientan en consolas/pipes cp1252 si nadie reconfiguró stdout.
     import device_utils
@@ -696,8 +722,26 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         print("⚠ no hay datos de balón suficientes")
         return None
 
-    touches, accel, accel_frames = detect_touches(ball, fps)
+    touches, accel, accel_frames = detect_touches(
+        ball, fps, accel_pct=accel_pct, min_prominence=min_prominence,
+        min_spacing_s=min_spacing_s)
     print(f"▸ toques candidatos:  {len(touches)}")
+    if debug_detect:
+        _pct_eff = ACCEL_PCT_THRESHOLD if accel_pct is None else accel_pct
+        _prom_eff = (MIN_PEAK_PROMINENCE if min_prominence is None
+                     else min_prominence)
+        _spc_eff = (MIN_TOUCH_SPACING_S if min_spacing_s is None
+                    else min_spacing_s)
+        _valid = accel[~np.isnan(accel)]
+        _pcts = {p: float(np.percentile(_valid, p))
+                 for p in (85, 90, 92, 95)} if len(_valid) else {}
+        print(f"▸ [debug-detect] accel_pct={_pct_eff:g} "
+              f"min_prominence={_prom_eff:g} min_spacing_s={_spc_eff:g} "
+              f"(={max(1, int(round(_spc_eff * fps)))} frames @ {fps:.2f} fps)")
+        print(f"▸ [debug-detect] frames válidos de accel: {len(_valid)} · "
+              + " ".join(f"p{p}={v:.2f}" for p, v in _pcts.items())
+              + (f" · threshold={_pcts.get(_pct_eff, 0):.2f}"
+                 if _pct_eff in _pcts else ""))
 
     ball_by_frame = {d["frame"]: d for d in ball_track}
     # Cobertura extra para atribuir: la trayectoria reconstruida (real +
@@ -860,6 +904,18 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
                 ("--inpaint", inpaint), ("--audio-fusion", audio_fusion),
                 ("--audio-recover", audio_recover),
                 ("--audio-discard", audio_discard)) if on]
+            # overrides de calibración y atribución/max-add: sin esto el
+            # aviso sugeriría comandos incompletos (revisión Isaac, plan v3)
+            if attribution != "court":
+                flags_actuales.append(f"--attribution {attribution}")
+            if video_max_add != 10:
+                flags_actuales.append(f"--max-add {video_max_add}")
+            if accel_pct is not None:
+                flags_actuales.append(f"--accel-pct {accel_pct:g}")
+            if min_prominence is not None:
+                flags_actuales.append(f"--min-prominence {min_prominence:g}")
+            if min_spacing_s is not None:
+                flags_actuales.append(f"--min-spacing-s {min_spacing_s:g}")
             _avisar_flags_previos(enriched_ref, scouting_path, video_fusion,
                                   flags_actuales)
         except Exception as e:
@@ -887,7 +943,9 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     # que la corrida de fusión reproduzca los flags del run original sin
     # inferencias (_flags_de_enriched).
     if (inpaint or audio_fusion or audio_recover or audio_discard
-            or video_fusion or attribution != "court"):
+            or video_fusion or attribution != "court"
+            or accel_pct is not None or min_prominence is not None
+            or min_spacing_s is not None):
         data["touch_machine_flags"] = {
             "inpaint": bool(inpaint), "audio_fusion": bool(audio_fusion),
             "audio_recover": bool(audio_recover),
@@ -897,6 +955,34 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
             # solo con el flag activo: el default sigue byte-idéntico
             data["touch_machine_flags"]["attribution"] = attribution
             data["touch_machine_flags"]["pixel_rescued"] = pixel_rescued
+        if video_fusion:
+            # reproducibilidad completa del comando de fusión (A-h1)
+            data["touch_machine_flags"]["video_max_add"] = int(video_max_add)
+        # overrides de calibración con VALOR (plan v3): la receta queda
+        # auto-documentada y _flags_de_enriched puede reconstruirla
+        if accel_pct is not None:
+            data["touch_machine_flags"]["accel_pct"] = accel_pct
+        if min_prominence is not None:
+            data["touch_machine_flags"]["min_prominence"] = min_prominence
+        if min_spacing_s is not None:
+            data["touch_machine_flags"]["min_spacing_s"] = min_spacing_s
+        if (accel_pct is not None or min_prominence is not None
+                or min_spacing_s is not None):
+            # A-h2: parámetros EFECTIVOS del detector (solo con overrides —
+            # el default puro no escribe nada de esto)
+            _spc = (MIN_TOUCH_SPACING_S if min_spacing_s is None
+                    else min_spacing_s)
+            data["touch_machine_detector"] = {
+                "accel_pct": (ACCEL_PCT_THRESHOLD if accel_pct is None
+                              else accel_pct),
+                "min_prominence": (MIN_PEAK_PROMINENCE
+                                   if min_prominence is None
+                                   else min_prominence),
+                "min_spacing_s": _spc,
+                "min_spacing_frames": max(1, int(round(_spc * fps))),
+                "fps": fps,
+                "fps_origin": fps_origen,
+            }
 
     if out_path is None:
         out_path = scouting_path.with_name(scouting_path.stem + "_enriched.json")
@@ -911,7 +997,8 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
 
     if plot:
         plot_path = Path(out_path).with_suffix(".png")
-        save_diagnostic_plot(ball, accel, accel_frames, touches, fps, plot_path)
+        save_diagnostic_plot(ball, accel, accel_frames, touches, fps,
+                             plot_path, accel_pct=accel_pct)
         print(f"✓ {plot_path}")
 
     # Resumen por jugadora
@@ -967,12 +1054,26 @@ def main():
                         "toques SIN jugadora se rescatan midiendo "
                         "balón→silueta en PÍXELES (raw_tracks); el gate "
                         "valida cada rescatado. Palanca del régimen chico")
+    p.add_argument("--accel-pct", type=float, default=None,
+                   help="percentil de aceleración para pico (calibración; "
+                        "default = histórico 92; ver docs/OPTIMIZACIONES.md)")
+    p.add_argument("--min-prominence", type=float, default=None,
+                   help="prominencia mínima del pico en px/frame² "
+                        "(calibración; default = histórico 3.0)")
+    p.add_argument("--min-spacing-s", type=float, default=None,
+                   help="separación mínima entre toques en segundos "
+                        "(calibración; default = histórico 0.2)")
+    p.add_argument("--debug-detect", action="store_true",
+                   help="imprime umbrales efectivos, percentiles de accel y "
+                        "n de candidatos (solo consola, no toca el JSON)")
     args = p.parse_args()
     run(args.scouting_json, args.out, args.plot,
         raw_tracks=args.raw_tracks, gate=not args.no_gate, inpaint=args.inpaint,
         audio_fusion=args.audio_fusion, audio_recover=args.audio_recover,
         audio_discard=args.audio_discard, video_fusion=args.video_fusion,
-        video_max_add=args.max_add, attribution=args.attribution)
+        video_max_add=args.max_add, attribution=args.attribution,
+        accel_pct=args.accel_pct, min_prominence=args.min_prominence,
+        min_spacing_s=args.min_spacing_s, debug_detect=args.debug_detect)
 
 
 if __name__ == "__main__":

@@ -203,6 +203,10 @@ class TestTouchMachineWiring(unittest.TestCase):
         # Jugadora 1 plausible cerca del 1er quiebre para que la atribución
         # (en metros) le cuelgue los toques; luego la guarda los revisa.
         return {
+            # regla dura 2026-07-12: sin bloque run touch_machine hace
+            # SystemExit — este fixture quedó roto en silencio hasta el
+            # barrido del plan v3 (2026-07-29)
+            "run": {"run_id": "test000000000000"},
             "duration_s": 2.0,
             "ball_track": mk_ball_track(),
             "track_samples": [

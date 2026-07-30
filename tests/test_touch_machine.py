@@ -250,5 +250,103 @@ class TestSpacingEscalaConFps(unittest.TestCase):
                                 "a 30fps ambos quiebres deben separarse")
 
 
+class TestCalibracionFlags(unittest.TestCase):
+    """Fase A del plan touch_machine v3 (2026-07-29): umbrales como flags
+    con default byte-idéntico y persistencia con VALOR."""
+
+    def _scouting(self):
+        return {
+            "run": {"run_id": "test000000000000"},
+            "duration_s": 2.0,
+            "fps": 60.0,
+            "ball_track": mk_ball_track(),
+            "track_samples": [
+                {"id": 1, "samples": [{"frame": f, "court_x": 8.5,
+                                       "court_y": 3.3}
+                                      for f in range(0, 120, 5)]},
+            ],
+        }
+
+    def test_default_puro_a_a_sha_identico(self):
+        """Determinismo medido: dos corridas default → mismo sha256."""
+        import hashlib
+        shas = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as d:
+                inp = os.path.join(d, "scouting_data.json")
+                outp = os.path.join(d, "enriched.json")
+                with open(inp, "w") as f:
+                    json.dump(self._scouting(), f)
+                tm.run(inp, out_path=outp, plot=False)
+                with open(outp, "rb") as f:
+                    shas.append(hashlib.sha256(f.read()).hexdigest())
+        self.assertEqual(shas[0], shas[1])
+
+    def test_override_explicito_igual_al_default_en_resultado(self):
+        """--accel-pct 92 --min-prominence 3.0 --min-spacing-s 0.2 produce
+        touches/touch_rallies IDÉNTICOS al default (el bloque de flags
+        aparece, por eso NO se compara el JSON completo)."""
+        resultados = []
+        for kwargs in ({}, {"accel_pct": 92.0, "min_prominence": 3.0,
+                            "min_spacing_s": 0.2}):
+            with tempfile.TemporaryDirectory() as d:
+                inp = os.path.join(d, "scouting_data.json")
+                outp = os.path.join(d, "enriched.json")
+                with open(inp, "w") as f:
+                    json.dump(self._scouting(), f)
+                tm.run(inp, out_path=outp, plot=False, **kwargs)
+                with open(outp) as f:
+                    resultados.append(json.load(f))
+        base, override = resultados
+        self.assertEqual(base["touches"], override["touches"])
+        self.assertEqual(base["touch_rallies"], override["touch_rallies"])
+        self.assertNotIn("touch_machine_flags", base)
+        self.assertIn("touch_machine_flags", override)
+
+    def test_quiebre_debil_solo_con_umbral_laxo(self):
+        """Un giro suave que 92/3.0 no ve, 80/1.5 sí."""
+        # Trayectoria recta con un giro de ~18° en el frame 60 (quiebre débil)
+        # y un quiebre FUERTE en el 30 para dominar el percentil.
+        segs = [(14.0, 0.0), (0.0, 14.0), (5.9, 12.7)]
+        out, x, y = [], 100.0, 100.0
+        for f in range(0, 120):
+            seg = 0 if f < 30 else (1 if f < 60 else 2)
+            vx, vy = segs[seg]
+            out.append({"frame": f, "img_x": x, "img_y": y,
+                        "court_x": x / 40.0, "court_y": y / 40.0,
+                        "conf": 0.9})
+            x, y = x + vx, y + vy
+        ball = tm.reconstruct_ball(out, tm.MAX_GAP_INTERP_FRAMES,
+                                   tm.SMOOTH_WINDOW)
+        estricto, _, _ = tm.detect_touches(ball, fps=60)
+        laxo, _, _ = tm.detect_touches(ball, fps=60, accel_pct=80.0,
+                                       min_prominence=1.5)
+        frames_estricto = {t["frame"] for t in estricto}
+        frames_laxo = {t["frame"] for t in laxo}
+        self.assertGreater(len(frames_laxo), len(frames_estricto),
+                           "el umbral laxo debe ver más quiebres")
+
+    def test_persistencia_y_reconstruccion_de_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            inp = os.path.join(d, "scouting_data.json")
+            outp = os.path.join(d, "enriched.json")
+            with open(inp, "w") as f:
+                json.dump(self._scouting(), f)
+            tm.run(inp, out_path=outp, plot=False, accel_pct=88.0,
+                   min_prominence=2.5)
+            with open(outp) as f:
+                enriched = json.load(f)
+            mf = enriched["touch_machine_flags"]
+            self.assertEqual(mf["accel_pct"], 88.0)
+            self.assertEqual(mf["min_prominence"], 2.5)
+            self.assertNotIn("min_spacing_s", mf)
+            det = enriched["touch_machine_detector"]
+            self.assertEqual(det["accel_pct"], 88.0)
+            self.assertEqual(det["min_spacing_s"], tm.MIN_TOUCH_SPACING_S)
+            flags = tm._flags_de_enriched(enriched)
+            self.assertIn("--accel-pct 88", flags)
+            self.assertIn("--min-prominence 2.5", flags)
+
+
 if __name__ == "__main__":
     unittest.main()
