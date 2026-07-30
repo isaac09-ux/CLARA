@@ -228,6 +228,38 @@ el código cazaba 0 citas inventadas: defensa en profundidad operando.
 Con esto TODO el organigrama de texto está careado: narrador, refutador,
 analista y generador. Ya no queda ningún puesto por fama.
 
+## Lecciones de diseño v4.1 (pregunta de Isaac 2026-07-29: "¿ya aprendiste a hacer mejores exámenes?")
+
+Lo que examinar ~15 modelos le enseñó AL EXAMEN — reglas de diseño
+obligatorias de aquí en adelante:
+
+1. **Balance mata priors**: batería 50/50 siempre; apostador = azar por
+   construcción (la vara vieja coronó a un sí-a-todo con "22/22").
+2. **La verdad se CONGELA con versión**: toda clave de calificación se
+   ata al snapshot exacto de su bundle/batería (bug descubierto por
+   ring-2.6-1t: bundle regenerado → clave caduca castigó respuestas
+   correctas).
+3. **Una corrida es anécdota**: R5 barajada (×3, centavos) antes de creer
+   cualquier score — separó a los reales (kimi/ring 0% flip) de los
+   afortunados (mimo perdió su superpoder al barajar).
+4. **Perfil > total**: dos 17/22 pueden ser habilidades OPUESTAS
+   (qwen3.8 6+11 vs mimo 10+7). El total elige campeones; el desglose
+   por eje asigna posiciones. Desglose SIEMPRE en la tabla.
+5. **Audición cruzada por default**: las 3 sorpresas de la semana (kimi
+   texto, mimo visión, glm generación) salieron de examinar FUERA del
+   rol asumido. R6 va primero, no al final.
+6. **El examinador también se examina**: fps-gate que quemó una ronda
+   humana, regex de calificación, clave caduca — todo resultado
+   sorprendente exige leer las respuestas CRUDAS antes que al marcador.
+7. **Los accidentes son reactivos**: superlativos accidentalmente falsos
+   resultaron mejores trampas que las plantadas; negativas donde el
+   maestro diga "sí" = detectores de huecos de recall. Cosechar el azar.
+8. **Examen caro = examen que no se corre**: presupuesto objetivo
+   ≤$0.25/candidato (la gira completa de descuentos costó $0.20). La
+   baratura es lo que mantiene viva la doctrina careo-no-fama.
+9. **Banda de ruido EN la tabla** (n=22 → ±2): sin ella, cada empate se
+   vuelve coronación falsa.
+
 ## Este examen lo hereda Gemma-alumna
 El fine-tune local (docs/PLAN_FINETUNE_GEMMA.md) debe pasar TODAS las
 rondas y vencer al titular vigente para ascender. Mismas reglas para hijos
