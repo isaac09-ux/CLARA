@@ -1116,3 +1116,35 @@ por diseño — en p1 ninguna de las dos vías automáticas pasó sus propios
 candados. El recall de las 4 ventanas-juego queda apostado a la Fase B
 (calibración de umbrales con las etiquetas del maestro, ~10k ventanas,
 ejecuta al cerrar la ola). Costo de la noche: 15 clips de juez.
+
+
+## La mañana de los flagships: MiMo Pro hereda el talón familiar y Maverick completa el par de sujetalibros (2026-07-30)
+
+Pregunta de Isaac ("¿probamos MiMo Pro? es 1T"). Primero se pagó la
+deuda Maverick: **batería del examen CONGELADA** en
+scratchpad/bateria_v3_congelada.json (22 ventanas inmutables) y el arnés
+lee de ahí por default (CAREO_FINDINGS la sobreescribe) — el findings
+vivo muta con cada corrida del juez y contaminó un examen (regla v4.1
+número 2 mordiendo en vivo).
+
+- **mimo-v2.5-pro (1T, agentes/código)**: solo-TEXTO en todas partes (la
+  ficha de imagen en la página de descuentos era errónea) → su liga es
+  refutador. Trampa dura: cobertura 9/9 al primer intento (6 plantadas +
+  3 verdades-caducas, como Ring)... y **R5 lo reprueba con la firma
+  EXACTA de su hermano**: al barajar pierde L1/L2 (composiciones
+  cruzadas) y cambia flags. La fragilidad al orden es rasgo de FAMILIA
+  MiMo — ni 1T la cura. Encima el más lento (110-123s). Liga de
+  refutadores sin cambios: Kimi titular, Ring retador consistente.
+- **llama-4-maverick, examen limpio**: 11/11 JUEGO + 0/11 CHATARRA =
+  11/22 = **apostador-SÍ puro** (contact=true a las 22). Gemelo espejo
+  exacto de glm-5.2 (apostador-NO). El par de sujetalibros del examen:
+  los dos extremos del prior perfectamente balanceados por la batería.
+  Ficha: sin silla; la sobre-corrección de Meta (de tímido Llama-2 a
+  yes-man Llama-4) queda medida.
+- **Descubrimiento colateral de ORO**: el catálogo nativo de Xiaomi
+  trae mimo-v2.5-asr y mimo-v2.5-tts(-voiceclone/-voicedesign) — el
+  stack de VOZ completo para el agente de LUCIA (STT+TTS) en los
+  créditos ya pagados de Isaac. Fichado en el plan de voz.
+
+Costo de la mañana: ~$0.11. El examen sigue barato y las fichas siguen
+sorprendiendo.
