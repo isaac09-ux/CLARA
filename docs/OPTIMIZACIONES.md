@@ -1148,3 +1148,40 @@ número 2 mordiendo en vivo).
 
 Costo de la mañana: ~$0.11. El examen sigue barato y las fichas siguen
 sorprendiendo.
+
+
+## La jornada OMNI: oídos medidos, un alucinador cachado y el sordo que empató el trono (2026-07-30)
+
+Arco completo nacido de tres preguntas casuales de Isaac ("¿mimo tiene
+omni?", "¿y qwen omni?", "¿y qwen?") + un video suyo de cancha única:
+
+1. **mimo-v2.5 ES omni** (texto+imagen+video+audio). Primer juez con
+   oídos de la historia de la casa... y su examen con audio de
+   POLIFORUM colapsó 17→6/22: el mic capta las 38 canchas y el modelo
+   atribuye cada golpe ambiental a la jugada visible (+mea culpa: el
+   prompt sesgaba a confiar en el audio). Con el video de CANCHA ÚNICA
+   de Isaac (gimnasio madera ISSSTE) y prompt neutro: transcripción
+   acústica GRADO SCOUT con timestamps (reverb+pisadas → thwack 0:02 →
+   voces). El problema era el ambiente, no los oídos.
+2. **Árbitro acústico determinista estrenado**: audio_events (DSP)
+   dictamina qué sonidos EXISTEN por ventana — cachó a
+   nemotron-nano-omni (:free) ALUCINANDO un silbato (0 silbatos reales)
+   y validó el golpe real (t=4.66s). Patrón clave para el examen R2-O
+   (tarea #15): cada ventana llevará acta DSP como clave de oídos.
+3. **Los qwen del Token Plan son SORDOS pero con talento escondido**:
+   su API reveló soporte de VIDEO NATIVO jamás usado. Examen inmediato:
+   **qwen3.8-max en video = 18/22 (9+9, el perfil más balanceado
+   jamás medido) — EMPATE con el titular**; R5: 17/22 segunda corrida,
+   flip 1/22 (5%) = consistente. El handicap temporal de frames era
+   real (+1 neto, +3 de JUEGO). No destrona (empate retiene al rey)
+   pero el ensamble gana un co-campeón a $0 con modo video.
+4. **Pregunta abierta de oro**: el titular juzga clips mp4 CON pista de
+   audio — ¿Gemini ha estado oyendo sin que lo supiéramos? Control
+   fichado para R2-O: batería con clips mudos vs sonoros.
+
+Piezas nuevas: careo_mimo_omni.py (generalizado OMNI_*),
+careo_qwen_video.py (dialecto video_url data-URI validado), sondas
+limpias. Material: video de Isaac (3.9GB, 10min, cancha única) = la
+condición "audio limpio" del examen; pidió más y HAY más. Costo total
+de la jornada: ~$0.15. Las mejores mediciones siguen naciendo de la
+tribuna de Isaac.
