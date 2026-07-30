@@ -102,12 +102,15 @@ spot-checks de Isaac. Nadie asciende sin su jornada real.
 |---|---|---|---|---|---|
 | 👑 | gemini-3.5-flash-lite (flat) | 8 | 10 | 18 | TITULAR de producción (PR #96) |
 | 2 | qwen3.8-max-preview | 6 | 11 | 17 | Segundo lector (el líbero) |
-| 3 | gemini-3.6-flash | 6 | 10 | 16 | Banca |
-| 4 | grok-4.5 | 7 | 8 | 15 | Banca (caro) |
-| 5 | gemini-3.1-flash-lite | 8 | 6 | 14 | Descubridor de suaves + maratonista |
-| 6 | glm-5.2 | 0 | 11 | 11 | Máquina-de-NO (=apostador); pendiente diagnóstico en texto |
-| 7 | qwen3.6-flash | 3 | 4 | 7 | Lector OCR candidato; resistencia ROTA |
-| — | kimi-k3 | — | — | mudo | Sin ficha (no pasa R1) |
+| 2 | **mimo-v2.5** (07-29) | **10** | 7 | **17** | ¡El narrador VE! Mejor JUEGO del establo; RETADOR (a 1 pt = ruido); candidato a descubridor de suaves $0; pendiente R5-visión + video nativo |
+| 4 | minimax-m3 (07-29) | 10 | 6 | 16 | Banca sensible; entrada de VIDEO barata (colección descuentos de Isaac) |
+| 4 | gpt-5.6-luna (07-29) | 5 | 11 | 16 | 1er OpenAI medido: clon de qwen3.8 a 5× el precio — sin silla |
+| 4 | gemini-3.6-flash | 6 | 10 | 16 | Banca |
+| 7 | grok-4.5 | 7 | 8 | 15 | Banca (caro) |
+| 8 | gemini-3.1-flash-lite | 8 | 6 | 14 | Ex-descubridor de suaves (mimo lo supera 10>8 a $0) + maratonista |
+| 9 | glm-5.2 | 0 | 11 | 11 | Máquina-de-NO en visión; en TEXTO genera bien (careo 07-29) |
+| 10 | qwen3.6-flash | 3 | 4 | 7 | Lector OCR candidato; resistencia ROTA |
+| — | kimi-k3 | — | — | mudo | Sin ficha de visión (no pasa R1); TITULAR de refutador/QA en texto |
 | ref | *azar / apostadores* | — | — | *11* | — |
 
 Notas de método: n=22 → ±2 pts es ruido; thinking NO mejora en frames

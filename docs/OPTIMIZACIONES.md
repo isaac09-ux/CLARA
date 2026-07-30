@@ -1042,3 +1042,36 @@ Cerrada la cola 5/5 (~00:00), Isaac ordenó la escala completa. Bitácora:
    Panteras/Osaka/Orli/Kyoto) — deterministas, HTML, $0.
 
 Costo de la escala completa: ~$0.13 (2 corridas contra-plan Kimi) + $0.
+
+
+## La tarde de los descuentos: el narrador VE, Ring refuta casi gratis, y el primer OpenAI de la vara (2026-07-29)
+
+Dos links de Isaac (colección de descuentos de OpenRouter + página de
+inclusionAI) produjeron cuatro mediciones por ~$0.20 total:
+
+1. **mimo-v2.5 en R2 de VISIÓN: 17/22 — empata el 2° lugar** con el
+   MEJOR JUEGO jamás medido (10/11, supera al titular 8/11), chatarra
+   7/11, $0 por API nativa. El narrador titular de LUCIA resultó tener
+   los mejores ojos para toques del establo — 3ª aplicación de la regla
+   de las Chispas en una semana. A 1 punto del trono (= ruido con n=22):
+   RETADOR formal; pendientes R5-visión y careo en video nativo. Como
+   mínimo hereda el puesto de descubridor de toques suaves (3.1 queda
+   solo de maratonista).
+2. **ring-2.6-1t (thinking 1T de inclusionAI) en la trampa dura del
+   refutador: cobertura PERFECTA ×3 corridas** (6/6 plantadas + 3
+   verdades-caducas, 0% flip, 26-32s) a 1/20 del costo de Kimi. RETADOR
+   formal al puesto de refutador para LOTES; falta careo cabeza-a-cabeza
+   con trampa fresca (la comparación directa quedó contaminada: Ring
+   auditó contra el bundle regenerado — y de paso descubrió el BUG del
+   arnés: la clave de verdad de la trampa no estaba versionada con el
+   bundle; fix fichado).
+3. **minimax-m3: 16/22** (JUEGO 10/11, chatarra tragona) — banca
+   sensible con entrada de VIDEO barata.
+4. **gpt-5.6-luna: 16/22** (5/11 JUEGO + 11/11 CHATARRA) — primer
+   OpenAI medido en la vara: perfil calcado a qwen3.8 a 5× el precio.
+   Honroso, sin silla.
+
+Moraleja repetida hasta ser ley: el claim de marketing dice dónde
+apuntar la báscula; la báscula decide. Y los mejores fichajes de la
+semana llegaron de Isaac scrolleando — el scouting de modelos también
+tiene su tribuna.
