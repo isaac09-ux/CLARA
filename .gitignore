@@ -100,3 +100,16 @@ mira/public/clara/
 data/videos/
 mira/dev.log
 mira/dev.err
+
+# 2026-08-01: candados de la noche-fabrica
+data/rosters/
+dataset_gemma/
+modelos/
+.venv-alba/
+.overlay-tf451/
+backups/
+scratchpad/topk_cel/
+scratchpad/hojas_contacto/
+scratchpad/triage_cel/
+scratchpad/clips_sonoros/
+*.gguf

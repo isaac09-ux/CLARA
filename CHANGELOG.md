@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-07-30 — Profundidad monocular YOLO26: evaluada con números (sin cablear)
+
+A raíz del anuncio de Ultralytics (YOLO26-depth nativo), sonda sobre frame real
+(`20260720_seg1_ancla.jpg`) cruzando profundidad métrica vs tu calibración
+verificada (homografía + PnP). Doc: `docs/depth_monocular_yolo26.md`; artefactos
+en `scratchpad/depth_yolo26/`. **No se toca `clara.py` ni el venv de producción.**
+
+### Evaluated
+- `yolo26n-depth` (6.4M, zero-shot, CPU 6.1 s/frame): rangos 6.4–25.9 m sanos;
+  Spearman(depth, dist_real) **0.895** en piso (n=159) y **1.000** en 6 jugadoras
+  bien separadas; tras anclaje afín al plano de cancha, abs_rel **0.122** piso /
+  **0.039** jugadoras (RMSE 0.30 m). abs_rel de gimnasio ≈ NYU del modelo (0.109).
+- **Negativo declarado (inspección visual)**: el gentío del lado **lejano** se
+  funde con la pared — depth fuerte en media cancha cercana, mushy en la lejana.
+  La escala cruda está sesgada (afín 1.67×−6.7 m): necesita el plano de cancha.
+- **Valor real para CLARA**: no es capacidad nueva (`transformers` ya trae Depth
+  Anything V2), sino **footprint 6.4M + mismo framework YOLO** que ya corres →
+  viable en fierro chico sin CUDA. Cuatro asientos identificados (prior de balón
+  3D, anclaje métrico, z-order cercano, jump_index cm); los dos puentes ya existen.
+
 ## 2026-07-05 → 2026-07-08 — Torneo ISSSTE de punta a punta (PRs #61-#68)
 
 Primer torneo real procesado completo: **5 videos → CLARA → dorsales → LUCIA →

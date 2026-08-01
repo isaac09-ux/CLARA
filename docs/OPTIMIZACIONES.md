@@ -1185,3 +1185,149 @@ limpias. Material: video de Isaac (3.9GB, 10min, cancha única) = la
 condición "audio limpio" del examen; pidió más y HAY más. Costo total
 de la jornada: ~$0.15. Las mejores mediciones siguen naciendo de la
 tribuna de Isaac.
+
+## 2026-07-31 — Fase B del plan touch_machine v3: mapa + barrido (CERRADO)
+
+- **Mapa de huecos** (6,583 etiquetas usables, 2,126 play; poor 281 y
+  NEG-borde 78 excluidas): recall 0.93-1.00 en 17/19 outs, 57 huecos
+  totales. Enfermo claro: kh_seg1 (P=0.15 R=0.67). Vista `detras` la
+  peor (F1 0.36 vs 0.49-0.55 laterales).
+- **Barrido 5×4: NEGATIVO** — F1 plano (0.4827-0.4828 en TODA la
+  malla; prominencia sin efecto). VEREDICTO: quedarse en 92/3.0. Los
+  flags de Fase A quedan como perillas de emergencia, no como receta.
+- **Descomposición de huecos: 57/57 pico_dormido, 0 balón-ausente**
+  (detecciones crudas presentes a ±0.5s de TODO hueco). Refuta la
+  hipótesis "recall del detector río arriba" para el corpus SportCam —
+  gate de la escalera del detector (#17): NO subir a WASB/YOLO por
+  recall de toques. (Los videos de cel/León quedan fuera de esta
+  conclusión — régimen distinto, medir aparte si entran al corpus.)
+- **La mina es PRECISIÓN (0.32 global)**: ~70% de ventanas disparadas
+  no son juego → el filtro play/junk/none (la tarea EXACTA que la ola
+  le enseña a Alba) es la mejora de producción, no más umbrales.
+- Fase E del plan: NO procede (sin receta nueva que aplicar) — el plan
+  v3 cierra con A ✓, B ✓ (negativo documentado), C ✓ (negativo por
+  offset_unreliable), D ✓ (negativo instructivo), E n/a.
+
+## 2026-07-31 — Lecciones de la fábrica nocturna
+
+- **MiMo asfixiado a 300 max_tokens** (razonador: 399 parse-err) →
+  AULA_MAXTOK por aula; a 2500 rinde 85%. Los errores NO reintentan
+  solos (ids con error cuentan como hechas) → purga_errores_todas.py
+  + repesca al cierre.
+- **Créditos Gemini: 500 pesos quemados en una noche** (~5,600
+  etiquetas ×12 imágenes + exámenes + 3 aulas de cierre). 2ª vez.
+  Relevo qwen en octavos para el remanente. El juez de producción
+  queda BLOQUEADO hasta recarga.
+- **Cosecha paralela por video: 5 slots** ≈ 4-5× throughput en 6
+  núcleos; cosecha real 7,502/8,041 (539 ventanas incosechables en
+  bordes de video).
+- **PS 5.1 + em-dash sin BOM = parse error silencioso** (flota que
+  "corrió" sin correr): scripts ops en ASCII puro.
+- **Acuerdo inter-maestro** (100 semillas × 3): gem-qwen 92% en
+  contact/y; MiMo atípico (66-68%); acción 28-50% = barro (ventana
+  ±1.5s puede contener 2 toques → acción sub-determinada por diseño).
+  Verdad de y = consenso gem+qwen; acción exige consenso 2-de-3 o
+  re-etiquetado burst-céntrico antes de entrenar.
+
+## 2026-07-31 — Rival geométrico v0: NEGATIVO que refuerza el gate
+
+LightGBM sobre 1,992 toques matcheados (features de trayectoria ±0.5s +
+posición plegada por simetría), GroupKFold 5 por sesión, 5 clases:
+**28-30% accuracy ≈ azar** (mayoritaria sola = 32%); block 0.00.
+Dos causas apiladas, ninguna es "la física no sirve":
+1. **Verdad de acción = barro** (acuerdo inter-maestro 28-50%): ningún
+   clasificador —geométrico o VLM— puede medirse contra eso.
+2. **Mismatch ventana↔toque**: la ventana ±1.5s admite 2 toques; el
+   matcheado no siempre es el descrito por la etiqueta.
+Decisiones: (a) Empleo B (acciones) BLOQUEADO confirmado — primero
+reconstruir verdad (consenso 2-de-3 / bursts centrados); (b) el sanity
+de alumnas se REDIRIGE a Empleo A (play/junk/none, verdad 92%); (c) no
+iterar features contra ruido (timebox respetado, 2 asaltos).
+
+## 2026-07-31 — Sanity Empleo A: qwen3-vl-8b-UD local (COMPLETO)
+
+93 ventanas de consenso gem-qwen (25 play / 68 none; junk no sobrevive
+al consenso), packs 640×12, PROMPT_V3, LM Studio local (~215s/ventana):
+- **79/93 (85%)** vs vara siempre-none 73% → +12 pts de habilidad.
+- **Precisión de play PERFECTA: 11/11** (cero falsas alarmas en 68
+  nones). Recall de play: 11/25 (44%).
+- Perfil: JUEZA CONSERVADORA — jamás inventa toques, se traga las
+  jugadas no-obvias (mismo síndrome 640px de las Gemmas API).
+- Implicación fine-tune: una sola chamba medible — despertar recall de
+  play sin romper precisión. El "antes" queda nítido.
+Pendiente de la noche: gemma-12B-UD mismo examen + batería 22 @1056.
+
+## 2026-08-01 — Sanity Empleo A completo: las alumnas son espejos
+
+93/92 ventanas de consenso, packs 640×12, local (Vulkan de Isaac:
+gemma-12B a 176-186s/ventana, MÁS RÁPIDA que la 8B):
+
+| | qwen3-vl-8B-UD | gemma-4-12B-QAT-UD |
+|---|---|---|
+| global | 79/93 (85%) | 54/92 (59%) |
+| recall play | 11/25 (44%) | **24/25 (96%)** |
+| precision play | **11/11 (100%)** | 24/61 (39%) |
+| falsas alarmas | 0/68 | 37/67 |
+
+Perfiles opuestos exactos: la conservadora (jamás inventa, se traga
+jugadas no-obvias) vs la lanzada (caza todo, grita play de más). Cada
+una con UN defecto entrenable — el "antes" ideal para el careo del
+fine-tune. Fichado: cascada gemma(filtro grueso, recall 96%) →
+qwen(confirmación, precisión 100%) como baseline de ensamble sin
+entrenar. Caveat: verdad = consenso de maestros API (gemini+qwen
+grandes); n=92-93.
+
+## 2026-08-01 — Batería 22 @1056: la 8B local EMPATA a la MoE de 26B
+
+qwen3-vl-8B-UD LOCAL (LM Studio, $0, ~7 min/ventana): **12/22** — mismo
+marcador que gemma-4-26b-a4b (MoE 26B/4B activos) vía API, y con 8/10
+fallas EN LAS MISMAS ventanas (cf4088/cf8976/cf11308/cf18102/cf25718 +
+s2395/s6405 compartidas). Lectura: a 1056px el techo de esta generación
+chica es ~12/22 sin importar familia/tamaño — el campeón API (flash-lite
+18/22) sigue a 6 puntos. Las ventanas duras son duras para TODOS los
+chicos: candidatas a análisis de qué las hace difíciles (input u
+oclusión). Costo de la noche entera de exámenes locales: $0.
+
+## 2026-08-01 — F0.1 del plan detector v3: los tres verdugos dictaminaron
+
+Mismo día, $0, como pedía el plan. Sobre 3 videos cel del nacional
+(217k frames sondeados top-5 @0.1) + ablación de 18 vuelos SportCam:
+
+1. **Oráculo top-K: palanca DEGRADADA.** Techo de rescate 10%/11%/21%
+   (cercano/lejano/mejor-encuadre): cuando el balón se pierde, el 80-90%
+   de las veces NO está en el top-5 del heatmap. La selección gateada no
+   es LA palanca (proxy sin GT humano — declarado; el piloto lo refina).
+2. **Censo crudo: máscara de persistencia JUSTIFICADA.** 21-38% de los
+   peak-1 clavados en hotspots (bancas/gradas); 72% de las rachas son
+   tiempo muerto (cosméticas). Mejor encuadre = menos fantasmas.
+3. **Ablación de corrupciones: EGO-MOTION es el asesino.** Jitter ±8px
+   → recall CERO (wipe total, -18 pts abs). Blur/ruido/jpeg/downscale/
+   squash: -1.1 a 0.0 (INOCENTES — el aplastamiento vertical, sospechoso
+   #1, absuelto). Coherente con la arquitectura: detector-por-movimiento
+   + cámara temblando = todo "se mueve". CAVEAT: baseline absoluto del
+   harness (18%) probablemente deprimido por seek/Kalman — los DELTAS
+   pareados son la señal, no el absoluto.
+
+CONSECUENCIAS (reordenan F0.0/F1):
+- El protocolo del piloto S24U manda TRÍPODE/clamp (la palanca más
+  barata del plan es de captura, cero código).
+- Para material handheld (nac_/celulares sueltos): pre-estabilización
+  (deshake) sube de "riesgo registrado" a PALANCA PRINCIPAL de F1 —
+  por encima de top-K.
+- F2 (fine-tune) con augment de camera-motion queda como camino solo si
+  el deshake no basta.
+
+## 2026-08-01 (mediodía) — Ablación v2 con seek curado: veredicto de mármol
+
+El baseline 18% de la mañana era ARTEFACTO del seek de cv2 (±1-2 frames
+de desembarco; diagnostico_seek.py: 0/16 con seek vs 16/16 secuencial).
+LECCIÓN PERMANENTE: para GT de posición, lectura secuencial SIEMPRE
+(cv2.set solo para ventanas anchas tipo packs).
+
+Tabla v2 (18 vuelos, 372 frames pareados, baseline real):
+original 86.8% · blur -3.0 · ruido -0.3 · jpeg -0.5 · downscale -0.8 ·
+squash -0.0 (ABSUELTO) · **jitter -82.8 → 4.0% (ANIQUILACIÓN)**.
+
+VballNet es un detector de 87% que el temblor de mano vuelve de 4%. El
+ego-motion no es un factor: es EL factor. Confirma el reordenamiento de
+F1 (deshake palanca #1) y el protocolo del piloto (TRÍPODE innegociable).
