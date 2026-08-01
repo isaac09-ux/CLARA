@@ -21,15 +21,24 @@ Uso:
 """
 import argparse
 import json
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
 MANIFIESTO = RAIZ / "scratchpad" / "manifiesto_ventanas.jsonl"
-ETIQUETAS = RAIZ / "dataset_gemma" / "etiquetas_maestro.jsonl"
+# verdad = consolidado de las aulas (scratchpad/consolidador_etiquetas.py);
+# override por env para evaluar un maestro suelto.
+ETIQUETAS = Path(os.environ.get(
+    "TOUCH_EVAL_ETIQUETAS",
+    RAIZ / "dataset_gemma" / "etiquetas_consolidadas.jsonl"))
 SALIDA_DIR = RAIZ / "scratchpad" / "calibracion_touch"
 TOL_S = 0.3
+# Fuga geométrica NEG: muestreados a ≥2s de todo toque con ventana ±0.25s,
+# pero la v2 abre ±1.5s => el borde alcanza toques reales vecinos. Un y=1
+# con toque CONOCIDO a ≤BORDE_MAX_S no es hueco: es el borde asomándose.
+BORDE_MAX_S = 2.5
 GRID_PCT = (85, 88, 90, 92, 94)
 GRID_PROM = (2.0, 2.5, 3.0, 4.0)
 
@@ -130,6 +139,35 @@ def _cargar_enriched(out_dir):
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def filtrar_bordes(verdad, cargar=_cargar_enriched):
+    """Excluye y=1 con toque conocido (CUALQUIER source, canónico) a
+    distancia (TOL_S, BORDE_MAX_S]: la ventana ±1.5s lo asoma por el borde
+    y el maestro reporta play honesto que NO es hueco del detector. Anota
+    dt_conocido en las filas que sobreviven (inf => orfandad total)."""
+    n_borde = 0
+    filtrada = {}
+    for out, filas in verdad.items():
+        enr = cargar(out)
+        if enr is None:
+            filtrada[out] = filas
+            continue
+        fps_e = enr.get("fps") or 30.0
+        conocidos = sorted((t["frame"] / fps_e)
+                           for t in (enr.get("touches") or []))
+        keep = []
+        for f in filas:
+            lt = f["frame"] / f["fps"]
+            dt = min((abs(lt - t) for t in conocidos), default=float("inf"))
+            f = dict(f, dt_conocido=None if dt == float("inf")
+                     else round(dt, 2))
+            if f["y"] == 1 and TOL_S < dt <= BORDE_MAX_S:
+                n_borde += 1
+                continue
+            keep.append(f)
+        filtrada[out] = keep
+    return filtrada, n_borde
+
+
 def mapa_de_huecos(verdad, stats):
     reporte = {"por_out": {}, "por_vista": defaultdict(
         lambda: {"tp": 0, "fn": 0, "fp": 0, "n_labels": 0}), "stats": stats}
@@ -151,7 +189,9 @@ def mapa_de_huecos(verdad, stats):
                 acc["fn"] += 1
             elif e["matched"]:
                 acc["fp"] += 1
-        r["huecos"] = [{"frame": f["frame"], "vista": f["vista"]}
+        r["huecos"] = [{"frame": f["frame"], "vista": f["vista"],
+                        "tier": f.get("tier"),
+                        "dt_conocido": f.get("dt_conocido")}
                        for f in r.pop("huecos")]
         reporte["por_out"][out] = r
     # cerrar micro-F1 por vista
@@ -215,6 +255,10 @@ def main():
     verdad, stats = cargar_verdad()
     print(f"verdad: {stats['n_labels']} etiquetas usables "
           f"({stats['n_pos']} positivas) · poor excluidas: {stats['n_poor']}")
+    verdad, n_borde = filtrar_bordes(verdad)
+    stats["n_borde"] = n_borde
+    print(f"NEG-borde excluidas: {n_borde} (toque conocido a ≤"
+          f"{BORDE_MAX_S}s — fuga geométrica ±1.5s, no son huecos)")
     if args.map:
         rep = mapa_de_huecos(verdad, stats)
         out = SALIDA_DIR / "mapa_huecos.json"

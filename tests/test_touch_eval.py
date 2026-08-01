@@ -116,3 +116,44 @@ class TestEvaluarTouchSet(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFiltrarBordes(unittest.TestCase):
+    """Fuga geométrica NEG: ventana v2 ±1.5s vs margen de muestreo 2s."""
+
+    def _verdad(self):
+        return {"scout_x": [
+            # NEG y=1 con toque conocido a 2.0s => borde, se excluye
+            {"frame": 900, "fps": 30.0, "tier": "NEG", "vista": "d", "y": 1},
+            # NEG y=1 con toque conocido a 4s => hueco genuino, se queda
+            {"frame": 1800, "fps": 30.0, "tier": "NEG", "vista": "d", "y": 1},
+            # y=0 cerca de toque conocido: se queda (solo se filtra y=1)
+            {"frame": 960, "fps": 30.0, "tier": "NEG", "vista": "d", "y": 0},
+            # tier C centrado en su toque (dt~0 <= TOL): se queda
+            {"frame": 840, "fps": 30.0, "tier": "C", "vista": "d", "y": 1},
+        ]}
+
+    def _cargar_fake(self, out):
+        # toques conocidos en t=28.0s (frame 840) y t=56.0s
+        return {"fps": 30.0, "touches": [
+            {"frame": 840, "source": "visual"},
+            {"frame": 1680, "source": "audio_recovered"},
+        ]}
+
+    def test_borde_se_excluye_y_huecos_lejanos_quedan(self):
+        filtrada, n_borde = te.filtrar_bordes(
+            self._verdad(), cargar=self._cargar_fake)
+        self.assertEqual(n_borde, 1)
+        frames = [f["frame"] for f in filtrada["scout_x"]]
+        self.assertNotIn(900, frames)          # borde (dt=2.0) fuera
+        self.assertIn(1800, frames)            # dt=4.0 => hueco genuino
+        self.assertIn(960, frames)             # y=0 inmune
+        self.assertIn(840, frames)             # centrado (dt=0) inmune
+        dt = {f["frame"]: f["dt_conocido"] for f in filtrada["scout_x"]}
+        self.assertAlmostEqual(dt[1800], 4.0, places=2)
+
+    def test_sin_enriched_no_filtra(self):
+        filtrada, n_borde = te.filtrar_bordes(
+            self._verdad(), cargar=lambda out: None)
+        self.assertEqual(n_borde, 0)
+        self.assertEqual(len(filtrada["scout_x"]), 4)

@@ -75,6 +75,32 @@ else:
         '"description": "una frase"}')
 
 
+import re
+
+_PENSAMIENTOS = re.compile(r"<(thought|think)>.*?</\1>", re.DOTALL)
+
+
+def _parsear_json(texto):
+    """Parser robusto (2026-07-31): Gemma 4 razona con <thought> (con
+    llaves adentro — sondeo_budget_gemma lo destapó) y envuelve el JSON
+    con fences/cola. Primero fuera pensamientos, luego raw_decode desde
+    la primera llave (ignora texto posterior)."""
+    t = _PENSAMIENTOS.sub("", texto)
+    for tag in ("</thought>", "</think>"):
+        if tag in t:                      # apertura sin cierre pareado
+            t = t.split(tag)[-1]
+    t = t.strip()
+    if t.startswith("```"):
+        t = t.strip("`")
+        if t.startswith("json"):
+            t = t[4:]
+    a = t.find("{")
+    if a < 0:
+        raise ValueError("sin JSON en la respuesta")
+    obj, _fin = json.JSONDecoder().raw_decode(t[a:])
+    return obj
+
+
 def frames_de(clip, wid):
     destino = FRAMES_BASE / wid
     destino.mkdir(parents=True, exist_ok=True)
@@ -96,9 +122,12 @@ def juzgar(clip, wid, reintentos=3):
         parts.append({"type": "image_url",
                       "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
     parts.append({"type": "text", "text": PROMPT})
+    # CAREO_TEMP (2026-07-31, investigación Isaac): Gemma 4 está tuneada
+    # a temp 1.0 — medirla a 0.2 la saca de su zona. Default histórico 0.2.
     body = {"model": MODELO,
             "messages": [{"role": "user", "content": parts}],
-            "temperature": 0.2, "max_tokens": 6000}
+            "temperature": float(os.environ.get("CAREO_TEMP", "0.2")),
+            "max_tokens": 6000}
     # CAREO_REASONING=low|medium|high (2026-07-26): esfuerzo explicito.
     # OpenAI-compat estandar (Google nativo y OpenRouter lo aceptan);
     # endpoints que no lo soporten lo ignoran o 400ean — medir, no asumir.
@@ -112,12 +141,14 @@ def juzgar(clip, wid, reintentos=3):
     for i in range(reintentos):
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=180) as r:
+            with urllib.request.urlopen(
+                    req, timeout=int(os.environ.get("CAREO_TIMEOUT",
+                                                    "180"))) as r:
                 d = json.loads(r.read())
             texto = d["choices"][0]["message"]["content"] or ""
-            j = texto[texto.find("{"):texto.rfind("}") + 1]
             uso = d.get("usage", {})
-            return {**json.loads(j), "ms": int((time.time() - t0) * 1000),
+            return {**_parsear_json(texto),
+                    "ms": int((time.time() - t0) * 1000),
                     "cost": uso.get("cost")}
         except urllib.error.HTTPError as e:
             if e.code == 429 and i < reintentos - 1:
