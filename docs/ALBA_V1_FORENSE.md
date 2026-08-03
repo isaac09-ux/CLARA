@@ -82,3 +82,43 @@ entrenamiento (siguiente sospechoso, ya acorralado).
 11. Verificar un fine-tune SIEMPRE con delta-de-pesos, no solo con loss:
     el loss mide el entrenamiento, no la tubería de inferencia.
 12. Jueces con `do_sample=False`.
+
+---
+
+# RESULTADO — la fusión funcionó (2026-08-02)
+
+## Corrida buena (fusión ÚNICA), corte en 100/150
+
+|  | base cruda | **Alba fusionada** |
+|---|---|---|
+| dice "no-play" donde NO hay | 0 / 154 | **55 / 61** |
+| precision play | 39-41% | **83%** (30/36) |
+| recall play | 96-100% | 77% (30/39) |
+| JSON roto | 13% | **0%** |
+
+Diagnóstico confirmado punto por punto: los pesos existían, enganchaban
+y estaban entrenados; solo no participaban en la generación. Fusionados,
+la alumna hace lo que la base era incapaz de hacer — **decir que NO**.
+
+Veredicto v1: **mejora parcial y real.** Precisión CUMPLE la meta
+(83% ≥ 80%); recall queda corto (77% vs 90%). Cambió 19 puntos de
+recall por 44 de precisión — que es justo la dirección que pedía la
+mina (precisión 0.32 del detector).
+
+## LECCIÓN 13 (cara): la fusión NO es idempotente
+
+Una segunda corrida de la celda dio **100% de JSON roto** y 2.7× más
+lenta. Causa: `W += B@A` aplicado dos veces = `W + 2·(B@A)` ⇒ pesos
+descuadrados, modelo destruido. La lentitud es la huella (nunca cierra
+el JSON, genera hasta el tope de tokens).
+
+Cura en `scratchpad/celda_fusion_v2.py`: candado `ALBA_FUSIONADA` en
+globals, recarga limpia de la base antes de fusionar, y prueba de
+cordura de 5 ventanas ANTES de gastar 45 min de vara.
+
+## Plan v1.1 (recuperar recall sin perder precisión)
+
+El dataset es 68% "none" y eso empuja a la timidez. Palancas por orden
+de costo: (1) pesos de clase / sobremuestreo de play; (2) segunda época;
+(3) re-cosecha a 1056px (3× pixeles, ya fichada). Gate: recall ≥90%
+CON precisión ≥80% en val, y solo entonces el test de un solo uso.
