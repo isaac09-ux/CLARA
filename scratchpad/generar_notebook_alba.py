@@ -91,7 +91,8 @@ SALIDA = '/content/drive/MyDrive/CLARA/alba_v2_ckpt'
 # Túnel de la laptop (Claude lo regenera y te pasa la URL nueva).
 # Déjalo vacío si el zip de Drive está sano.
 TUNEL_URL   = ''
-BUNDLE_BYTES = 3766964576
+BUNDLE_NOMBRE = 'alba_v2_bundle.zip'   # v2 = split estratificado por vista
+BUNDLE_BYTES  = 3766961038
 
 # Perillas de entrenamiento
 BALANCEAR_PLAY = True    # v1.1: sobremuestrea 'play' (dataset es 68% none)
@@ -124,16 +125,22 @@ def _desempacar(zip_path):
     !unzip -q -o "{zip_path}" -d /content/alba
 
 if not os.path.exists('/content/alba/META.json'):
-    dz = '/content/drive/MyDrive/CLARA/alba_v1_bundle.zip'
+    dz = f'/content/drive/MyDrive/CLARA/{BUNDLE_NOMBRE}'
+    local = f'/content/{BUNDLE_NOMBRE}'
     if os.path.exists(dz) and os.path.getsize(dz) == BUNDLE_BYTES:
         print('bundle de Drive OK, desempacando...')
         _desempacar(dz)
     elif TUNEL_URL:
         print('bajando del túnel...')
-        !wget -q --show-progress -O /content/alba_v1_bundle.zip "{TUNEL_URL}"
-        real = os.path.getsize('/content/alba_v1_bundle.zip')
+        !wget -q --show-progress -O "{local}" "{TUNEL_URL}"
+        real = os.path.getsize(local)
         assert real == BUNDLE_BYTES, f'INCOMPLETO: {real} vs {BUNDLE_BYTES}'
-        _desempacar('/content/alba_v1_bundle.zip')
+        _desempacar(local)
+        # copia sana a Drive para jubilar el túnel (flush obligatorio)
+        !mkdir -p /content/drive/MyDrive/CLARA
+        !cp "{local}" /content/drive/MyDrive/CLARA/
+        drive.flush_and_unmount(); drive.mount('/content/drive')
+        print('copia en Drive OK:', os.path.getsize(dz) == BUNDLE_BYTES)
     else:
         raise SystemExit('sin bundle: pon TUNEL_URL o repara el zip de Drive')
 

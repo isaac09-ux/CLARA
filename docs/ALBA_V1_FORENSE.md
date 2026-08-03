@@ -122,3 +122,49 @@ El dataset es 68% "none" y eso empuja a la timidez. Palancas por orden
 de costo: (1) pesos de clase / sobremuestreo de play; (2) segunda época;
 (3) re-cosecha a 1056px (3× pixeles, ya fichada). Gate: recall ≥90%
 CON precisión ≥80% en val, y solo entonces el test de un solo uso.
+
+---
+
+# Hallazgo colateral (2026-08-02 noche): el split por vista y el
+# régimen de gradas
+
+## 1. El split v1 medía la pregunta equivocada
+
+| split | vistas |
+|---|---|
+| train v1 | 94% lateral-piso · 6% detrás · **0% elevada** |
+| val v1 | **100% lateral-piso** (misma vista que train) |
+| test v1 | **0% lateral-piso** · 63% elevada · 37% detrás |
+
+El gate habría medido transferencia de ÁNGULO, no generalización a
+partidos nuevos — y Alba jamás vio una vista elevada al entrenar.
+CURA sin datos nuevos: `scratchpad/rebundle_v2.py` reparte por VIDEO
+garantizando las 3 vistas en las 3 bolsas (train 4,657 · val 651 ·
+test 1,392; elevada presente en las tres). Bytes: 3766961038.
+
+## 2. La taxonomía de vistas estaba gruesa
+
+Lo que el manifiesto llama "lateral-elevada" (Kioto p1/p2) es una
+lateral con un escalón de altura, pegada a la cancha. La vista de
+GRADAS real (alto, cancha completa, espectadores en primer plano) tiene
+**cero ventanas etiquetadas** — y es el régimen del Estatal.
+
+## 3. Por qué la vista de gradas rompe el detector (evidencia dura)
+
+`20260529_195308.mp4` (40 min, gradas del gimnasio morado, CLARA 0.8):
+- **ball_detection_rate 1.1%** (1,603 de 144,082) — el peor medido.
+  El filtro no lo causó: 1,603 entraron y 1,603 salieron.
+- `fg_outside_roi: 194,715` — el detector SÍ vio 194 mil jugadoras y
+  el polígono de cancha las tiró TODAS ⇒ 0 tracks, quality_score 0.
+  Fallo de CALIBRACIÓN, no de detección.
+
+Causa del 1.1%: la cancha ocupa ~⅓ del cuadro (el resto son gradas
+vacías) ⇒ balón de ~5 px, bajo el umbral de VballNet. Es la lección
+del régimen chico aplicada al balón.
+
+**Consecuencia operativa** (ya en PROTOCOLO_CAPTURA_S24U.md): encuadrar
+la CANCHA, no el gimnasio. Mismo punto de grada, encuadre apretado ⇒
+balón de ~12-15 px.
+
+Pendiente: re-calibrar y re-correr ese video con CLARA actual — si las
+jugadoras aparecen, son 40 min de régimen-gradas recuperados.
