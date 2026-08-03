@@ -1331,3 +1331,38 @@ squash -0.0 (ABSUELTO) · **jitter -82.8 → 4.0% (ANIQUILACIÓN)**.
 VballNet es un detector de 87% que el temblor de mano vuelve de 4%. El
 ego-motion no es un factor: es EL factor. Confirma el reordenamiento de
 F1 (deshake palanca #1) y el protocolo del piloto (TRÍPODE innegociable).
+
+## 2026-08-02 (noche) — RESCATE del video de mayo: dos correcciones mías
+
+Isaac propuso que el 1.1% de balón del `20260529_195308.mp4` fuera
+simplemente una CLARA vieja (procesado ~mayo; la calibración geométrica
+nació el 20-jun). A/B pareado de 3 brazos con el VballNet de HOY sobre
+los mismos frames (5 segmentos, 600 inferencias por brazo):
+
+| brazo | detección |
+|---|---|
+| A original (sin tocar) | **405/600 = 67.5%** |
+| B estabilizado | 372/600 = 62.0% (-5.5) |
+| C estabilizado + recorte a cancha | 288/600 = 48.0% (-19.5) |
+
+**1. ISAAC TENÍA RAZÓN: era el código viejo.** Mismo video, mismos
+frames: 1.1% (mayo) → 67.5% (hoy). El video nunca estuvo roto — son
+40 min recuperables. IMPLICACIÓN GRANDE: cualquier run viejo con
+métricas malas debe re-medirse antes de descartar el material.
+(Nota: `clara_version` sigue clavado en "0.8" desde entonces — esa
+cadena NO sirve para fechar runs; usar el hash/fecha del artefacto.)
+
+**2. MI HIPÓTESIS DEL ENCUADRE: REFUTADA.** Recortar a la cancha
+QUITA 19.5 puntos, porque corta el aire por donde vuela el balón.
+El protocolo decía lo contrario por 3 horas; ya está corregido con
+esta evidencia.
+
+**3. CAVEAT a la ablación del 08-01 (ego-motion "asesino"):** este
+video tiene temblor medido de 25.7 px de mediana (segmentos de hasta
+109 px) — muy por encima de los ±8 px que en la ablación tiraron el
+recall a 4% — y aun así detecta al 67.5%. La ablación usó jitter
+ALEATORIO cuadro a cuadro; el movimiento real es un paneo SUAVE que el
+modelo tolera. Conclusión corregida: **lo letal es el ruido incoherente
+de alta frecuencia, no el movimiento de cámara en sí**. El trípode
+sigue siendo buena práctica, pero "deshake como palanca #1 de F1"
+pierde su respaldo — de hecho estabilizar aquí RESTÓ 5.5 puntos.

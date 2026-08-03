@@ -19,20 +19,20 @@ congelado del plan detector v3.**
 4. **Exposición**: modo Pro si es cómodo — shutter 1/500 (si el gym
    está oscuro, 1/250), ISO auto, y BLOQUEAR exposición/enfoque (AE/AF
    lock) apuntando a la cancha para que no bombee con el juego.
-5. **ENCUADRE — la segunda regla más importante después del trípode.**
-   **Encuadra la CANCHA, no el gimnasio.**
-   EVIDENCIA (2026-08-02): el video `20260529_195308.mp4` (40 min,
-   gradas del gimnasio morado) dio **1.1% de detección de balón** —
-   el peor número medido jamás. Causa: la cancha ocupa el tercio
-   inferior del cuadro y el resto son gradas vacías, así que el balón
-   queda de ~5 px, bajo el umbral de VballNet. Con encuadre apretado
-   desde la MISMA grada, el balón sube a ~12-15 px.
-   - Las líneas de fondo casi tocando los bordes del cuadro.
-   - Incluir las **zonas de saque (~4-6 m detrás)** — los saques nacen
-     fuera de la cancha (lección del polígono que mata saques).
-   - Aire sobre la red: lo justo para los arcos altos, no medio techo.
-   - Zoom óptico (1×) + acercarse físicamente > zoom digital. Si desde
-     tu grada la cancha no llena el cuadro, **baja de grada**.
+5. **ENCUADRE — cancha COMPLETA más el aire del balón.**
+   ⚠️ CORRECCIÓN 2026-08-02 (medida, no opinada): una versión previa de
+   este protocolo decía "encuadra la cancha, no el gimnasio". El A/B
+   pareado sobre `20260529_195308.mp4` lo REFUTÓ: recortar a la zona de
+   cancha **bajó** la detección de balón de 67.5% a 48.0% (-19.5), porque
+   el recorte corta el aire por donde vuela el balón (saques y arcos
+   altos salen del cuadro).
+   - Cancha completa con **ambas líneas de fondo** y las **zonas de
+     saque (~4-6 m detrás)**.
+   - **Aire generoso sobre la red** — el balón vive ahí; recortarlo
+     cuesta caro y medido.
+   - Evitar solo lo que no aporta nada: medio techo vacío o gradas
+     lejanas si se pueden dejar fuera SIN comer aire de juego.
+   - Zoom óptico 1×; nada de zoom digital.
 6. **Duración**: TODO el partido si el almacenamiento da (1080p60 ≈
    90 MB/min ≈ 5.5 GB/h). El piloto oficial = los primeros 15 min; el
    resto es corpus regalado.
