@@ -1366,3 +1366,36 @@ modelo tolera. Conclusión corregida: **lo letal es el ruido incoherente
 de alta frecuencia, no el movimiento de cámara en sí**. El trípode
 sigue siendo buena práctica, pero "deshake como palanca #1 de F1"
 pierde su respaldo — de hecho estabilizar aquí RESTÓ 5.5 puntos.
+
+## 2026-08-03 — "La gravedad como regla": escala sin homografía (v0)
+
+Idea de Isaac: el balón cae a 9.81 m/s² SIEMPRE, así que ajustando la
+parábola de cada vuelo en píxeles se puede despejar la escala
+metros/píxel sin marcar un solo punto. Implementado en
+`scratchpad/gravedad_como_regla.py`.
+
+**Resultado v0** (6 outs, ~900 tramos): 28 parábolas limpias (3% de
+rendimiento) → **escala mediana 0.94 cm/px** en scout_20260712_p1.
+Verificación de plausibilidad: implica que el ancho del cuadro (1920px)
+abarca ~18 m — el largo exacto de una cancha — y que una jugadora de
+1.65 m mide ~175 px, consistente con lo que se ve en esos frames.
+
+**Comparación contra homografía: MAL PLANTEADA (error mío).** La
+homografía mapea el PLANO DEL PISO; su "metros por píxel" es distancia
+horizontal de suelo, y el balón vuela por el aire. Comparar eso con una
+escala de ALTURA no tiene sentido (dio razón 0.04, sin correlación).
+Diagnóstico de la cal en `scratchpad/diag_homografia.py`: H mapea
+píxel→cancha (error 1.7 unidades contra las marcas humanas) y las
+unidades de court_px son 40 por metro (360×720 = 9×18 m).
+
+**Lo que falta para volverlo utilizable:**
+1. Validar contra una referencia VERTICAL real: red (2.24 m) o alturas
+   de jugadoras en píxeles (requiere cajas por frame; `tracks` del
+   scouting_data solo trae resúmenes agregados).
+2. Subir el rendimiento del 3%: filtros menos estrictos y/o usar los
+   vuelos ya reconstruidos por `ball_trajectory` en vez de re-segmentar.
+3. Modelar la variación con la profundidad (la escala depende de la
+   distancia; un solo número no basta para toda la imagen).
+
+Estado: PROMETEDOR, NO PROBADO. Si se valida, da escala automática para
+cualquier video con balón en vuelo — sin marcas, sin líneas visibles.
