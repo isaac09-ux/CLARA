@@ -1441,3 +1441,27 @@ que la homografía extrapola y manda una esquina a 500 px fuera del
 cuadro. ORB confirmó que la cal SÍ está alineada con el video (1,369
 inliers) y el relevo desde segE tampoco lo cura. Fix real: re-marcar con
 MIRA incluyendo las dos esquinas cercanas.
+
+### Auditoría de la cosecha: el polígono también hacía trabajo real
+
+Chequeo visual de 3 packs al azar (doctrina "ojo antes de entregar"):
+ninguno mostraba jugada. Eso solo es consistente con la tasa base del
+corpus (tier C ≈ 32% de jugadas reales), así que se midió en serio.
+
+Comparación espacial contra los runs del MISMO partido con cal buena:
+
+| run | rango vertical del balón | área |
+|---|---|---|
+| segC / segE (cal buena) | y 358-1067 / 386-931 | 55% / 43% |
+| cosecha segA | **y 88**-952 | 70% |
+| cosecha segB | **y 148**-843 | 57% |
+
+El rescate alcanza la franja alta donde el polígono nunca dejó pasar
+nada — ahí están las CANCHAS DEL FONDO del nacional. En toques:
+**20% de segA y 9% de segB caen sobre y<400**.
+
+**Conclusión matizada**: quitar el polígono recupera muchísimo (0→117
+tracks, +13 pts de balón) pero también deja entrar balón ajeno. No es
+gratis. Marcado en el manifiesto como `_zona_dudosa` (umbral y<380,
+tomado del p5 de los runs sanos): **733 ventanas limpias, 137 dudosas
+(16%)** — se conservan, no se borran, para poder revisarlas después.

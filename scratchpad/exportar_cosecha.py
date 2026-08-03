@@ -43,13 +43,23 @@ for d in sorted((RAIZ / "out").glob("cosecha_*")):
     fps = data.get("fps") or 30.0
     toques = [t for t in (data.get("touches") or [])
               if t.get("source") in (None, "visual")]
+    # Sin polígono entran balones de las CANCHAS DEL FONDO. Los runs con
+    # cal buena del mismo partido (segC/segE) nunca vieron balón sobre
+    # y≈358; marcamos lo que quede arriba de ese umbral como dudoso
+    # (auditoría 2026-08-03: 20% en segA, 9% en segB).
+    Y_FONDO = 380
+    bt = {int(b["frame"]): b.get("img_y")
+          for b in (data.get("ball_track") or [])}
     for i, t in enumerate(toques):
+        y = bt.get(int(t["frame"]))
         filas.append({
             "id": f"{d.name}:t{i}",
             "out": d.name, "video": video, "frame": int(t["frame"]),
             "fps": fps, "tier": "C", "vista": vista_de(video),
             "track_id": t.get("track_id"),
             "gate": t.get("gate"), "label": t.get("label"),
+            "img_y": y,
+            "_zona_dudosa": bool(y is not None and y < Y_FONDO),
             "_sin_geometria": True,
         })
     print(f"{d.name}: {len(toques)} ventanas · vista {vista_de(video)} "

@@ -19,10 +19,17 @@ from pathlib import Path
 import cv2
 
 sys.stdout.reconfigure(encoding="utf-8")
+import os
 RAIZ = Path(r"C:\Users\isaac\CLARA")
-MANIFIESTO = RAIZ / "scratchpad" / "manifiesto_ventanas.jsonl"
+# override por env (2026-08-03): la cosecha de rescate usa su propio
+# manifiesto y su propia carpeta, para no mezclarse con el corpus
+# congelado de la ola.
+MANIFIESTO = Path(os.environ.get(
+    "COSECHA_MANIFIESTO", RAIZ / "scratchpad" / "manifiesto_ventanas.jsonl"))
 VIDEOS = RAIZ / "data" / "videos"
-DESTINO = RAIZ / "dataset_gemma" / "frames"
+DESTINO = Path(os.environ.get(
+    "COSECHA_DESTINO", RAIZ / "dataset_gemma" / "frames"))
+DESTINO.mkdir(parents=True, exist_ok=True)
 
 filas = [json.loads(x) for x in
          MANIFIESTO.read_text(encoding="utf-8").splitlines() if x.strip()]
