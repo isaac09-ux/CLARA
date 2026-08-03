@@ -36,7 +36,20 @@ def parsear(texto):
 sys.stdout.reconfigure(encoding="utf-8")
 RAIZ = Path(r"C:\Users\isaac\CLARA")
 FRAMES = RAIZ / "dataset_gemma" / "frames"
+BUNDLE = RAIZ / "dataset_gemma" / "alba_v2_bundle.zip"
 SEMILLAS = RAIZ / "dataset_gemma" / "semillas_acuerdo.jsonl"
+
+# Los frames sueltos se borraron para liberar disco (2026-08-02): si no
+# están, se leen directo del bundle (sin desempacar 3.7 GB).
+import zipfile
+_ZIP = zipfile.ZipFile(BUNDLE) if (BUNDLE.exists()
+                                   and not FRAMES.exists()) else None
+
+
+def leer_frame(wid, i):
+    if _ZIP is not None:
+        return _ZIP.read(f"frames/{wid}/f{i}.jpg")
+    return (FRAMES / wid / f"f{i}.jpg").read_bytes()
 URL = "http://localhost:1234/v1/chat/completions"
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "google/gemma-4-12b-qat"
 LIMIT = int(sys.argv[sys.argv.index("--limit") + 1]) \
@@ -70,8 +83,7 @@ def verdad_consenso():
 def juzgar(wid, reintentos=2):
     contenido = [{"type": "text", "text": PROMPT_V3}]
     for i in range(12):
-        b64 = base64.b64encode((FRAMES / wid / f"f{i}.jpg")
-                               .read_bytes()).decode()
+        b64 = base64.b64encode(leer_frame(wid, i)).decode()
         contenido.append({"type": "image_url", "image_url": {
             "url": f"data:image/jpeg;base64,{b64}"}})
     payload = json.dumps({

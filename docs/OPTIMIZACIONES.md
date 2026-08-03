@@ -1399,3 +1399,45 @@ unidades de court_px son 40 por metro (360×720 = 9×18 m).
 
 Estado: PROMETEDOR, NO PROBADO. Si se valida, da escala automática para
 cualquier video con balón en vuelo — sin marcas, sin líneas visibles.
+
+## 2026-08-03 (madrugada) — RESCATE por cal permisiva: el "sin homografía"
+## de Isaac funciona
+
+Pregunta de Isaac: "¿y qué pasa si lo corremos sin homografía?".
+Respuesta implementada en `scratchpad/cal_permisiva.py`: una cal cuyo
+polígono es el CUADRO COMPLETO. Respeta la convención real del repo
+(H mapea imagen→topdown px = metros×ppm, `court_constants.canonical_corners`)
+⇒ pasa el gate geométrico con **reproyección 0.00 px**.
+
+**segA de Hormigas, antes y después:**
+
+| | cal rota | cal permisiva |
+|---|---|---|
+| detección de balón | 84.3% | **97.4%** |
+| jugadoras seguidas | **0** | **117** |
+| rechazos fuera_roi | 39,593 | **0** |
+| quality_score | 20 | 52 |
+| toques | — | **605** (295 con jugadora) |
+| touch_rallies | — | **40** |
+
+Hallazgo colateral: el polígono roto **también se comía balón** (+13
+puntos al quitarlo).
+
+**Lo que SÍ se pierde**: los `rallies` del scouting colapsan a uno solo
+(687 s) porque dependen de la geometría para saber cuándo el balón está
+en juego. Los `touch_rallies` NO — se agrupan por tiempo entre toques y
+recuperaron los 40 puntos del set.
+
+**Regla dura**: estos runs llevan `_sin_geometria: true` y su manifiesto
+va aparte (`scratchpad/manifiesto_cosecha.jsonl`). Sirven para cosechar
+ventanas de entrenamiento; **NO se ingieren a LUCIA** ni se usan para
+zonas/distancias. Y como la parte cara (detección+tracking) es
+independiente de la geometría, se puede re-proyectar después si aparece
+una cal buena, sin repetir el run.
+
+**Diagnóstico de por qué segA/segB estaban rotos** (no era cal vieja):
+sus `marked_points` no incluyen las esquinas cercanas de la cancha, así
+que la homografía extrapola y manda una esquina a 500 px fuera del
+cuadro. ORB confirmó que la cal SÍ está alineada con el video (1,369
+inliers) y el relevo desde segE tampoco lo cura. Fix real: re-marcar con
+MIRA incluyendo las dos esquinas cercanas.
