@@ -37,7 +37,9 @@ sys.stdout.reconfigure(encoding="utf-8")
 RAIZ = Path(r"C:\Users\isaac\CLARA")
 FRAMES = RAIZ / "dataset_gemma" / "frames"
 BUNDLE = RAIZ / "dataset_gemma" / "alba_v2_bundle.zip"
-SEMILLAS = RAIZ / "dataset_gemma" / "semillas_acuerdo.jsonl"
+import os as _os0
+SEMILLAS = RAIZ / "dataset_gemma" / _os0.environ.get(
+    "SANITY_SEMILLAS", "semillas_acuerdo.jsonl")
 
 # Los frames sueltos se borraron para liberar disco (2026-08-02): si no
 # están, se leen directo del bundle (sin desempacar 3.7 GB).
@@ -46,15 +48,53 @@ _ZIP = zipfile.ZipFile(BUNDLE) if (BUNDLE.exists()
                                    and not FRAMES.exists()) else None
 
 
+def _completas_en_zip():
+    """Ventanas con LAS 12 imágenes. Contar sólo el id no basta: hay
+    ventanas a medias en el bundle y el examen reventó de madrugada con
+    KeyError en f0.jpg de scout_113312_v2_t160."""
+    cuenta = Counter()
+    for n in _ZIP.namelist():
+        p = n.split("/")
+        if len(p) == 3 and p[0] == "frames" and p[2].endswith(".jpg"):
+            cuenta[p[1]] += 1
+    return {w for w, c in cuenta.items() if c >= 12}
+
+
+_EN_ZIP = _completas_en_zip() if _ZIP is not None else None
+
+
+def hay_frames(wid):
+    """El bundle no trae TODAS las semillas (las 'poor' y las del hueco
+    temporal del split quedaron fuera). Sin esto, el examen revienta a
+    media corrida en vez de saltarlas."""
+    if _EN_ZIP is not None:
+        return wid in _EN_ZIP
+    return all((FRAMES / wid / f"f{i}.jpg").exists() for i in range(12))
+
+
 def leer_frame(wid, i):
     if _ZIP is not None:
         return _ZIP.read(f"frames/{wid}/f{i}.jpg")
     return (FRAMES / wid / f"f{i}.jpg").read_bytes()
-URL = "http://localhost:1234/v1/chat/completions"
+# Carril configurable (2026-08-03): local (LM Studio) o nube. La nube
+# corre en minutos lo que la lap tarda horas; la local mide la config de
+# despliegue REAL (Q4). Correr ambas mide el costo de la cuantización.
+import os as _os2
+URL = _os2.environ.get("SANITY_URL",
+                       "http://localhost:1234/v1/chat/completions")
+_APIKEY = _os2.environ.get("SANITY_KEY")
+if _APIKEY and _APIKEY.startswith("$"):      # nombre de variable de entorno
+    _APIKEY = _os2.environ.get(_APIKEY[1:])
+MAXTOK = int(_os2.environ.get("SANITY_MAXTOK", "2000"))
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "google/gemma-4-12b-qat"
 LIMIT = int(sys.argv[sys.argv.index("--limit") + 1]) \
     if "--limit" in sys.argv else 0
-_slug = MODEL.split("/")[-1]
+RAZONA = _os2.environ.get("SANITY_RAZONA") == "1"
+# La vara va en el nombre: mezclar notas de la vara chica (93) con las de
+# la grande (301) en el mismo archivo sería comparar exámenes distintos.
+_VARA = "_v2" if "_v2" in SEMILLAS.name else ""
+_slug = (MODEL.split("/")[-1] + ("_nube" if "localhost" not in URL else "")
+         + ("_r" if RAZONA else "") + _VARA)
 SALIDA = RAIZ / "dataset_gemma" / f"sanity_a_{_slug}.jsonl"
 
 
@@ -80,27 +120,57 @@ def verdad_consenso():
     return verdad
 
 
+_GASTO = [0.0]   # dólares acumulados (solo lo reporta OpenRouter)
+
+
 def juzgar(wid, reintentos=2):
     contenido = [{"type": "text", "text": PROMPT_V3}]
     for i in range(12):
         b64 = base64.b64encode(leer_frame(wid, i)).decode()
         contenido.append({"type": "image_url", "image_url": {
             "url": f"data:image/jpeg;base64,{b64}"}})
-    payload = json.dumps({
-        # 2000: Gemma piensa con <thought> — 400 la asfixiaba a media
-        # idea (mismo bug MiMo-300 de la fábrica)
-        "model": MODEL, "max_tokens": 2000, "temperature": 1.0,
+    cuerpo = {
+        # Los razonadores piensan ANTES de contestar: si el presupuesto
+        # se acaba a media idea, content vuelve vacío (Gemma con
+        # <thought> a 400; qwen3.5-9b quemó 1733 tokens de reasoning y
+        # devolvió '' a 2000). Es el mismo bug MiMo-300 de la fábrica.
+        "model": MODEL, "max_tokens": MAXTOK, "temperature": 1.0,
         "messages": [{"role": "user", "content": contenido}],
-    }).encode()
+    }
+    if "openrouter" in URL:
+        # Son caras de menores: OpenRouter es un broker, así que se le
+        # prohíbe enrutar a proveedores que guarden o entrenen con lo
+        # que reciben. Sin esto la nube barata sale cara en otra moneda.
+        cuerpo["provider"] = {"data_collection": "deny"}
+        cuerpo["usage"] = {"include": True}
+    # El pensamiento NO es un lujo: medido en las mismas 52 ventanas,
+    # qwen3.5-9b da F1 0.81 razonando y 0.44 amordazado. Pero Alba tiene
+    # que contestar DIRECTO para ser filtro, así que el baseline honesto
+    # contra el que se juzga un fine-tune es el AMORDAZADO. Vale para
+    # nube y para local (LM Studio también respeta chat_template_kwargs).
+    if not RAZONA:
+        if "openrouter" in URL:
+            cuerpo["reasoning"] = {"enabled": False}
+        cuerpo["chat_template_kwargs"] = {"enable_thinking": False}
+    payload = json.dumps(cuerpo).encode()
     for _ in range(reintentos):
+        cab = {"Content-Type": "application/json"}
+        if _APIKEY:
+            cab["Authorization"] = f"Bearer {_APIKEY}"
         req = urllib.request.Request(
-            URL, data=payload, method="POST",
-            headers={"Content-Type": "application/json"})
+            URL, data=payload, method="POST", headers=cab)
         t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=1800) as r:
                 d = json.loads(r.read())
-            texto = d["choices"][0]["message"]["content"] or ""
+            _GASTO[0] += float((d.get("usage") or {}).get("cost") or 0.0)
+            ch = d["choices"][0]
+            texto = ch["message"].get("content") or ""
+            # Sin esto, un truncado se reporta como "parse" y parece que
+            # la alumna no sabe contestar, cuando el error es MÍO.
+            if not texto.strip() and ch.get("finish_reason") == "length":
+                return None, round(time.time() - t0, 1), \
+                    f"trunco@{MAXTOK}tok"
             return texto, round(time.time() - t0, 1), None
         except Exception as e:
             err = f"{type(e).__name__}: {str(e)[:80]}"
@@ -109,7 +179,10 @@ def juzgar(wid, reintentos=2):
 
 def main():
     verdad = verdad_consenso()
-    print(f"consenso gem-qwen: {len(verdad)} ventanas · "
+    n0 = len(verdad)
+    verdad = {w: v for w, v in verdad.items() if hay_frames(w)}
+    print(f"consenso gem-qwen: {len(verdad)} ventanas "
+          f"(de {n0}; {n0-len(verdad)} sin frames en el bundle) · "
           f"{dict(Counter(verdad.values()))}")
     hechas = set()
     if SALIDA.exists():
@@ -118,9 +191,14 @@ def main():
                 j = json.loads(x)
                 if not j.get("error"):
                     hechas.add(j["id"])
-    pend = sorted(w for w in verdad if w not in hechas)
+    # LIMIT define un SUBCONJUNTO FIJO (las primeras N de la vara
+    # ordenada), no "las primeras N que me faltan". Si se aplicara a lo
+    # pendiente, un brazo que ya lleva 3 hechas tomaría las ventanas
+    # 4..103 y el otro las 1..100: dejaría de ser un careo pareado.
+    todas = sorted(verdad)
     if LIMIT:
-        pend = pend[:LIMIT]
+        todas = todas[:LIMIT]
+    pend = [w for w in todas if w not in hechas]
     print(f"[{MODEL}] por juzgar: {len(pend)}")
     with SALIDA.open("a", encoding="utf-8") as fh:
         for k, wid in enumerate(pend, 1):
