@@ -1,0 +1,40 @@
+{
+  "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+  "frames": 200,
+  "nivel": "real",
+  "perfil": {
+    "mediana": 0.0,
+    "p95": 2.861812178288407,
+    "max": 5.0
+  },
+  "brazos": [
+    {
+      "nombre": "ESTABLE  deshake OFF",
+      "ok": 185,
+      "tot": 185,
+      "fuera": 0,
+      "seg": 53.9
+    },
+    {
+      "nombre": "ESTABLE  deshake ON ",
+      "ok": 173,
+      "tot": 185,
+      "fuera": 0,
+      "seg": 67.5
+    },
+    {
+      "nombre": "MOVIDO   deshake OFF",
+      "ok": 49,
+      "tot": 185,
+      "fuera": 0,
+      "seg": 43.4
+    },
+    {
+      "nombre": "MOVIDO   deshake ON ",
+      "ok": 90,
+      "tot": 185,
+      "fuera": 0,
+      "seg": 58.9
+    }
+  ]
+}

@@ -42,7 +42,10 @@ def medir(ruta):
                 break
             g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
             g = cv2.resize(g, (0, 0), fx=ESCALA, fy=ESCALA).astype(np.float32)
-            if prev is not None:
+            # Hay videos que cambian de resolución a media reproducción
+            # (nac_183WwxRkPW): comparar tamaños distintos revienta
+            # phaseCorrelate. Se salta el par y se reancla.
+            if prev is not None and prev.shape == g.shape:
                 (dx, dy), _ = cv2.phaseCorrelate(prev, g)
                 desplaz.append(((dx ** 2 + dy ** 2) ** 0.5) / ESCALA)
             prev = g
