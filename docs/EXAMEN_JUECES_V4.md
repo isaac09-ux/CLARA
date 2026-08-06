@@ -110,6 +110,7 @@ spot-checks de Isaac. Nadie asciende sin su jornada real.
 | 8 | gemini-3.1-flash-lite | 8 | 6 | 14 | Ex-descubridor de suaves (mimo lo supera 10>8 a $0) + maratonista |
 | 9 | glm-5.2 | 0 | 11 | 11 | Máquina-de-NO en visión; en TEXTO genera bien (careo 07-29) |
 | 10 | qwen3.6-flash | 3 | 4 | 7 | Lector OCR candidato; resistencia ROTA |
+| 11 | deepseek-v4-flash-0731 | 2 | 15 | 17 | **Máquina-de-NO en visión** (recall 12% sobre 17 play, vara v2, 08-04). Rápido (4-9 s) y gratis en el Token Plan, pero ciego para toques. Mismo cajón que glm-5.2 |
 | — | kimi-k3 | — | — | mudo | Sin ficha de visión (no pasa R1); TITULAR de refutador/QA en texto |
 | ref | *azar / apostadores* | — | — | *11* | — |
 
