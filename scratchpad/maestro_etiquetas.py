@@ -20,7 +20,11 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 RAIZ = Path(r"C:\Users\isaac\CLARA")
-FRAMES = RAIZ / "dataset_gemma" / "frames"
+# AULA_FRAMES (2026-08-03): la cosecha de rescate vive en su propia
+# carpeta para no mezclarse con el corpus congelado de la ola.
+import os as _os
+FRAMES = Path(_os.environ.get("AULA_FRAMES",
+                              RAIZ / "dataset_gemma" / "frames"))
 # Fábrica multi-maestro (Isaac 2026-07-30): TODO por env — un script,
 # N lanzamientos. Partición determinista md5(id) % N_PART.
 import os
@@ -124,10 +128,20 @@ import hashlib
 # de salida para jamás duplicar trabajo entre maestros.
 PARTITION = int(os.environ.get("AULA_PART", "0"))
 N_PART = int(os.environ.get("AULA_NPART", "4"))
-_TODAS = ["etiquetas_maestro.jsonl", "etiquetas_maestro_b.jsonl",
-          "etiquetas_qwen_paralelo.jsonl", "etiquetas_mimo_paralelo.jsonl"]
-OTRAS_SALIDAS = [RAIZ / "dataset_gemma" / f for f in _TODAS
-                 if (RAIZ / "dataset_gemma" / f) != SALIDA]
+# Glob en vez de lista fija (2026-08-03): con la lista hardcodeada, dar
+# a cada obrero SU archivo lo volvía ciego al trabajo de los demás y se
+# duplicaba la cosecha. Se re-globa en CADA ronda porque los obreros
+# hermanos crean sus archivos después de que este arrancó.
+# AULA_GRUPO acota qué archivos cuentan como "ya hecho". Por defecto
+# TODOS: dos maestros no repiten trabajo. Pero para fabricar consenso
+# (2º lector sobre lo que otro ya vio) hay que acotarlo al grupo propio,
+# o el aula ve la etiqueta de gemini y se salta justo lo que debe rehacer.
+_GRUPO = os.environ.get("AULA_GRUPO", "etiquetas_*")
+
+
+def otras_salidas():
+    return sorted(f for f in (RAIZ / "dataset_gemma").glob(f"{_GRUPO}.jsonl")
+                  if f != SALIDA)
 
 
 def _mitad(nombre):
@@ -136,11 +150,16 @@ def _mitad(nombre):
 
 def _pendientes():
     hechas = set()
-    for f in [SALIDA] + OTRAS_SALIDAS:
+    for f in [SALIDA] + otras_salidas():
         if f.exists():
             for x in f.read_text(encoding="utf-8").splitlines():
                 if x.strip():
-                    hechas.add(json.loads(x)["id"])
+                    try:
+                        hechas.add(json.loads(x)["id"])
+                    except Exception:
+                        # línea a medio escribir por un obrero hermano:
+                        # se ignora esta ronda, no se tumba el obrero
+                        pass
     packs = sorted(d for d in FRAMES.iterdir()
                    if d.is_dir() and (d / "f11.jpg").exists())
     return [d for d in packs
