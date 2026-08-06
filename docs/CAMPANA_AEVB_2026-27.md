@@ -22,6 +22,19 @@ multiplica los resultados" — también aplica a humano+máquina.
 | 13 | May 15-16 / 22-23 | Copa Dorados y Adelitas (sala) | Chihuahua |
 | 14 | Jun 5-6 | Copa Estatal (**PLAYA**) | Chihuahua |
 
+## Addendum: póster ABA Volleyball 2026 (Isaac, 2026-08-06)
+
+ABA (@aba_volleyball, el organizador de las copas de sala) publicó su
+calendario propio de 5 competencias. Cruce contra la tabla de arriba:
+
+- Copa Belén, Copa Cuauhtémoc y Copa Lobos: **coinciden** fecha y sede.
+- **Copa Torreón, Sep 18-20, Torreón (Coahuila)**: NO estaba en el
+  calendario AEVB. Es el fin de semana siguiente a Copa Belén —
+  back-to-back y fuera del estado. Pendiente: decidir si entra a la
+  campaña (viaje) o solo si llegan videos por relevo.
+- **Dic 12-13 figura como "Copa Sakura"** donde AEVB decía "Copa UACH".
+  Mismo fin de semana, misma sede: probable renombre, sin confirmar.
+
 ## Lectura estratégica
 
 - **Cadencia mensual** = el volante longitudinal de LUCIA: los rivales se
