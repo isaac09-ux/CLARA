@@ -90,11 +90,22 @@ MODEL = sys.argv[1] if len(sys.argv) > 1 else "google/gemma-4-12b-qat"
 LIMIT = int(sys.argv[sys.argv.index("--limit") + 1]) \
     if "--limit" in sys.argv else 0
 RAZONA = _os2.environ.get("SANITY_RAZONA") == "1"
+# Variantes de formulación (2026-08-06, curiosidad de Isaac: ¿el formato
+# del prompt que recomienda cada casa cambia el resultado?):
+#   SANITY_ORDEN=imgs_primero -> imágenes antes del texto (los ejemplos
+#     de Model Studio ponen el texto DESPUÉS de las imágenes)
+#   SANITY_VIDEO=1 -> las 12 imágenes como UN item {"type":"video",
+#     "fps":4} (el formato nativo de frames de la doc de Aliyun; fps=4
+#     porque la ventana son 12 frames en ~3 s)
+ORDEN = _os2.environ.get("SANITY_ORDEN", "texto_primero")
+VIDEO = _os2.environ.get("SANITY_VIDEO") == "1"
 # La vara va en el nombre: mezclar notas de la vara chica (93) con las de
 # la grande (301) en el mismo archivo sería comparar exámenes distintos.
 _VARA = "_v2" if "_v2" in SEMILLAS.name else ""
 _slug = (MODEL.split("/")[-1] + ("_nube" if "localhost" not in URL else "")
-         + ("_r" if RAZONA else "") + _VARA)
+         + ("_r" if RAZONA else "") + _VARA
+         + ("_vid" if VIDEO else "")
+         + ("_ip" if ORDEN == "imgs_primero" else ""))
 SALIDA = RAIZ / "dataset_gemma" / f"sanity_a_{_slug}.jsonl"
 
 
@@ -124,11 +135,20 @@ _GASTO = [0.0]   # dólares acumulados (solo lo reporta OpenRouter)
 
 
 def juzgar(wid, reintentos=2):
-    contenido = [{"type": "text", "text": PROMPT_V3}]
-    for i in range(12):
-        b64 = base64.b64encode(leer_frame(wid, i)).decode()
-        contenido.append({"type": "image_url", "image_url": {
-            "url": f"data:image/jpeg;base64,{b64}"}})
+    uris = [f"data:image/jpeg;base64,"
+            f"{base64.b64encode(leer_frame(wid, i)).decode()}"
+            for i in range(12)]
+    if VIDEO:
+        # formato nativo de frames (doc Aliyun): video primero, texto
+        # después, igual que su ejemplo oficial
+        contenido = [{"type": "video", "video": uris, "fps": 4},
+                     {"type": "text", "text": PROMPT_V3}]
+    elif ORDEN == "imgs_primero":
+        contenido = [{"type": "image_url", "image_url": {"url": u}}
+                     for u in uris] + [{"type": "text", "text": PROMPT_V3}]
+    else:
+        contenido = [{"type": "text", "text": PROMPT_V3}] + \
+            [{"type": "image_url", "image_url": {"url": u}} for u in uris]
     cuerpo = {
         # Los razonadores piensan ANTES de contestar: si el presupuesto
         # se acaba a media idea, content vuelve vacío (Gemma con

@@ -111,6 +111,7 @@ spot-checks de Isaac. Nadie asciende sin su jornada real.
 | 9 | glm-5.2 | 0 | 11 | 11 | Máquina-de-NO en visión; en TEXTO genera bien (careo 07-29) |
 | 10 | qwen3.6-flash | 3 | 4 | 7 | Lector OCR candidato; resistencia ROTA |
 | 11 | deepseek-v4-flash-0731 | 2 | 15 | 17 | **Máquina-de-NO en visión** (recall 12% sobre 17 play, vara v2, 08-04). Rápido (4-9 s) y gratis en el Token Plan, pero ciego para toques. Mismo cajón que glm-5.2 |
+| 12 | **qwen3.7-plus** (08-06) | — | — | v. nota | **DESCUBRIDOR candidato**: vara v2 COMPLETA (301): acierto 93% · **R(play) 1.00 (83/83, cero perdidos)** · P 0.83 · F1 0.91 — el mejor F1 medido en esa vara · 0 errores de API en 301 · mediana ~40 s (maratonista) · $0 en el Token Plan. Cautela: la verdad es consenso gemini+qwen3.8 (pariente) — falta R2 humana y R5 (flip) para silla en esta tabla |
 | — | kimi-k3 | — | — | mudo | Sin ficha de visión (no pasa R1); TITULAR de refutador/QA en texto |
 | ref | *azar / apostadores* | — | — | *11* | — |
 
@@ -118,6 +119,29 @@ Notas de método: n=22 → ±2 pts es ruido; thinking NO mejora en frames
 (medido 3×); el handicap frames-vs-video es TEMPORAL (~4-6 pts), no de
 resolución. La corona vieja del 3.1 ("22/22") era artefacto de la
 pregunta literal + verdad-del-detector podrida (8/15 controles chatarra).
+
+### ¿El formato de prompt de cada casa cambia el examen? (medido 08-06)
+
+Curiosidad de Isaac: se releyeron las guías oficiales (Model Studio,
+Gemini docs, MiMo docs) y se corrió el careo pareado en qwen3.7-plus,
+mismas 60 ventanas (25 play), tres formulaciones:
+
+| formato | acierto | P | R | F1 | lat med |
+|---|---|---|---|---|---|
+| texto-primero *(el nuestro)* | 95% | 0.89 | 1.00 | 0.94 | 66 s |
+| imgs-primero *(estilo doc Qwen)* | 92% | 0.83 | 1.00 | 0.91 | 56 s |
+| video+fps=4 *(nativo Aliyun)* | 88% | 0.81 | 1.00 | 0.89 | **22 s** |
+
+Con n=60 los deltas de calidad son ruido de vara chica — la conclusión
+firme es que **las recetas de fábrica NO mejoran nada** (los desacuerdos
+son falsos `play` de las variantes). La joya es otra: **el formato video
+es 3× más rápido**. Candidato para la FÁBRICA de etiquetas (si le
+mantiene la calidad a qwen3.8-max en muestra grande, la producción se
+triplica a $0), no para el juez. Gemini: su doc pide texto-antes-de-la-
+imagen (ya lo hacemos) y `response_format` con schema (NO lo usamos —
+candidato anti-mudez cuando haya crédito). MiMo: sin guía oficial de
+formulación. Variantes en `sanity_empleo_a.py` (`SANITY_VIDEO`,
+`SANITY_ORDEN`).
 
 ## Anexo: fichas de candidatos SOLO-TEXTO (R6 sin pasar por R2)
 
