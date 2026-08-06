@@ -113,3 +113,9 @@ scratchpad/hojas_contacto/
 scratchpad/triage_cel/
 scratchpad/clips_sonoros/
 *.gguf
+
+# 2026-08-06: binarios locales que jamas se versionan
+mobileclip_blt.ts
+scratchpad/cloudflared.exe
+scratchpad/llamacpp/
+scratchpad/cf_tunnel.log.viejo
