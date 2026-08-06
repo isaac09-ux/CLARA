@@ -168,7 +168,9 @@ BASE   = 'unsloth/Qwen3-VL-8B-Instruct'
 SALIDA = '/content/drive/MyDrive/CLARA/alba_v3_ckpt'
 CKPT   = ''            # ruta a un checkpoint ya entrenado, para SOLO evaluar
 
-BUNDLE_BYTES = 3766961038
+# bundle v4 (2026-08-06) = v2 + cosecha segA/segB: 805 ventanas detras a
+# TRAIN (su video ya era de train; val/test byte-idénticos a v2).
+BUNDLE_BYTES = 4428751122
 TUNEL_URL    = ''      # túnel de la laptop; vacío si el zip de Drive está sano
 
 # Perillas de entrenamiento
@@ -217,7 +219,7 @@ def _desempacar(zip_path):
     !unzip -q -o "{zip_path}" -d /content/alba
 
 if not os.path.exists('/content/alba/META.json'):
-    dz = '/content/drive/MyDrive/CLARA/alba_v2_bundle.zip'
+    dz = '/content/drive/MyDrive/CLARA/alba_v4_bundle.zip'
     if os.path.exists(dz) and os.path.getsize(dz) == BUNDLE_BYTES:
         print('bundle de Drive OK, desempacando...')
         _desempacar(dz)
