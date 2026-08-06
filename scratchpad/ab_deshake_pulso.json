@@ -1,0 +1,83 @@
+[
+ {
+  "video": "nac_183WwxRkPW",
+  "frames": 1708,
+  "fps": 10.99,
+  "ancho": 360,
+  "OFF": {
+   "detecciones": 1443,
+   "vuelos_ajustados": 1,
+   "puntos_en_vuelos": 4,
+   "puntos_sueltos": 1439,
+   "largo_mediano": 4.0,
+   "rms_mediano_px": 0.91,
+   "umbral_rms_px": 7.2,
+   "seg": 173.5
+  },
+  "ON": {
+   "detecciones": 1443,
+   "vuelos_ajustados": 1,
+   "puntos_en_vuelos": 4,
+   "puntos_sueltos": 1439,
+   "largo_mediano": 4.0,
+   "rms_mediano_px": 0.91,
+   "umbral_rms_px": 7.2,
+   "seg": 230.4
+  },
+  "delta_puntos_en_vuelos": 0
+ },
+ {
+  "video": "nac_1DGcSLrvQR",
+  "frames": 3043,
+  "fps": 30.0,
+  "ancho": 1920,
+  "OFF": {
+   "detecciones": 2884,
+   "vuelos_ajustados": 3,
+   "puntos_en_vuelos": 14,
+   "puntos_sueltos": 2870,
+   "largo_mediano": 5.0,
+   "rms_mediano_px": 2.68,
+   "umbral_rms_px": 38.4,
+   "seg": 345.3
+  },
+  "ON": {
+   "detecciones": 2868,
+   "vuelos_ajustados": 4,
+   "puntos_en_vuelos": 18,
+   "puntos_sueltos": 2850,
+   "largo_mediano": 4.5,
+   "rms_mediano_px": 2.33,
+   "umbral_rms_px": 38.4,
+   "seg": 523.0
+  },
+  "delta_puntos_en_vuelos": 4
+ },
+ {
+  "video": "nac_1Epgo9vjtX",
+  "frames": 3043,
+  "fps": 30.0,
+  "ancho": 1920,
+  "OFF": {
+   "detecciones": 2978,
+   "vuelos_ajustados": 0,
+   "puntos_en_vuelos": 0,
+   "puntos_sueltos": 2978,
+   "largo_mediano": 0.0,
+   "rms_mediano_px": null,
+   "umbral_rms_px": 38.4,
+   "seg": 336.9
+  },
+  "ON": {
+   "detecciones": 2974,
+   "vuelos_ajustados": 0,
+   "puntos_en_vuelos": 0,
+   "puntos_sueltos": 2974,
+   "largo_mediano": 0.0,
+   "rms_mediano_px": null,
+   "umbral_rms_px": 38.4,
+   "seg": 531.9
+  },
+  "delta_puntos_en_vuelos": 0
+ }
+]

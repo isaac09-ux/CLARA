@@ -1,0 +1,110 @@
+[
+ {
+  "video": "nac_17jucsP8QY",
+  "frames": 3023,
+  "fps": 30.0,
+  "ancho": 1920,
+  "OFF": {
+   "detecciones": 2665,
+   "vuelos_ajustados": 0,
+   "puntos_en_vuelos": 0,
+   "puntos_sueltos": 2665,
+   "largo_mediano": 0.0,
+   "rms_mediano_px": null,
+   "umbral_rms_px": 38.4,
+   "seg": null
+  },
+  "ON": {
+   "detecciones": 2650,
+   "vuelos_ajustados": 1,
+   "puntos_en_vuelos": 4,
+   "puntos_sueltos": 2646,
+   "largo_mediano": 4.0,
+   "rms_mediano_px": 1.04,
+   "umbral_rms_px": 38.4,
+   "seg": 556.9
+  },
+  "delta_puntos_en_vuelos": 4
+ },
+ {
+  "video": "nac_14qm4ceip9T",
+  "frames": 3023,
+  "fps": 30.0,
+  "ancho": 1920,
+  "OFF": {
+   "detecciones": 2604,
+   "vuelos_ajustados": 0,
+   "puntos_en_vuelos": 0,
+   "puntos_sueltos": 2604,
+   "largo_mediano": 0.0,
+   "rms_mediano_px": null,
+   "umbral_rms_px": 38.4,
+   "seg": 340.4
+  },
+  "ON": {
+   "detecciones": 2595,
+   "vuelos_ajustados": 0,
+   "puntos_en_vuelos": 0,
+   "puntos_sueltos": 2595,
+   "largo_mediano": 0.0,
+   "rms_mediano_px": null,
+   "umbral_rms_px": 38.4,
+   "seg": 533.1
+  },
+  "delta_puntos_en_vuelos": 0
+ },
+ {
+  "video": "nac_1C1yiuYG2u",
+  "frames": 3023,
+  "fps": 30.0,
+  "ancho": 1920,
+  "OFF": {
+   "detecciones": 2548,
+   "vuelos_ajustados": 2,
+   "puntos_en_vuelos": 20,
+   "puntos_sueltos": 2528,
+   "largo_mediano": 10.0,
+   "rms_mediano_px": 3.14,
+   "umbral_rms_px": 38.4,
+   "seg": 388.4
+  },
+  "ON": {
+   "detecciones": 2568,
+   "vuelos_ajustados": 0,
+   "puntos_en_vuelos": 0,
+   "puntos_sueltos": 2568,
+   "largo_mediano": 0.0,
+   "rms_mediano_px": null,
+   "umbral_rms_px": 38.4,
+   "seg": 525.3
+  },
+  "delta_puntos_en_vuelos": -20
+ },
+ {
+  "video": "nac_1Epgo9vjtX",
+  "frames": 3023,
+  "fps": 30.0,
+  "ancho": 1920,
+  "OFF": {
+   "detecciones": 2766,
+   "vuelos_ajustados": 3,
+   "puntos_en_vuelos": 31,
+   "puntos_sueltos": 2735,
+   "largo_mediano": 7.0,
+   "rms_mediano_px": 2.88,
+   "umbral_rms_px": 38.4,
+   "seg": 344.7
+  },
+  "ON": {
+   "detecciones": 2742,
+   "vuelos_ajustados": 2,
+   "puntos_en_vuelos": 24,
+   "puntos_sueltos": 2718,
+   "largo_mediano": 12.0,
+   "rms_mediano_px": 18.3,
+   "umbral_rms_px": 38.4,
+   "seg": 536.9
+  },
+  "delta_puntos_en_vuelos": -7
+ }
+]

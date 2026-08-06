@@ -130,5 +130,49 @@ apenas 5% de las correcciones se disparan, contra 56% en movido.
 - **Sin motion blur de obturador.** Una cámara real que panea rápido SÍ
   desenfoca por tiempo de exposición. Eso no se simula, y el deshake no
   lo puede arreglar.
-- **Falta el pareado en material a pulso real** (el corpus `nac_`), donde
-  no hay verdad pero sí se pueden comparar tracks coherentes.
+- ~~Falta el pareado en material a pulso real~~ → hecho 2026-08-06, y
+  salió NEGATIVO. Sigue abajo.
+
+## El pareado real (2026-08-06): el +22.2 sintético NO transfiere
+
+`scratchpad/ab_deshake_pulso.py` — 7 segmentos de 6 videos `nac_` a
+pulso (~100 s c/u), OFF vs ON sobre LOS MISMOS frames, sin verdad. La
+métrica (declarada antes de correr): **puntos explicados por vuelos
+parabólicos** (`ball_trajectory._segment_flights`, residual ≤2% del
+ancho — la gravedad como regla). Crudos re-puntuables en
+`scratchpad/deshake_pulso_tmp/` y resúmenes en `ab_deshake_pulso*.json`.
+
+| corte de confianza | OFF | ON | delta |
+|---|---|---|---|
+| ≥0.7 | 641 | 655 | +2% (ruido) |
+| ≥0.8 | 1559 | **1366** | **−12%** |
+
+Solo **1 de 7 segmentos mejora** (+33) — y es el MÁS quieto (ego-motion
+p95 0.48 px). Los más movidos (p95 5.2 y 12.9 px, medidos con
+`medir_egomotion.py`) EMPEORAN (−49, −12). La correlación va al revés de
+la hipótesis "enciéndelo a pulso". Costo: 1.55× de tiempo.
+
+Tres mecanismos, los tres ya anunciados por el estudio sintético:
+
+1. **La banda replicada existe en producción.** El sintético esquivó el
+   artefacto #2 moviendo un recorte dentro del frame grande; producción
+   (`_trasladar`) no tiene frame grande y rellena bordes replicando. Con
+   pans reales de 5-29 px esa banda móvil compite con el argmax — el
+   propio estudio la midió como falso +19.6 cuando la tuvo.
+2. **El pan real trae motion blur de obturador**, y alinear frames
+   borrosos no restaura un balón de 3-5 px (caveat declarado desde el
+   día uno).
+3. **El corpus `nac_` casi no tiembla**: mediana 0.12-0.39 px por frame.
+   Es paneo intencional con ráfagas, no jitter — y en piso quieto las
+   correcciones de ±1 px son el ruido que ya conocíamos (−6 en estable).
+
+Bonus: en video de 360 px de ancho el deshake es **no-op exacto** (todo
+desplazamiento redondea a 0). El régimen chico ni lo ve.
+
+**Recomendación operativa (actualizada)**: la palanca queda en el código,
+opt-in, default apagado — pero **NO se enciende en `nac_` ni en material
+de gradas real**. Su único caso probado sigue siendo el sintético:
+jitter sin blur y sin bordes inventados, que en cancha no existe. El
+protocolo S24U en trípode era y sigue siendo la respuesta correcta. Si
+algún día se quiere rescatar la palanca, el experimento dice dónde:
+bordes con escena real (recorte, como el sintético) y un gate por blur.
