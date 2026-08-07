@@ -134,14 +134,22 @@ mismas 60 ventanas (25 play), tres formulaciones:
 
 Con n=60 los deltas de calidad son ruido de vara chica — la conclusión
 firme es que **las recetas de fábrica NO mejoran nada** (los desacuerdos
-son falsos `play` de las variantes). La joya es otra: **el formato video
-es 3× más rápido**. Candidato para la FÁBRICA de etiquetas (si le
-mantiene la calidad a qwen3.8-max en muestra grande, la producción se
-triplica a $0), no para el juez. Gemini: su doc pide texto-antes-de-la-
-imagen (ya lo hacemos) y `response_format` con schema (NO lo usamos —
+son falsos `play` de las variantes). Gemini: su doc pide texto-antes-de-
+la-imagen (ya lo hacemos) y `response_format` con schema (NO lo usamos —
 candidato anti-mudez cuando haya crédito). MiMo: sin guía oficial de
 formulación. Variantes en `sanity_empleo_a.py` (`SANITY_VIDEO`,
 `SANITY_ORDEN`).
+
+**Y el formato video para la FÁBRICA: probado y RECHAZADO (08-06).**
+Careo de auto-acuerdo en el maestro (qwen3.8-max, mismas 60 ventanas,
+mismas palabras, stills vs `{"type":"video","fps":4}`): 5.9× más rápido
+(47 s vs 277 s mediana), auto-acuerdo 93% — pero **los 4 flips son
+todos `play`→`none` y los 4 eran play REALES según el consenso**. El
+empaque rápido tira justo la mercancía escasa que la fábrica busca.
+Bonus metodológico: el mismo formato hizo al 3.7-plus gritar play de
+más y al 3.8-max callar plays de verdad — cada modelo reacciona
+distinto al empaque; no hay receta transferible. La fábrica se queda
+en stills.
 
 ## Anexo: fichas de candidatos SOLO-TEXTO (R6 sin pasar por R2)
 
