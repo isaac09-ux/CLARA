@@ -140,6 +140,19 @@ candidato anti-mudez cuando haya crédito). MiMo: sin guía oficial de
 formulación. Variantes en `sanity_empleo_a.py` (`SANITY_VIDEO`,
 `SANITY_ORDEN`).
 
+**Manual Gemini para el próximo examen (docs leídos 08-07, sin crédito
+aún):** (1) video nativo muestrea a **1 FPS fijo** — su propia doc
+advierte pérdida en acción rápida; para ventanas de 3 s nuestros 12
+stills dan 4× más frames: el diseño del examen queda validado. (2) El
+orden del texto cambia por modalidad: imágenes→texto ANTES (ya lo
+hacemos), video→texto DESPUÉS y un solo video por request. (3)
+`response_format` con schema y **enums** = JSON garantizado — nuestro
+contrato es enum puro; probar 5 ventanas en el endpoint compat al
+recargar, luego careo 60 pareado en el titular. (4) `media_resolution`
+(66 vs 258 tokens/frame, línea Gemini 3) — palanca sin medir. Rumores
+08-07: 3.7 Flash en preparación (la línea rápida de Google), 3.5 Pro
+atrasado otra vez — al 3.7 le toca examen v4 de estreno con este manual.
+
 **Y el formato video para la FÁBRICA: probado y RECHAZADO (08-06).**
 Careo de auto-acuerdo en el maestro (qwen3.8-max, mismas 60 ventanas,
 mismas palabras, stills vs `{"type":"video","fps":4}`): 5.9× más rápido
