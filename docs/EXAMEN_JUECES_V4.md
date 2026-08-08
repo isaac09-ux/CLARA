@@ -112,6 +112,7 @@ spot-checks de Isaac. Nadie asciende sin su jornada real.
 | 10 | qwen3.6-flash | 3 | 4 | 7 | Lector OCR candidato; resistencia ROTA |
 | 11 | deepseek-v4-flash-0731 | 2 | 15 | 17 | **Máquina-de-NO en visión** (recall 12% sobre 17 play, vara v2, 08-04). Rápido (4-9 s) y gratis en el Token Plan, pero ciego para toques. Mismo cajón que glm-5.2 |
 | 12 | **qwen3.7-plus** (08-06) | — | — | v. nota | **DESCUBRIDOR candidato**: vara v2 COMPLETA (301): acierto 93% · **R(play) 1.00 (83/83, cero perdidos)** · P 0.83 · F1 0.91 — el mejor F1 medido en esa vara · 0 errores de API en 301 · mediana ~40 s (maratonista) · $0 en el Token Plan. Cautela: la verdad es consenso gemini+qwen3.8 (pariente) — falta R2 humana y R5 (flip) para silla en esta tabla |
+| 13 | muse-spark-1.2 (08-07) | 3 | 11 | 14 | **Portero, no juez**: CHATARRA perfecta pero sens 3/11 en frames y 6/15 en VIDEO (su cancha nativa) vs 14/15 del titular en los MISMOS clips — top-10 del Arena mundial, reprobado aquí (confirmación #10 de careo-no-fama). Geo-candado muerto (key MX de Isaac, developer.meta.com); tokenizador frugal (3.8k/12 frames vs 18.6k de Gemini); ancla frames espontáneamente ("entre los fotogramas 8-10"). Queda: posible careo de ESCUCHA (audio nativo, eje aparte) — bajo, cuesta dinero |
 | — | kimi-k3 | — | — | mudo | Sin ficha de visión (no pasa R1); TITULAR de refutador/QA en texto |
 | ref | *azar / apostadores* | — | — | *11* | — |
 
