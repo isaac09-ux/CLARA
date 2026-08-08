@@ -175,6 +175,14 @@ para nuestros frames:**
   es remar contra su entrenamiento.
 - Higiene que ya cumplimos: imágenes nítidas, bien rotadas, texto antes
   de las imágenes.
+- **Esfuerzo/thinking**: flash-lite default `minimal`, 3.6-flash default
+  `medium` (niveles minimal/low/medium/high). La guía oficial dice
+  **"minimal o low para clasificación"** — nuestro examen es
+  clasificación pura, y coincide con nuestro triple careo ("thinking NO
+  mejora en frames"). El max/xhigh de los leaderboards es para tareas
+  agénticas, no para jueces de toque. Prueba pendiente al examinar
+  3.6/3.7: `minimal` vs su default, pareado — si empata, el sucesor
+  sale más barato que su propia config de fábrica.
 
 **Y el formato video para la FÁBRICA: probado y RECHAZADO (08-06).**
 Careo de auto-acuerdo en el maestro (qwen3.8-max, mismas 60 ventanas,
