@@ -153,6 +153,29 @@ recargar, luego careo 60 pareado en el titular. (4) `media_resolution`
 08-07: 3.7 Flash en preparación (la línea rápida de Google), 3.5 Pro
 atrasado otra vez — al 3.7 le toca examen v4 de estreno con este manual.
 
+**Manual Gemini de IMÁGENES (docs leídos 08-07) — con la cuenta hecha
+para nuestros frames:**
+
+- **Tokenización por teselas**: imagen ≤384×384 = 258 tokens planos;
+  más grande se parte en teselas de 768×768 a 258 c/u. Nuestros frames
+  de 960×540 (CAREO_SCALE=960) = **6 teselas = 1,548 tokens por frame →
+  ~18.6k tokens de visión por ventana de 12**. El acantilado de costo
+  está en 384 px (6× más barato) — pero un balón de 3-5 px a 960 queda
+  de ~2 px a 384: NO bajar sin careo pareado que lo pruebe.
+- **Límite request inline base64: 20 MB** — nuestras 12 JPEG ≈ 2.5 MB,
+  vamos holgados. Formatos: PNG/JPEG/WEBP/HEIC/HEIF. Máx 3,600
+  imágenes/request (irrelevante para 12).
+- **`media_resolution` (línea Gemini 3)**: más alto = mejor lectura de
+  detalle fino (nuestro balón ES detalle fino) a más tokens/latencia.
+  Perilla obligada en el examen del 3.6/3.7: default vs high, pareado.
+- **Cajas y esquinas en formato nativo**: Gemini devuelve coordenadas
+  normalizadas a **[0,1000]** en orden `[ymin, xmin, ymax, xmax]`. Para
+  los ejes de localización (cal autónoma / esquinas propuestas / R6):
+  PEDIR en ese formato y des-escalar nosotros — pedirle píxeles crudos
+  es remar contra su entrenamiento.
+- Higiene que ya cumplimos: imágenes nítidas, bien rotadas, texto antes
+  de las imágenes.
+
 **Y el formato video para la FÁBRICA: probado y RECHAZADO (08-06).**
 Careo de auto-acuerdo en el maestro (qwen3.8-max, mismas 60 ventanas,
 mismas palabras, stills vs `{"type":"video","fps":4}`): 5.9× más rápido
