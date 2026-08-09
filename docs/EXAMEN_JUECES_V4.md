@@ -238,8 +238,65 @@ premia. (Descubierto cuando Isaac miró los frames: "no veo nada" era la
 respuesta honesta que ningún juez podía dar.)
 
 ### R5 — Consistencia
-Las mismas ventanas ×2 (orden barajado): flip-rate ≤10%. Un juez que
-cambia de opinión con el orden de los frames está adivinando.
+Las mismas ventanas ×2: flip-rate ≤10%. Un juez que cambia de opinión sin
+que cambie la evidencia está adivinando.
+
+**Corrección de método (2026-08-09): "barajar el orden" NO aplica en
+visión.** En el examen por frames cada ventana es una llamada de API
+**independiente** — no hay contexto entre ventanas, así que permutar el
+orden no cambia un solo byte del input: sería un no-op disfrazado de
+prueba. (El R5-texto de julio sí barajaba de verdad: ahí el orden dentro
+de un mismo reporte era parte del input.) El análogo honesto son **dos**
+pruebas distintas:
+
+- **(a) REPETICIÓN** — mismos frames, otra corrida → varianza de muestreo.
+- **(b) DESFASE** — los mismos 12 pasos corridos **medio paso** (0.125 s),
+  tubería `frames_careo_v2f` de `frames_desfasados.py` → robustez a *qué
+  12 fotogramas le tocaron*. Un score que no sobrevive el desfase era
+  suerte de tubería, no capacidad. Verificado que el frame desfasado cae
+  a medio camino entre los originales (dif 4.03 vs 10.1 del paso entero).
+
+Herramienta: `scratchpad/r5_analisis.py` — separa los flips que **cuestan**
+(cambian acierto contra la verdad) de los que empatan.
+
+#### Resultados R5-visión (2026-08-09, Token Plan $0)
+
+| juez | normal | repetición | desfase | flip máx | veredicto |
+|---|---|---|---|---|---|
+| **qwen3.8-max (GA)** | 20/22 | 21·20·20 (alias) | **21/22** | **4.5%** | **PASA** |
+| qwen3.7-plus | 20/22 | 17/22 | 18/22 | **22.7%** | **REPRUEBA** |
+
+- **qwen3.8-max es roca.** Cinco medidas del mismo día caen en 20-21/22.
+  Entre repetición y desfase: **0.0% de flip** — cambiarle los fotogramas
+  no le mueve un dictamen. La ÚNICA ventana que alguna vez se le mueve es
+  `control_f13488`, el toque exótico con la punta del pie — la misma que
+  obligó a corregir nuestra propia verdad. Que su inestabilidad esté
+  concentrada justo ahí es un aval, no un defecto.
+- **El alias ES el GA**: `qwen3.8-max-preview` vs `qwen3.8-max` sobre los
+  mismos frames = **0/22 flips**. Confirmado que el alias enruta a GA, y
+  que el 17/22 de julio era el modelo pre-GA.
+- **qwen3.7-plus queda fuera de la carrera**: 13.6% / 18.2% / 22.7% de
+  flip según el par, y **todos los flips cuestan**. Su 20/22 del 08-06 fue
+  un buen día, no una capacidad. Confirma la doctrina: *una corrida es
+  anécdota*.
+
+#### Lo que el R5 NO decide: la sucesión
+
+| | JUEGO | CHAT | total | mediana | p95 | costo |
+|---|---|---|---|---|---|---|
+| titular gemini-3.5-flash-lite | 7 | 11 | **18/22** | **3.2 s** | **5.3 s** | $ |
+| qwen3.8-max GA | 9-10 | 11 | **20-21/22** | 55.3 s | 141.2 s | $0 |
+
+**2.4 puntos de ventaja con σ≈2.35 es ~1σ: dentro de la banda.** Con 22
+ventanas el retador NO puede probar que es mejor — puede probar que es
+*estable* (eso ya lo hizo) y que es *gratis*. Y paga 17× en mediana y 27×
+en p95, que para portero es descalificante y para juez de reporte
+nocturno es irrelevante.
+
+**Por eso la batería tiene que crecer**: la decisión no está bloqueada por
+falta de candidato, está bloqueada por falta de *resolución*. El pool
+multi-gimnasio de 150 ventanas (`pool_bateria_nueva.py`) existe para eso.
+Sin ese instrumento, coronar sería elegir por ruido.
 
 ### R6 — Diagnóstico vocacional (eje de Isaac: "¿para qué nos sirve?")
 Nadie se descarta sin descubrir su posición. Micro-pruebas por eje, todas
