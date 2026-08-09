@@ -361,7 +361,12 @@ aburrido) queda empaquetada como juego. Encadena con el dig de la secc. 5
 
 *(Método: frames congelados vía player e inspeccionados a ojo — mismo
 protocolo que la sonda del gimnasio morado. Claims limitados a lo
-visible/audible.)*
+visible/audible. **Verificado adversarialmente 08-10**: qwen3.8-max
+describió los mismos 3 frames a ciegas y convergió en todo lo
+sustancial; única divergencia: leyó el drill 5 como "pase entre
+compañeras" —solo tuvo frames; el claim remate-vs-defensa se apoya
+además en el audio "give it/harder". Ambos observadores declararon la
+misma incertidumbre sobre el objeto en mano de la niña del frame 3.)*
 
 ---
 
