@@ -1,4 +1,4 @@
-# Examen de Jueces v4 — "La Entrevista de Trabajo"
+# Examen de Jueces v4.2 — "El Draft"
 
 Protocolo para evaluar CUALQUIER modelo de IA nuevo (visto en TikTok,
 lanzamiento, hype de código, lo que sea) contra las necesidades REALES de
@@ -9,6 +9,12 @@ sus dos ejes de cancha: diagnóstico vocacional y resistencia.
 **Doctrina**: careo, no fama. 8 confirmaciones de que el hype en un nicho
 no predice otro (Grok, Kimi, los Gemini nuevos, qwen3.8, GLM-5.2...).
 Nadie asciende sin careo ganado; nadie se descarta sin ficha de posición.
+
+**v4.2 — el examen produce un DRAFT, no un veredicto** (reforma 2026-08-09,
+detalle abajo en "## El marcador es un draft"): la pregunta deja de ser
+"¿aprueba a juez?" y pasa a ser "¿a qué puesto entra, o con qué nicho se
+archiva?". El /22 solo corona al juez titular; todo lo demás se lee por
+puesto desde una **ficha de posición automática**.
 
 ---
 
@@ -25,10 +31,113 @@ Nadie asciende sin careo ganado; nadie se descarta sin ficha de posición.
    python scratchpad/careo_grok_frames.py "<modelo>"
    python scratchpad/verdad_final_y_rescore.py v3hd
    ```
-3. Leer su total /22 contra la tabla vigente (abajo). Si promete: rondas
-   completas. Si no: ficha de posición y al archivo.
+3. El scorer emite `ficha_{modelo}.json` (posición sugerida por tier) +
+   la línea /22. Leer la **ficha**, no solo el total: la posición sale del
+   perfil (JUEGO/CHATARRA/costo/latencia), no del ranking. Si pinta en
+   algún puesto → rondas completas; si no → "archivado con nicho" (o "sin
+   nicho medido en esta batería, revisable cuando crezca").
 
 Costo típico por candidato: $0 (Token Plan) a ~$0.50 (APIs de paga).
+Embudo de 2 niveles: **criba** (R1+R2, ≤$0.25, ruteo automático por perfil)
+→ **rondas completas** (R5/R7/video/multi-gimnasio) solo para candidatos a
+silla. El 90% se resuelve en la criba, en centavos.
+
+---
+
+## El marcador es un draft (reforma v4.2, 2026-08-09)
+
+El output primario del examen NO es "aprobado/reprobado" sino una **ficha
+de posición** (`out/scout_20260712_p1/fichas_v42/ficha_{modelo}.json`,
+emitida por `verdad_final_y_rescore.py`). Doctrina de cancha: *ninguna niña
+es mala, solo está mal acomodada* — con el guardarraíl de abajo para que no
+sea trofeo de participación.
+
+**Con n=22 el board ordena TIERS, no puestos.** La banda de ruido es
+DERIVADA, no asertada: piso binomial σ=√(n·p·q) con p=0.5 → **±2.35 en /22,
+±1.66 por /11**; el IC95% de 11/22 va de ~7 a 15. El viejo "±2" subestimaba
+el ruido ~2×. La banda operativa = binomial ⊕ inestabilidad de R5 (los
+re-barajados). **Regla de recálculo**: cuando la batería crezca a n
+ventanas, la banda por columna se recalcula como √(n/2·0.25) — nunca se
+congela el ±2.
+
+### Admisión por tier (criterios en bandas, no enteros)
+
+| Tier / puesto | Criterio en batería humana | Modificador |
+|---|---|---|
+| TIER-1 juez titular | JUEGO y CHATARRA ambos claramente sobre azar (≥ 11−2σ) + careo vs titular + R5 flip ≤10% + día de prueba | — |
+| TIER-2 segundo lector / veto | CHATARRA ≥ 11−2σ, JUEGO no | caro OK (veta poco) |
+| TIER-2 portero barato | CHATARRA alta **y** $0 **y** p95 rápido | la cola (p95) filtra |
+| TIER-2 descubridor de suaves | JUEGO ≥ 11−2σ, CHATARRA no | recall es el activo |
+| R6-texto primero | ambos bajos **o** mudez alta | una sola pasada de R6 |
+
+- **Costo/latencia = MODIFICADOR, no compuerta.** ≥alto/≥alto barato+rápido
+  → portero/juez rápido; caro → track titular. Para portero importa la
+  **cola (p95)**, no la mediana.
+- **Flip ≤10% (R5)** aplica a todo puesto y también al par (ensamble).
+- **"Archivado con nicho"** = tiene puesto medido pero no silla hoy.
+  **"Sin nicho medido en esta batería, revisable cuando crezca"** = salida
+  honesta cuando el diagnóstico (UNA pasada de R6, no infinitas) no
+  encuentra puesto. El examen DEBE poder decir esto, o deja de discriminar.
+
+### Contrato de la ficha (`ficha_{modelo}.json`)
+
+Única fuente de verdad para C0/R5/board. Guarda el **vector por ventana**
+(no solo agregados), **confusión cruda TP/FP/TN/FN**, **recall +
+especificidad como primarias** (no dependen de prevalencia), precisión solo
+**con prevalencia de calle declarada** (la calle no es 50/50 — el 50/50 es
+candado de batería; ver `precision_calle`), **latencia mediana Y p95**,
+**costo con procedencia + fecha** (`$0`/`:free` es contrato, no virtud), y
+**firma del scorer**. El generador del board **falla ruidoso** ante una
+ficha sin firma del scorer oficial (auditoría de procedencia permanente).
+
+### Ensamble / comité (contrato; el diseño lo fija C0)
+
+El óptimo casi nunca es un modelo: es un comité (descubridor propone → veto
+filtra). **PERO el AND ingenuo hunde el recall**: la sensibilidad del veto
+es la cota superior del recall del par (qwen3.8 6/11 en JUEGO → cualquier
+par con él vetando cae a ≤0.55, matando la mercancía del descubridor). Por
+eso:
+- **Tasa de cambio declarada ANTES de ver la matriz**: en el reel de las
+  niñas un **play perdido es irreparable**; la chatarra solo cuesta tiempo
+  de revisión. La asimetría es fuerte → un veto que mata plays reales se
+  rechaza aunque limpie mucha chatarra.
+- El reporte del ensamble SIEMPRE incluye **plays reales asesinados por el
+  veto**, no solo P/R/F1.
+- El par pasa **R5** (flip ≤10% al par, no solo a miembros).
+- C0 es **criba** (elegir el mejor par entre ~50 combos sobre n=22
+  sobreajusta; el F1 del ganador sale inflado). La validación real es en
+  las ventanas NUEVAS de D. C0 reporta cuántos pares empatan dentro de la
+  banda (muchos empates = ganador semi-arbitrario).
+
+### Crecer la batería (preselección por desacuerdo)
+
+`scratchpad/preseleccion_desacuerdo.py` rankea candidatos donde ≥2 jueces
+DISCREPAN (máxima información para el ojo humano; los acuerdos no enseñan) +
+las **negativas donde el maestro dice "sí"** (huecos de recall, v4.1 #6).
+**Difícil** = desacuerdo, máximo en split 50/50 — NO lo raro ni lo obvio.
+**Candado de FPS**: siempre del scouting_data (p1 = 59.988), nunca asumido.
+El tool NO escribe verdad: prepara candidatos; la firma clip-a-clip sigue
+siendo de Isaac, congelada con versión. Robustez multi-gimnasio: nadie
+asciende sin ganar en >1 gimnasio (la sonda morada mostró el método).
+
+### Cuarentena de scorers zombie
+
+`repuntuar_v3.py` (sondas hardcodeadas CHATARRA, denominador /15) y
+`repuntuar_panel.py` (solo controles, /15) están en **cuarentena
+fail-fast** (`sys.exit(1)`): dieron números falsos. El único scorer válido
+es `verdad_final_y_rescore.py` (lee `_ronda2_fps_correcto` +
+`_sondas_verdad_humana`, batería 22, balance 11/11).
+
+**Errata deepseek-v4-flash-0731** (registrada, NO sobreescrita — la
+bitácora conserva el error, es lo que esta reforma existe para atrapar):
+- **Valor viejo** (tabla vigente): 2 JUEGO / **15 CHATARRA** / 17.
+  Imposible con batería congelada (max 11 CHATARRA) — procedencia de
+  batería ajena (vara v2 de 301 vía `sanity_empleo_a.py`, no las 22).
+- **Valor real** (22 humanas, Token Plan $0, 2026-08-09): **0/11/11**
+  (recall 0.0, especificidad 1.0). Máquina-de-NO en visión: nunca ve un
+  play (0 TP, 11 FN); total = azar. Mismo cajón que glm-5.2. Ojo: un veto
+  con recall 0 vetaría TODO play en serie AND → inútil también como veto
+  (lo cuantifica C0).
 
 ---
 
@@ -96,7 +205,40 @@ spot-checks de Isaac. Nadie asciende sin su jornada real.
 
 ---
 
+<!-- BOARD_V42:START -->
+
+## Draft board v4.2 (GENERADO desde las fichas — no editar a mano)
+
+Fuente: `fichas_v42/ficha_*.json` · scorer `verdad_final_y_rescore.py@ronda2+sondas` · batería 22 (11/11) · banda/22 ±2.35.
+Primarias **recall + especificidad** (no dependen de prevalencia); el /22 solo corona al titular. `pos` = tier.
+
+| modelo | J/11 | C/11 | /22 | recall | espec | prec_calle | p95 ms | $ | pos |
+|---|---|---|---|---|---|---|---|---|---|
+| qwen37-plus | 9 | 11 | 20 | 0.818 | 1.0 | 1.0 | 122466 | $0 | ①candidato a juez titular |
+| gemini-35-flash-lite | 8 | 10 | 18 | 0.727 | 0.909 | 0.585 | 5109 | 0.092 | ①candidato a juez titular |
+| mimo-v25 | 10 | 7 | 17 | 0.909 | 0.636 | 0.306 | 57521 | $0 | ②descubridor de suaves |
+| qwen38-max-preview | 6 | 11 | 17 | 0.545 | 1.0 | 1.0 | 105770 | $0 | ②segundo lector / veto |
+| gemini-36-flash | 6 | 10 | 16 | 0.545 | 0.909 | 0.514 | 9919 | 0.353 | ②segundo lector / veto |
+| gpt-56-luna | 5 | 11 | 16 | 0.455 | 1.0 | 1.0 | 13876 | 0.144 | ②segundo lector / veto |
+| minimax-m3 | 10 | 6 | 16 | 0.909 | 0.545 | 0.261 | 8190 | 0.048 | ②descubridor de suaves |
+| grok-45 | 7 | 8 | 15 | 0.636 | 0.727 | 0.292 | 31612 | 0.346 | ②segundo lector / veto |
+| gemini-31-flash-lite | 8 | 6 | 14 | 0.727 | 0.545 | 0.22 | 5021 | 0.075 | ②descubridor de suaves |
+| muse-spark-12 | 3 | 11 | 14 | 0.273 | 1.0 | 1.0 | 16572 | $0 | ②segundo lector / veto |
+| deepseek-v4-flash-0731 | 0 | 11 | 11 | 0.0 | 1.0 | None | 10654 | $0 | ②segundo lector / veto |
+| glm-52 | 0 | 11 | 11 | 0.0 | 1.0 | None | 21046 | $0 | ②segundo lector / veto |
+| qwen36-flash | 3 | 4 | 7 | 0.75 | 0.8 | 0.398 | 59280 | $0 | R6-texto primero; si nada: sin nicho medido en esta bateria, revisable cuando crezca |
+| llama-4-maverick | 5 | 0 | 5 | 1.0 | 0.0 | 0.15 | 16404 | 0.028 | R6-texto primero; si nada: sin nicho medido en esta bateria, revisable cuando crezca |
+
+*14 modelos · azar = 11/22 · prec_calle asume prevalencia 0.15 (la calle NO es 50/50).*
+<!-- BOARD_V42:END -->
+
 ## Tabla vigente (R2, batería humana, frames HD, 2026-07-26)
+
+> **Bitácora congelada** (hacia atrás no se toca). El board VIGENTE se
+> genera desde las fichas — ver "## Draft board v4.2" arriba
+> (`scratchpad/generar_board.py`). Esta tabla queda como registro
+> histórico; su fila de deepseek está corregida por errata (ver "## El
+> marcador es un draft").
 
 | # | Modelo | JUEGO/11 | CHATARRA/11 | /22 | Ficha de posición |
 |---|---|---|---|---|---|
