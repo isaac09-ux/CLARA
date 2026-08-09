@@ -108,6 +108,116 @@ perfección).
 
 ---
 
+## 2. Saque flotado con salto (jump float serve)
+
+*Destilado del tutorial de progresión en 3 niveles.*
+
+### La progresión (enseñar en este orden, sin saltarse niveles)
+
+1. **Nivel 1 — Footwork solo** (sin toss, sin golpe): balón en mano
+   izquierda, pie izquierdo adelante, mano derecha ARRIBA desde el inicio.
+   Paso con izquierda + shuffle adelante. Igual que en recepción: el
+   footwork bueno es suave y silencioso.
+2. **Nivel 2 — Golpear sin saltar**: step-shuffle-hit. Claves: mantenerse
+   ALTO (torso erguido, visible de perfil) y el remate de la mano termina
+   con **los dedos apuntando hacia arriba** (el freno que mata el spin).
+3. **Nivel 3 — Agregar el salto**: solo un brinquito al final
+   (izquierda-shuffle-up). Nada cambia arriba.
+
+### Los checks del coach (autoverificables por la jugadora)
+
+- **"Codo más alto que los ojos"** con el brazo atrás — y el check de
+  entrenamiento es literal: *voltea y mira tu codo; ¿lo ves hacia
+  arriba?* (Cue autoauditable — la niña se corrige sola sin el coach.)
+- Balón al frente, mano de golpe arriba ANTES del toss (no hay tiempo de
+  armarla después).
+- **Remate final**: abdomen apretado + hombro firme al contacto — "lock
+  it into the ball". El flotado no es un manotazo suelto: es un bloque
+  rígido que NO acompaña al balón (cero follow-through de muñeca).
+
+### Qué hace FLOTAR el balón (física para el narrador)
+
+Contacto seco con mano rígida y dedos terminando hacia arriba = balón sin
+rotación → la turbulencia lo hace **caerse de golpe** al final ("it just
+went and dropped"). El síntoma de éxito no es la velocidad: es la caída
+impredecible. Vocabulario narrador: *"flotado sin rotación que se
+desploma frente a la receptora"*.
+
+### Señal medible para CLARA
+
+Un flotado bien ejecutado produce **trayectoria sin spin y quiebre tardío**
+— si algún día medimos spin/trayectoria del saque (VballNet ya trackea),
+"flotado vs potencia" es clasificable por la física del vuelo, y el
+narrador puede etiquetar el repertorio de saque de cada jugadora (dato de
+scouting real: ¿el equipo rival recibe peor el flotado o el potente?).
+
+---
+
+## 3. Timing de la aproximación al remate
+
+*Destilado del drill de timing (el video más corto con la lección más
+rentable: "en 5 minutos pasó de pegarle a la red a reventarla").*
+
+### El problema real del remate juvenil no es el swing — es salir ANTES
+
+El error dominante: la atacante arranca su aproximación en cuanto ve el
+balón salir de las manos del setter. Llega temprano, el balón la alcanza
+bajando, y el remate va a la red.
+
+### El drill del "pico de la montaña"
+
+1. **Posición ready**: pie izquierdo DENTRO de la cancha — ese gesto
+   marca "estoy lista" (ritual observable, el coach no adivina).
+2. El coach lanza el toss... y la atacante **ESPERA. Espera. Espera.**
+   (el cue se repite en voz alta — la espera es la habilidad).
+3. **Cuando el balón toca el PICO de la montaña** (su punto más alto):
+   "GO" — y son solo **DOS pasos** explosivos.
+4. Primero con el coach cantando ready/go; después la jugadora
+   internaliza el pico como su propio gatillo.
+
+### Por qué funciona
+
+- Reduce la aproximación a su esencia (2 pasos) para aislar UNA variable:
+  el instante de salida. Nada de footwork de 4 pasos mientras se aprende
+  el tiempo.
+- "El pico" es un evento visual objetivo que la niña puede ver — no un
+  "siente el ritmo" abstracto.
+- El fix de la red no fue más fuerza: fue **llegar cuando el balón
+  baja hacia el punto de contacto**, no antes.
+
+### Señal medible para CLARA
+
+El timing de aproximación ES medible con lo que ya trackeamos: instante
+del pico del set (VballNet lo ve) vs instante de arranque de la atacante
+(tracks de jugadoras). **Delta salida-vs-pico** = métrica de timing por
+jugadora — un dato de scouting que ningún ojo humano cronometra en vivo,
+y LUCIA lo tendría por rally. ("Sale 200 ms antes del pico en el 70% de
+sus ataques" = diagnóstico de coach automatizado.)
+
+---
+
+## 4. Wrist snap (el gesto que separa remate de empujón)
+
+*Destilado del tutorial de muñeca (el más corto de todos — una sola idea,
+la correcta).*
+
+- **Contacto en TU pico** (tu alcance más alto), no cayendo ni subiendo.
+- **La demo que convence**: parada en el piso, sin saltar — si haces
+  *snap* por ENCIMA del balón, pasa la red. La muñeca genera el ángulo
+  descendente; la altura solo lo mejora. (Para niñas que "no alcanzan":
+  el snap es la habilidad, el salto es el bono.)
+- Cue de cancha: **"snap en el pico"** — repetido en el instante exacto,
+  no antes.
+- Encadena con la sección 3: timing te pone EN el pico; snap decide qué
+  pasa AHÍ. Se entrenan por separado, se juntan solas.
+
+**Señal para CLARA**: remate con snap = trayectoria descendente post-
+contacto; empujón = trayectoria plana/ascendente. VballNet ya ve la
+trayectoria — "% de remates con ángulo descendente" es otra métrica de
+scouting por jugadora que el ojo no cuantifica en vivo.
+
+---
+
 ## Backlog de destilación (pendientes del mismo canal)
 
 - Clínica "How to teach volleyball to Youth" (1h40, 147k vistas) — LA
