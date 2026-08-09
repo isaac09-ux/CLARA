@@ -218,15 +218,150 @@ scouting por jugadora que el ojo no cuantifica en vivo.
 
 ---
 
+## 5. Dig (defensa de remate)
+
+*Destilado del tutorial de defensa — balones fuera del cuerpo.*
+
+### Las tres claves (en palabras de la alumna, cierre socrático del coach)
+
+Al final el coach pregunta "¿cuál es la clave?" y la niña responde — esa
+respuesta ES el resumen: **"brazos arriba, brazos fuera en el camino, y
+salir al ENCUENTRO del balón — no esperarlo"**.
+
+### Mecánica del balón fuera del cuerpo
+
+1. **No estirarse de lado**: hay que **girar los hombros alrededor** del
+   balón y mantenerlo AL FRENTE — atacarlo adelante, no atrás del plano
+   del cuerpo.
+2. **Brazos fuera ANTES**: el error típico es moverse con brazos pegados
+   y armar la plataforma al llegar. El fix: moverse de forma que los
+   brazos ya vayan lejos del cuerpo — la plataforma viaja pre-armada.
+3. **El ángulo de plataforma decide el destino**: la demo del coach es
+   pura física — "así estás ahora y va PARA ALLÁ; te necesito ASÍ".
+   Misma lección que en recepción: la plataforma es un espejo, el balón
+   rebota a donde apunta.
+
+### Detalle de cancha que me encanta
+
+El drill usa una máquina lanzadora... a la que le pusieron nombre
+("Britney, es tremenda atacante"). Sin máquina funciona igual: el coach
+avienta balones a mano FUERA del cuerpo de la defensora, a propósito.
+El drill es la incomodidad, no el aparato.
+
+### Señal para CLARA
+
+"Salir al encuentro vs esperar" es medible: **posición del contacto
+relativa al plano del torso** en el frame del toque (adelante = fue por
+él; pegado/atrás = lo esperó). Combinado con el resultado del dig (¿el
+balón quedó jugable?), da otra métrica de scouting defensivo por
+jugadora que el ojo no cuantifica.
+
+---
+
+## 6. Drills de remate (los 5 populares)
+
+*Destilado del video de drills; los drills 4-5 son casi puro video (poca
+narración) — quedan para revisión de ojo.*
+
+### Drill 1 — Swing de brazo parado (sin salto)
+
+La cadena de cues, en orden: **"toss → open → reach → snap → swing
+through"**. Detalles: cuerpo ABIERTO primero (de lado, viendo la línea),
+el brazo izquierdo cae mientras la **cadera derecha empuja al frente**,
+alcance alto y snap en el tope. La cadera es el motor, el brazo es el
+látigo.
+
+### Drill 2 — ¿Puede una DS pegarle a un quick? (la perla)
+
+El coach a una jugadora bajita: *"si midieras 1.80 esto sería más fácil —
+tiendes a pegar desde AQUÍ [bajo]"*. El fix no es crecer: **abrirse de
+cara al setter, brazo izquierdo ARRIBA, rotar la cadera y subir al snap**
+→ contacto desde un punto MÁS ALTO con la misma estatura. Cierre textual:
+*"no necesitas medir seis pies"*.
+
+**Esto es doctrina Chispas pura** (el valor 2: descubrir a la que nadie
+ve): la técnica le regala centímetros a la que no los trae de fábrica.
+Encadena con la demo de piso del wrist snap (sección 4) — el canal entero
+predica que la mecánica democratiza el remate.
+
+### Drill 3 — Pipe (ataque de zaguera) y el truco de la cachada
+
+- Peso en pie izquierdo = **el primer paso de la aproximación de 3 ya
+  está dado** (simplificación inteligente: menos partes móviles).
+- Esperar el **pico del set** (tercera aparición del pico como gatillo en
+  este canal — ver sección 3) y luego "right-left".
+- **El truco**: "actúa como si fueras a CACHAR el balón" — entrena que
+  AMBOS brazos suban (el error común es subir solo el de golpe). Primero
+  cachan de verdad; luego cachada → abrir → golpear.
+- Aproximación completa: paso hacia donde crees que va el balón → esperar
+  → GO en el pico → "pull" y ambos brazos arriba.
+
+### Drills 4-5 (pendientes de ojo)
+
+Self-toss como calentamiento de golpe; y un juego de remate-y-defensa
+("crazy fun") — la narración no alcanza para destilarlos; verlos cuando
+toque armar las prácticas.
+
+---
+
+## 7. Pepper — la progresión de 6 niveles
+
+*Destilado del video de progresión de pepper. Regla de oro declarada:
+**"esto no es de potencia, es de CONTROL — cinco y cambian".***
+
+### Los 6 niveles (cada nivel agrega UNA pieza)
+
+| nivel | secuencia | qué agrega |
+|---|---|---|
+| 1 | hit → dig → **catch** | el golpe suave con self-toss (abierta, de cara a la derecha) |
+| 2 | hit → dig → set → **catch** | meterse DEBAJO para el set |
+| 3 | hit → dig → set → **hit** | quitar la cachada del final |
+| 4 | hit → dig → set → hit → **dig** | el ciclo casi completo; rotar parejas |
+| 5 | **continuo** | contar toques antes de que caiga |
+| 6 | **doubles** (2v2, 3 toques por lado) | pepper con compañera = casi juego real |
+
+**El diseño didáctico**: la CACHADA es el checkpoint de control — existe
+en los niveles bajos para cerrar cada ciclo limpio, y se va retirando
+conforme sube el nivel. Progresión por resta de andamios, no por suma de
+exigencias.
+
+### Los cues de calidad
+
+- **"Open → snap → smooth close"**: el defecto común es llegar y
+  *frenarse*; el gesto se abre, chasquea y se cierra SUAVE, sin pausa.
+- **Nivel 5, la pregunta del coach**: *"¿qué lo hace más exitoso? ¿que
+  nuestros sets sean...?"* — **ALTOS.** Un set bajo obliga a correr y no
+  cuenta como hit; alto (aunque sea vertical) **compra tiempo para
+  abrirse**. 
+- Puntos extra por hustle (la cultura se premia explícita).
+
+### ⭐ La síntesis de TODO el canal (visible recién aquí)
+
+Tras 7 secciones emerge el principio unificador del coach: **la altura
+compra tiempo, y el tiempo compra técnica.**
+- Recepción: pase ALTO para que el setter se meta abajo (secc. 1)
+- Remate: esperar el PICO — dejar que la altura del set te dé el tiempo
+  (secc. 3, repetido 3 veces en el canal)
+- Pepper: set ALTO aunque sea vertical = tiempo para abrir (secc. 7)
+
+Para el narrador de LUCIA, este es EL criterio de calidad transversal:
+un equipo que juega ALTO se está comprando tiempo; uno que juega plano
+está siempre corriendo. Y es medible: la altura promedio de sets/pases
+por rally ya está en las trayectorias de VballNet.
+
+---
+
 ## Backlog de destilación (pendientes del mismo canal)
 
 - Clínica "How to teach volleyball to Youth" (1h40, 147k vistas) — LA
-  joya para Chispas; pedir transcripción cuando toque.
-- Jump float serve (toss height como cue crítico — hay un short dedicado).
-- Approach timing del remate (4 pasos, tempo).
-- Wrist snap (el gesto que separa hit de push).
-- Dig de remate (defensa baja).
-- Pepper progressions (calentamiento con propósito).
+  joya para Chispas; pedir transcripción cuando toque (sesión propia).
+- ~~Jump float serve~~ ✅ secc. 2 · ~~Approach timing~~ ✅ secc. 3 ·
+  ~~Wrist snap~~ ✅ secc. 4 · ~~Dig~~ ✅ secc. 5 ·
+  ~~Hitting drills~~ ✅ secc. 6 (4-5 pendientes de ojo) ·
+  ~~Pepper~~ ✅ secc. 7
+- Short "Serve Toss Height" (toss del flotado, 7.3k vistas).
+- "Serve receive from different directions" y "Middle blocker
+  transition" (vistos en la sidebar del canal).
 - Pista aparte: **John Kessel / USA Volleyball grassroots** — material
   público de la fuente doctrinal (game-like training); fuente primaria.
 
