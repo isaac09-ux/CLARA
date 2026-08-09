@@ -149,7 +149,7 @@ nombre; las fichas llevan `fecha_respuestas` exactamente por esto:
 |---|---|---|---|---|
 | qwen3.8-max-preview | 6+11=17 | **10+11=21** | +4 | "preview" mutó PARA BIEN — mejor score jamás medido; blanco móvil: nada de coronas sin R5+careo fresco |
 | qwen3.6-flash | 3+4=7 | 9+5=14 | +7 | otro modelo entero (la "resistencia rota" era de otra época/carril) |
-| mimo-v2.5 | 10+7=17 | 10+3=**13** | −4 CHAT | ⚠️ degradó especificidad — invalida al mimo de julio como pata del comité |
+| mimo-v2.5 | 10+7=17 | 10+3=**13** | −4 CHAT | ~~degradó~~ **CORREGIDO con 3ª corrida (v3hd3, mismo día): 11+5=16.** CHATARRA rebotó 7→3→5 = **varianza propia**, no deriva (su R5-texto ya daba 33% flip; confirmado en visión). Su JUEGO sí es roca: 10-11/11 en las 3 corridas — descubridor élite pero especificidad de volado; el comité que lo use exige R5 del par |
 | muse-spark-1.2 | 3+11=14 | 5+11=16 | +2 | dentro de banda |
 | glm-5.2 | 0+11=11 | 0+11=11 | 0 | carácter idéntico (ahora habla vía Token Plan; antes vacío) |
 
