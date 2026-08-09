@@ -1,0 +1,2407 @@
+{
+ "clips_dir": "../bateria_nueva/frames",
+ "_nota": "POOL SIN VERDAD para crecer la batería. Multi-gimnasio, multi-vista, p1 excluido. La verdad la firma Isaac tras la preselección por desacuerdo.",
+ "_semilla": 20260809,
+ "windows": [
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_neg7",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:neg7",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 2150,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segC_neg6",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segC:neg6",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 924,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segE_neg1",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segE:neg1",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1506,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_neg3",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:neg3",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 1258,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_neg3",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:neg3",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 2631,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_neg2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011:neg2",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 16950,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_v2_neg8",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531_v2:neg8",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 12219,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_neg10",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:neg10",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 19284,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_neg11",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:neg11",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 12730,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_v2_neg14",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010_v2:neg14",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 11779,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_neg2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:neg2",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 10465,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_neg16",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:neg16",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 5277,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segC_neg18",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segC:neg18",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 4209,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_neg2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:neg2",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1702,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_neg1",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:neg1",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 298,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_neg4",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:neg4",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 8793,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_v2_neg20",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011_v2:neg20",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 18495,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_neg31",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531:neg31",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 37741,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_neg27",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:neg27",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 27293,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_neg25",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:neg25",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 23608,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_neg7",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010:neg7",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 27129,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_neg1",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:neg1",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 5154,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_neg14",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:neg14",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4654,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_neg20",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:neg20",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 6061,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segE_neg2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segE:neg2",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1700,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_neg2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:neg2",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 1122,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_neg2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:neg2",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 1007,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_v2_neg5",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011_v2:neg5",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 5986,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_v2_neg29",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531_v2:neg29",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 26338,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_neg21",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:neg21",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 23281,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_neg27",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:neg27",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 31859,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_neg3",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010:neg3",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 7666,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_neg0",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:neg0",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 512,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_neg1",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:neg1",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 1147,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_neg13",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:neg13",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 2893,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_neg3",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:neg3",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1865,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_neg0",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:neg0",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 164,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_neg1",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:neg1",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 809,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_neg0",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011:neg0",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 5993,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_v2_neg34",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531_v2:neg34",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 29145,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_neg13",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312:neg13",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 30236,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_neg8",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:neg8",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 11586,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_v2_neg20",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010_v2:neg20",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 21550,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_neg9",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:neg9",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 2249,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segC_neg17",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segC:neg17",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 4139,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_neg0",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:neg0",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 789,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_neg0",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:neg0",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 328,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_neg3",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011:neg3",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 22265,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_v2_neg12",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531_v2:neg12",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 15647,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_neg30",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:neg30",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 29640,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "NEG"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj2834",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj2834",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 2834,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj670",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj670",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 670,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj60",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj60",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 60,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj1186",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj1186",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 1186,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_vj5213",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:vj5213",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 5213,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj19",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj19",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 19,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj876",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj876",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 876,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj430",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj430",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 430,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_vj4015",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:vj4015",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4015,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj5999",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj5999",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 5999,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj1634",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj1634",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1634,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj707",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj707",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 707,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj4595",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj4595",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4595,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj550",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj550",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 550,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj2302",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj2302",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 2302,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj475",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj475",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 475,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj1707",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj1707",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 1707,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj3225",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj3225",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 3225,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj2034",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj2034",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 2034,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj804",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj804",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 804,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj5795",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj5795",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 5795,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj3282",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj3282",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 3282,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj1243",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj1243",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1243,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj1361",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj1361",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 1361,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_vj1707",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:vj1707",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 1707,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj225",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj225",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 225,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj1870",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj1870",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1870,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj670",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj670",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 670,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_vj4455",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:vj4455",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4455,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj3030",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj3030",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 3030,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj2680",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj2680",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 2680,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj21",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj21",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 21,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj1805",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj1805",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 1805,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj1075",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj1075",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 1075,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj652",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj652",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 652,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj994",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj994",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 994,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj2658",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj2658",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 2658,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj4326",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj4326",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 4326,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj409",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj409",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 409,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_vj874",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:vj874",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 874,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_vj4595",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:vj4595",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4595,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj8269",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj8269",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 8269,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj248",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj248",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 248,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_vj1805",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:vj1805",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 1805,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj6626",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj6626",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 6626,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_vj1036",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:vj1036",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1036,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj4455",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj4455",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4455,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj2630",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj2630",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 2630,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_vj579",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:vj579",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 579,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_vj7575",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:vj7575",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 7575,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "B"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_t0",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:t0",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 49,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_t122",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:t122",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 6900,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segE_t15",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segE:t15",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 418,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_t22",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:t22",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 1044,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_t7",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:t7",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 1274,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_t329",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011:t329",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 14038,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_v2_t40",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531_v2:t40",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 2986,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_t92",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:t92",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 7630,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_t2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:t2",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 365,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_v2_t347",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010_v2:t347",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 24247,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_t59",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:t59",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 3510,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_t129",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1:t129",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 4193,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segC_t46",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segC:t46",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 3905,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_t33",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:t33",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 976,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_t5",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:t5",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 468,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_t81",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:t81",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 4740,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_t694",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011:t694",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 31488,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_v2_t331",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531_v2:t331",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 24538,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_t38",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:t38",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 4288,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_t70",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:t70",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 4364,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_t513",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010:t513",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 25873,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_t52",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:t52",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 3310,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_t111",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:t111",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 3707,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segC_t5",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segC:t5",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 343,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_hp8_segE_t12",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_hp8_segE:t12",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 350,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_t25",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:t25",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 1326,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_t2",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:t2",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 460,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_v2_t360",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011_v2:t360",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 24420,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_t415",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531:t415",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 27695,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_t22",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:t22",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 2701,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_t203",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:t203",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 13643,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_t536",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010:t536",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 26754,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_t100",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:t100",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 5470,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_t160",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:t160",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 7576,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_t23",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:t23",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 1747,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_t38",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:t38",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1075,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_t13",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:t13",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 716,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_t10",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:t10",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 1500,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_t366",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011:t366",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 15651,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_094531_t173",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_094531:t173",
+    "video": "20260705_094531_sdr.mp4",
+    "frame": 10384,
+    "fps": 59.991,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_113312_v2_t401",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_113312_v2:t401",
+    "video": "20260705_113312_sdr.mp4",
+    "frame": 33854,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_115746_t116",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_115746:t116",
+    "video": "20260705_115746_sdr.mp4",
+    "frame": 7358,
+    "fps": 59.966,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_134010_t65",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_134010:t65",
+    "video": "20260705_134010_sdr.mp4",
+    "frame": 4657,
+    "fps": 59.988,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_ensayo_2026-07-12_t29",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_ensayo_2026-07-12:t29",
+    "video": "ensayo_113312_clip_sdr.mp4",
+    "frame": 1858,
+    "fps": 59.994,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260720_kh_seg1_juez36_t146",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260720_kh_seg1_juez36:t146",
+    "video": "20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4",
+    "frame": 6288,
+    "fps": 29.996,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segC_t49",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segC:t49",
+    "video": "20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4",
+    "frame": 4021,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260721_h_segE_t47",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260721_h_segE:t47",
+    "video": "20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4",
+    "frame": 1602,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260722_tb_s1e_t1",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260722_tb_s1e:t1",
+    "video": "20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4",
+    "frame": 238,
+    "fps": 30.0,
+    "vista": "detras",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_20260712_p2_t134",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_20260712_p2:t134",
+    "video": "20260712_p2_kioto-izq_ensalada-der_clara.mp4",
+    "frame": 6946,
+    "fps": 59.995,
+    "vista": "lateral-elevada",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  },
+  {
+   "window_id": "n_scout_093011_v2_t36",
+   "tipo": "pool",
+   "origen": {
+    "id": "scout_093011_v2:t36",
+    "video": "20260705_093011_sdr.mp4",
+    "frame": 2286,
+    "fps": 59.912,
+    "vista": "lateral-piso-madera",
+    "tier": "C"
+   },
+   "juez": {
+    "fuente": "pool_bateria_nueva",
+    "sin_verdad": true
+   }
+  }
+ ]
+}
