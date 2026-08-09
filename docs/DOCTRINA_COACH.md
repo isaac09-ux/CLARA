@@ -296,11 +296,30 @@ predica que la mecánica democratiza el remate.
 - Aproximación completa: paso hacia donde crees que va el balón → esperar
   → GO en el pico → "pull" y ambos brazos arriba.
 
-### Drills 4-5 (pendientes de ojo)
+### Drill 4 — Self-toss hitting (calentamiento) — *destilado por capturas*
 
-Self-toss como calentamiento de golpe; y un juego de remate-y-defensa
-("crazy fun") — la narración no alcanza para destilarlos; verlos cuando
-toque armar las prácticas.
+Individual, sin red ni setter: la jugadora se hace **su propio toss alto**
+a media cancha y ejecuta la **secuencia completa** — aproximación, salto y
+swing entero — recoge y repite. Lo que se ve en los frames: salto pleno y
+brazo armado bajo un toss genuinamente alto (no un tossito de compromiso).
+**Valor Chispas**: es EL drill de tarea-en-casa — toda la cadena de remate
+sin necesitar a nadie más; y como calentamiento, cada niña llega al drill
+con setter ya habiendo ensayado su swing completo N veces.
+
+### Drill 5 — "Crazy fun" remate-y-defensa — *destilado por capturas*
+
+Juego por parejas/fila a distancia corta-media: una remata HACIA la
+defensora, la otra excava; el coach sube la intensidad en vivo ("give
+it... HARDER") y hay aplausos entre reps. En los frames: fila de niñas
+esperando turno, acción continua, y la protagonista sale RIENDO en el
+cierre del video. **El diseño es la diversión**: la intensidad escala por
+voz del coach, el grupo celebra, y la defensa (que suele ser el drill
+aburrido) queda empaquetada como juego. Encadena con el dig de la secc. 5
+— aquí se practica lo mismo pero con adrenalina de público.
+
+*(Método: frames congelados vía player e inspeccionados a ojo — mismo
+protocolo que la sonda del gimnasio morado. Claims limitados a lo
+visible/audible.)*
 
 ---
 
@@ -360,6 +379,10 @@ por rally ya está en las trayectorias de VballNet.
   ~~Hitting drills~~ ✅ secc. 6 (4-5 pendientes de ojo) ·
   ~~Pepper~~ ✅ secc. 7
 - Short "Serve Toss Height" (toss del flotado, 7.3k vistas).
+- Descubiertos en sidebar (08-10): "PASSING Drills for a Team Practice"
+  (5:20, ¡151k vistas!), "The Top 8 Keys to SETTING" (15:03 — el set es
+  la acción que NO tenemos destilada), "5 Keys to HITTING Better" (9:43),
+  "How To Run A 5-1" (sistema táctico).
 - "Serve receive from different directions" y "Middle blocker
   transition" (vistos en la sidebar del canal).
 - Pista aparte: **John Kessel / USA Volleyball grassroots** — material
