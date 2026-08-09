@@ -133,11 +133,29 @@ bitácora conserva el error, es lo que esta reforma existe para atrapar):
 - **Valor viejo** (tabla vigente): 2 JUEGO / **15 CHATARRA** / 17.
   Imposible con batería congelada (max 11 CHATARRA) — procedencia de
   batería ajena (vara v2 de 301 vía `sanity_empleo_a.py`, no las 22).
-- **Valor real** (22 humanas, Token Plan $0, 2026-08-09): **0/11/11**
-  (recall 0.0, especificidad 1.0). Máquina-de-NO en visión: nunca ve un
-  play (0 TP, 11 FN); total = azar. Mismo cajón que glm-5.2. Ojo: un veto
-  con recall 0 vetaría TODO play en serie AND → inútil también como veto
-  (lo cuantifica C0).
+- **Valor "real"** (22 humanas, Token Plan $0, 2026-08-09): 0/11/11
+  (recall 0.0, especificidad 1.0). Se leyó como "máquina-de-NO en visión".
+- **ANULACIÓN (2026-08-09, mismo día, hallazgo de Isaac)**: esa lectura
+  también estaba mal. **DeepSeek v4 no acepta imágenes en absoluto** — su
+  API documenta `messages[].content` como *"Text content (string)"*, sin
+  arreglo de partes ni `image_url`; flash y pro son texto-only. El
+  gateway de Aliyun **acepta las partes `image_url` y las TIRA EN
+  SILENCIO** (sin 400, a diferencia de qwen3.7-max, que sí 400ea con
+  *"Unexpected item type in content"*). Medido con
+  `scratchpad/oraculo_vision.py`: **`prompt_tokens = 59`** para una
+  imagen de 640×480 + prompt — el texto solo. Y en su razonamiento el
+  modelo lo dice: *"no veo ninguna imagen en la conversación"*.
+- Por lo tanto **la fila no se corrige: se ANULA**. `0/11/11` no mide un
+  juez ciego-para-toques, mide **un modelo que nunca recibió los
+  fotogramas** y aun así devolvió JSON bien formado, sin errores y
+  perfectamente puntuable. La firma delatora (recall 0 + especificidad
+  1.0 + cero rotas) es la de un ciego contestando "no" — no la de un
+  portero estricto. deepseek queda **sin ficha de visión**, no reprobado.
+- **Candado permanente** (`careo_grok_frames.py`): cada dictamen guarda
+  `prompt_tokens` y marca `CIEGO` si es < 60×N_FRAMES; el resumen final
+  imprime **FICHA NULA** y ordena correr el oráculo. Ningún modelo entra
+  a batería visual sin pasar `oraculo_vision.py` primero (dígito + figura
+  + color: 3/3 o no juega).
 
 ### Deriva de proveedores (medida 2026-08-09 — re-examen v3hd2)
 
@@ -147,7 +165,7 @@ nombre; las fichas llevan `fecha_respuestas` exactamente por esto:
 
 | modelo | v3hd (jul/ago) | v3hd2 (08-09) | Δ | lectura |
 |---|---|---|---|---|
-| qwen3.8-max-preview | 6+11=17 | **10+11=21** | +4 | "preview" mutó PARA BIEN — mejor score jamás medido; blanco móvil: nada de coronas sin R5+careo fresco |
+| qwen3.8-max-preview | 6+11=17 | **10+11=21** | +4 | ~~"preview" mutó; blanco móvil~~ → **CAUSA IDENTIFICADA (ver abajo): lanzamiento GA del 2026-08-03.** No fue mutación misteriosa, fue una fecha |
 | qwen3.6-flash | 3+4=7 | 9+5=14 | +7 | otro modelo entero (la "resistencia rota" era de otra época/carril) |
 | mimo-v2.5 | 10+7=17 | 10+3=**13** | −4 CHAT | ~~degradó~~ **CORREGIDO con 3ª corrida (v3hd3, mismo día): 11+5=16.** CHATARRA rebotó 7→3→5 = **varianza propia**, no deriva (su R5-texto ya daba 33% flip; confirmado en visión). Su JUEGO sí es roca: 10-11/11 en las 3 corridas — descubridor élite pero especificidad de volado; el comité que lo use exige R5 del par |
 | muse-spark-1.2 | 3+11=14 | 5+11=16 | +2 | dentro de banda |
@@ -160,6 +178,34 @@ qwen3.7-plus 20 · titular 18 — retadores $0 pero lentos (p95 >100 s); el
 titular sigue siendo el único rápido. (3) Fichas v3hd2 en
 `fichas_v42_v3hd2/` (no pisan el canónico). Estreno de nemotron-omni
 (NVIDIA NIM): 7+8=15, 2 rotas.
+
+### Auditoría de catálogo (2026-08-09, hallazgo de Isaac)
+
+Isaac notó que **qwen3.8-max ya no es preview**. Consultado el catálogo
+del Token Plan (`GET /models`, 11 modelos), se confirma y sale más:
+
+| id en catálogo | fecha de alta | nota |
+|---|---|---|
+| `qwen3.8-max` | **2026-08-03** | GA. `qwen3.8-max-preview` **ya no está listado** (sigue respondiendo = alias no documentado) |
+| `qwen3.7-max` | 2026-05-21 | **texto-only** — rechaza imágenes con HTTP 400 *"Unexpected item type in content"*. No examinable en batería visual |
+| `deepseek-v4-pro` / `-flash-0731` | 2026-05-19 / 07-31 | **texto-only** (ver anulación arriba) |
+| `qwen3.7-plus`, `qwen3.6-flash`, `glm-5.2` | — | ya fichados |
+
+Tres lecciones, en orden de importancia:
+
+1. **El salto 17→21 tiene causa fechada, no misterio.** El GA salió el
+   08-03; nuestro re-examen fue el 08-09. La entrada "el preview mutó /
+   blanco móvil" describía el síntoma. **Y el candado se levanta**: un GA
+   *sí* es blanco fijo, así que qwen3.8-max **puede** aspirar al trono —
+   pero la fila válida es la del **id canónico**, no la del alias. Las
+   corridas del alias quedan como A/B: si apuntan al mismo peso, sus
+   vectores por ventana deben coincidir ventana a ventana.
+2. **La modalidad se verifica ANTES de gastar un examen** (`oraculo_
+   vision.py`). Un gateway permisivo puede convertir a un modelo ciego en
+   una ficha con números — que es exactamente lo que nos pasó.
+3. **Leer el catálogo es barato y delata proveedores.** `created` da la
+   fecha de alta; comparar contra la fecha de nuestras corridas separa
+   deriva real de varianza propia sin correr nada.
 
 ---
 

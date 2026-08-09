@@ -147,9 +147,27 @@ def juzgar(clip, wid, reintentos=3):
                 d = json.loads(r.read())
             texto = d["choices"][0]["message"]["content"] or ""
             uso = d.get("usage", {})
+            # CANDADO DE CEGUERA (2026-08-09): el gateway de Aliyun acepta
+            # partes image_url para modelos TEXTO-ONLY y las TIRA EN SILENCIO
+            # (sin 400). El modelo entonces contesta JSON bien formado, sin
+            # errores y perfectamente puntuable... a ciegas. Así entró
+            # deepseek-v4-flash-0731 al expediente con 0/11/11 (recall 0,
+            # especificidad 1.0 — la firma exacta del ciego que dice "no").
+            # Huella: N frames a 960px cuestan miles de tokens de prompt; el
+            # texto solo cuesta ~60. Se guarda y se grita.
+            pt = (uso.get("prompt_tokens")
+                  or uso.get("input_tokens")
+                  or (uso.get("prompt_tokens_details") or {}).get("text_tokens"))
+            ciego = isinstance(pt, int) and pt < 60 * N_FRAMES
+            if ciego:
+                print(f"  ⚠ CEGUERA: prompt_tokens={pt} con {N_FRAMES} frames "
+                      f"— el modelo NO recibió las imágenes; la ficha no vale",
+                      flush=True)
             return {**_parsear_json(texto),
                     "ms": int((time.time() - t0) * 1000),
-                    "cost": uso.get("cost")}
+                    "cost": uso.get("cost"),
+                    "prompt_tokens": pt,
+                    **({"CIEGO": True} if ciego else {})}
         except urllib.error.HTTPError as e:
             if e.code == 429 and i < reintentos - 1:
                 time.sleep(20 * (i + 1))
@@ -192,8 +210,14 @@ def main():
     rotas = sum(1 for w in ventanas if not ok(w))
     costo = sum(c.get("cost") or 0 for c in casos.values()
                 if isinstance(c, dict))
+    ciegas = sum(1 for c in casos.values()
+                 if isinstance(c, dict) and c.get("CIEGO"))
     print(f"\n=== {MODELO} (frames): sens {sens}/{len(ctrl)} · "
           f"sondas {hall}/{len(snd)} · rotas {rotas} · costo ${costo:.3f} ===")
+    if ciegas:
+        print(f"### FICHA NULA: {ciegas}/{len(ventanas)} ventanas sin imagen "
+              f"(modelo texto-only vía gateway permisivo). NO puntuar. "
+              f"Corre scratchpad/oraculo_vision.py antes de volver a gastar.")
 
 
 if __name__ == "__main__":
