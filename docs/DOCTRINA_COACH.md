@@ -505,6 +505,48 @@ mano-hábil de cada atacante rival es dato observable.
 
 ---
 
+## 9. Remate para principiantes (el orden invertido) — nivel Chispas chicas
+
+*Destilado de la lección individual para principiantes (4 min). Es la
+receta para las más nuevas — y contradice el instinto de enseñar
+"aproximación primero".*
+
+### La progresión invertida: contacto → spin → velocidad → salto
+
+1. **Nivel 1 — Sin salto**: shuffle-shuffle y golpear **"el fondo del
+   balón"** (bottom of the ball — el cue se repite ~10 veces; con toss
+   fácil, pegarle abajo lo manda ARRIBA y pasa la red). Nada más.
+2. **Agregar spin**: *"los balones van pasando planos — ¿qué crees que
+   hay que hacer para que giren?"* (socrático otra vez) → fondo del
+   balón + un **snap chiquito** → se VE el giro.
+3. **Acelerar el snap**: "¿puedes chasquear un poco más rápido?"
+4. **Nivel 2 — Recién aquí el salto**: shuffle-shuffle + **"bunny hop"**
+   (brinquito). El swing ya existe; el salto solo lo eleva.
+
+El contraste con la enseñanza adulta: nada de aproximación de 3-4 pasos,
+nada de timing — primero existe un CONTACTO sano (fondo + snap), y el
+resto se apila encima. Empata con la secc. 4 (el snap es la habilidad,
+el salto es el bono).
+
+### Los micro-rituales de la lección (oro para las Chispas)
+
+- **Check-in de energía al abrir**: "¿cómo andas de energía, 9 o 10?" —
+  y check-out al cerrar: "¿cómo te sientes?". La lección empieza y
+  termina en la niña, no en la técnica.
+- **Posicionamiento por referencias físicas**: "encuentra el centro → un
+  paso a la izquierda → pie derecho EN la línea amarilla" — landmarks,
+  no abstracciones. Y micro-corrección paciente ("acércalo... más...
+  más... ahí").
+- **"Pointing arm"** (brazo que apunta) — vocabulario de niña para el
+  brazo no dominante, en vez de jerga.
+- **Cantar el balón desde el día uno**: el coach celebra el "¡mía!" en
+  un drill individual — la comunicación se instala antes de que haya
+  equipo.
+- **Contar las últimas cinco** ("¿te avientas 5 más?... ¡cinco con
+  topspin!") — cierre con misión contable y celebrable.
+
+---
+
 ## Backlog de destilación (pendientes del mismo canal)
 
 - Clínica "How to teach volleyball to Youth" (1h40, 147k vistas) — LA
@@ -519,8 +561,9 @@ mano-hábil de cada atacante rival es dato observable.
   la acción que NO tenemos destilada), "5 Keys to HITTING Better" (9:43),
   "How To Run A 5-1" (sistema táctico), "3 Keys to DIGGING a Spike" (2:32).
 - Playlist "Most Popular" (aportada por Isaac 08-10): ~~"Out of
-  system"~~ ✅ **destilado como secc. 8 (LA clínica)**; ~~"Dominate Passing"~~ ✅ **ampliación 1-bis**; prioridad
-  siguiente = "Spiking Training for Beginners" (4:09, nivel Chispas). "Hitting Drills for Team Practice" (31:56) = sesión propia.
+  system"~~ ✅ **destilado como secc. 8 (LA clínica)**; ~~"Dominate Passing"~~ ✅ **ampliación 1-bis**;
+  ~~"Spiking for Beginners"~~ ✅ **secc. 9**. De la playlist quedan solo
+  largos: "Hitting Drills for Team Practice" (31:56) y los POWER/5-Keys. "Hitting Drills for Team Practice" (31:56) = sesión propia.
 - "Serve receive from different directions" y "Middle blocker
   transition" (vistos en la sidebar del canal).
 - Pista aparte: **John Kessel / USA Volleyball grassroots** — material
