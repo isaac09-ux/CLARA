@@ -644,10 +644,166 @@ usa el mismo día con marcador y celebración.
 
 ---
 
+## 11. Cómo enseña el que enseña — la clínica de coaches (1h40) ⭐⭐⭐
+
+*Destilado de la clínica juvenil completa (147k vistas, el video más
+grande del canal). Es el sistema de enseñanza entero: filosofía, economía
+de práctica, rituales y progresiones. La sección madre del doc.*
+
+### Los 4 pilares (declarados al abrir)
+
+1. **La emoción del coach fabrica confianza.** "Tu emoción, tu tono, y
+   mover-mover-mover la práctica es lo que más genera confianza — y la
+   confianza en edades chicas es LO más importante de construir."
+2. **Reta sin techo.** "¿Cuánto le pido a mis 12-y-menores? TODO lo que
+   les pueda sacar. Pruébalo y ve si pueden — no pongas limitaciones;
+   déjalas ir." (Años haciéndolo y sigue sorprendido de lo que pueden.)
+3. **Los básicos son para siempre.** "Salvo que seas una máquina, lo
+   sigues haciendo: high school, universitarias y profesionales hacen
+   ESTE mismo drill."
+4. **Drills iniciados por jugadoras, no por el coach.** Si el coach
+   inicia cada balón, el coach es lanzador; si las niñas se lo inician
+   (parejas/grupos chicos), **el coach queda libre para COACHEAR**:
+   mirar a todas, detectar a la que batalla, e ir a ayudarla mientras el
+   drill corre solo.
+
+### La economía de la práctica (la respuesta del Q&A que vale el video)
+
+- **SERVICIO = LA MITAD de la práctica** al inicio de temporada (45 min
+  de 90). Pase = el segundo bloque. *"Servicio y pase son el núcleo de
+  cualquier nivel hasta varsity; si eso no pasa, lo demás no pasa."*
+- Ningún drill dura más de **5-10 min sin un tweak** — el tweak lo hace
+  sentir drill nuevo (aunque sigan sirviendo).
+- **Plan de temporada a vista de 30,000 pies**: 16 prácticas → las
+  primeras 4 casi puro servicio+pase, luego entra el remate, luego el
+  bloqueo. Prioridades explícitas, no improvisación.
+- **La parábola del rival rematador**: temprano te gana el equipo que
+  solo entrenó remate ("te apalean"); un mes después los vences y ya no
+  te alcanzan — porque servicio+pase componen y el remate solo, no.
+
+### Rituales de foco (y sus "tells" de diagnóstico)
+
+- **Check-in de entrada**: grito de equipo a la de tres — "deja todo lo
+  de afuera; aquí nos enchufamos".
+- **Vueltas tocando las 4 esquinas con el pie** — y el tell: la niña que
+  se salta esquinas trae la cabeza en otro lado → "¿cómo estás hoy?"
+  (al papá si está: "¿todo bien con ella?"). El ritual ES el termómetro.
+- Calentamiento dinámico en 3 filas tipo cine (la fila sale cuando la
+  anterior va a la mitad), tocar la red y girar a la DERECHA — girar a
+  la izquierda = otro tell de desenfoque.
+- **"Corner up"**: punto de reunión fijo post-agua — nadie deambula, el
+  coach habla y ya están donde deben.
+- Cuentas regresivas para todo (balones al carrito en 5-4-3-2-1, porra
+  al agua) — "meto en la práctica lo que pasa en un partido".
+- Líder de calentamiento voluntaria (las chicas SE OFRECEN).
+
+### Enseñar a HABLAR (no exigir que hablen)
+
+"Los coaches dicen 'tienen que hablar' — pero hay que **explicarles CÓMO
+hablar**": quien lanza dice "ball", quien recibe dice "mía". Y el
+refuerzo es público y positivo: *"¡QUÉ bien se oyó eso!"* en voz alta —
+las demás copian porque quieren el elogio. (Nunca el regaño colectivo de
+"hay que hablar más".)
+
+### El arsenal de auto-medibles (la firma pedagógica del canal)
+
+Todo lo enseñado trae su instrumento de auto-verificación:
+| skill | auto-medible |
+|---|---|
+| altura del toss de saque | tu brazo estirado + puntitas = TU altura (se re-mide al crecer) |
+| toss al frente | **el platón de espagueti**: palma al cielo sin tirar los noodles ("noodle face" = palma girada); atraparlo sin mover el brazo = distancia correcta |
+| agarre del toss | balón en yemas, hueco en la palma; codo NO bloqueado |
+| manos de set | **la anchura de tus OJOS** entre índices y pulgares; "squish" al balón para moldear; arrugas visibles en las muñecas |
+| punto de set | el balón en TU línea de cabello (hairline) |
+| catch de pase | atraparlo a la altura de TUS rodillas |
+| codo de remate | tu compañera juega "esconde el codo" y te delata |
+
+Las niñas se corrigen solas y **entre ellas** ("no podemos coachear a
+cada una todo el tiempo — les enseño qué mirar para que se coacheen").
+
+### Serving Levels — el juego que es una base de datos
+
+Niveles tipo videojuego (limpia el 1 para ir al 2): club = 10 seguidos
+adentro → 10 seguidos mitad derecha → 10 seguidos fondo izquierdo (rec:
+ajusta a 3 sueltos). La niña GRITA cuando limpia nivel y el coach lo
+celebra en grande. Corre 10 min por práctica. **Y se registra en un
+spreadsheet**: score 2.4 = limpió nivel 2, mejor racha de 4 en nivel 3;
+promedio por temporada → *"lo que sea que me deje mostrarle a la niña
+OBJETIVAMENTE que está mejorando"* — y de ahí salen las 6 que sacan.
+
+**Para LUCIA/Chispas**: el coach lleva a mano lo que LUCIA puede llevar
+sola — niveles de servicio por niña por práctica es EL primer candidato
+de "estadística de práctica" automatizable (la cámara ve cada saque).
+
+### Anti-estrés y anti-aburrimiento (diseño emocional del drill)
+
+- **El bote quita el estrés**: "pasar sin que caiga" estresa a la
+  principiante → pase-bote-pase legaliza el piso y el drill fluye.
+- **El mismo drill con twist = drill nuevo**: 360°, caminando, hacia
+  atrás, tocando ambos pies — "siguen solo pasando, pero no se aburren".
+  Y los twists DESCUBREN talento: "¿te enseñé a back-setear? No — ella
+  solo lo hizo" (así encuentra a su back setter).
+- **Nunca tiempo muerto**: si el coach olvida qué sigue, "¿quién llega a
+  50?" mientras piensa. ("Somos humanos — pero la práctica no se
+  detiene.")
+- **Caos legalizado**: la primera vez del shuttle "fue un desastre — no
+  me importó; lo dejamos pasar". Regla de los 2 pasos (balón lejos no se
+  persigue: resetea) = parámetro de orden, no represión.
+- Meter el fuera-de-sistema al entrenamiento normal "para que menos
+  cosas las sorprendan" — pases hacia atrás, giros, lo loco es
+  curriculum, no accidente.
+
+### El approach enseñado AL REVÉS (la progresión estrella)
+
+"Todos entrenan el golpe y olvidan el SALTO — yo enseño el salto
+primero", y desde el final hacia atrás:
+1. **Salto y cachada en el pico** (parada en la marca, pies paralelos,
+   brazos atrás, salta y CACHA el balón en el pico de TU salto).
+2. **El FLAMINGO**: un paso atrás, parada en pie izquierdo (pierna
+   derecha arriba como flamenco) → esperar el pico → right-left → salto
+   y cachada. (El primer paso de los 3 "ya está dado".)
+3. Salto y GOLPE sin pasos ("dobla las rodillas — se les olvida, hay que
+   recordarlo").
+4. Flamingo + golpe (solo 2 pasos permitidos).
+5. **3 pasos completos** — con el coach cantando **"READY"** (al soltar
+   el balón) **y "GO"** (en el pico): el timing externalizado en voz
+   hasta que se internaliza.
+6. 4 pasos para las grandes.
+
+### La expectativa como herramienta
+
+*"En esta práctica la regla es: TODO balón pasa la red. No hay 'inténtalo'
+— debe pasar."* Y reporta: cuando fijas esa expectativa, casi todos
+pasan; cuando no la fijas, pasan menos. (La expectativa es parte del
+drill, no un sermón.)
+
+### El manejo del error (coherente en toda la clínica)
+
+- Al inicio con grupo nuevo: **el error se IGNORA en público** — "no lo
+  señalo, ni pasó"; se elogia fuerte a quien SÍ lo hace.
+- Corrección = **UNA sola cosa a la vez** ("ahorita solo el finish") y
+  **en la cara, de cerca** — "gritar desde la banda no lo oyen; ir hasta
+  ella y 'mira mi mano, mira mi mano' sí".
+- Si batalla: encuentra lo UNO que hizo bien y chócala por eso.
+- "¿Quién hace el bote MÁS RUIDOSO?" en vez de "pega más fuerte" — la
+  instrucción convertida en juego medible por oído.
+
+### Juegos de cierre (del Q&A)
+
+- **Tic-tac-toe**: ganas el derecho de marcar el gato ganando la jugada
+  (versión wash: free ball → ganar rally → ganar TU saque = 2 seguidos
+  para marcar). Con corazones y estrellas "se pone aún más emocionante".
+- **Around the world**: 6 contra 6, gana el rally = rota tu lado; el
+  primero en dar la vuelta completa gana. Sin formaciones para las
+  chicas: las 6 reciben, "solo queremos un rally".
+- Y el bow final: la práctica termina con reverencia y aplauso.
+
+---
+
 ## Backlog de destilación (pendientes del mismo canal)
 
-- Clínica "How to teach volleyball to Youth" (1h40, 147k vistas) — LA
-  joya para Chispas; pedir transcripción cuando toque (sesión propia).
+- ~~Clínica "How to teach volleyball to Youth"~~ ✅ **secc. 11 (la
+  sección madre: cómo enseña el que enseña)**.
 - ~~Jump float serve~~ ✅ secc. 2 · ~~Approach timing~~ ✅ secc. 3 ·
   ~~Wrist snap~~ ✅ secc. 4 · ~~Dig~~ ✅ secc. 5 ·
   ~~Hitting drills~~ ✅ secc. 6 (4-5 pendientes de ojo) ·
