@@ -70,7 +70,9 @@ import os as _os
 import datetime as _dt
 import statistics as _st
 
-FICHAS = BASE / "fichas_v42"
+# Un directorio de fichas POR SUFIJO: el canónico (v3hd) alimenta el
+# board; otros sufijos (v3hd2 = re-runs de deriva) no lo pisan.
+FICHAS = BASE / ("fichas_v42" if sufijo == "v3hd" else f"fichas_v42_{sufijo}")
 FICHAS.mkdir(exist_ok=True)
 # Firma del scorer oficial: el generador del board (A2) EXIGE esta firma
 # o falla ruidoso — la auditoria de procedencia es defensa permanente.

@@ -139,6 +139,28 @@ bitácora conserva el error, es lo que esta reforma existe para atrapar):
   con recall 0 vetaría TODO play en serie AND → inútil también como veto
   (lo cuantifica C0).
 
+### Deriva de proveedores (medida 2026-08-09 — re-examen v3hd2)
+
+Re-corrimos a 5 modelos sobre las MISMAS 22 (mismo orden) por sus
+carriles actuales. Los proveedores cambian los modelos bajo el mismo
+nombre; las fichas llevan `fecha_respuestas` exactamente por esto:
+
+| modelo | v3hd (jul/ago) | v3hd2 (08-09) | Δ | lectura |
+|---|---|---|---|---|
+| qwen3.8-max-preview | 6+11=17 | **10+11=21** | +4 | "preview" mutó PARA BIEN — mejor score jamás medido; blanco móvil: nada de coronas sin R5+careo fresco |
+| qwen3.6-flash | 3+4=7 | 9+5=14 | +7 | otro modelo entero (la "resistencia rota" era de otra época/carril) |
+| mimo-v2.5 | 10+7=17 | 10+3=**13** | −4 CHAT | ⚠️ degradó especificidad — invalida al mimo de julio como pata del comité |
+| muse-spark-1.2 | 3+11=14 | 5+11=16 | +2 | dentro de banda |
+| glm-5.2 | 0+11=11 | 0+11=11 | 0 | carácter idéntico (ahora habla vía Token Plan; antes vacío) |
+
+Consecuencias: (1) el comité minimax+mimo 20/22 de C0 se midió con el
+mimo de JULIO — C0-criba nos salvó de doctrina sobre un fantasma; se
+revalida con respuestas frescas. (2) El podio de HOY: qwen3.8-max 21 ·
+qwen3.7-plus 20 · titular 18 — retadores $0 pero lentos (p95 >100 s); el
+titular sigue siendo el único rápido. (3) Fichas v3hd2 en
+`fichas_v42_v3hd2/` (no pisan el canónico). Estreno de nemotron-omni
+(NVIDIA NIM): 7+8=15, 2 rotas.
+
 ---
 
 ## Las 7 rondas
@@ -222,6 +244,7 @@ Primarias **recall + especificidad** (no dependen de prevalencia); el /22 solo c
 | gpt-56-luna | 5 | 11 | 16 | 0.455 | 1.0 | 1.0 | 13876 | 0.144 | ②segundo lector / veto |
 | minimax-m3 | 10 | 6 | 16 | 0.909 | 0.545 | 0.261 | 8190 | 0.048 | ②descubridor de suaves |
 | grok-45 | 7 | 8 | 15 | 0.636 | 0.727 | 0.292 | 31612 | 0.346 | ②segundo lector / veto |
+| nemotron-3-nano-omni-30b-a3b-reasoning | 7 | 8 | 15 | 0.778 | 0.727 | 0.335 | 46231 | $0 | ②segundo lector / veto |
 | gemini-31-flash-lite | 8 | 6 | 14 | 0.727 | 0.545 | 0.22 | 5021 | 0.075 | ②descubridor de suaves |
 | muse-spark-12 | 3 | 11 | 14 | 0.273 | 1.0 | 1.0 | 16572 | $0 | ②segundo lector / veto |
 | deepseek-v4-flash-0731 | 0 | 11 | 11 | 0.0 | 1.0 | None | 10654 | $0 | ②segundo lector / veto |
@@ -229,7 +252,7 @@ Primarias **recall + especificidad** (no dependen de prevalencia); el /22 solo c
 | qwen36-flash | 3 | 4 | 7 | 0.75 | 0.8 | 0.398 | 59280 | $0 | R6-texto primero; si nada: sin nicho medido en esta bateria, revisable cuando crezca |
 | llama-4-maverick | 5 | 0 | 5 | 1.0 | 0.0 | 0.15 | 16404 | 0.028 | R6-texto primero; si nada: sin nicho medido en esta bateria, revisable cuando crezca |
 
-*14 modelos · azar = 11/22 · prec_calle asume prevalencia 0.15 (la calle NO es 50/50).*
+*15 modelos · azar = 11/22 · prec_calle asume prevalencia 0.15 (la calle NO es 50/50).*
 <!-- BOARD_V42:END -->
 
 ## Tabla vigente (R2, batería humana, frames HD, 2026-07-26)
