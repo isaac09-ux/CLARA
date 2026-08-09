@@ -370,6 +370,99 @@ por rally ya está en las trayectorias de VballNet.
 
 ---
 
+## 8. Fuera de sistema (out-of-system) — LA clínica ⭐⭐
+
+*Destilado de la clínica de 22 min de remate fuera de sistema — el
+material más relevante del canal para CLARA: el voleibol juvenil VIVE
+fuera de sistema.*
+
+### La regla de timing que lo cambia todo: el PASO CERO
+
+Cuando el set viene de zaguera (bump set del líbero/DS desde el fondo),
+la distancia es mucho mayor y el balón tarda MUCHO más. El error
+universal: las atacantes despegan con el timing de un set normal.
+
+**La regla: cuando la zaguera hace CONTACTO con su bump set, tú vas en el
+paso CERO — sin moverte.** Luego rampa lenta... y "boom" rápido al final
+(los últimos dos pasos son los rápidos). El gatillo sigue siendo el PICO
+(4ª aparición — es EL principio del canal), pero desplazado: esperar "way
+longer". Cue hablado del drill: "wait........ GO".
+
+### El principio de obviedad (esto ES nuestro predictor de acomodos)
+
+Un bump set desde el fondo es LENTO y VISIBLE: *"soy el bloqueador medio
+contrario — ¿no es obvio a dónde va? Tenemos muchísimo tiempo para armar
+el doble bloqueo".* Consecuencias tácticas del coach:
+
+1. **Al atacar fuera de sistema: tirar PROFUNDO a las esquinas** — el
+   bloqueo llega armado, la pelota corta es suicidio; y como todos se
+   encogen hacia la red, el fondo queda abierto ("send it deep").
+2. **Nunca setear al MEDIO desde el fondo** (demasiado difícil) — va a
+   las puntas.
+3. **Defensa espejo**: tus medios deben LEER a la bump-setter rival —
+   *cheat-shuffle* hacia el lado probable (nunca despegar antes: shuffle,
+   confirmar, crossover y arriba).
+
+**Para CLARA/LUCIA**: esta es la física detrás del hallazgo de Kyoto. En
+juego fuera de sistema, la dirección del bump set predice el ataque con
+tiempo de sobra — el predictor de acomodos puede condicionar por
+"¿set de setter o de emergencia?" y las tasas de doble bloqueo deberían
+dispararse tras bump sets. Medible con lo que ya trackeamos.
+
+### Setear consciente de la mano hábil (patrón escoutable)
+
+Con puras diestras: en punta DERECHA la mano de golpe queda AFUERA → el
+set debe ir "all the way out" (hasta afuera); en punta IZQUIERDA la mano
+queda ADENTRO → no mandarlo tan afuera. *"Conoce a tu equipo y arma a tus
+atacantes."* — Para scouting: si el rival setea sistemáticamente
+corto/largo según la punta, está (o no) aplicando esto; y la
+mano-hábil de cada atacante rival es dato observable.
+
+### El arsenal del sobre-pase (overpass) — 3 niveles
+
+1. **El "wipe"**: balón pegado a la red → NO empujarlo al frente (la
+   defensa está cuadrada esperándolo) ni intentar matarlo (riesgo de red
+   o de dedos) — **barrerlo suavecito a un costado**, bajo y pegado;
+   "un tap basta: la gravedad lo hace caer y nadie está a tu costado".
+   Nivel 2 del wipe: contra manos de bloqueadora — lejos del bloqueo, y
+   que no flote ("hanging = te lo excavan").
+2. **Drop-step**: sobre-pase detrás de la cabeza → nada de manotazos de
+   frente ("patty-caking") — **drop step con pie derecho + hop atrás**,
+   hombro izquierdo a la red, codo escondido, subir y topspin PROFUNDO.
+3. **Con aproximación completa**: sobre-pase alto → drop back más lejos,
+   timing step, pasos cortos, gather y crank.
+
+### Mecánica fina que dejó la clínica
+
+- **Esconde el codo de golpe** (calentamiento): hombro izquierdo apunta
+  a la compañera, codo derecho OCULTO — el engaño se entrena desde el
+  calentamiento. Al terminar, los hombros se INTERCAMBIAN (el derecho
+  queda apuntando al target).
+- **El hombro izquierdo es la mira**: "left shoulder to the corner →
+  right shoulder to the corner" — apuntas con el izquierdo, confirmas
+  con el derecho al terminar.
+- **"Thumb up" = tiro de línea**: entra cruzado, convence al bloqueo de
+  que vas cross, y pulgar arriba hacia zona 1.
+- **Set fuera de la red → aproximación CHIQUITA**: pasos muy cortos,
+  "gather", AMBOS brazos atrás y arriba ("only one arm went back" es el
+  error), codo a la pared de atrás para potencia — y CRANK (a 3 metros
+  de la red el tip no pasa).
+- El timing step es un paso de CAMINAR, sincronizado al contacto del
+  setter — no un salto ansioso hacia la red.
+
+### Cultura de clínica (para las prácticas de las Chispas)
+
+- **"Hoy no hay consecuencia por error de ataque — averigua cuánta
+  potencia tienes y ÚSALA."** Licencia de error explícita para destapar
+  potencia; el control se entrena otro día.
+- El cierre es "el remate WOW": la última bola es para intentar lo
+  espectacular, con el grupo coreando. La clínica termina en celebración.
+- Rotaciones con rol: la que setea reemplaza, la que ataca recoge y se
+  vuelve bloqueadora — nadie hace fila muerta; hasta el shagging tiene
+  puesto táctico.
+
+---
+
 ## Backlog de destilación (pendientes del mismo canal)
 
 - Clínica "How to teach volleyball to Youth" (1h40, 147k vistas) — LA
@@ -383,9 +476,8 @@ por rally ya está en las trayectorias de VballNet.
   (5:20, ¡151k vistas!), "The Top 8 Keys to SETTING" (15:03 — el set es
   la acción que NO tenemos destilada), "5 Keys to HITTING Better" (9:43),
   "How To Run A 5-1" (sistema táctico), "3 Keys to DIGGING a Spike" (2:32).
-- Playlist "Most Popular" (aportada por Isaac 08-10): prioridad 1 =
-  **"Out of system" Hitting Drills** (22:44 — el juvenil vive fuera de
-  sistema; conecta con la cadena táctica secc. 1); prioridad 2 =
+- Playlist "Most Popular" (aportada por Isaac 08-10): ~~"Out of
+  system"~~ ✅ **destilado como secc. 8 (LA clínica)**; prioridad 2 =
   "Dominate Passing: Angles & Footwork" (6:37, su video más visto de
   pase); prioridad 3 = "Spiking Training for Beginners" (4:09, nivel
   Chispas). "Hitting Drills for Team Practice" (31:56) = sesión propia.
