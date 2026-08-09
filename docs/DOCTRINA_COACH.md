@@ -106,6 +106,48 @@ pie. Server real desde el otro lado, target = canasta/aro en zona de
 setter; "cerca de la canasta ya es buen pase" (el estándar es zona, no
 perfección).
 
+### Ampliación 1-bis: ángulos y footwork a fondo (su video más visto de pase)
+
+*Del tutorial "Dominate Passing" (56k vistas) — mismo esqueleto que
+arriba, con estas piezas nuevas:*
+
+**La posición ready, especificada como cadena:**
+- **Rodillas más cerca de la red que los dedos de los pies, y hombros más
+  cerca que las rodillas** — inclinación apilada, verificable segmento a
+  segmento.
+- Codos flexionados, **pulgares arriba** (la mano pre-armada), espalda
+  recta, sin exagerar lo bajo ("relájate un poco").
+- **El test del empujón**: el coach la empuja — ¿te puedes brazear sin
+  caerte? Balance = comprobable físicamente, no estético. El lunge falla
+  el test ("por eso no pasas desde ahí: wobbly tú = wobbly el pase").
+
+**Step-split, la definición completa**: no es un paso — es **recrear la
+posición ready en otro lugar**. El paso "te lanza" a despegar AMBOS pies
+y aterrizar re-armada. Y el toque intermedio es BREVE: "step, touch, go"
+— quedarse colgada a medio split es el error.
+
+**Recetario direccional:**
+| dirección | receta | error típico |
+|---|---|---|
+| izquierda | pie izquierdo + shuffle, aterrizar con DERECHO al frente | derecho atrás → jala la cadera → sobre-corriges → pase DETRÁS del setter (el mecanismo explicado) |
+| derecha | casi sin ángulo de hombros | angular de más → detrás del setter |
+| atrás | pie IZQUIERDO primero, ambos pies despegan, hombros SIEMPRE al frente | "hop" hacia atrás → caes en TALONES → no puedes pasar; dos pasos lentos = igual |
+
+**El campo de fuerza**: el swing vive ENTRE las rodilleras — "hay un
+force field en la rodillera; pasarlo es zona de peligro" (la versión
+gráfica del freno de swing de arriba).
+
+**La cara del setter como instrumento de medición** 😄: todo el video
+puntúa los pases por la expresión de la setter — pase atrás = "¿qué
+demonios haces?"; corto = decepción tolerable; justo = paz. Es la
+asimetría de errores hecha pedagogía, y un regalo para el narrador de
+LUCIA: *"pase que enoja setters"* es una categoría real.
+
+**Aviso de dificultad**: los balones fáciles perdonan girarse un poco; un
+**flotado fuerte castiga** cualquier giro — la regla de oro (cara al
+servidor SIEMPRE, te muevas a donde te muevas) existe para el saque
+difícil, no para el cómodo.
+
 ---
 
 ## 2. Saque flotado con salto (jump float serve)
@@ -477,10 +519,8 @@ mano-hábil de cada atacante rival es dato observable.
   la acción que NO tenemos destilada), "5 Keys to HITTING Better" (9:43),
   "How To Run A 5-1" (sistema táctico), "3 Keys to DIGGING a Spike" (2:32).
 - Playlist "Most Popular" (aportada por Isaac 08-10): ~~"Out of
-  system"~~ ✅ **destilado como secc. 8 (LA clínica)**; prioridad 2 =
-  "Dominate Passing: Angles & Footwork" (6:37, su video más visto de
-  pase); prioridad 3 = "Spiking Training for Beginners" (4:09, nivel
-  Chispas). "Hitting Drills for Team Practice" (31:56) = sesión propia.
+  system"~~ ✅ **destilado como secc. 8 (LA clínica)**; ~~"Dominate Passing"~~ ✅ **ampliación 1-bis**; prioridad
+  siguiente = "Spiking Training for Beginners" (4:09, nivel Chispas). "Hitting Drills for Team Practice" (31:56) = sesión propia.
 - "Serve receive from different directions" y "Middle blocker
   transition" (vistos en la sidebar del canal).
 - Pista aparte: **John Kessel / USA Volleyball grassroots** — material
