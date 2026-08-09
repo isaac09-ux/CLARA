@@ -547,6 +547,103 @@ el salto es el bono).
 
 ---
 
+## 10. La práctica de equipo completa (31 min destilados) — arquitectura de sesión
+
+*Del video "Hitting Drills for a Team Practice". No es una lista de
+drills: es UNA habilidad (el snap) escalada de la muñeca al juego en 13
+estaciones. La arquitectura ES la lección.*
+
+### El arco de la sesión: micro → macro
+
+```
+estaciones de footwork (6 grupos rotando)
+  → mecánica de torso en la PARED
+  → snap de rodillas (sin toss)
+  → snap de pie con topspin propio
+  → pelota de TENIS a través de la red (rotación en el aire)
+  → remate BAJO la red (solo snap)
+  → sobre la red: cross → thumb-up → fingers-down (repertorio)
+  → JUEGO con puntos y celebración
+```
+
+### Las estaciones de arranque (rotación de 6 grupos, 3 reps y rotar)
+
+- **Outside**: defensa → cono → girar y correr FUERA del cono →
+  aproximación. ("Pasos más grandes — tu primer paso se ve así; debe ser
+  ASÍ.")
+- **Middle**: step-cross-hop al cono → bloqueo → transición alrededor del
+  otro cono → aproximación. Regla de seguridad: la off-blocker mira HACIA
+  la cancha siempre ("no puedes mirar atrás: te la estampan en la cara").
+- **Right side**: salto de bloqueo → salir por DETRÁS del cono ("si sales
+  por acá estorbas al setter") → aproximación.
+- Conteo por números (1-6), nadie parado: la fila es parte del drill.
+
+### La mecánica de pared (el motor de potencia)
+
+Hombro de golpe contra la pared, rodilla cercana arriba, **codo atrás
+apuntando detrás (torso RETORCIDO), brazo izquierdo alto**. El coach
+pregunta, no dicta: *"¿qué hombro está más alto?"* — IZQUIERDO al armar
+→ rotas → intercambias manos → ahora el DERECHO → snap. ("Te muevo como
+muñeco Lego." 😄) La potencia del remate es rotación de torso, y se
+aprende contra una pared, sin balón volando.
+
+### El dril de la pelota de tenis (genialidad barata)
+
+Parada frente a la red: armar atrás → salto vertical → **rotar EN EL
+AIRE** → lanzar la pelota de tenis A TRAVÉS de la red (línea recta).
+Por qué: *"al rematar se te exige rotar el cuerpo SIN el piso que te
+ayude a girar — eso estamos entrenando"*. Prohibidas las "chicken
+wings". Una pelota de tenis y una red = entrenador de rotación aérea.
+
+### La corrección raíz de toda la sesión: LOS PIES AL BALÓN
+
+Nombrada dos veces como causa-de-causas: el manoteo largo (swing-through)
+y el inclinarse ocurren porque **los pies no llegaron al balón**. "Si
+estás lejos, no puedes hacer esto [snap compacto]; llega COMPLETA, balón
+aquí, cuerpo erguido." Pérdida de potencia y bola en la red = síntomas;
+pies cortos = enfermedad.
+
+### El cue de la oreja (conecta con "no necesitas medir 1.80")
+
+En la aproximación hay una PARED imaginaria al frente: el swing no
+atraviesa — sube. **"El bíceps sube a tu OREJA — como si te rascaras la
+oreja con el brazo."** Con hueco entre codo y oreja golpeas DESDE ABAJO;
+pegado, golpeas más alto **sin haber saltado más**. Centímetros gratis,
+otra vez por técnica.
+
+### El repertorio de tiros + sostener a la bloqueadora
+
+| tiro | gesto | uso táctico |
+|---|---|---|
+| cross | swing natural | el "show" — lo que la bloqueadora espera |
+| **thumb-up** | pulgar arriba, SIN girar el cuerpo | línea/izquierda — "muestra cross, sostenla, y ¡psych!" |
+| **fingers-down** | dedos abajo, snap seco | recto/abajo (zona 1, esquina derecha) |
+
+La regla de la trampa: **si giras el cuerpo antes del contacto, la
+bloqueadora te lee y te "frontea" — lose-lose**. El engaño vive en la
+muñeca, no en el torso. Autodiagnóstico: *"si terminas mirando a la red,
+giraste de más"*.
+
+**Señal para CLARA**: la "apertura temprana" (hombros/cadera girados
+ANTES del contacto) es exactamente lo que la bloqueadora lee — y es
+visible en video. % de remates con giro temprano por jugadora = medida
+de qué tan "leíble" es una atacante; su repertorio real (cross/línea/
+recto) ya lo clasificamos por dirección del balón.
+
+### Timing (refuerzo con set urgente)
+
+Set de tempo 1.5, bajito y URGENTE: timing step abajo cuando el coach
+suelta → **esperar el pico** (5ª aparición) → últimos dos pasos
+explosivos. Mismo principio, ahora bajo presión de tempo.
+
+### Cierre: Game Time
+
+Pase perfecto del coach → setters arman → hitters revientan → puntos,
+porras y risas. La sesión SIEMPRE desemboca en juego — lo practicado se
+usa el mismo día con marcador y celebración.
+
+---
+
 ## Backlog de destilación (pendientes del mismo canal)
 
 - Clínica "How to teach volleyball to Youth" (1h40, 147k vistas) — LA
@@ -562,8 +659,9 @@ el salto es el bono).
   "How To Run A 5-1" (sistema táctico), "3 Keys to DIGGING a Spike" (2:32).
 - Playlist "Most Popular" (aportada por Isaac 08-10): ~~"Out of
   system"~~ ✅ **destilado como secc. 8 (LA clínica)**; ~~"Dominate Passing"~~ ✅ **ampliación 1-bis**;
-  ~~"Spiking for Beginners"~~ ✅ **secc. 9**. De la playlist quedan solo
-  largos: "Hitting Drills for Team Practice" (31:56) y los POWER/5-Keys. "Hitting Drills for Team Practice" (31:56) = sesión propia.
+  ~~"Spiking for Beginners"~~ ✅ **secc. 9**. ~~"Hitting Drills for Team
+  Practice"~~ ✅ **secc. 10 (arquitectura de sesión)**; quedan los
+  POWER/5-Keys y "How to spike" (27:42). "Hitting Drills for Team Practice" (31:56) = sesión propia.
 - "Serve receive from different directions" y "Middle blocker
   transition" (vistos en la sidebar del canal).
 - Pista aparte: **John Kessel / USA Volleyball grassroots** — material
