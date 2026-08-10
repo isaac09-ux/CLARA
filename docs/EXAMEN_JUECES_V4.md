@@ -319,6 +319,72 @@ se compara una media contra un máximo.
 Los 503 de las corridas nativas (1 y 3 ventanas) son caídas transitorias
 del servicio con 3 procesos Gemini en paralelo, no efecto del material.
 
+#### LA FIRMA DE ISAAC (2026-08-10) — 60 ventanas multi-gimnasio
+
+Primera verdad humana sobre material NUEVO (3 gimnasios, 3 vistas,
+resolución nativa) desde que existe la batería. Resultado que reordena
+todo:
+
+| veredicto | ventanas |
+|---|---|
+| **FUERA** (rally vivo, toque fuera del clip) | **33 (55%)** |
+| CHATARRA | 20 (33%) |
+| JUEGO | 7 (12%) |
+| DUDA | 0 |
+
+**Más de la mitad del "desacuerdo" que minamos era NUESTRA VENTANA, no
+capacidad de los jueces.** La estrategia de cosechar desacuerdo estaba
+cosechando, sobre todo, nuestro propio defecto.
+
+**Sobre las 27 decidibles** (7 JUEGO / 20 CHATARRA — desbalanceado, por
+eso recall y especificidad van separados y NO hay total):
+
+| juez | recall | especificidad | nota |
+|---|---|---|---|
+| **nemotron-3-nano-omni** (NVIDIA, $0) | **6/7** | **19/20** | el mejor del lote |
+| qwen3.8-max | 4/4 | 11/11 | perfecto pero solo cubrió 15/27 (429) |
+| qwen3.6-flash | 4/7 | 16/20 | |
+| muse-spark-1.2 | 2/7 | **20/20** | portero, otra vez |
+| **mimo-v2.5** | 4/7 | **3/20** | dice SÍ a 17 de 20 chatarras |
+
+**Sobre las 33 FUERA — el hallazgo de carácter.** Cuando el rally está
+vivo pero el contacto NO es visible, ¿quién se lo inventa?
+
+| juez | dice SÍ en FUERA |
+|---|---|
+| qwen3.8-max 71% · mimo 69% · qwen3.6 65% · nemotron 65% | infieren |
+| **muse-spark-1.2** | **6%** |
+
+Cuatro de cinco **completan mentalmente el contacto** a partir del
+contexto. Muse no. Su recall bajo nunca fue ceguera: **es negarse a
+inferir**, y es la misma propiedad que le da especificidad 1.0. Eso lo
+convierte en el único anti-alucinación medido del establo.
+
+**mimo queda descalificado como descubridor**: 3/20 de especificidad, y
+verificada a ojo una alucinación suya (`tb_s1e_neg3`: describió "toque de
+colocada" donde el mosaico muestra marcador 0-23, jugadoras en piña y el
+balón rodando muerto). De las 25 ventanas con un solo SÍ, 18 son suyas.
+
+**Ensambles: ninguno le gana a nemotron solo.** Todo veto le mata plays
+sin comprar especificidad (qwen3.6 AND nemotron: 4/7 y 19/20;
+nemotron AND muse: 2/7 y 20/20 matando 4 plays). Consistente con lo que
+ya había medido C0.
+
+**ERRATA de esta misma sesión**: se afirmó que "un tercio de las negativas
+del detector traen un toque que los 3 jueces ven por unanimidad" (16/48).
+**Falso.** Con la firma: de las 23 marcadas como hueco de recall, solo
+**4 son JUEGO real**; 15 son FUERA y 4 chatarra. Los jueces no veían
+toques perdidos: los **inferían** del rally vivo. El hueco de recall del
+detector estaba MUY sobreestimado por consenso de modelos — exactamente
+el error que la firma humana existe para atrapar.
+
+**Guardarraíl sobre el propio resultado**: la clase JUEGO quedó en **7
+ventanas**. Con esa n, el 6/7 de nemotron y el 4/7 de qwen3.6 distan dos
+ventanas: dentro del ruido. **No se corona a nadie con esto.** Y la razón
+de que sean 7 es que 33 se fueron a FUERA — o sea que **arreglar CLIP_S
+no solo mejora el examen futuro: recupera 33 ventanas hoy inservibles** y
+lleva la batería nueva de 27 a ~60 decidibles.
+
 #### PENDIENTE v4.3 — la ventana es corta Y el prompt castiga al preciso
 
 Observación de Isaac (2026-08-10) firmando el pool: *"intenta enviar clips
