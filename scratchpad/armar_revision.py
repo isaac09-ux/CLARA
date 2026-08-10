@@ -10,11 +10,26 @@ Diseño de la herramienta: la pregunta es "¿hubo un TOQUE DE JUEGO?", y eso se
 ve en el MOVIMIENTO, no en una foto. Así que cada ventana se reproduce como
 flipbook de sus 12 fotogramas (igual que lo vio el juez), con:
   - barra espaciadora = play/pausa, flechas = frame a frame
-  - J = JUEGO · C = CHATARRA · D = no distingo (honestidad permitida)
+  - J = JUEGO · C = CHATARRA · D = no distingo · F = fuera de ventana
   - los votos de los 5 jueces visibles DESPUÉS de decidir (para no sesgarlo)
   - guardado en localStorage + botón para exportar el JSON firmado
 
 El veredicto de Isaac es la VERDAD; los votos de los modelos son contexto.
+
+LA TECLA F (2026-08-10, observación de Isaac): existen ventanas donde el
+rally SÍ está vivo pero el toque cae fuera del clip de 3 s. Eso no es error
+de nadie — es la clase mal definida y la ventana corta. Si Isaac tuviera que
+meterlas a fuerza en JUEGO o CHATARRA, su firma codificaría una regla tácita
+irreproducible (contra su propia doctrina: "GT con la forma de la métrica río
+abajo"). Con F se registran aparte y separan **defecto de ventana** de
+**defecto de juez**: las F son evidencia para dimensionar CLIP_S en v4.3, NO
+fallos de los modelos, y se excluyen del scoring hasta que la clase se
+redefina.
+
+Ojo con el otro fenómeno que se le parece y NO es lo mismo: de las 25
+ventanas donde un solo juez dice SÍ, 18 son mimo — y al menos una está
+verificada a ojo como alucinación (dijo "toque de colocada" donde el balón
+rodaba muerto y las jugadoras festejaban). Eso sí lo mata la firma.
 """
 import json
 import shutil
@@ -85,6 +100,7 @@ HTML = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
    border-radius:8px;cursor:pointer;background:#222;color:var(--fg)}
  button.j{background:var(--ok);color:#000} button.c{background:var(--no)}
  button.d{background:var(--dud);color:#000}
+ button.f{background:#8e44ad}
  #votos{margin-top:12px;padding:12px;background:#1a1a1a;border-radius:8px;
    font-size:13px;display:none}
  #votos.ver{display:block}
@@ -103,14 +119,19 @@ HTML = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
     <button class="j" onclick="votar('JUEGO')">J — JUEGO</button>
     <button class="c" onclick="votar('CHATARRA')">C — CHATARRA</button>
     <button class="d" onclick="votar('DUDA')">D — no distingo</button>
+    <button class="f" onclick="votar('FUERA')">F — juego, toque fuera</button>
   </div>
   <div id="votos"></div>
   <div class="ayuda">
     <b>espacio</b> play/pausa · <b>← →</b> frame a frame ·
-    <b>J / C / D</b> votar · <b>P</b> ventana anterior ·
+    <b>J / C / D / F</b> votar · <b>P</b> ventana anterior ·
     <b>V</b> ver qué votaron los modelos<br>
     Tu veredicto es la VERDAD. Los votos de los modelos se ocultan a
-    propósito para no sesgarte — se ven con V o después de votar.
+    propósito para no sesgarte — se ven con V o después de votar.<br><br>
+    <b>F = hay juego pero el toque queda fuera del clip.</b> No es JUEGO ni
+    CHATARRA: es que la ventana de 3 s se quedó corta. Se registran aparte
+    para dimensionar el clip en v4.3 y NO cuentan como fallo de los modelos.
+    Úsala sin culpa — meter esas a fuerza en J o C es lo que ensucia la vara.
   </div>
 </main>
 <script src="datos.js"></script>
@@ -155,7 +176,8 @@ addEventListener('keydown',e=>{
   else if(e.key==='ArrowRight'){play(false);f=(f+1)%12;pinta();}
   else if(e.key==='ArrowLeft'){play(false);f=(f+11)%12;pinta();}
   else if(k==='j')votar('JUEGO'); else if(k==='c')votar('CHATARRA');
-  else if(k==='d')votar('DUDA'); else if(k==='p')ir(-1);
+  else if(k==='d')votar('DUDA'); else if(k==='f')votar('FUERA');
+  else if(k==='p')ir(-1);
   else if(k==='v')$('votos').className='ver';
 });
 pinta(); play(true);
