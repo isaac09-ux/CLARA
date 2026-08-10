@@ -173,12 +173,27 @@ def juzgar(clip, wid, reintentos=3):
                     "prompt_tokens": pt,
                     **({"CIEGO": True} if ciego else {})}
         except urllib.error.HTTPError as e:
-            if e.code == 429 and i < reintentos - 1:
+            # 5xx tambien es transitorio (los 503 de Gemini con varios
+            # procesos en paralelo) — se reintenta igual que el 429.
+            if (e.code == 429 or 500 <= e.code < 600) and i < reintentos - 1:
                 time.sleep(20 * (i + 1))
                 continue
             return {"error": f"HTTP {e.code}"}
         except Exception as ex:
-            return {"error": str(ex)[:120]}
+            # RED TRANSITORIA (2026-08-09): un corte de DNS a media corrida
+            # tumbó 62 ventanas de 150 con `getaddrinfo failed`, porque solo
+            # se reintentaba ante 429 y cualquier otra excepción se daba por
+            # perdida al primer intento. Un examen de horas no puede morir
+            # por un parpadeo de red: se reintenta con espera creciente.
+            msg = str(ex)
+            transitoria = any(s in msg for s in (
+                "getaddrinfo", "timed out", "Remote end closed",
+                "Connection reset", "connection attempt failed",
+                "Temporary failure", "urlopen error"))
+            if transitoria and i < reintentos - 1:
+                time.sleep(15 * (i + 1))
+                continue
+            return {"error": msg[:120]}
     return {"error": "reintentos agotados"}
 
 
