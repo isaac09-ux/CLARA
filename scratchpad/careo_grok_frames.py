@@ -107,9 +107,13 @@ def frames_de(clip, wid):
     listos = sorted(destino.glob("f*.jpg"))
     if len(listos) >= N_FRAMES:
         return listos[:N_FRAMES]
+    # CANDADO ANTI-UPSCALE (2026-08-09, orden de Isaac "todo a resolución
+    # real, nada de upscale"): antes era `scale={_SCALE}:-2` a secas, así que
+    # un clip de 640×360 salía "HD 960" — interpolación pura sobre
+    # información ya tirada. `min(iw,S)` solo puede BAJAR de escala.
     subprocess.run(
         ["ffmpeg", "-y", "-i", str(clip), "-vf",
-         f"fps={N_FRAMES}/3,scale={_SCALE}:-2", "-q:v", "2",
+         f"fps={N_FRAMES}/3,scale='min(iw,{_SCALE})':-2", "-q:v", "2",
          str(destino / "f%02d.jpg")],
         capture_output=True, check=True)
     return sorted(destino.glob("f*.jpg"))[:N_FRAMES]

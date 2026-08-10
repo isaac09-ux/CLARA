@@ -68,6 +68,19 @@ RADIO_M = 1.5          # cercanía balón-jugadora (el criterio de la aduana)
 SEP_MIN_S = 4.0        # sondas separadas >=4s (no re-pagar la misma jugada)
 CLIP_S = 3             # la exclusión es ceil(CLIP_S/2 * fps): >= al clip siempre
 
+# RESOLUCIÓN REAL (2026-08-09) — antes: `scale=640:-2 -crf 30`, dos pérdidas
+# encimadas. Un fuente 1920×1080 llegaba al juez a 640×360 y de ahí el examen
+# lo UPSCALEABA a 960 ("v3hd"), o sea píxeles interpolados sobre información
+# ya tirada. Medido: detalle-por-píxel 5.73 (upscale) vs 7.97 (960 real) a
+# los MISMOS píxeles; y a ojo, el marcador pasa de mancha ilegible a legible
+# y el número de playera aparece. Peor: una jugadora mediana de p1 mide
+# ~206 px en el fuente → ~69 px reales en el clip de 640, por debajo del
+# umbral muerto de 73 px del bracket de León.
+# Regla: NUNCA se sube de escala y NUNCA se recorta por debajo del fuente
+# sin decirlo. CLIP_ALTO_MAX=0 significa "resolución nativa".
+CLIP_ALTO_MAX = 0      # 0 = nativa; >0 = techo de altura (solo baja, nunca sube)
+CLIP_CRF = 20          # 30 era compresión agresiva sobre material ya diezmado
+
 # PROMPT v3 (reforma judicial 2026-07-26, batería humana de Isaac): la
 # pregunta v2 era LITERAL ("¿hace contacto?") — agarrar el balón, botes
 # pre-saque y toques de red contaban como acierto; la vara vieja premiaba
@@ -250,9 +263,13 @@ def cortar_clip(video, frame, fps, destino, ffmpeg="ffmpeg"):
     if destino.exists():
         return True, None
     t0 = max(0.0, frame / fps - CLIP_S / 2)
+    # `-2` mantiene el aspecto y `min(ih,N)` garantiza que NUNCA se upscalee
+    # un fuente más chico que el techo (ver CLIP_ALTO_MAX arriba).
+    vf = ([] if not CLIP_ALTO_MAX
+          else ["-vf", f"scale=-2:'min(ih,{CLIP_ALTO_MAX})'"])
     r = subprocess.run(
         [ffmpeg, "-y", "-ss", f"{t0:.2f}", "-t", str(CLIP_S), "-i",
-         str(video), "-vf", "scale=640:-2", "-c:v", "libx264", "-crf", "30",
+         str(video), *vf, "-c:v", "libx264", "-crf", str(CLIP_CRF),
          "-an", str(destino)], capture_output=True)
     if r.returncode == 0 and destino.exists():
         return True, None
