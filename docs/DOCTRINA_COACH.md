@@ -11,6 +11,7 @@ no se copia — redacción 100% nuestra, crédito a cada fuente.
 | `[FIVB]` | Manual del Entrenador Nivel I ES + Nivel II ES + Volleyball Terminology (fivb.com, descarga gratuita; PDFs locales en `material_fivb/`, fuera de git) | taxonomía canónica, modelo de fases, Complejo I/II, términos ES | ✅ integrada |
 | `[SCOUT]` | convención Data Volley (escala de recepción) — **NO está en los manuales FIVB**, es estándar de scouting | escala de evaluación por opciones al colocador | ✅ definida |
 | `[CHIJO]` | Coach Chijo (youtube.com/@coachchijo, 33 años, clínicas juveniles USA) — visto en pantalla, cero descargas | cues, pedagogía, tablas síntoma→causa | ✅ 11 destilados |
+| `[AOC]` | The Art of Coaching Volleyball (youtube.com/@aocvb, 104k subs, 413 videos) — visto en pantalla, cero descargas | **careo de escuelas de élite** (Karch/EUA vs Corea vs línea media); nivel alto, no formativo | 🟡 iniciada (recepción) |
 | `[FMVB]` | Federación Mexicana — términos ES-MX + banding por edad | pendiente de material | ⏳ |
 | `[ISAAC]` | nuestras mediciones y señales CLARA | señal medible + estado | vivo |
 | `[CONFLICTO]` | donde las fuentes NO coinciden | el valor real del careo | vivo |
@@ -173,20 +174,43 @@ escala [SCOUT]: `#/+/!/-///=` por opciones al colocador**
 | Contacto al centro del cuerpo | rastreo al ombligo | "rodillera, no panza" |
 | Errático | footwork ruidoso | "que no se oigan los pasos" |
 
-### [CONFLICTO] — orientación del cuerpo
+### [CONFLICTO] → RESUELTO como DOS ESCUELAS (no como error de nadie)
 
 - **[FIVB] L1**: "seguir el balón con la mirada y **ponerse de cara
-  hacia donde esté el levantador** antes de recibir el servicio".
+  hacia donde esté el levantador** antes de recibir el servicio";
+  recibir **al frente del cuerpo, entre las rodillas**.
 - **[CHIJO]**: "siempre de cara al **servidor**, nunca al target; la
-  dirección la pone la plataforma".
+  dirección la pone la plataforma"; rastrear a la **rodillera exterior**.
 
-Son doctrinas opuestas de verdad (no matiz de traducción). Lectura
-nuestra: el L1 es doctrina Toyoda de los 80-90 para formación; la escuela
-moderna de recepción (la de Chijo) mueve el ángulo a la plataforma para
-aguantar el flotado. **No se adjudica en papel — se puede medir**: qué
-orientación correlaciona con clase `#/+` en nuestras receptoras cuando
-tengamos pose (🦴). Hasta entonces Chispas entrena la versión Chijo (es
-la que su propio material justifica mejor contra flotado).
+Parecían doctrinas opuestas. El tercer testigo lo reencuadra: **[AOC]**
+*The Art of Coaching Volleyball* (youtube.com/@aocvb, 104k subs, 413
+videos; su video comparativo de técnicas de recepción) muestra
+explícitamente que programas de ÉLITE lo enseñan distinto:
+
+| escuela | qué enseña | quién |
+|---|---|---|
+| **línea media** | recibir de frente al cuerpo, entre las rodillas, orientado al levantador | FIVB L1 (Toyoda) |
+| **plataforma angulada** | contacto FUERA de la línea media (por la cadera), angular de regreso al objetivo, postura erguida y brazos extendidos, **movimiento mínimo** | **Karch Kiraly / selección EUA** · Chijo |
+| **inclinada** | mucho menos erguida, torso adelante y abajo | selección de Corea |
+
+Y su propia conclusión, en sus palabras: *"no hay correcto o
+incorrecto"* — lo que importa es la **consistencia de la instrucción**.
+
+**Chijo no contradecía al FIVB: pertenece a la otra escuela**, que resulta
+ser la del entrenador de la selección de Estados Unidos.
+
+**Consecuencia para CLARA (corrige lo escrito el 08-10)**: la orientación
+al recibir **NO es señal de calidad, es señal de ESTILO**. Si dos
+programas de élite la ejecutan distinto a propósito, medirla como
+bien/mal sería inventar una vara que ni los mejores comparten. Se mide
+**descriptivamente** (¿a qué escuela pertenece este equipo?), igual que
+"la altura compra tiempo" quedó como estilo y no como calidad.
+
+**[AOC→ISAAC] la señal que sí es falsable**: Karch enseña **"la
+plataforma va primero, los pies después"**. Eso es un claim de ORDEN, no
+de gusto: o la plataforma entra a la trayectoria del balón antes de que
+los pies se muevan, o no. Con pose + tiempo es medible y falsable, y
+además distingue escuelas por sí sola.
 
 ### [CHIJO→ISAAC] — la cadena táctica, ahora con nombre oficial
 
@@ -404,7 +428,8 @@ stack) · 🔬 especulativa hoy.
 | Mano hábil del rival + sets-afuera por punta | rol + lado + lateralidad observada | 🏷️ |
 | Contacto adelante-del-torso en digs ("salió al encuentro") | pose (plano del torso) | 🦴 |
 | Apertura temprana de hombros/cadera (leibilidad de la atacante) | pose | 🦴 |
-| Orientación al recibir: careo FIVB-vs-Chijo contra clase `#/+` | pose | 🦴 |
+| Orientación al recibir → **ESCUELA** (línea media / angulada / inclinada), descriptiva | pose | 🦴 |
+| **"Plataforma primero, pies después"** — orden temporal, distingue escuela [AOC] | pose + tiempo | 🦴 |
 
 **Regla de admisión**: nada 🦴/🔬 se promete en reportes de LUCIA ni se
 cablea sin subir de estado. Las 🏷️ definen la lista de clasificadores a
