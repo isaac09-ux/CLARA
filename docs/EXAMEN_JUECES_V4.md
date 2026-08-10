@@ -319,6 +319,43 @@ se compara una media contra un máximo.
 Los 503 de las corridas nativas (1 y 3 ventanas) son caídas transitorias
 del servicio con 3 procesos Gemini en paralelo, no efecto del material.
 
+#### PENDIENTE v4.3 — la ventana es corta Y el prompt castiga al preciso
+
+Observación de Isaac (2026-08-10) firmando el pool: *"intenta enviar clips
+más largos... en algunos dijeron que no pero el clip se cortaba a medio
+juego"*. Verificado en las descripciones de los 680 dictámenes del pool —
+7 lo dicen explícitamente, y uno lo prueba:
+
+> **mimo** sobre `hp8_segE_neg1`: *"No se observa toque de juego en la
+> mitad de la secuencia; **el remate se realiza en el penúltimo
+> fotograma**."*
+
+El juez **vio el remate** y contestó "no". No se equivocó: **obedeció**.
+`PROMPT_V3` pregunta por lo que pasa *"hacia la MITAD de la secuencia"*,
+así que un toque en el fotograma 11 de 12 es, correctamente, "no hay
+toque en la mitad". **Lo hemos venido contando como fallo de recall
+cuando era precisión.** Parte del techo de 15-21/22 del establo entero es
+esto, no capacidad.
+
+Causa descartada: el clamp del corte (`t0 = max(0, frame/fps - CLIP_S/2)`
+descentra el toque cuando cae antes de 1.5 s). Medido: **1/22** en la
+batería congelada (`control_f10`, toque en t=0.17 s → fotograma 1 de 12) y
+**2/150** en el pool. Real pero marginal.
+
+**Receta para v4.3** (no se aplica hacia atrás: rompería la comparabilidad
+de 13 fichas):
+1. `CLIP_S` 3 → 4-5 s, con `N_FRAMES` escalado para sostener los 4 fps
+   (16-20 fotogramas). Cuesta tokens en proporción.
+2. **Y el arreglo que no cuesta nada**: dejar de forzar el centro. Pedir
+   `{"contact": bool, "frame_del_toque": int}` en vez de anclar la
+   pregunta a la mitad. Así un toque en el fotograma 11 entra como
+   `contact:true, frame:11` y **nosotros** decidimos si cuenta — en vez de
+   obligar al juez a decir que no. El ancla al centro existía para no
+   re-pagar la misma jugada (`sep_min_f`); eso se resuelve mejor con el
+   número de fotograma que con una negación forzada.
+3. Re-medir el establo con la ventana nueva. La sospecha a falsear: parte
+   del recall perdido es artefacto de la ventana, no ceguera del modelo.
+
 #### muse-spark-1.2 sobre material nativo — ficha #13 CONFIRMADA
 
 La ficha lo declaró **portero, no juez**; la duda razonable era que su
