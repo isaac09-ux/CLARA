@@ -280,7 +280,53 @@ Herramienta: `scratchpad/r5_analisis.py` — separa los flips que **cuestan**
   un buen día, no una capacidad. Confirma la doctrina: *una corrida es
   anécdota*.
 
-#### Lo que el R5 NO decide: la sucesión
+#### R5 DEL TITULAR — la prueba que nunca le hicimos (2026-08-09)
+
+Se disparó por accidente: al correr al titular sobre material **nativo**
+cayó 18/22 → 15/22 con 5 ventanas cambiadas. Eso es 22.7% de flip — la
+misma magnitud con la que acabábamos de reprobar a qwen3.7-plus. Había dos
+lecturas y no se podían distinguir sin medir: *(a)* la resolución le hace
+daño, o *(b)* siempre fue ruidoso y su 18/22 fue un buen día.
+
+Repetición en AMBOS materiales (~$0.93 USD / 17 MXN):
+
+| material | corridas | flip |
+|---|---|---|
+| viejo (640→960) | **18/22 · 15/22** | **22.7%** |
+| nativo 1920 | 15/22 · 15/22 · 13/22 | 5.3-16.7% |
+
+**Es (b).** El titular reprodujo la caída **en el mismo material viejo**,
+sin cambiar un píxel. La resolución no fue la causa.
+
+| | corridas | media | rango | flip |
+|---|---|---|---|---|
+| titular gemini-3.5-flash-lite | 18·15·15·15·13 | **15.2** | **5** | hasta 22.7% |
+| qwen3.8-max GA | 20·21·20·20·20 | **20.2** | **1** | ≤4.5% |
+
+**La corona descansaba en una sola corrida afortunada.** El 18/22 histórico
+no era el nivel del titular: era el techo de su rango. Su nivel real es
+~15/22, y la brecha contra qwen3.8-max deja de estar en banda: **5.0
+puntos = 2.1σ**. La comparación de arriba ("2.4 puntos, ~1σ, dentro de
+banda") se hizo contra ese 18 y por eso concluía de más — queda corregida
+aquí, no borrada.
+
+Lección que se generaliza (v4.1 #: *una corrida es anécdota*): **también
+aplica al titular**. Se le exigió R5 a todos los retadores y nunca al
+que ya tenía el puesto — sesgo de statu quo puro. Regla nueva: **el
+titular re-valida R5 cada vez que se examina a un retador serio**; si no,
+se compara una media contra un máximo.
+
+Los 503 de las corridas nativas (1 y 3 ventanas) son caídas transitorias
+del servicio con 3 procesos Gemini en paralelo, no efecto del material.
+
+#### gemini-3.6-flash — ficha nueva (2026-08-09)
+
+15/22 (JUEGO 4/11, CHATARRA 11/11) sobre material nativo. Se le escapan
+más de la mitad de los toques reales: **no es sucesor**. Mismo precio de
+input que el 3.5-flash con output 17% más barato y ~2× más rápido — pero
+eso no compra recall. Costó $1.58 USD (29 MXN) saberlo.
+
+#### El estado real de la sucesión
 
 | | JUEGO | CHAT | total | mediana | p95 | costo |
 |---|---|---|---|---|---|---|
