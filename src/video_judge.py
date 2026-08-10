@@ -66,7 +66,12 @@ MODELO_DEFAULT = "gemini-3.5-flash-lite"
 # 'la exclusión iguala al clip' solo se cumplía a 60fps (revisión 2026-07-15).
 RADIO_M = 1.5          # cercanía balón-jugadora (el criterio de la aduana)
 SEP_MIN_S = 4.0        # sondas separadas >=4s (no re-pagar la misma jugada)
-CLIP_S = 3             # la exclusión es ceil(CLIP_S/2 * fps): >= al clip siempre
+# CLIP_S 3 -> 5 (2026-08-10, hallazgo de Isaac firmando el pool): con 3 s los
+# jueces contestaban "no" con la jugada cortada — uno lo dijo explícito ("el
+# remate se realiza en el penúltimo fotograma"). La exclusión es
+# ceil(CLIP_S/2 * fps), así que subirla también separa más las sondas: es
+# coherente, no un parche. Cuesta ~67% más tokens por ventana y se paga.
+CLIP_S = 5             # la exclusión es ceil(CLIP_S/2 * fps): >= al clip siempre
 
 # RESOLUCIÓN REAL (2026-08-09) — antes: `scale=640:-2 -crf 30`, dos pérdidas
 # encimadas. Un fuente 1920×1080 llegaba al juez a 640×360 y de ahí el examen

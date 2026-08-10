@@ -45,11 +45,38 @@ SALIDA = BASE / (f"careo_frames_{_slug}.json" if len(sys.argv) > 1
 FRAMES_BASE = BASE / os.environ.get("CAREO_FRAMES_DIR", "frames_careo_grok")
 N_FRAMES = int(os.environ.get("CAREO_N_FRAMES", "8"))
 _SCALE = os.environ.get("CAREO_SCALE", "640")
+_CLIP_S = float(os.environ.get("CAREO_CLIP_S", "3"))
 _TAG = os.environ.get("CAREO_TAG", "")
 if _TAG:
     SALIDA = SALIDA.with_name(SALIDA.stem + f"_{_TAG}.json")
 
-if os.environ.get("CAREO_V3"):
+if os.environ.get("CAREO_V4"):
+    # PROMPT v4 (2026-08-10, hallazgo de Isaac firmando el pool): la v3
+    # anclaba la pregunta a "hacia la MITAD de la secuencia" y con eso
+    # CASTIGABA AL JUEZ PRECISO — mimo contestó "no" en una ventana
+    # explicando que "el remate se realiza en el penúltimo fotograma". Vio
+    # el toque y obedeció la pregunta; nosotros lo contamos como fallo de
+    # recall. El ancla existía para no re-pagar la misma jugada
+    # (sep_min_f), y eso se resuelve MEJOR pidiendo el número de fotograma:
+    # el juez reporta DÓNDE ocurrió y NOSOTROS decidimos si cuenta.
+    PROMPT = (
+        f"Estos son {N_FRAMES} fotogramas consecutivos (en orden, numerados "
+        f"1 a {N_FRAMES}) de un clip de voleibol. Pregunta: ¿en ALGÚN "
+        "momento de la secuencia alguna jugadora ejecuta un TOQUE DE JUEGO "
+        "del rally (saque, recepción, acomodo/colocada, remate, bloqueo o "
+        "defensa)? NO cuentan como toque de juego: agarrar o cargar el "
+        "balón, botes pre-saque, balón tocando la red, patear un balón "
+        "muerto, balón rodando, festejos, o pasarse el balón entre rallies. "
+        "Si el rally está vivo pero NINGÚN contacto es visible dentro de "
+        'estos fotogramas, responde contact=false y rally_vivo=true. '
+        "Responde SOLO este JSON: "
+        '{"contact": bool, "frame_del_toque": int, "rally_vivo": bool, '
+        '"contact_type": "hard|soft|none", '
+        '"action": "serve|reception|set|attack|block|dig|none", '
+        '"visibility": "clear|partial|poor", "description": "una frase"}. '
+        "frame_del_toque es el número (1-based) del fotograma donde ocurre "
+        "el contacto, o 0 si no hay.")
+elif os.environ.get("CAREO_V3"):
     # EXAMEN v3 (2026-07-26, tras el barrido de verdad humana de Isaac):
     # pregunta PRECISA de toque DE JUEGO — la vieja pregunta literal
     # ("¿hace contacto?") contaba agarrar/botes/red como acierto.
@@ -111,10 +138,14 @@ def frames_de(clip, wid):
     # real, nada de upscale"): antes era `scale={_SCALE}:-2` a secas, así que
     # un clip de 640×360 salía "HD 960" — interpolación pura sobre
     # información ya tirada. `min(iw,S)` solo puede BAJAR de escala.
+    # CAREO_CLIP_S (2026-08-10): la duración del clip dejó de estar clavada
+    # en 3 s. Isaac notó firmando el pool que los jueces decían "no" con la
+    # jugada cortada; con 5 s el toque cabe con holgura. La densidad
+    # temporal se sostiene en N_FRAMES/CLIP_S fps.
     subprocess.run(
         ["ffmpeg", "-y", "-i", str(clip), "-vf",
-         f"fps={N_FRAMES}/3,scale='min(iw,{_SCALE})':-2", "-q:v", "2",
-         str(destino / "f%02d.jpg")],
+         f"fps={N_FRAMES}/{_CLIP_S:g},scale='min(iw,{_SCALE})':-2",
+         "-q:v", "2", str(destino / "f%02d.jpg")],
         capture_output=True, check=True)
     return sorted(destino.glob("f*.jpg"))[:N_FRAMES]
 
