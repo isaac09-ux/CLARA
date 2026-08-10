@@ -9,7 +9,7 @@ no se copia — redacción 100% nuestra, crédito a cada fuente.
 | tag | fuente | qué aporta | estado |
 |---|---|---|---|
 | `[FIVB]` | Manual del Entrenador Nivel I ES + Nivel II ES + Volleyball Terminology (fivb.com, descarga gratuita; PDFs locales en `material_fivb/`, fuera de git) | taxonomía canónica, modelo de fases, Complejo I/II, términos ES | ✅ integrada |
-| `[SCOUT]` | convención Data Volley (escala de recepción) — **NO está en los manuales FIVB**, es estándar de scouting | escala de evaluación por opciones al colocador | ✅ definida |
+| `[SCOUT]` | convenciones de scouting/estadística (Data Volley y escala 0-3 de EUA) — **NO están en los manuales FIVB** | **dos** escalas de recepción: una por opciones, otra por geometría | ✅ cerrada 08-10 |
 | `[CHIJO]` | Coach Chijo (youtube.com/@coachchijo, 33 años, clínicas juveniles USA) — visto en pantalla, cero descargas | cues, pedagogía, tablas síntoma→causa | ✅ 11 destilados |
 | `[AOC]` | The Art of Coaching Volleyball (youtube.com/@aocvb, 104k subs, 413 videos) — visto en pantalla, cero descargas | **careo de escuelas de élite** (Karch/EUA vs Corea vs línea media); nivel alto, no formativo | 🟡 iniciada (recepción) |
 | `[FMVB]` | Federación Mexicana — términos ES-MX + banding por edad | pendiente de material | ⏳ |
@@ -76,25 +76,55 @@ Todo gesto se descompone en **fase previa al contacto → fase de contacto
 feature de pose futura: las señales 🦴 de §9 se definen por fase, no por
 gesto completo.
 
-### Escala de evaluación de recepción [SCOUT]
+### Escala de evaluación de recepción [SCOUT] — son DOS, no una
 
-Convención Data Volley (estándar en scouting FIVB de facto, **no**
-doctrina de manual). Se define por **las opciones que le quedan al
-colocador**:
+**Corrección (2026-08-10)**: la versión previa de esta sección mezclaba
+dos sistemas distintos y definía mal dos símbolos. Coexisten dos escalas
+que miden cosas diferentes, y para CLARA la distinción es la que decide
+qué podemos calcular.
 
-| símbolo | clase | opciones del colocador |
-|---|---|---|
-| `#` | perfecta | todas (incluye primer tiempo) |
-| `+` | positiva | casi todas |
-| `!` | limitada | sin rápida |
-| `-` | negativa | solo balón alto afuera |
-| `/` | sobre-pase | ninguna (el balón cruza) |
-| `=` | error | punto directo rival |
+**(a) Escala numérica 0-3 — convención estadounidense.** Se define por
+**las opciones que le quedan al colocador**:
 
-**Consecuencia operativa [ISAAC]**: CLARA mide lo geométrico (altura,
-distancia al target, tight/atrás) y **deriva la clase funcional**; el
-predictor de acomodos consume la clase, no la geometría cruda. Así los
-números quedan legibles para cualquier coach del mundo.
+| valor | qué significa |
+|---|---|
+| 3 | perfecta: el colocador tiene todas las opciones |
+| 2 | buena: le quedan ~dos (adelante o atrás) |
+| 1 | mala: una sola opción, o coloca alguien que no es el colocador |
+| 0 | error de recepción |
+
+Promedio de pase = `(3·perfectas + 2·buenas + 1·malas) / intentos`. Es la
+cifra que los coaches leen y comparan; la publica también [AOC] en su
+explicación de *pass rating*.
+
+**(b) Símbolos Data Volley `#/+/!/-///=`** — y aquí está la sorpresa:
+**no se definen por opciones, se definen por GEOMETRÍA**:
+
+| símbolo | criterio |
+|---|---|
+| `#` | cae en la zona perfecta, trayectoria alta, el colocador puede colocar de manos altas |
+| `+` | el colocador tiene que moverse un poco |
+| `!` | **neutra: el balón se recibe dentro de la línea de 3 m** |
+| `-` | el balón no llega ni cerca de la red; **excluye el ataque por el centro** |
+| `/` | sobre-pase: cruza la red o queda inatacable |
+| `=` | error directo, punto para el rival |
+
+*(Erratas corregidas: ayer escribí `!` = "sin rápida" y `-` = "solo alto
+afuera". Falso: `!` es un criterio de DISTANCIA —dentro de los 3 m— y el
+que excluye la rápida del centro es `-`.)*
+
+**Consecuencia operativa [ISAAC] — mejor de lo que pensábamos**: creíamos
+que había que inferir "opciones del colocador", que es un juicio táctico.
+Pero los símbolos Data Volley son **predicados geométricos**: zona de
+caída, distancia a la red, dentro/fuera de los 3 m, si cruza. **Eso es
+exactamente lo que CLARA produce** con calibración. O sea que la clase
+funcional no se "estima": **se calcula**, y el 0-3 sale después como
+agregado legible para el coach.
+
+Procedencia honesta: estas definiciones vienen de documentación de
+scouting y análisis (manuales de estadístico y docs de software de
+scouting), **no del manual FIVB** — que no las trae. Sigue pendiente
+cotejarlas contra el manual oficial de Data Project si aparece.
 
 ### Banding por edad (Nivel I, cap. V)
 
@@ -421,7 +451,8 @@ stack) · 🔬 especulativa hoy.
 | Altura promedio de sets/pases por rally (estilo alto/plano) | trayectorias VballNet | ✅ |
 | % remates con trayectoria descendente post-contacto (snap vs empujón) | trayectoria post-toque | ✅ |
 | Residual no-balístico del saque (flotado) | ajuste parabólico vs trayectoria | ✅ (residual) / 🔬 (spin directo) |
-| Clase de recepción [SCOUT] derivada de geometría | rol/zona del colocador + cal buena | 🏷️ |
+| **Clase de recepción `#/+/!/-///=` CALCULADA (no estimada)**: zona de caída, distancia a la red, dentro/fuera de los 3 m, si cruza | cal buena + posición del colocador | 🏷️ (baja a ✅ en cuanto haya cal, ya no necesita juicio táctico) |
+| Promedio de pase 0-3 como agregado legible para coach | la anterior | 🏷️ |
 | Kyoto: destino de acomodo condicionado por clase de recepción | la anterior | 🏷️ |
 | Tasa de doble bloqueo tras bump set (obviedad §8) | clasificador set-normal vs emergencia | 🏷️ |
 | Delta salida-vs-pico (solo sets altos/emergencia) | tracks de atacante + pico del set + **clasificador de tempo** | 🏷️ |
