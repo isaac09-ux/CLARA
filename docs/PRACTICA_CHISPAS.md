@@ -2,8 +2,10 @@
 
 El documento que se abre a las 6pm antes de entrenar. Hermano de
 `DOCTRINA_COACH.md` (que guarda los criterios técnicos y señales medibles
-para CLARA/LUCIA). **Fuente v1: Coach Chijo** (youtube.com/@coachchijo,
-33 años, clínicas juveniles USA) — redacción nuestra, crédito suyo.
+para CLARA/LUCIA). **Fuentes**: Coach Chijo (youtube.com/@coachchijo, 33
+años, clínicas juveniles USA) para 12-y-menores, y **The Art of Coaching
+Volleyball** (youtube.com/@aocvb) para preparatoria y élite — los dos
+vistos en pantalla, cero descargas; redacción nuestra, crédito suyo.
 Misma pausa de backlog: triangular con FIVB L3 / FMVB / Kessel-USAV antes
 de destilar más del mismo canal.
 
@@ -79,7 +81,40 @@ La expectativa pública del nivel siguiente es parte del método.
 - **Wipe / drop-step / aproximación completa**: el menú del sobre-pase
   (fuera de sistema) se enseña como decisión, no como gesto único.
 
-## 6. Anécdotas del canal (humor con crédito)
+## 6. Control de balón a nivel preparatoria [AOC]
+
+*Destilado de la sesión de drills de control de Coach Dorsy (St. James
+Academy, 8× campeona estatal) publicada por The Art of Coaching Volleyball
+— visto en pantalla, cero descargas, redacción nuestra.*
+
+Este material llena el escalón que faltaba: **Chijo enseña 12-y-menores y
+AOC muestra selecciones nacionales; esto es preparatoria**, el nivel al
+que Chispas se va a parecer en dos o tres años.
+
+- **Pepper con cobertura**: una pasa a sí misma, coloca a la compañera y
+  luego **cubre su propio tip**. Añade la cobertura —que es la parte que
+  nadie practica— al ejercicio más común del deporte.
+- **Progresión de entrada por retiro de andamios**, igual que el pepper de
+  6 niveles: se entra con lanzamiento → down ball → y al final **con saque
+  real**. Mismo principio, otro nivel.
+- **Dosis contada**: series de 10 por lado, dos vueltas, 20 contactos
+  reales por jugadora. La cuenta es del drill, no del reloj.
+- **Las defensas también entrenan transición** aunque casi no rematen en
+  partido. El fundamento no se reparte por puesto.
+
+### ⭐ El marcador de tres valores (lo más transferible)
+
+Al contar rallies, la entrenadora usa **tres categorías, no dos**: la
+jugada **suma**, **rompe**, o es **neutra** — *"no le pega, así que no
+lastima, pero no cuenta"*. La cuenta se congela y sigue.
+
+Eso valida —desde una fuente ajena y por otro camino— la decisión que
+tomamos el 08-10 en la herramienta de firma: **meter a fuerza en binario
+lo que no es binario ensucia la medición**. Una entrenadora 8× campeona
+estatal ya cuenta así en su gimnasio; nosotros llegamos a lo mismo por
+las ventanas FUERA. (Ver `DOCTRINA_COACH.md` §0 y la tecla F.)
+
+## 7. Anécdotas del canal (humor con crédito)
 
 - El "pase que enoja setters": el pase por detrás de la cabeza de la
   setter que la obliga a contorsionarse. No es clase medible (quedó fuera
