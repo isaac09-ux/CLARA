@@ -1,5 +1,5 @@
 {
- "clips_dir": "../bateria_nueva/frames",
+ "clips_dir": "../bateria_nueva/frames_nativo",
  "_nota": "POOL SIN VERDAD para crecer la batería. Multi-gimnasio, multi-vista, p1 excluido. La verdad la firma Isaac tras la preselección por desacuerdo.",
  "_semilla": 20260809,
  "windows": [
@@ -2403,5 +2403,6 @@
     "sin_verdad": true
    }
   }
- ]
+ ],
+ "_resolucion": "NATIVA 1920x1080 desde el video fuente — sin escalado (2026-08-09)"
 }

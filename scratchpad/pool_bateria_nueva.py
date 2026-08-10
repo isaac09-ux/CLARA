@@ -38,9 +38,13 @@ RAIZ = Path(r"C:\Users\isaac\CLARA")
 MANIF = RAIZ / "scratchpad/manifiesto_ventanas.jsonl"
 VIDEOS = RAIZ / "data/videos"
 DEST = RAIZ / "out/bateria_nueva"
-FRAMES = DEST / "frames"
+# RESOLUCIÓN NATIVA (2026-08-09, orden de Isaac "todo a resolución real"):
+# la primera versión extraía a 960 desde fuentes 1920 — no era upscale, pero
+# seguía tirando la mitad de la información. SCALE=None = nativa, sin filtro
+# de escala. Si algún día se pone techo, va con min(iw,N) para que solo baje.
+FRAMES = DEST / "frames_nativo"
 POOL = RAIZ / "scratchpad/bateria_nueva_pool.json"
-N_FRAMES, SCALE, DUR = 12, "960", 3.0
+N_FRAMES, SCALE, DUR = 12, None, 3.0
 SEMILLA = 20260809
 # cuotas por tier: NEG y B son escasos y valiosos; C es el relleno masivo
 CUOTA = {"NEG": 50, "B": 50, "C": 50}
@@ -97,9 +101,12 @@ def extraer(m, wid):
     destino.mkdir(parents=True, exist_ok=True)
     t_centro = m["frame"] / m["fps"]          # CANDADO: fps de la ventana
     t0 = max(0.0, t_centro - DUR / 2)
+    vf = f"fps={N_FRAMES}/{DUR:g}"
+    if SCALE:                                 # solo BAJA, nunca upscalea
+        vf += f",scale='min(iw,{SCALE})':-2"
     r = subprocess.run(
         ["ffmpeg", "-y", "-ss", f"{t0:.3f}", "-i", str(VIDEOS / m["video"]),
-         "-t", f"{DUR}", "-vf", f"fps={N_FRAMES}/{DUR:g},scale={SCALE}:-2",
+         "-t", f"{DUR}", "-vf", vf,
          "-q:v", "2", "-frames:v", str(N_FRAMES),
          str(destino / "f%02d.jpg")],
         capture_output=True)

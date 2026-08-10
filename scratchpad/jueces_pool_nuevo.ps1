@@ -22,10 +22,13 @@ function Lanzar($modelo, $baseUrl, $key, $log) {
     $env:CAREO_API_KEY = $key
     $env:CAREO_V3 = "1"; $env:CAREO_N_FRAMES = "12"; $env:CAREO_SCALE = "960"
     # el pool trae sus propios frames ya extraidos (fps por ventana del
-    # manifiesto); el examen los encuentra y nunca pide el .mp4
-    $env:CAREO_FRAMES_DIR = "../bateria_nueva/frames"
+    # manifiesto); el examen los encuentra y nunca pide el .mp4.
+    # RESOLUCION NATIVA 1920x1080 (2026-08-09): la primera corrida fue a 960
+    # y se descarto entera — tag nuevo poolR para no mezclar material en el
+    # checkpoint. Nada de escalar hacia abajo tampoco.
+    $env:CAREO_FRAMES_DIR = "../bateria_nueva/frames_nativo"
     $env:CAREO_FINDINGS = "scratchpad\bateria_nueva_pool.json"
-    $env:CAREO_TAG = "pool1"
+    $env:CAREO_TAG = "poolR"
     $env:CAREO_TIMEOUT = "300"; $env:PYTHONIOENCODING = "utf-8"
     Start-Process -WindowStyle Hidden -FilePath cmd -ArgumentList `
         "/c start `"`" /b /belownormal `"$py`" scratchpad\careo_grok_frames.py `"$modelo`" >> `"$raiz\scratchpad\$log`" 2>&1"

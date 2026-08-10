@@ -33,7 +33,9 @@ function Lanzar($modelo, $tag, $framesDir, $log) {
     Start-Sleep -Seconds 12
 }
 
-Lanzar "qwen3.8-max" "v3real960"  "frames_real960"  "ab_real960.log"
+# 2026-08-09, orden de Isaac ("para todo y enviaselo en resolucion real"):
+# el brazo B (960 real) se DESCARTA. No era upscale, pero seguia tirando la
+# mitad de la informacion del fuente. Solo se corre NATIVA.
 Lanzar "qwen3.8-max" "v3real1920" "frames_real1920" "ab_real1920.log"
 
 Start-Sleep -Seconds 6
