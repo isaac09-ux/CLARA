@@ -319,6 +319,48 @@ se compara una media contra un máximo.
 Los 503 de las corridas nativas (1 y 3 ventanas) son caídas transitorias
 del servicio con 3 procesos Gemini en paralelo, no efecto del material.
 
+#### muse-spark-1.2 sobre material nativo — ficha #13 CONFIRMADA
+
+La ficha lo declaró **portero, no juez**; la duda razonable era que su
+recall bajo fuera artefacto del material diezmado. No lo es:
+
+| corrida | JUEGO/11 | CHATARRA/11 | total |
+|---|---|---|---|
+| v3hd (640→960) | 3 | **11** | 14 |
+| v3hd2 (640→960) | 5 | **11** | 16 |
+| **v3real1920 (nativo)** | **5** | **11** | **16** |
+
+**Especificidad 1.0 en las tres, invariante al material.** Su techo de
+recall es carácter, no compresión. Con 16/22 le gana a ambos Gemini en
+material nativo — pero por otro camino: no es mejor juez, es un portero
+excelente. Sigue en el mismo puesto de la ficha #13.
+
+#### Leaderboards: hay que abrir las barras (2026-08-09, capturas de Isaac)
+
+Del Vision Arena (145 modelos, 1.19M votos, corte 06-ago-2026):
+
+- **qwen3.8-max es #2 mundial** (1301 ±9), solo detrás de claude-fable-5
+  (1315 ±9). Corroboración externa e independiente de lo que medimos aquí.
+- **Pero en el enfrentamiento directo, qwen3.8-max le GANA al #1**: la
+  matriz par-a-par da **0.65** a su favor... sobre **48 peleas**. Con esa
+  n el intervalo es ±13 pp: no alcanza para ordenar. **Arena tiene
+  exactamente nuestro problema de resolución**, y por eso su propia
+  gráfica dibuja intervalos traslapados del #2 al #11.
+- **Las dos métricas de Arena se contradicen en el modelo que nos
+  importa**: `gemini-3.6-flash` es #7 por Elo (1295) y **último de 19 por
+  tasa de victorias** (42.69%). Nuestro careo independiente también lo
+  pone abajo (15/22, recall 4/11) — coincide con el win-rate, no con Elo.
+
+**Corrección a la doctrina de careo-no-fama**: la lección no es "la fama
+miente" sino **"un número resumen de leaderboard no es una medición"**.
+Elo agrega sobre oponentes desiguales; la tasa de victorias promedia sin
+pesar; el head-to-head tiene n minúscula. Antes de citar un ranking hay
+que abrir las barras y ver la n del par que interesa. Lo que sí sobrevive
+intacto: **muse-spark-1.2 tiene MEJOR tasa de victorias que qwen3.8-max
+en Arena** (52.91 vs 52.64) y en nuestra cancha uno es portero con recall
+5/11 y el otro titular natural con 9/11 — para nuestra tarea el orden se
+invierte.
+
 #### gemini-3.6-flash — ficha nueva (2026-08-09)
 
 15/22 (JUEGO 4/11, CHATARRA 11/11) sobre material nativo. Se le escapan
