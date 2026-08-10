@@ -149,7 +149,16 @@ def juzgar(clip, wid, reintentos=3):
                     req, timeout=int(os.environ.get("CAREO_TIMEOUT",
                                                     "180"))) as r:
                 d = json.loads(r.read())
-            texto = d["choices"][0]["message"]["content"] or ""
+            _msg = d["choices"][0]["message"]
+            texto = _msg.get("content") or ""
+            # RAZONADORES (2026-08-09): nemotron perdía 27% de las ventanas
+            # con "sin JSON en la respuesta". Llamado directo SÍ contesta bien
+            # -> el fallo es intermitente: cuando el razonamiento se come el
+            # presupuesto, `content` llega vacío y el dictamen queda dentro de
+            # `reasoning_content`. El parser solo miraba content y tiraba la
+            # ventana. Ahora la busca también ahí antes de rendirse.
+            if not texto.strip():
+                texto = _msg.get("reasoning_content") or ""
             uso = d.get("usage", {})
             # CANDADO DE CEGUERA (2026-08-09): el gateway de Aliyun acepta
             # partes image_url para modelos TEXTO-ONLY y las TIRA EN SILENCIO
