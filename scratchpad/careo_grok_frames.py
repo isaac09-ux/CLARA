@@ -250,8 +250,14 @@ def main():
             if not (isinstance(casos.get(w["window_id"]), dict)
                     and "error" not in casos[w["window_id"]])]
     print(f"### {MODELO} por frames — {len(pend)} por juzgar", flush=True)
+    # RITMO DEL CARRIL (2026-08-11, petición de Isaac "que cada corrida lleve
+    # su ritmo"): pausa entre ventanas, tomada de carriles.json. El Token Plan
+    # nos dio 60/60 HTTP 429 corriendo a toda velocidad y 60/60 OK con pausa.
+    _ritmo = float(os.environ.get("CAREO_RITMO_S", "0"))
     for i, w in enumerate(pend):
         wid = w["window_id"]
+        if _ritmo and i:
+            time.sleep(_ritmo)
         casos[wid] = juzgar(clips_dir / f"{wid}.mp4", wid)
         SALIDA.write_text(json.dumps(estado, ensure_ascii=False, indent=1),
                           encoding="utf-8")

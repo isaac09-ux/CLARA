@@ -1,0 +1,88 @@
+{
+  "_nota": "Catalogo de carriles y jueces. La politica de ruteo deja de vivir en scripts de PowerShell y en la cabeza de Claude: vive aqui, como DATO. Cada numero de 'ritmo' esta MEDIDO el 2026-08-09/11, no supuesto — ver _evidencia por carril.",
+  "_regla": "El ritmo es POR CARRIL, no por modelo: dos modelos del mismo proveedor comparten el limite. Ahi estuvo la falla del 08-10 (qwen3.8-max y qwen3.6-flash juntos en el Token Plan = 429 en las 60).",
+
+  "carriles": {
+    "aliyun_token_plan": {
+      "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "key_env": "QWEN_API_KEY",
+      "costo": "$0 (cuota fija)",
+      "max_concurrente": 1,
+      "gap_s": 3,
+      "_evidencia": "08-10: 60/60 HTTP 429 con 2 modelos en paralelo y peticiones de 40k tokens. En serie: 60/60 OK. La cuota NO era el problema (7-day usage al 99.8% restante) — era tasa. Vence 2026-08-26, TRES DIAS antes del Estatal.",
+      "vence": "2026-08-26"
+    },
+    "gemini": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "key_env": "GEMINI_API_KEY",
+      "costo": "pagado (~180 MXN de saldo 08-10)",
+      "max_concurrente": 2,
+      "gap_s": 0,
+      "_evidencia": "08-10: 60/60 sin rotas con 1 proceso. Con TRES procesos en paralelo apareceron 503 transitorios (1 y 3 ventanas). Dos es el limite seguro observado."
+    },
+    "nvidia_nim": {
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "key_env": "NVIDIA_API_KEY",
+      "costo": "$0 (creditos, ~1000)",
+      "max_concurrente": 1,
+      "gap_s": 2,
+      "_evidencia": "08-10: 150 ventanas sin errores de red. Los fallos fueron de PARSEO (razonador que deja content vacio) y ya estan arreglados."
+    },
+    "meta": {
+      "base_url": "https://api.meta.ai/v1",
+      "key_env": "META_API_KEY",
+      "costo": "$0",
+      "max_concurrente": 1,
+      "gap_s": 0,
+      "_evidencia": "08-10: 150/150 y 60/60 con CERO rotas. El carril mas confiable medido."
+    },
+    "xiaomi_token_plan": {
+      "base_url": "https://token-plan-sgp.xiaomimimo.com/v1",
+      "key_env": "MIMO_TP_API_KEY",
+      "costo": "$0 (plan Lite, 4.1e9 creditos al 0.0%)",
+      "max_concurrente": 1,
+      "gap_s": 2,
+      "_evidencia": "08-10: recupero las 18 ventanas que el carril de pago-por-uso perdio por saldo."
+    },
+    "xiaomi_pago": {
+      "base_url": "https://api.xiaomimimo.com/v1",
+      "key_env": "LUCIA_LLM_API_KEY",
+      "costo": "pago por uso",
+      "max_concurrente": 1,
+      "gap_s": 0,
+      "estado": "SIN SALDO desde 2026-08-10 (HTTP 402). Es el carril del narrador de LUCIA en produccion.",
+      "_evidencia": "08-10: 9 ventanas perdidas a media corrida por 'Insufficient account balance'."
+    }
+  },
+
+  "jueces": {
+    "gemini-3.5-flash-lite": {
+      "carril": "gemini", "puesto": "portero rapido / titular",
+      "p95_s": 5.3, "med_s": 6.5,
+      "medido": "18/22 una vez, pero R5 lo reprobo: 18-15-15-15-13, media 15.2, flip 22.7%",
+      "respaldo": ["qwen3.8-max"]
+    },
+    "qwen3.8-max": {
+      "carril": "aliyun_token_plan", "puesto": "juez de precision",
+      "p95_s": 141, "med_s": 122,
+      "medido": "20.2 de media, rango 1, flip <=4.5% (el mas estable). #2 del Vision Arena.",
+      "respaldo": ["gemini-3.5-flash-lite"]
+    },
+    "muse-spark-1.2": {
+      "carril": "meta", "puesto": "VETADOR anti-alucinacion",
+      "medido": "especificidad 1.0 invariante en 3 corridas; 6% de falsos-SI donde el resto va en 65-71%",
+      "respaldo": []
+    },
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+      "carril": "nvidia_nim", "puesto": "descubridor",
+      "med_s": 25,
+      "medido": "6/7 recall + 19/20 especificidad en las 27 decidibles (n chica, no coronar)",
+      "respaldo": []
+    },
+    "mimo-v2.5": {
+      "carril": "xiaomi_token_plan", "puesto": "narrador (NO juez)",
+      "medido": "DESCALIFICADO como juez: 3/20 de especificidad; alucinacion verificada a ojo",
+      "respaldo": []
+    }
+  }
+}
