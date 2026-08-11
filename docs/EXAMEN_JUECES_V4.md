@@ -385,6 +385,68 @@ de que sean 7 es que 33 se fueron a FUERA — o sea que **arreglar CLIP_S
 no solo mejora el examen futuro: recupera 33 ventanas hoy inservibles** y
 lleva la batería nueva de 27 a ~60 decidibles.
 
+#### BATERÍA v4.3 FIRMADA (2026-08-11) — el cuello era el MATERIAL
+
+Las mismas 60 ventanas re-cortadas a 5 s / 20 fotogramas / nativo, firmadas
+otra vez por Isaac (desde el celular, tres lotes).
+
+| | 3 s | **5 s** |
+|---|---|---|
+| decidibles | 27 | **43** |
+| JUEGO | 7 | **29** |
+| CHATARRA | 20 | 14 |
+| FUERA (material insuficiente) | 33 | **16** |
+
+**Los 2 segundos extra rescataron 22 de 33 FUERA, y las 22 eran JUEGO** —
+toques reales que con la ventana vieja contábamos como fallos del juez.
+
+| juez | recall | especificidad |
+|---|---|---|
+| **qwen3.8-max** | **28/29** | **13/14** |
+| titular gemini-3.5-flash-lite | 28/29 | 12/14 |
+| gemini-robotics-ER-2 | 22/29 | 12/14 |
+| gemini-robotics-ER-1.6 | 21/29 | 13/14 |
+
+**EL TITULAR RESUCITÓ.** Empata a qwen3.8-max en recall. Su 15.2 de media
+del 08-10 **no era su nivel: era la ventana escondiéndole toques**. La
+conclusión de ayer ("la corona descansaba en una corrida afortunada")
+queda MATIZADA: era cierta sobre material de 3 s, y ese material estaba
+roto para todos por igual. Se conserva el hallazgo de su varianza (flip
+22.7% medido dentro del mismo material), pero **su nivel no es 15**.
+
+**ER-1.6 y ER-2 (embodied reasoning): no rompen el techo.** 21-22 de 29
+contra 28 de los otros dos. El razonamiento espacial no compra nada en
+esta pregunta — resultado negativo útil: el techo no es del linaje.
+
+##### El hallazgo que reordena las prioridades
+
+Isaac, firmando: *"ese material que les das a la IA está difícil, fue
+difícil hasta para mí; definitivamente necesitamos mejor material"*. Con
+número:
+
+| vista | decidibles | jueces (recall/espec) |
+|---|---|---|
+| lateral-piso-madera | **83%** | |
+| lateral-elevada | 80% | |
+| **detras (arena grande)** | **62%** | |
+| *solo donde el material da* | | **15/16 y 5-6/7 los cuatro** |
+
+**Quitando la arena grande, los cuatro jueces aciertan casi todo y las
+diferencias entre ellos se vuelven ruido.** Lo que separaba a los modelos
+en las tablas previas no era capacidad: era cuánta basura les dábamos.
+
+Consecuencia para el gasto de esfuerzo: **el rendimiento está en la
+cámara, no en el catálogo**. Espec medida para el rig del Estatal —
+lateral, elevada y CERCA (única vista con 0% sin resolver en su corte);
+encuadre a UNA cancha (cada cancha extra le roba píxeles a la nuestra);
+60 fps si el rig lo permite. El problema NO es resolución (ya estamos en
+1920 nativo): es **distancia y ángulo**.
+
+**Las 16 FUERA quedan marcadas como MATERIAL INSUFICIENTE**, fuera del
+scoring y declaradas — no como fallos de ningún juez. Ocho son de
+`detras`. Pedirle a un modelo que acierte donde el ojo humano que define
+la verdad tampoco puede sería fabricar una vara falsa.
+
 #### PENDIENTE v4.3 — la ventana es corta Y el prompt castiga al preciso
 
 Observación de Isaac (2026-08-10) firmando el pool: *"intenta enviar clips
