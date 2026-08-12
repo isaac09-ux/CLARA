@@ -169,6 +169,13 @@ def juzgar(clip, wid, reintentos=3):
     _re = os.environ.get("CAREO_REASONING")
     if _re:
         body["reasoning_effort"] = _re
+    # CAREO_EXTRA_BODY (2026-08-11): campos extra del proveedor. Nació para
+    # el candado de menores en OpenRouter — {"provider":{"data_collection":
+    # "deny"}} restringe la petición a proveedores que NO recolectan datos.
+    # Va aquí y no hardcodeado porque cada carril tiene su propio dialecto.
+    _extra = os.environ.get("CAREO_EXTRA_BODY")
+    if _extra:
+        body.update(json.loads(_extra))
     req = urllib.request.Request(
         URL, data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json",
