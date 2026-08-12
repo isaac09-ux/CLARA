@@ -92,17 +92,35 @@ CLIP_CRF = 20          # 30 era compresión agresiva sobre material ya diezmado
 # el sesgo al sí (8/15 controles eran chatarra). v3 pregunta por TOQUE DE
 # JUEGO con la chatarra excluida explícita + visibility (la honestidad de
 # "no distingo" antes estaba prohibida por el contrato).
-PROMPT_VERSION = "v3"
+# PROMPT v4 (2026-08-11, batería v4.3 firmada por Isaac). Dos defectos del
+# v3, medidos, no supuestos:
+#   1. Decía "3 segundos" a secas — quedó mentira al subir CLIP_S a 5.
+#   2. Anclaba la pregunta a "hacia la MITAD del clip" y con eso CASTIGABA
+#      AL JUEZ PRECISO: mimo contestó "no" explicando que "el remate se
+#      realiza en el penúltimo fotograma". Vio el toque y OBEDECIÓ; nosotros
+#      lo contamos como fallo de recall. Con clips más largos el ancla
+#      empeora: más lugar donde el toque puede caer fuera del centro.
+# El v4 pregunta por CUALQUIER momento y pide dónde ocurrió, para que la
+# decisión de si cuenta sea NUESTRA y no una negación forzada del juez.
+# Evidencia del cambio: al re-cortar a 5 s, 22 de 33 ventanas que Isaac
+# había marcado "toque fuera de la ventana" resultaron JUEGO real.
+PROMPT_VERSION = "v4"
 PROMPT = (
-    "Clip de voleibol de 3 segundos. Pregunta: hacia la MITAD del clip, "
-    "¿alguna jugadora ejecuta un TOQUE DE JUEGO del rally (saque, "
+    f"Clip de voleibol de {CLIP_S} segundos. Pregunta: ¿en ALGÚN momento "
+    "del clip alguna jugadora ejecuta un TOQUE DE JUEGO del rally (saque, "
     "recepción, acomodo/colocada, remate, bloqueo o defensa)? NO cuentan "
     "como toque de juego: agarrar o cargar el balón, botes pre-saque, "
-    "balón tocando la red, patear un balón muerto, balón rodando, o "
-    "pasarse el balón entre rallies. Responde SOLO este JSON: "
-    '{"contact": bool, "contact_type": "hard|soft|none", '
+    "balón tocando la red, patear un balón muerto, balón rodando, "
+    "festejos, o pasarse el balón entre rallies. Si el rally está vivo "
+    "pero NINGÚN contacto es visible en el clip, responde contact=false y "
+    "rally_vivo=true. Responde SOLO este JSON: "
+    '{"contact": bool, "segundo_del_toque": number, "rally_vivo": bool, '
+    '"contact_type": "hard|soft|none", '
     '"action": "serve|reception|set|attack|block|dig|none", '
-    '"visibility": "clear|partial|poor", "description": "una frase"}')
+    '"visibility": "clear|partial|poor", "description": "una frase"}. '
+    "segundo_del_toque es el segundo del clip donde ocurre el contacto "
+    "(0 si no hay). visibility describe la CALIDAD DE IMAGEN y siempre es "
+    "clear, partial o poor — nunca 'none', aunque no haya contacto.")
 VISIBILITIES = {"clear", "partial", "poor"}
 
 # Política de la muestra humana: TODOS los hallazgos soft (los candidatos a
@@ -139,6 +157,16 @@ def validar_dictamen(value):
     # silencio (mismo espíritu que el resto del contrato).
     if "visibility" in value and value["visibility"] not in VISIBILITIES:
         return None, "visibility_invalida"
+    # Campos del prompt v4: OPCIONALES (los findings v2/v3 no los traen),
+    # pero si vienen se validan — nada se normaliza en silencio.
+    if "rally_vivo" in value and type(value["rally_vivo"]) is not bool:
+        return None, "rally_vivo_no_booleano"
+    if "segundo_del_toque" in value:
+        s = value["segundo_del_toque"]
+        if not isinstance(s, (int, float)) or isinstance(s, bool):
+            return None, "segundo_del_toque_no_numerico"
+        if not (0 <= s <= CLIP_S):
+            return None, "segundo_del_toque_fuera_del_clip"
     if not value["contact"] and (value["contact_type"] != "none"
                                  or value["action"] != "none"):
         return None, "dictamen_inconsistente_sin_contacto"
@@ -286,9 +314,20 @@ def juzgar_clip(ruta, modelo, api_key, reintentos=5, thinking="off"):
            f"{modelo}:generateContent")
     b64 = base64.b64encode(ruta.read_bytes()).decode()
     # thinking "high" = thinkingLevel high (config del careo 2026-07-17 que
-    # dio 15/15+7/7 con gemini-3.1-flash-lite); "off" = thinkingBudget 0.
-    t_cfg = ({"thinkingLevel": "high"} if thinking == "high"
-             else {"thinkingBudget": 0})
+    # dio 15/15+7/7 con gemini-3.1-flash-lite).
+    # DERIVA DEL PROVEEDOR (2026-08-11): `thinkingBudget: 0` empezó a dar
+    # HTTP 400 "invalid argument" en gemini-3.5-flash-lite. Aislado a mano:
+    # el mismo request con prompt y video idénticos pasa sin ese campo y
+    # falla con él. Google migró a `thinkingLevel`; el sustituto medido es
+    # "minimal" (2.1 s vs 3.1 s del default y 5.2 s de high, misma tarea).
+    # Se descubrió al correr producción de punta a punta por primera vez
+    # desde el cambio de ventana — la corrida completa NO era ceremonia.
+    # DEFAULT medium (Isaac, 2026-08-11). El 'off' histórico ya no existe en
+    # la API; y el careo del 07-19 midió que el pensamiento MAXIMIZA al que
+    # percibe bien (3.1-flash-lite 14/15 → 15/15+7/7 con high) aunque no
+    # arregle al débil (3.5-flash 8→9). Apagarlo por default era regalar
+    # techo en el modelo que hoy da 28/29 de recall.
+    t_cfg = {"thinkingLevel": {"off": "minimal"}.get(thinking, thinking)}
     # responseMimeType JSON (P0.1): pide formato a la API pero la validación
     # local manda — la sensibilidad por partido re-mide cualquier deriva.
     body = {"contents": [{"parts": [
@@ -700,10 +739,13 @@ def main():
     p.add_argument("--video", default=None,
                    help="video a recortar (default: run.source_video_path)")
     p.add_argument("--model", default=MODELO_DEFAULT)
-    p.add_argument("--thinking", choices=["off", "high"], default="off",
-                   help="thinkingConfig del juez: 'high' = thinkingLevel high "
-                        "(la config del careo 15/15+7/7); default 'off' "
-                        "(thinkingBudget 0, la conducta previa)")
+    p.add_argument("--thinking",
+                   choices=["off", "minimal", "medium", "high"],
+                   default="medium",
+                   help="thinkingLevel del juez. Default 'medium' (2026-08-11). "
+                        "'high' es la config del careo 15/15+7/7; 'off' es "
+                        "alias histórico de 'minimal' — el thinkingBudget 0 "
+                        "de antes ya da HTTP 400 en 3.5-flash-lite")
     p.add_argument("--probe-scope", choices=["legacy", "shadow", "in-rally"],
                    default="shadow",
                    help="P1: 'shadow' (default) selecciona como siempre pero "
