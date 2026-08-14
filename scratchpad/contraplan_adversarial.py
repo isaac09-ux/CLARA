@@ -10,8 +10,6 @@ Pregunta que responde este experimento:
 
 Doctrina:
   - Los LLM narran/proponen sobre hechos calculados; JAMÁS calculan cifras.
-  - Solo agregados anónimos de RIVALES (dorsales, tendencias) van a la nube.
-    Ningún nombre, ninguna menor local.
   - Todo con n declarado; negativos se reportan completos.
 
 Flujo:
@@ -212,8 +210,8 @@ def prompt_generador(hechos):
             "(4) responde en español."
         )},
         {"role": "user", "content": (
-            "HECHOS MEDIDOS del equipo rival ABA Kyoto (agregados anónimos, "
-            "identidad = dorsal):\n\n" + "\n".join(hechos) +
+            "HECHOS MEDIDOS del equipo rival ABA Kyoto (identidad = dorsal):"
+            "\n\n" + "\n".join(hechos) +
             "\n\nGenera un CONTRA-PLAN de entre 4 y 6 recomendaciones tácticas "
             f"para jugar contra {OPONENTE}. Formato EXACTO por recomendación:\n"
             "R1. [recomendación] — Base: [Hx, cita textual del hecho con su n]\n"
@@ -383,8 +381,7 @@ def emitir_md(hechos, recomendaciones, veredictos, verificacion, sospechosos,
         "Verificador de citas: CÓDIGO determinista (sin LLM)",
         "",
         "Doctrina: los modelos NO calcularon nada; proponen y refutan sobre "
-        "hechos medidos por el pipeline. Solo agregados anónimos de rival "
-        "(dorsales) salieron a la nube. Tres niveles de veredicto: "
+        "hechos medidos por el pipeline. Tres niveles de veredicto: "
         "SOSTENIDA / DEBIL (refutador LLM) / RECHAZADA POR CÓDIGO (el "
         "verificador determinista cachó una cita inventada — manda por encima "
         "del refutador). Las rechazadas quedan TACHADAS pero visibles — los "
