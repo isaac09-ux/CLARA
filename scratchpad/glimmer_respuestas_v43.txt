@@ -1,0 +1,119 @@
+ 1. n_scout_115746_neg11                   VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo sin que se observe ningún contacto de jugadora en los fotogramas; el rally parece estar vivo.
+ 2. n_scout_115746_neg25                   VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: En los 20 fotogramas el balón aparece en el aire o desaparece entre tomas y no se observa un contacto de juego claramente visible; el rally parece mantenerse vivo sin toque perceptible en la secuencia.
+ 3. n_scout_20260720_kh_seg1_juez36_neg7   VERDAD=JUEGO     ok  contact=True  frame=1 rally_vivo=True  type=soft action=set       vis=clear
+    desc: Jugadora 10 realiza un toque de colocación cerca de la red al inicio del rally, con el balón entre sus manos.
+ 4. n_scout_113312_neg13                   VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en el aire durante varios fotogramas pero no se observa ningún contacto de juego en la secuencia.
+ 5. n_scout_20260712_p2_neg0               VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en el aire durante toda la secuencia sin que se observe un contacto de juego claro y legible; la jugadora 44 parece preparar la recepción en el fotograma 2 pero no se aprecia el toque, y el resto de los fotogramas muestra el balón en vuelo sin contacto visible.
+ 6. n_scout_134010_v2_neg14                VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en el aire en varios fotogramas finales indicando que el rally está vivo, pero no se observa ningún contacto de juego claro de saque, recepción, colocada, ataque, bloqueo o defensa dentro de la secuencia visible.
+ 7. n_scout_094531_v2_neg29                VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo y no se observa ningún contacto de juego de las jugadoras en los fotogramas mostrados.
+ 8. n_scout_20260720_kh_seg1_neg9          VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en el aire durante toda la secuencia y no se observa un contacto de mano con el balón en ningún fotograma; el rally está vivo.
+ 9. n_scout_093011_neg3                    VERDAD=JUEGO     >> ERROR: sin JSON en la respuesta
+10. n_scout_20260712_p2_neg3               VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en el aire durante toda la secuencia sin que se observe ningún contacto de juego, el rally sigue vivo.
+11. n_scout_ensayo_2026-07-12_neg1         VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en el aire durante toda la secuencia sin que se observe ningún contacto de juego; el rally está vivo.
+12. n_scout_20260721_h_segE_vj2302         VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en el aire tras el saque y no se observa ningún contacto de juego en los fotogramas mostrados.
+13. n_scout_20260721_hp8_segE_t15          VERDAD=DUDA      FALLA contact=True  frame=8 rally_vivo=True  type=hard action=serve     vis=partial
+    desc: La jugadora de camiseta lila ejecuta el saque; el balón se ve en el aire desplazándose desde su lado hacia la cancha contraria, indicando un toque de juego en curso.
+14. n_scout_20260721_hp8_segC_t46          VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en el aire sobre la red y no se observa ningún contacto de juego en los fotogramas mostrados; el rally parece vivo.
+15. n_scout_20260721_hp8_segE_t12          VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego en la secuencia; la jugadora con camiseta lila prepara el saque con botes y lanzamientos previos y el balón en el aire corresponde a un amague/toseo antes del inicio del rally, sin contacto de juego visible.
+16. n_scout_094531_t415                    VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo cruzando la cancha sin que se vea ningún contacto de juego en los fotogramas mostrados.
+17. n_scout_20260721_hp8_segE_neg1         VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en el aire sobre la red y no se observa ningún contacto de juego de las jugadoras en los fotogramas mostrados.
+18. n_scout_20260721_hp8_segC_neg18        VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=clear
+    desc: El balón permanece en vuelo durante toda la secuencia y no se observa ningún contacto de juego —saque, recepción, colocación, ataque, bloqueo o defensa— en ninguno de los 20 fotogramas; el rally parece vivo.
+19. n_scout_ensayo_2026-07-12_neg0         VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: No se observa ningún contacto de juego claro en los fotogramas proporcionados; el balón aparece en vuelo sobre la red y los jugadores están en posición de espera/defensa, por lo que el rally parece vivo pero sin toque visible en la secuencia.
+20. n_scout_20260722_tb_s1e_neg0           VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=clear
+    desc: El balón permanece en vuelo durante toda la secuencia sin que se observe ningún contacto de juego; el rally está vivo.
+21. n_scout_094531_v2_neg34                VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo tras el saque y no se observa ningún contacto de juego en los fotogramas mostrados.
+22. n_scout_115746_neg8                    VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en el aire sin un toque de juego válido visible; el rally está vivo.
+23. n_scout_20260721_h_segE_neg0           VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo y no se observa ningún contacto de juego claro en los fotogramas.
+24. n_scout_20260721_hp8_segC_neg6         VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún contacto de juego en los fotogramas; el balón está en el suelo y el equipo espera sin rally activo.
+25. n_scout_20260722_tb_s1e_neg3           VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa un contacto de juego claro en los fotogramas; el balón está en el suelo/rodando y las jugadoras celebran el punto final del set 25-23.
+26. n_scout_20260722_tb_s1e_neg2           VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=clear
+    desc: El balón está en vuelo en varios fotogramas pero no se observa ningún contacto de juego con las manos en la secuencia.
+27. n_scout_134010_neg3                    VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego en los fotogramas; el balón aparece ya en el suelo en la zona central derecha y las jugadoras permanecen reunidas o esperando sin acción de rally.
+28. n_scout_20260720_kh_seg1_neg1          VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa balón ni ningún toque de juego en los 20 fotogramas; el equipo en negro está en formación de recepción esperando el inicio del set.
+29. n_scout_20260722_tb_s1e_vj707          VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en el aire sobre la red en varios fotogramas pero no se ve ningún contacto de juego de las jugadoras en la secuencia.
+30. n_scout_20260720_kh_seg1_vj4455        VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en vuelo sobre la red sin que se observe ningún contacto de juego en los fotogramas; el rally está vivo.
+31. n_scout_20260721_h_segC_vj4326         VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está visible en el aire durante la secuencia pero no se aprecia ningún contacto de juego claro en ninguno de los fotogramas.
+32. n_scout_20260721_h_segE_vj409          VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego; el balón está en el suelo y la jugadora se prepara para el saque, el rally no está vivo en la secuencia.
+33. n_scout_20260721_h_segC_vj8269         VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa toque de juego en rally; el balón aparece en el suelo y es manipulado cerca del banquillo entre jugadas, sin rally activo visible.
+34. n_scout_20260720_kh_seg1_juez36_t146   VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en vuelo durante toda la secuencia sin que se observe ningún contacto de juego claro; el rally está vivo.
+35. n_scout_20260720_kh_seg1_juez36_vj4455 VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón ya está en vuelo tras el saque y en los 20 fotogramas no se observa ningún contacto de juego, solo el balón viajando y las jugadoras posicionadas.
+36. n_scout_ensayo_2026-07-12_t52          VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo tras el saque y el rally está vivo, pero ningún toque de juego es visible en ninguno de los fotogramas.
+37. n_scout_20260722_tb_s1e_t13            VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=clear
+    desc: El balón está en vuelo sobre la red sin que se observe contacto de jugadora en ninguno de los fotogramas; el rally está vivo.
+38. n_scout_134010_t65                     VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo tras el saque y no se observa ningún contacto de jugadora en los fotogramas mostrados.
+39. n_scout_ensayo_2026-07-12_t29          VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en vuelo cruzando la cancha sin que se vea ningún contacto de juego en los fotogramas, el rally permanece vivo.
+40. n_scout_20260721_h_segC_vj7575         VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: El balón se ve en el aire en los primeros fotogramas y luego es recogido/manejado por la jugadora sin que se observe ningún contacto de juego; el marcador indica set terminado 25-20 y no hay rally activo.
+41. n_scout_20260712_p2_t7                 VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: No se observa ningún contacto de juego en los fotogramas; el balón del rally permanece en el aire sin interacción visible y el balón en el suelo se manipula entre rallies.
+42. n_scout_20260712_p2_t81                VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: No se observa contacto con el balón en ninguno de los fotogramas; el balón no es visible y las jugadoras permanecen en posiciones estáticas o de ajuste sin un toque de juego claro.
+43. n_scout_113312_v2_t38                  VERDAD=CHATARRA  FALLA contact=True  frame=2 rally_vivo=True  type=hard action=attack    vis=partial
+    desc: Jugadora 12 de blanco salta junto a la red y golpea el balón en remate; el balón cruza la red hacia el campo contrario y el rally continúa.
+44. n_scout_134010_t513                    VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón se ve en vuelo en varios fotogramas pero no hay contacto de juego visible con ninguna jugadora en la secuencia.
+45. n_scout_093011_v2_t360                 VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa balón en juego ni contacto de voleibol en los fotogramas; parece un momento de pausa o calentamiento sin rally activo.
+46. n_scout_134010_t536                    VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa balón en juego ni ningún contacto de voleibol en los fotogramas; las jugadoras están posicionadas, conversando o estirando sin rally activo.
+47. n_scout_ensayo_2026-07-12_t100         VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en vuelo en los fotogramas finales sin que se vea ningún contacto de juego; el rally está vivo pero no hay toque visible en la secuencia.
+48. n_scout_20260721_h_segC_t23            VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=clear
+    desc: No se observa ningún toque de juego en la secuencia; el balón permanece en el suelo y las jugadoras están paradas conversando o saludándose entre puntos.
+49. n_scout_20260712_p2_t10                VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego en los fotogramas; el equipo está preparando el saque y el balón se pasa entre compañeras sin rally en curso.
+50. n_scout_093011_t366                    VERDAD=JUEGO     FALLA contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón está en el aire y no se observa ningún contacto de juego en los fotogramas mostrados.
+51. n_scout_094531_t173                    VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en el aire en los últimos fotogramas pero no se ve ningún contacto de jugadora en la secuencia.
+52. n_scout_20260721_h_segC_vj670          VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego; el equipo en blanco espera en línea y un árbitro camina por la cancha sin balón en juego.
+53. n_scout_20260720_kh_seg1_vj5213        VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego en la secuencia; el equipo de negro está en pausa entre puntos y no hay rally visible en la cancha principal ni contacto claro en la cancha adyacente.
+54. n_scout_20260721_h_segC_vj19           VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego en los fotogramas; el balón permanece en el suelo y los equipos están parados sin acción de rally.
+55. n_scout_20260721_h_segE_vj2034         VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa ningún toque de juego en los fotogramas; el balón está en manos de una jugadora fuera de acción y el juego parece detenido entre puntos.
+56. n_scout_20260720_kh_seg1_vj1707        VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: En la cancha de primer plano el equipo está calentando y no hay juego; en la cancha de fondo se ve el balón en el aire a partir de los fotogramas intermedios, indicando un rally vivo, pero no se aprecia con claridad ningún toque de juego ejecutado dentro de los fotogramas mostrados.
+57. n_scout_20260722_tb_s1e_vj670          VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón aparece en vuelo sobre la red a partir del fotograma 15 y el rally está vivo, pero no se observa ningún contacto de juego en los fotogramas mostrados.
+58. n_scout_20260721_h_segE_vj652          VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa contacto de juego ni balón en juego en la secuencia; los equipos permanecen en posición sin acción visible.
+59. n_scout_20260722_tb_s1e_vj874          VERDAD=FUERA     ok  contact=False frame=0 rally_vivo=True  type=none action=none      vis=poor
+    desc: El balón permanece en el aire durante toda la secuencia y los jugadores se reubican; no se observa ningún contacto de juego claro en los fotogramas mostrados.
+60. n_scout_093011_neg0                    VERDAD=CHATARRA  ok  contact=False frame=0 rally_vivo=False type=none action=none      vis=poor
+    desc: No se observa balón ni contacto de juego; las jugadoras se reúnen, caminan y conversan entre puntos en la cancha.
