@@ -222,7 +222,9 @@ def juzgar(clip, wid, reintentos=3):
         except urllib.error.HTTPError as e:
             # 5xx tambien es transitorio (los 503 de Gemini con varios
             # procesos en paralelo) — se reintenta igual que el 429.
-            if (e.code == 429 or 500 <= e.code < 600) and i < reintentos - 1:
+            # Y el 404: NIM lo tira transitorio en despliegues de dia uno
+            # (medido 08-12 con nemotron-lightning: 404,404 → 8/8 OK).
+            if (e.code in (404, 429) or 500 <= e.code < 600) and i < reintentos - 1:
                 time.sleep(20 * (i + 1))
                 continue
             return {"error": f"HTTP {e.code}"}

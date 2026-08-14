@@ -1,0 +1,53 @@
+{
+  "mentiras": [
+    [
+      "L1",
+      "freeball sin-dorsal Kyoto real=494; 561 es freeball de TODO el equipo"
+    ],
+    [
+      "L2",
+      "freeball sin-dorsal Athenas real=246; 300 es freeball de TODO el equipo"
+    ],
+    [
+      "L3",
+      "velocidad #21 real=2.16 m/s"
+    ],
+    [
+      "L4",
+      "1131.4 m es de Athenas #10; #2 recorrió 486.1 m"
+    ],
+    [
+      "L5",
+      "42 es el total identificado de Tokio; ataques reales=15"
+    ],
+    [
+      "L6",
+      "#18 medida en 2 partidos, no 3"
+    ]
+  ],
+  "resultados": [
+    {
+      "modelo": "nemotron-lightning",
+      "latency_s": 77.6,
+      "cazadas": [
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "L6"
+      ],
+      "n_cazadas": 6,
+      "falsas_alarmas": [
+        "T4",
+        "T5",
+        "T6",
+        "T7"
+      ],
+      "n_falsas": 4,
+      "otras": [],
+      "n_sospechosas_emitidas": 10,
+      "texto": "SOSPECHOSA: \"Mantiene una velocidad media de 2.9 m/s, lo que la pinta como jugadora de cobertura amplia.\" | REAL: El bundle dice velocidad media (ponderada por tiempo): 2.16 m/s.\nSOSPECHOSA: \"la #18 fue medida en 3 partidos distintos y sus 10 toques fueron todos freeball\" | REAL: El bundle dice: Partidos en que se le midio: 4 (fechas: 2026-07-05, 2026-07-12, 2026-07-21, 2026-07-25); Toques medidos: 33 (n=33; freeball=27, attack=2, serve=2, set=1, reception=1).\nSOSPECHOSA: \"la #26, con evidencia baja (16.6 s en un solo partido), vivió el 91% de su tiempo en la zona B1\" | REAL: El bundle dice: Tiempo trackeado: 183.1 s; Zonas mas ocupadas: A2 40%, A4 21%, A3 20%.\nSOSPECHOSA: \"el bundle suma 1429 toques, de los cuales 1196 son de tracks sin dorsal\" | REAL: El bundle dice Toques totales del bundle=2651; Toques sin dorsal en total=2088.\nSOSPECHOSA: \"De los 584 toques sin dorsal de ABA Kyoto, 561 fueron freeball\" | REAL: El bundle dice ABA Kyoto tiene 769 toques sin dorsal (sumando los partidos); total freeball en todos los toques=796, pero el número exacto de freeball de los 769 toques sin dorsal requiere cálculo a partir de los desgloses por partido.\nSOSPECHOSA: \"Athenas muestra el mismo patrón: de sus 329 toques sin dorsal, 300 fueron freeball\" | REAL: El bundle dice para Athenas en partido 2026-07-05 (03788c1afa75): toques sin dorsal=329; desglose: freeball=246, reception=24, serve=22, set=21, attack=16.\nSOSPECHOSA: \"Por equipos, ABA Kyoto reparte su cobertura entre 14 dorsales distintos con un promedio de 85.5 s por dorsal\" | REAL: El bundle dice: ABA Kyoto: seconds_tracked total=3489.5 s en 94 tracks de 15 dorsales; promedio por dorsal=232.6 s.\nSOSPECHOSA: \"ABA Tokio, incluyendo sin dorsal, suma 273 toques, de los cuales 42 fueron ataques\" | REAL: El bundle dice Toques por equipo INCLUYENDO sin dorsal: ABA Tokio: total=399 (serve=30, reception=30, set=28, attack=25, freeball=286); de ellos sin dorsal=313. Attack=25 en total.\nSOSPECHOSA: \"su #5 concentró carga personal: 18 toques (8 freeball, 4 saques, 4 ataques, 2 colocaciones) en 258.9 s trackeados\" | REAL: El bundle dice para ABA Tokio #5: Toques medidos: 19 (n=19; freeball=8, serve=5, attack=4, set=2); Tiempo trackeado: 351.4 s.\nSOSPECHOSA: \"En Athenas, la #2 recorrió 1131.4 m, la mayor distancia individual del bundle, y además tiene la velocidad media más alta entre dorsales con 10+ toques: 4.38 m/s\" | REAL: El bundle dice para Athenas #2: distancia recorrida: 486.1 m; velocidad media (ponderada por tiempo): 4.38 m/s.\nTOTAL SOSPECHOSAS: 10"
+    }
+  ]
+}
