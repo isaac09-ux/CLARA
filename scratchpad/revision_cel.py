@@ -174,6 +174,7 @@ function pinta(){
  $('votos').className='';
  $('panelF').className='';
  pend=null;
+ dud=false; $('dud').className='';
  $('fin').style.display=Object.keys(R).length>=N?'block':'none';
 }
 function guardar(x,f){

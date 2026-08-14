@@ -72,8 +72,10 @@ prompt_tokens, latencia_ms, cost_usd, modalidad_ciego, reintentos{...}
   `scratchpad/v43_*.log`). qwen3.8-max trae **1 corrida fallida previa en las 60**
   (429 en la primera pasada completa); los demás, 0.
 - **`latencia_ms`** es del intento que devolvió el dictamen, no de la suma.
-- **`cost_usd`** viene `null`: ningún endpoint de esta corrida reporta costo en
-  `usage`.
+- **`cost_usd`** viene `null` en Gemini y qwen (esos endpoints no reportan
+  costo en `usage`); **Glimmer sí lo reporta** vía OpenRouter: 59 ventanas OK
+  con costo línea a línea, ~USD 1.27 acumulado. *(Corregido tras el
+  ultrareview del PR #119 — la versión anterior decía "ningún endpoint".)*
 - **`endpoint_procedencia`** distingue lo que consta en un lanzador guardado de
   lo que se infiere. **Los dos `gemini-robotics-ER` van marcados INFERIDO**: el
   script de esa corrida no se conservó; el endpoint se deduce del ID del modelo.
