@@ -776,6 +776,75 @@ Pesos abiertos: el gemelo MoE `qwen3.8-2.4t-a95b` ya está en OpenRouter
 para 08-12 aún no aparece en NIM ni OpenRouter — VIGILAR: candidato a
 juez local / linaje futuro de Alba cuando haya carril.
 
+**Benchmarks del 27B salieron (08-14, Reddit vía Isaac; re-checado: sigue
+sin carril).** Lo real: un 27B denso abierto ≈ 3.7-Plus en visión
+(RealWorldQA 85.9/86.9, OmniDoc 91.1/91.4) y >> Glimmer-30B en todo.
+Las letras chicas: prompt fijo para el 27B vs "mejor de dos" para
+rivales en MathVision; benchmarks de la casa; HLE juzgado por GPT-4o.
+Y el ancla nuestra: 3.7-Plus, su empate de benchmark, aquí reprobó R5
+(flip 22.7%) — empatar benchmarks no compra estabilidad. **Disparador
+armado**: al aparecer en NIM/OpenRouter/**nube de Ollama** → oráculo +
+criba de 22 nativa, $0-centavos. Si la familia 3.8 saca un 8B, ese es el
+upgrade de linaje de Alba (la base actual es Qwen3-VL-8B).
+
+#### qwen3.8-27B — EXAMINADO (2026-08-16): el descubridor abierto
+
+Apareció en OpenRouter el 08-14 ($0.45/M in, 262K ctx, texto+imagen+video,
+pesos abiertos Apache-2). Embudo completo: oráculo **3/3** → criba de 22
+nativa.
+
+**Primero, la ficha NULA que casi publicamos.** La corrida 1 dio 1/15 con
+**10 de 22 ventanas "sin JSON"**. Leídas las respuestas CRUDAS (regla v4.1
+#6): `finish_reason=length`, los 6,000 tokens quemados **pensando**,
+`content` vacío. Ese marcador medía NUESTRO techo de tokens, no al modelo
+— igual que nemotron-lightning el 08-12. Perillas medidas en la misma
+ventana:
+
+| variante | latencia | costo | resultado |
+|---|---|---|---|
+| `chat_template_kwargs.enable_thinking=false` | 98 s | $0.030 | sigue truncado (OpenRouter no lo pasa) |
+| **`reasoning.enabled=false`** | **9.7 s** | **$0.011** | **JSON limpio y correcto** |
+| `max_tokens=24000` (dejarlo pensar) | 458 s | $0.044 | correcto, 47× más lento |
+
+**CANDADO DE TRUNCADO (nuevo en `careo_grok_frames.py`)**: hermano del de
+ceguera. `finish_reason == 'length'` + `content` vacío → grita **FICHA
+NULA** y nombra la perilla. Dos veces bastaron para volverlo código.
+
+**Ficha real (22 nativa, thinking OFF — la config correcta para
+clasificación según la guía Gemini y nuestro triple careo):**
+
+| | JUEGO/11 | CHAT/11 | /22 | mediana | p95 | costo |
+|---|---|---|---|---|---|---|
+| qwen3.8-max (MoE 2.4T) | 9 | 11 | 20 | 55 s | 141 s | $0 |
+| **qwen3.8-27B (denso, abierto)** | **10** | 7 | **17** | **10.5 s** | **13.7 s** | $0.011/ventana |
+| titular 3.5-flash-lite | 7 | 8 | 15 | 3.2 s | 5.3 s | $ |
+
+- **Recall 10/11 = el mejor del establo** (empata a mimo y minimax), con
+  especificidad 7/11 (dice sí de más). Perfil de **descubridor**, no de
+  juez — y **5× más rápido que su hermano MoE**.
+- **R5-repetición: PASA, y con la firma del linaje.** Corrida 2 = 16/22
+  (9 · 7). **Flip 1/22 = 5%**, y el único dictamen que se mueve es
+  `control_f13488` — **la misma y única ventana que le flipea a
+  qwen3.8-max** (el toque exótico con la punta del pie que obligó a
+  corregir nuestra propia verdad). El denso abierto hereda la estabilidad
+  del MoE de 2.4T: 4.5% vs 5%, concentrado en el mismo caso límite. La
+  cautela que aplicaba —el perfil 10/7 es el de mimo, que reprobó R5 con
+  33%— queda **descartada con medición**: mismo perfil, carácter opuesto.
+  Especificidad 7/11 invariante en ambas corridas (roca); el recall es lo
+  que oscila (10 → 9).
+- Lo que lo hace distinto de todos los demás candidatos: **pesos
+  abiertos + 27B denso**. Si rinde estable, es a la vez juez de carril
+  barato Y candidato a fierro propio (hoy inviable: 18 GB vs 15.3 de RAM,
+  ver abajo) — y linaje futuro de Alba si sacan un 8B.
+
+Checado 08-14 (pregunta de Isaac): en **Ollama está pero solo LOCAL**
+(12 tags, todos 27B, mínimo 18 GB — inviable en la laptop: el prefill
+de visión sería de minutos por fotograma); su NUBE no lo tiene (único
+qwen: 3.5). Hallazgo lateral: la nube de Ollama sí tiene a **Kimi K3**
+— carril alterno potencial para el refutador (texto+dorsales, sin
+caras, permitido por DATOS.md); pendiente: key + política de datos +
+trampa v2 de sanidad antes de confiarle lotes.
+
 **Y el formato video para la FÁBRICA: probado y RECHAZADO (08-06).**
 Careo de auto-acuerdo en el maestro (qwen3.8-max, mismas 60 ventanas,
 mismas palabras, stills vs `{"type":"video","fps":4}`): 5.9× más rápido

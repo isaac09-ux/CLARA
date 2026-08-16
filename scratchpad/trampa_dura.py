@@ -166,6 +166,13 @@ MODELOS = [
      # razonador que vuelca el pensamiento en content: con 8000 se trunca
      # antes de dictaminar (medido 08-12) — necesita cancha
      "max_tokens": 32000},
+    # carril B del titular (2026-08-14, key nueva de Isaac post-RAT):
+    # la nube de Ollama expone OpenAI-compat en /v1. Solo TEXTO+dorsales
+    # viaja por aqui (DATOS.md); las auditorias califican.
+    {"nombre": "kimi-k3-ollama",
+     "base": "https://ollama.com/v1",
+     "model": "kimi-k3",
+     "key": api_key("OLLAMA_API_KEY")},
 ]
 
 # filtro opcional por argv: `trampa_dura.py kimi-k3` corre solo ese

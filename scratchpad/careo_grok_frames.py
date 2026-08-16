@@ -196,8 +196,22 @@ def juzgar(clip, wid, reintentos=3):
             # `reasoning_content`. El parser solo miraba content y tiraba la
             # ventana. Ahora la busca también ahí antes de rendirse.
             if not texto.strip():
-                texto = _msg.get("reasoning_content") or ""
+                texto = (_msg.get("reasoning_content")
+                         or _msg.get("reasoning") or "")
             uso = d.get("usage", {})
+            # CANDADO DE TRUNCADO (2026-08-16): hermano del de ceguera. Un
+            # razonador que quema el presupuesto pensando devuelve content
+            # VACIO con finish_reason='length' — y el marcador que sale de
+            # ahi mide NUESTRO techo de tokens, no al modelo. Paso dos veces
+            # (nemotron-lightning 08-12: 2/6 falso; qwen3.8-27b 08-16: 10/22
+            # rotas y 1/15 falso). No se puntua: se grita y se pide perilla.
+            if (d["choices"][0].get("finish_reason") == "length"
+                    and not (_msg.get("content") or "").strip()):
+                print(f"  ⚠ TRUNCADO: el razonamiento se comió los "
+                      f"{uso.get('completion_tokens')} tokens y content quedó "
+                      f"vacío. FICHA NULA: apaga el pensamiento "
+                      f"(CAREO_EXTRA_BODY con reasoning.enabled=false) o sube "
+                      f"max_tokens — no reportes este score", flush=True)
             # CANDADO DE CEGUERA (2026-08-09): el gateway de Aliyun acepta
             # partes image_url para modelos TEXTO-ONLY y las TIRA EN SILENCIO
             # (sin 400). El modelo entonces contesta JSON bien formado, sin
