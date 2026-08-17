@@ -537,6 +537,36 @@ Protocolo completo, embudo respetado:
   recordatorio de que 2 ventanas son anécdota.
 - Saldo OpenRouter tras el examen: ~$2.26 (reservado para kimi-k3/QA).
 
+#### Careo multimodal del 08-16 (pedido de Isaac): ministral y glm-4.6v
+
+**ministral-14b-2512** (visión, pesos abiertos, $0.2/M): oráculo 3/3 pero
+**HTTP 400 en las 22** — Mistral acepta **máximo 8 imágenes por request**
+y la batería congelada es de 12. *No examinable con el protocolo actual*
+(ni reprobado ni fichado); revisable si sube el tope. El candado quedó
+medido: 12→400, 8→OK, 4→OK.
+
+**glm-4.6v** ($0.3/M, el GLM de visión más nuevo y barato): la historia
+en tres actos —
+
+| corrida | JUEGO/11 | CHAT/11 | /22 | nota |
+|---|---|---|---|---|
+| sin thinking | 10 | **0** | 10 | máquina-de-SÍ: debajo del apostador |
+| con thinking | 10 | **9** | **19** | ¡2º del establo! · 26.6 s mediana · $0.065 |
+| con thinking (R5) | 9 | 6 | 15 | **flip 27% (6/22) y los 6 CUESTAN** |
+
+**Veredicto: REPRUEBA R5** (vara ≤10%) — el mismo modo de falla que
+qwen3.7-plus (22.7%, todos cuestan). Archivado: banca volátil. La casa
+GLM completa su colección: 5.2 máquina-de-NO, 4.6v máquina-de-SÍ sin
+pensar y volado pensando.
+
+**⭐ Lección de método que se queda**: "thinking NO mejora en frames
+(medido 3×)" era cierto en los linajes gemini/qwen — en GLM-V el
+pensamiento vale **9 puntos de especificidad** (0→9). La perilla de
+thinking es POR LINAJE: en todo estreno se mide PAREADA (on/off en la
+misma criba), nunca se asume. Y el corolario de presupuesto: apagarla
+sin careo puede fabricar una máquina-de-SÍ falsa (casi archivamos a
+glm-4.6v con la etiqueta equivocada).
+
 #### Leaderboards: hay que abrir las barras (2026-08-09, capturas de Isaac)
 
 Del Vision Arena (145 modelos, 1.19M votos, corte 06-ago-2026):

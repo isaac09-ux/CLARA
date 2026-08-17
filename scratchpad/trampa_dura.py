@@ -169,10 +169,23 @@ MODELOS = [
     # carril B del titular (2026-08-14, key nueva de Isaac post-RAT):
     # la nube de Ollama expone OpenAI-compat en /v1. Solo TEXTO+dorsales
     # viaja por aqui (DATOS.md); las auditorias califican.
+    # [08-14: 403 — la nube de Ollama exige plan Pro/Max/Team]
     {"nombre": "kimi-k3-ollama",
      "base": "https://ollama.com/v1",
      "model": "kimi-k3",
      "key": api_key("OLLAMA_API_KEY")},
+    # gpt-oss (pesos abiertos de OpenAI, texto-only) via NIM $0 (08-16).
+    # Razonadores: cancha de 32k o el pensamiento se come el presupuesto.
+    {"nombre": "gpt-oss-120b",
+     "base": "https://integrate.api.nvidia.com/v1",
+     "model": "openai/gpt-oss-120b",
+     "key": api_key("NVIDIA_API_KEY"),
+     "max_tokens": 32000},
+    {"nombre": "gpt-oss-20b",
+     "base": "https://integrate.api.nvidia.com/v1",
+     "model": "openai/gpt-oss-20b",
+     "key": api_key("NVIDIA_API_KEY"),
+     "max_tokens": 32000},
 ]
 
 # filtro opcional por argv: `trampa_dura.py kimi-k3` corre solo ese
