@@ -50,14 +50,24 @@ except Exception:
     pass
 
 
+# Receta de la aduana de la casa (video_preprocessor.py): HDR10/HLG del
+# teléfono decodificado como SDR sale LAVADO. La detección del balón es
+# en GRIS (no le importa), así que el tonemapeo se aplica SOLO a los
+# clips de entrega — centavos en vez de minutos.
+TONEMAP = ("zscale=t=linear:npl=100,tonemap=hable:desat=0,"
+           "zscale=p=bt709:t=bt709:m=bt709,format=yuv420p")
+
+
 def ffprobe_fps(video):
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=r_frame_rate,width,height", "-of", "json", str(video)],
+         "stream=r_frame_rate,width,height,color_transfer", "-of", "json",
+         str(video)],
         capture_output=True, text=True)
     st = json.loads(r.stdout)["streams"][0]
     a, b = st["r_frame_rate"].split("/")
-    return float(a) / float(b), int(st["width"]), int(st["height"])
+    hdr = st.get("color_transfer") in ("smpte2084", "arib-std-b67")
+    return float(a) / float(b), int(st["width"]), int(st["height"]), hdr
 
 
 def trayectoria(video, umbral, stride=1):
@@ -68,25 +78,60 @@ def trayectoria(video, umbral, stride=1):
 
 
 def tracklets(dets, ancho, max_gap_f=8):
-    """Parte las detecciones en trayectorias CONTINUAS. Un salto imposible
-    (más de max_vel px por frame transcurrido) o un hueco largo = corte.
-    Mata el espagueti: sin esto, el arco brinca del balón a un falso al
-    otro lado de la cancha y fabrica contactos fantasma (visto a ojo en
-    la prueba con partido, 08-16)."""
-    max_vel = ancho / 8          # px por frame transcurrido — generoso
-    pistas, actual = [], []
+    """Parte las detecciones en trayectorias CONTINUAS — MULTI-pista.
+
+    v1 era de una sola corriente: un falso positivo intercalado no se iba
+    a su propia pista, CORTABA la del balón (verdad sintética lo cazó:
+    recall 64% con arcos perfectos conocidos, 08-16). Ahora cada
+    detección se une a la pista abierta más cercana COMPATIBLE (salto
+    posible en el tiempo transcurrido) o abre la suya; los falsos viven
+    en pistas cortas que el filtro de longitud tira."""
+    # Gating PREDICTIVO (v3, 08-16): la v2 aceptaba d <= max_vel*df, y con
+    # df=8 eso legaliza saltos de media pantalla — el espagueti volvió
+    # encadenando falsos (visto a ojo en la sesión real). Ahora una pista
+    # con historia PREDICE su siguiente punto por velocidad y solo acepta
+    # observaciones cerca de la predicción; el arranque en frío es
+    # tolerante pero con tope duro.
+    TOL_PRED = 60        # px de error alrededor de la predicción
+    TOL_PRED_DF = 35     # + px por frame de hueco
+    ARRANQUE_MAX = 260   # px máximos entre 2 puntos sin historia
+    abiertas, cerradas = [], []
     for f, x, y in sorted(dets):
-        if actual:
-            f0, x0, y0 = actual[-1]
+        mejor, mejor_d = None, None
+        for tr in abiertas:
+            f0, x0, y0 = tr[-1]
             df = f - f0
-            salto = math.hypot(x - x0, y - y0)
-            if df > max_gap_f or salto > max_vel * max(df, 1):
-                pistas.append(actual)
-                actual = []
-        actual.append((f, x, y))
-    if actual:
-        pistas.append(actual)
-    return [p for p in pistas if len(p) >= 8]
+            if df <= 0 or df > max_gap_f:
+                continue
+            # Camino 1 — CONTINUIDAD DE POSICIÓN con tope duro: el balón en
+            # un contacto invierte velocidad pero NO se teletransporta; la
+            # predicción pura partía la pista en cada toque enérgico
+            # (medido: pistas de 8-22 puntos, 1 intento en 228 s reales).
+            d_pos = math.hypot(x - x0, y - y0)
+            ok_pos = d_pos <= min(130 * df, 300)
+            # Camino 2 — PREDICCIÓN por velocidad: generoso en huecos de
+            # vuelo suave, y el que corta teletransportes encadenados.
+            ok_pred, d_pred = False, d_pos
+            if len(tr) >= 2:
+                f1, x1, y1 = tr[-2]
+                dt = f0 - f1
+                px, py = (x0 + (x0 - x1) / dt * df,
+                          y0 + (y0 - y1) / dt * df)
+                d_pred = math.hypot(x - px, y - py)
+                ok_pred = d_pred <= TOL_PRED + TOL_PRED_DF * df
+            d = min(d_pos, d_pred)
+            if (ok_pos or ok_pred) and (mejor is None or d < mejor_d):
+                mejor, mejor_d = tr, d
+        if mejor is not None:
+            mejor.append((f, x, y))
+        else:
+            abiertas.append([(f, x, y)])
+        vivas = []
+        for tr in abiertas:
+            (cerradas if f - tr[-1][0] > max_gap_f else vivas).append(tr)
+        abiertas = vivas
+    cerradas += abiertas
+    return [p for p in cerradas if len(p) >= 8]
 
 
 def _mediana_movil(vals, n):
@@ -181,6 +226,13 @@ def separar_salto(intentos):
     brecha, k = max(brechas)
     if brecha < 25:            # <25 px de separación: no se distingue aún
         return None
+    # cluster degenerado (uno de los grupos casi vacío) = la separación
+    # no describe salto-vs-parada sino un outlier — no se declara. En la
+    # sesión real del 08-16 salió "106 salto / 1 parada": mentira útil
+    # para nadie. La separación solo tiene sentido con una jugadora fija.
+    n_chico = min(k + 1, len(ys) - k - 1)
+    if n_chico < max(3, int(0.15 * len(ys))):
+        return None
     corte = (ys[k] + ys[k + 1]) / 2
     for i in intentos:
         i["salto"] = i["y_contacto"] < corte
@@ -192,19 +244,22 @@ def separar_salto(intentos):
             "n_parada": sum(1 for i in intentos if not i["salto"])}
 
 
-def cortar_webp(video, t0, dur, destino, ancho=480):
+def cortar_webp(video, t0, dur, destino, ancho=480, hdr=False):
+    vf = (TONEMAP + "," if hdr else "") + f"fps=8,scale={ancho}:-2"
     subprocess.run(
         ["ffmpeg", "-y", "-ss", f"{max(0, t0):.3f}", "-i", str(video),
-         "-t", f"{dur:.3f}", "-vf", f"fps=8,scale={ancho}:-2",
+         "-t", f"{dur:.3f}", "-vf", vf,
          "-loop", "0", "-q:v", "55", str(destino)], capture_output=True)
 
 
-def still_arco(video, intento, fps, destino, ancho=720):
+def still_arco(video, intento, fps, destino, ancho=720, hdr=False):
     """Fotograma del contacto con el arco completo dibujado encima."""
     t = intento["t_contacto"]
     tmp = destino.with_suffix(".png")
-    subprocess.run(["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", str(video),
-                    "-frames:v", "1", str(tmp)], capture_output=True)
+    cmd = ["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", str(video)]
+    if hdr:
+        cmd += ["-vf", TONEMAP]
+    subprocess.run(cmd + ["-frames:v", "1", str(tmp)], capture_output=True)
     im = Image.open(tmp).convert("RGB")
     d = ImageDraw.Draw(im)
     pts = [(x, y) for _, x, y in intento["arco"]]
@@ -303,8 +358,9 @@ def main():
     video = Path(a.video)
     salida = Path(a.salida)
     salida.mkdir(parents=True, exist_ok=True)
-    fps_orig, W, H = ffprobe_fps(video)
-    print(f"video {W}x{H} @ {fps_orig:.2f} fps")
+    fps_orig, W, H, HDR = ffprobe_fps(video)
+    print(f"video {W}x{H} @ {fps_orig:.2f} fps" +
+          (" · HDR detectado (clips de entrega tonemapeados)" if HDR else ""))
 
     # copia para CORTES (recorte a fps completo) y copia para DETECCIÓN
     # (fps reducido: el arco de un acomodo dura ~1s, no necesita 60 fps)
@@ -350,9 +406,9 @@ def main():
     for i in intentos:
         wpath = salida / f"i{i['n']:02d}.webp"
         dur = (i["f_apex"] - i["f_contacto"]) / fps + 1.1
-        cortar_webp(trabajo, i["t_contacto"] - 0.6, dur, wpath)
+        cortar_webp(trabajo, i["t_contacto"] - 0.6, dur, wpath, hdr=HDR)
         spath = salida / f"i{i['n']:02d}_arco.jpg"
-        still_arco(trabajo, i, fps, spath)
+        still_arco(trabajo, i, fps, spath, hdr=HDR)
         chips = []
         if sep:
             chips.append('<span class="chip salto">CON SALTO · contacto '
