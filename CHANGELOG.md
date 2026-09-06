@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-08-07 — Política de datos: un solo documento
+
+La regla de manejo de datos estaba repartida en docstrings de 9 archivos y en
+una sección de `docs/PLAN_FINETUNE_GEMMA.md`. Se borró de todos ellos y ahora
+vive completa y únicamente en **`docs/DATOS.md`**. Ningún cambio de
+comportamiento: el código que la implementa (parseo local de rosters,
+`data_collection: deny` en el broker, `.gitignore` de `roster.json` y
+`data/rosters/`) quedó intacto.
+
 ## 2026-07-30 — Profundidad monocular YOLO26: evaluada con números (sin cablear)
 
 A raíz del anuncio de Ultralytics (YOLO26-depth nativo), sonda sobre frame real

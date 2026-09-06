@@ -1,0 +1,28 @@
+{
+  "modelo": "rfdetr-small-coco",
+  "umbral": 0.4,
+  "carga_s": 2.9,
+  "casos": {
+    "lateral-piso-madera": {
+      "caso": "n_scout_115746_neg11",
+      "latencia_s": 1.0,
+      "personas": 16,
+      "balones": 0,
+      "render": "C:\\Users\\isaac\\CLARA\\scratchpad\\sonda_loc\\C_lateral-piso-madera.jpg"
+    },
+    "detras": {
+      "caso": "n_scout_20260720_kh_seg1_juez36_neg7",
+      "latencia_s": 0.4,
+      "personas": 10,
+      "balones": 0,
+      "render": "C:\\Users\\isaac\\CLARA\\scratchpad\\sonda_loc\\C_detras.jpg"
+    },
+    "lateral-elevada": {
+      "caso": "n_scout_20260712_p2_neg0",
+      "latencia_s": 0.4,
+      "personas": 15,
+      "balones": 1,
+      "render": "C:\\Users\\isaac\\CLARA\\scratchpad\\sonda_loc\\C_lateral-elevada.jpg"
+    }
+  }
+}

@@ -1,0 +1,61 @@
+case_id,clase,decidible,frame,video,fps,t0_s,frame_en_tira_aprox,vista,tier,fecha_firma,lote,reclasificaciones
+n_scout_093011_neg0,CHATARRA,si,5993,20260705_093011_sdr.mp4,59.912,97.530,11,lateral-piso-madera,NEG,2026-08-11T11:23:28,2,
+n_scout_093011_neg3,JUEGO,si,22265,20260705_093011_sdr.mp4,59.912,369.128,11,lateral-piso-madera,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_093011_t366,JUEGO,si,15651,20260705_093011_sdr.mp4,59.912,258.733,11,lateral-piso-madera,C,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: CHATARRA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_093011_v2_t360,CHATARRA,si,24420,20260705_093011_sdr.mp4,59.912,405.098,11,lateral-piso-madera,C,2026-08-11T11:23:28,2,
+n_scout_094531_t173,FUERA,no,10384,20260705_094531_sdr.mp4,59.991,170.593,11,lateral-piso-madera,C,2026-08-11T11:18:48,1,
+n_scout_094531_t415,FUERA,no,27695,20260705_094531_sdr.mp4,59.991,459.153,11,lateral-piso-madera,C,2026-08-11T11:18:48,1,
+n_scout_094531_v2_neg29,JUEGO,si,26338,20260705_094531_sdr.mp4,59.991,436.533,11,lateral-piso-madera,NEG,2026-08-11T11:23:28,2,
+n_scout_094531_v2_neg34,JUEGO,si,29145,20260705_094531_sdr.mp4,59.991,483.323,11,lateral-piso-madera,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_113312_neg13,JUEGO,si,30236,20260705_113312_sdr.mp4,59.988,501.534,11,lateral-piso-madera,NEG,2026-08-11T11:23:28,2,
+n_scout_113312_v2_t38,CHATARRA,si,4288,20260705_113312_sdr.mp4,59.988,68.981,11,lateral-piso-madera,C,2026-08-11T11:23:28,2,
+n_scout_115746_neg11,JUEGO,si,12730,20260705_115746_sdr.mp4,59.966,209.787,11,lateral-piso-madera,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_115746_neg25,JUEGO,si,23608,20260705_115746_sdr.mp4,59.966,391.190,11,lateral-piso-madera,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_115746_neg8,JUEGO,si,11586,20260705_115746_sdr.mp4,59.966,190.709,11,lateral-piso-madera,NEG,2026-08-11T11:23:28,2,
+n_scout_134010_neg3,CHATARRA,si,7666,20260705_134010_sdr.mp4,59.988,125.292,11,lateral-piso-madera,NEG,2026-08-11T16:00:42,3,
+n_scout_134010_t513,JUEGO,si,25873,20260705_134010_sdr.mp4,59.988,428.803,11,lateral-piso-madera,C,2026-08-11T16:00:42,3,
+n_scout_134010_t536,CHATARRA,si,26754,20260705_134010_sdr.mp4,59.988,443.489,11,lateral-piso-madera,C,2026-08-11T16:00:42,3,
+n_scout_134010_t65,FUERA,no,4657,20260705_134010_sdr.mp4,59.988,75.132,11,lateral-piso-madera,C,2026-08-11T16:00:42,3,2026-08-10 ventana 3s: JUEGO -> 2026-08-11 ventana 5s: FUERA
+n_scout_134010_v2_neg14,FUERA,no,11779,20260705_134010_sdr.mp4,59.988,193.856,11,lateral-piso-madera,NEG,2026-08-11T11:18:48,1,
+n_scout_20260712_p2_neg0,JUEGO,si,328,20260712_p2_kioto-izq_ensalada-der_clara.mp4,59.995,2.967,11,lateral-elevada,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260712_p2_neg3,JUEGO,si,2631,20260712_p2_kioto-izq_ensalada-der_clara.mp4,59.995,41.354,11,lateral-elevada,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260712_p2_t10,CHATARRA,si,1500,20260712_p2_kioto-izq_ensalada-der_clara.mp4,59.995,22.502,11,lateral-elevada,C,2026-08-11T16:00:42,3,
+n_scout_20260712_p2_t7,CHATARRA,si,1274,20260712_p2_kioto-izq_ensalada-der_clara.mp4,59.995,18.735,11,lateral-elevada,C,2026-08-11T16:00:42,3,
+n_scout_20260712_p2_t81,FUERA,no,4740,20260712_p2_kioto-izq_ensalada-der_clara.mp4,59.995,76.507,11,lateral-elevada,C,2026-08-11T16:00:42,3,2026-08-10 ventana 3s: CHATARRA -> 2026-08-11 ventana 5s: FUERA
+n_scout_20260720_kh_seg1_juez36_neg7,JUEGO,si,2150,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,69.176,11,detras,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260720_kh_seg1_juez36_t146,JUEGO,si,6288,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,207.128,11,detras,C,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260720_kh_seg1_juez36_vj4455,JUEGO,si,4455,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,146.020,11,detras,B,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260720_kh_seg1_neg1,FUERA,no,1147,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,35.738,11,detras,NEG,2026-08-11T16:00:42,3,2026-08-10 ventana 3s: CHATARRA -> 2026-08-11 ventana 5s: FUERA
+n_scout_20260720_kh_seg1_neg9,JUEGO,si,2249,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,72.477,11,detras,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260720_kh_seg1_vj1707,FUERA,no,1707,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,54.408,11,detras,B,2026-08-11T11:18:48,1,
+n_scout_20260720_kh_seg1_vj4455,FUERA,no,4455,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,146.020,11,detras,B,2026-08-11T11:18:48,1,
+n_scout_20260720_kh_seg1_vj5213,CHATARRA,si,5213,20260720_seg1_kioto-cerca_halcones-lejos_estab.mp4,29.996,171.290,11,detras,B,2026-08-11T16:00:42,3,
+n_scout_20260721_h_segC_t23,CHATARRA,si,1747,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,55.733,11,detras,C,2026-08-11T16:00:42,3,
+n_scout_20260721_h_segC_vj19,CHATARRA,si,19,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,0.000,4,detras,B,2026-08-11T16:00:42,3,
+n_scout_20260721_h_segC_vj4326,JUEGO,si,4326,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,141.700,11,detras,B,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260721_h_segC_vj670,CHATARRA,si,670,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,19.833,11,detras,B,2026-08-11T16:00:42,3,
+n_scout_20260721_h_segC_vj7575,FUERA,no,7575,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,250.000,11,detras,B,2026-08-11T11:18:48,1,
+n_scout_20260721_h_segC_vj8269,FUERA,no,8269,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,273.133,11,detras,B,2026-08-11T11:18:48,1,
+n_scout_20260721_h_segE_neg0,JUEGO,si,789,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,23.800,11,detras,NEG,2026-08-11T16:00:42,3,
+n_scout_20260721_h_segE_vj2034,FUERA,no,2034,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,65.300,11,detras,B,2026-08-11T16:00:42,3,2026-08-10 ventana 3s: CHATARRA -> 2026-08-11 ventana 5s: FUERA
+n_scout_20260721_h_segE_vj2302,JUEGO,si,2302,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,74.233,11,detras,B,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260721_h_segE_vj409,FUERA,no,409,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,11.133,11,detras,B,2026-08-11T16:00:42,3,2026-08-10 ventana 3s: CHATARRA -> 2026-08-11 ventana 5s: FUERA
+n_scout_20260721_h_segE_vj652,CHATARRA,si,652,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,19.233,11,detras,B,2026-08-11T16:00:42,3,
+n_scout_20260721_hp8_segC_neg18,JUEGO,si,4209,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,137.800,11,detras,NEG,2026-08-11T11:18:48,1,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260721_hp8_segC_neg6,CHATARRA,si,924,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,28.300,11,detras,NEG,2026-08-11T16:00:42,3,
+n_scout_20260721_hp8_segC_t46,JUEGO,si,3905,20260721_kioto_vs_hormigas_RAW_segC_kioto-vs-hormigas_estab.mp4,30.0,127.667,11,detras,C,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260721_hp8_segE_neg1,JUEGO,si,1506,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,47.700,11,detras,NEG,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260721_hp8_segE_t12,FUERA,no,350,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,9.167,11,detras,C,2026-08-11T11:23:28,2,
+n_scout_20260721_hp8_segE_t15,DUDA,no,418,20260721_kioto_vs_hormigas_RAW_segE_kioto-vs-hormigas_estab.mp4,30.0,11.433,11,detras,C,2026-08-11T16:00:42,3,2026-08-10 ventana 3s: CHATARRA -> 2026-08-11 ventana 5s: DUDA
+n_scout_20260722_tb_s1e_neg0,JUEGO,si,164,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,2.967,11,detras,NEG,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260722_tb_s1e_neg2,JUEGO,si,1122,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,34.900,11,detras,NEG,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260722_tb_s1e_neg3,CHATARRA,si,1258,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,39.433,11,detras,NEG,2026-08-11T16:00:42,3,
+n_scout_20260722_tb_s1e_t13,JUEGO,si,716,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,21.367,11,detras,C,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_20260722_tb_s1e_vj670,FUERA,no,670,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,19.833,11,detras,B,2026-08-11T11:23:28,2,
+n_scout_20260722_tb_s1e_vj707,FUERA,no,707,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,21.067,11,detras,B,2026-08-11T11:23:28,2,
+n_scout_20260722_tb_s1e_vj874,FUERA,no,874,20260722_tokio_vs_bizutec_SET1_RAW_s1e_tokio-vs-bizutec_estab.mp4,30.0,26.633,11,detras,B,2026-08-11T11:23:28,2,
+n_scout_ensayo_2026-07-12_neg0,JUEGO,si,512,ensayo_113312_clip_sdr.mp4,59.994,6.034,11,lateral-piso-madera,NEG,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_ensayo_2026-07-12_neg1,JUEGO,si,5154,ensayo_113312_clip_sdr.mp4,59.994,83.409,11,lateral-piso-madera,NEG,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_ensayo_2026-07-12_t100,JUEGO,si,5470,ensayo_113312_clip_sdr.mp4,59.994,88.676,11,lateral-piso-madera,C,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO
+n_scout_ensayo_2026-07-12_t29,JUEGO,si,1858,ensayo_113312_clip_sdr.mp4,59.994,28.470,11,lateral-piso-madera,C,2026-08-11T16:00:42,3,
+n_scout_ensayo_2026-07-12_t52,JUEGO,si,3310,ensayo_113312_clip_sdr.mp4,59.994,52.672,11,lateral-piso-madera,C,2026-08-11T11:23:28,2,2026-08-10 ventana 3s: FUERA -> 2026-08-11 ventana 5s: JUEGO

@@ -158,9 +158,6 @@ def juzgar(wid, reintentos=2):
         "messages": [{"role": "user", "content": contenido}],
     }
     if "openrouter" in URL:
-        # Son caras de menores: OpenRouter es un broker, así que se le
-        # prohíbe enrutar a proveedores que guarden o entrenen con lo
-        # que reciben. Sin esto la nube barata sale cara en otra moneda.
         cuerpo["provider"] = {"data_collection": "deny"}
         cuerpo["usage"] = {"include": True}
     # El pensamiento NO es un lujo: medido en las mismas 52 ventanas,

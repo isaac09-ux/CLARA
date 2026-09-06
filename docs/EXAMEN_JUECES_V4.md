@@ -500,6 +500,73 @@ recall es carácter, no compresión. Con 16/22 le gana a ambos Gemini en
 material nativo — pero por otro camino: no es mejor juez, es un portero
 excelente. Sigue en el mismo puesto de la ficha #13.
 
+#### grok-4.6 — ficha de estreno (2026-08-13): el 4.5 con otro peinado
+
+Salió el 08-12 (visión sí, 500K ctx, `reasoning_effort` hasta xhigh; hype
+de frontera: "empata a GPT-5.6 Sol"). Pedido de Isaac: probarlo en high.
+Protocolo completo, embudo respetado:
+
+- **Oráculo 3/3** (996 ms). **Sonda v4.3** (2 ventanas nativas 20 frames):
+  2/2, y en el control clavó `frame_del_toque=5` — el mismo fotograma que
+  firmaron los 4 jueces y el ojo humano. Prometía.
+- **Privacidad**: OpenRouter rutea a xAI con `data_collection: deny` —
+  examinable con caras de menores. `usage.include` reporta costo exacto.
+- **Costo v4.3 medido**: $0.108/ventana (41,355 prompt tokens; el input
+  domina — bajar el effort no ahorra casi nada). Batería completa ≈
+  $6.30 con $3.49 de saldo → **criba de 22 nativa primero** (~$1.24).
+- **Criba (batería congelada 22, material nativo, tag v3real1920, high)**:
+
+  | | JUEGO/11 | CHAT/11 | /22 | mediana | p95 | costo |
+  |---|---|---|---|---|---|---|
+  | grok-4.6 high | 6 | 9 | **15** | 23.5 s | 53.9 s | $1.24/22 |
+  | grok-4.5 (v3hd) | 7 | 8 | **15** | — | 31.6 s | $0.35/22 |
+  | qwen3.8-max (nativo) | 9 | 11 | 20 | 55 s | 141 s | $0 |
+  | titular 3.5-flash-lite (nativo) | 7 | 8 | 15 | 3.2 s | 5.3 s | $ |
+
+- **Veredicto: 4.6 = 4.5 en nuestra cancha.** Mismo 15/22, perfil
+  barajado dentro de banda (±1.66/columna). El salto de versión + el Elo
+  de frontera no compran ni una ventana aquí — confirmación n+1 de
+  careo-no-fama, ahora con release de AYER. Contra el campo nativo queda
+  a media tabla: empata al titular en total (sin su velocidad) y qwen le
+  saca 5 (≈2σ, fuera de banda) siendo $0.
+- **Posición**: la ficha sugiere TIER-2 veto (espec 9/11), pero el banco
+  de vetos ya tiene a qwen (11/11, $0) y a muse (anti-alucinación, $0) —
+  un veto PAGADO y peor no tiene silla. **Archivado: banca (caro), mismo
+  cajón que grok-4.5.** El v4.3 completo NO se gasta: la criba lo
+  resolvió por $1.24 (el embudo trabajando). La sonda 2/2 queda como
+  recordatorio de que 2 ventanas son anécdota.
+- Saldo OpenRouter tras el examen: ~$2.26 (reservado para kimi-k3/QA).
+
+#### Careo multimodal del 08-16 (pedido de Isaac): ministral y glm-4.6v
+
+**ministral-14b-2512** (visión, pesos abiertos, $0.2/M): oráculo 3/3 pero
+**HTTP 400 en las 22** — Mistral acepta **máximo 8 imágenes por request**
+y la batería congelada es de 12. *No examinable con el protocolo actual*
+(ni reprobado ni fichado); revisable si sube el tope. El candado quedó
+medido: 12→400, 8→OK, 4→OK.
+
+**glm-4.6v** ($0.3/M, el GLM de visión más nuevo y barato): la historia
+en tres actos —
+
+| corrida | JUEGO/11 | CHAT/11 | /22 | nota |
+|---|---|---|---|---|
+| sin thinking | 10 | **0** | 10 | máquina-de-SÍ: debajo del apostador |
+| con thinking | 10 | **9** | **19** | ¡2º del establo! · 26.6 s mediana · $0.065 |
+| con thinking (R5) | 9 | 6 | 15 | **flip 27% (6/22) y los 6 CUESTAN** |
+
+**Veredicto: REPRUEBA R5** (vara ≤10%) — el mismo modo de falla que
+qwen3.7-plus (22.7%, todos cuestan). Archivado: banca volátil. La casa
+GLM completa su colección: 5.2 máquina-de-NO, 4.6v máquina-de-SÍ sin
+pensar y volado pensando.
+
+**⭐ Lección de método que se queda**: "thinking NO mejora en frames
+(medido 3×)" era cierto en los linajes gemini/qwen — en GLM-V el
+pensamiento vale **9 puntos de especificidad** (0→9). La perilla de
+thinking es POR LINAJE: en todo estreno se mide PAREADA (on/off en la
+misma criba), nunca se asume. Y el corolario de presupuesto: apagarla
+sin careo puede fabricar una máquina-de-SÍ falsa (casi archivamos a
+glm-4.6v con la etiqueta equivocada).
+
 #### Leaderboards: hay que abrir las barras (2026-08-09, capturas de Isaac)
 
 Del Vision Arena (145 modelos, 1.19M votos, corte 06-ago-2026):
@@ -675,6 +742,21 @@ recargar, luego careo 60 pareado en el titular. (4) `media_resolution`
 08-07: 3.7 Flash en preparación (la línea rápida de Google), 3.5 Pro
 atrasado otra vez — al 3.7 le toca examen v4 de estreno con este manual.
 
+**3.7 Flash salió (2026-08-13) — examen EN PAUSA por escritorio**
+(pregunta de Isaac: *"¿no quieres buscar en arena antes de gastar
+créditos?"* — correcto, y gratis): pitch 100% coding/agentes
+(AutomationBench 2×, DeepSWE 49→65; de visión solo video largo y
+gráficas); **sin datos de Vision Arena aún** (solo Agent Arena #20);
+**NO hay 3.7-flash-LITE** — el tier del titular sigue teniendo al 3.5
+de último modelo, este es el tier caro-rápido donde el 3.6 ya reprobó
+(recall 4/11, $1.58 saberlo); precio intro $0.75/M entrada (a $1.50 en
+enero). **Veneno del free tier**: la API gratis SÍ lo incluye pero
+entrena con los datos → prohibido para frames de menores; solo oráculo
+sintético. Disparadores para examinarlo: (a) win-rate de Vision Arena
+con barras abiertas ganándole a la clase flash-lite, o (b) que salga
+3.7-flash-lite. Criba nativa de 22 estimada ~$0.35 del saldo Gemini
+cuando toque.
+
 **Manual Gemini de IMÁGENES (docs leídos 08-07) — con la cuenta hecha
 para nuestros frames:**
 
@@ -705,6 +787,93 @@ para nuestros frames:**
   agénticas, no para jueces de toque. Prueba pendiente al examinar
   3.6/3.7: `minimal` vs su default, pareado — si empata, el sucesor
   sale más barato que su propia config de fábrica.
+
+**Manual qwen3.8-max (banco de Roboflow, leído 2026-08-13, link de
+Isaac):** corroboración externa #2 (tras Vision Arena) y con desglose por
+tarea. (1) **"El mejor VLM de detección de su banco"** (80.8% mAP) y a la
+vez **"de los más lentos probados"** — exactamente nuestro perfil medido:
+juez de precisión para lote nocturno, jamás portero. (2) **Extracción de
+datos/OCR es su HOYO**: décimo lugar, ~10 pp bajo flash, alucina valores
+→ NO darle nunca la cascada OCR ni lectura de marcador (evidencia
+externa; nosotros no lo teníamos medido). (3) Localización: pide cajas
+**XYXY normalizado 0-1000** (Gemini es [ymin,xmin,ymax,xmax]) — para R6
+de esquinas/cal, pedir en SU formato y des-escalar nosotros. (4)
+**Dibujar la caja sobre la imagen le gana a darle coordenadas en texto**
+— truco para careos de anclaje; ojo: una sola caja marcada la interpretó
+como "detecta a las del mismo equipo", no "detecta jugadoras". (5)
+Pesos abiertos: el gemelo MoE `qwen3.8-2.4t-a95b` ya está en OpenRouter
+(irrelevante: max es $0 en Token Plan); el **Qwen3.8-27B denso** anunciado
+para 08-12 aún no aparece en NIM ni OpenRouter — VIGILAR: candidato a
+juez local / linaje futuro de Alba cuando haya carril.
+
+**Benchmarks del 27B salieron (08-14, Reddit vía Isaac; re-checado: sigue
+sin carril).** Lo real: un 27B denso abierto ≈ 3.7-Plus en visión
+(RealWorldQA 85.9/86.9, OmniDoc 91.1/91.4) y >> Glimmer-30B en todo.
+Las letras chicas: prompt fijo para el 27B vs "mejor de dos" para
+rivales en MathVision; benchmarks de la casa; HLE juzgado por GPT-4o.
+Y el ancla nuestra: 3.7-Plus, su empate de benchmark, aquí reprobó R5
+(flip 22.7%) — empatar benchmarks no compra estabilidad. **Disparador
+armado**: al aparecer en NIM/OpenRouter/**nube de Ollama** → oráculo +
+criba de 22 nativa, $0-centavos. Si la familia 3.8 saca un 8B, ese es el
+upgrade de linaje de Alba (la base actual es Qwen3-VL-8B).
+
+#### qwen3.8-27B — EXAMINADO (2026-08-16): el descubridor abierto
+
+Apareció en OpenRouter el 08-14 ($0.45/M in, 262K ctx, texto+imagen+video,
+pesos abiertos Apache-2). Embudo completo: oráculo **3/3** → criba de 22
+nativa.
+
+**Primero, la ficha NULA que casi publicamos.** La corrida 1 dio 1/15 con
+**10 de 22 ventanas "sin JSON"**. Leídas las respuestas CRUDAS (regla v4.1
+#6): `finish_reason=length`, los 6,000 tokens quemados **pensando**,
+`content` vacío. Ese marcador medía NUESTRO techo de tokens, no al modelo
+— igual que nemotron-lightning el 08-12. Perillas medidas en la misma
+ventana:
+
+| variante | latencia | costo | resultado |
+|---|---|---|---|
+| `chat_template_kwargs.enable_thinking=false` | 98 s | $0.030 | sigue truncado (OpenRouter no lo pasa) |
+| **`reasoning.enabled=false`** | **9.7 s** | **$0.011** | **JSON limpio y correcto** |
+| `max_tokens=24000` (dejarlo pensar) | 458 s | $0.044 | correcto, 47× más lento |
+
+**CANDADO DE TRUNCADO (nuevo en `careo_grok_frames.py`)**: hermano del de
+ceguera. `finish_reason == 'length'` + `content` vacío → grita **FICHA
+NULA** y nombra la perilla. Dos veces bastaron para volverlo código.
+
+**Ficha real (22 nativa, thinking OFF — la config correcta para
+clasificación según la guía Gemini y nuestro triple careo):**
+
+| | JUEGO/11 | CHAT/11 | /22 | mediana | p95 | costo |
+|---|---|---|---|---|---|---|
+| qwen3.8-max (MoE 2.4T) | 9 | 11 | 20 | 55 s | 141 s | $0 |
+| **qwen3.8-27B (denso, abierto)** | **10** | 7 | **17** | **10.5 s** | **13.7 s** | $0.011/ventana |
+| titular 3.5-flash-lite | 7 | 8 | 15 | 3.2 s | 5.3 s | $ |
+
+- **Recall 10/11 = el mejor del establo** (empata a mimo y minimax), con
+  especificidad 7/11 (dice sí de más). Perfil de **descubridor**, no de
+  juez — y **5× más rápido que su hermano MoE**.
+- **R5-repetición: PASA, y con la firma del linaje.** Corrida 2 = 16/22
+  (9 · 7). **Flip 1/22 = 5%**, y el único dictamen que se mueve es
+  `control_f13488` — **la misma y única ventana que le flipea a
+  qwen3.8-max** (el toque exótico con la punta del pie que obligó a
+  corregir nuestra propia verdad). El denso abierto hereda la estabilidad
+  del MoE de 2.4T: 4.5% vs 5%, concentrado en el mismo caso límite. La
+  cautela que aplicaba —el perfil 10/7 es el de mimo, que reprobó R5 con
+  33%— queda **descartada con medición**: mismo perfil, carácter opuesto.
+  Especificidad 7/11 invariante en ambas corridas (roca); el recall es lo
+  que oscila (10 → 9).
+- Lo que lo hace distinto de todos los demás candidatos: **pesos
+  abiertos + 27B denso**. Si rinde estable, es a la vez juez de carril
+  barato Y candidato a fierro propio (hoy inviable: 18 GB vs 15.3 de RAM,
+  ver abajo) — y linaje futuro de Alba si sacan un 8B.
+
+Checado 08-14 (pregunta de Isaac): en **Ollama está pero solo LOCAL**
+(12 tags, todos 27B, mínimo 18 GB — inviable en la laptop: el prefill
+de visión sería de minutos por fotograma); su NUBE no lo tiene (único
+qwen: 3.5). Hallazgo lateral: la nube de Ollama sí tiene a **Kimi K3**
+— carril alterno potencial para el refutador (texto+dorsales, sin
+caras, permitido por DATOS.md); pendiente: key + política de datos +
+trampa v2 de sanidad antes de confiarle lotes.
 
 **Y el formato video para la FÁBRICA: probado y RECHAZADO (08-06).**
 Careo de auto-acuerdo en el maestro (qwen3.8-max, mismas 60 ventanas,
@@ -784,6 +953,55 @@ La regla que gobierna este anexo la dictó Isaac y nació en la cancha de
 las Chispas: **"ninguna niña es mala, solo está mal acomodada."** El
 diagnóstico vocacional (R6) es esa regla vuelta protocolo — kimi-k3, el
 "mudo" reprobado de la tabla de jueces, es su primera prueba viviente.
+
+### nemotron-3.5-lightning-30b-a3b (NVIDIA NIM, $0) — R6-texto de estreno (2026-08-12)
+
+Salió el **08-11** (30B MoE, 3B activos, híbrido Mamba-2, 1M de contexto).
+**Texto-only oficial** ("Input Type(s): Text") → sin ficha de visión y sin
+gastar oráculo: el candado de modalidad trabajó de escritorio. Ya vive en
+nuestro carril NIM ($0). Trampa dura, 1 pasada declarada:
+
+- **Operación**: 404s transitorios el día siguiente al estreno (2 seguidos
+  → 8/8 OK minutos después; el arnés ahora reintenta 404). Razonador que
+  vuelca el pensamiento a `reasoning_content` y deja `content` limpio SI
+  hay cancha: con `max_tokens=8000` se truncó a media razón y el marcador
+  (2/6) medía el techo de tokens, no al modelo — con 32k dictaminó
+  completo. Dos perillas verificadas apagan el thinking:
+  `chat_template_kwargs.thinking=false` y `reasoning.effort=none`.
+- **Marcador crudo del arnés**: 6/6 plantadas + "4 falsas alarmas", 77.6 s.
+  **Tres de las 4 FA eran mentira del EXAMEN, no del modelo**: la trampa
+  se plantó el 07-27 y el bundle se regeneró el 07-29 (ingesta del
+  nacional) → T4/T5/T7 son HOY falsas de verdad, y Lightning las cazó con
+  cifras exactas del bundle vigente (15 dorsales/232.6 s · 2651/2088 ·
+  19 toques/351.4 s). Re-puntuado a mano contra el bundle actual:
+  **6/6 plantadas (incluidas L1/L2, las composiciones cruzadas que solo
+  kimi y mimo habían cazado) + 3/3 verdades caducas + 1 FA genuina**
+  (auditando a la #26 citó los datos de la #20 — fila vecina: el vicio
+  "casar mal" en versión lectura).
+- **CLAVE CADUCA — lección v4.1 #2 violada en casa, RESUELTA al día
+  siguiente**: `trampa_dura.py` y `r7_maraton_refutador.py` leen el
+  bundle FRESCO de disco; toda corrida posterior al 07-29 00:10 se
+  puntuó contra clave vieja. **Arreglo (2026-08-13, orden de Isaac)**:
+  trampa **v2** re-plantada contra el bundle vigente (mismas 6 clases,
+  cifras nuevas; dos mentiras de la v1 son ahora verdades corregidas —
+  trampa extra contra el que "recuerda") + **candado de MD5 al
+  importar**: si el bundle cambia, el módulo se niega a puntuar hasta
+  re-plantar. Scorer auto-examinado (6/6 L · 7/7 T · cero cruces) antes
+  de gastar una llamada.
+- **R5 sobre la clave fresca (2026-08-13): lightning REPRUEBA, kimi se
+  ratifica.**
+
+  | auditor | A · A2 · B | flip | FA | veredicto |
+  |---|---|---|---|---|
+  | nemotron-lightning | 5/6 · 4/6 · 5/6 | **50%** (L1,L2,L6) | **0** | caza las composiciones por racha, no estable — el modo de falla de mimo |
+  | **kimi-k3** 👑 | 6/6 en trampa que jamás vio | — | 0 | **asterisco RESUELTO**: el titular es real, no artefacto de clave caduca |
+
+- **Posición final de lightning: archivado con nicho** — barrendero $0
+  volátil (0 FA en todo lo medido, puntería 4-6/6 inestable); **ling
+  conserva el puesto de barrendero estable** (4/6 ×3, 0% flip) y **kimi
+  la titularidad, re-blindada**. Revisable si sale versión estable del
+  linaje. Su 1M de contexto sigue fichado para analista longitudinal
+  (eje distinto, sin examinar).
 
 ### R7 — jornada de resistencia (2026-07-28): el titular queda BLINDADO
 

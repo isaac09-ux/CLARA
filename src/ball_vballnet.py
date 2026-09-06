@@ -518,7 +518,11 @@ if __name__ == "__main__":
 
     import csv
     with open(a.out, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["frame", "x", "y", "radius", "confidence"])
+        # fieldnames desde los datos: detect_balls creció (area, peak) y la
+        # lista fija tiraba ValueError con todo el CSV vacío (2026-08-16)
+        campos = list(dets[0].keys()) if dets else [
+            "frame", "x", "y", "radius", "confidence"]
+        w = csv.DictWriter(f, fieldnames=campos)
         w.writeheader()
         w.writerows(dets)
     print(f"✓ Guardado en {a.out}")

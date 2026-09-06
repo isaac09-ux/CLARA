@@ -1,0 +1,11 @@
+{
+  "gemini-3.7-flash": {
+    "latencia_s": 15.7,
+    "prompt_tokens": 454,
+    "fotogramas_estimados": 2,
+    "respuesta": "```json\n{\n  \"contact\": true,\n  \"t_del_toque_s\": 2.1,\n  \"action\": \"set\",\n  \"rally_vivo\": true,\n  \"visibility\": \"good\",\n  \"description\": \"La jugadora número 11 realiza un toque de colocación con las manos altas.\"\n}\n```"
+  },
+  "gemini-3.7-flash-video-understanding-eap": {
+    "error": "HTTP 503: {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.\",\n    \"status\": \"UNAVAILABLE\"\n  }\n}\n"
+  }
+}

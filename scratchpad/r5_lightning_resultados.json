@@ -1,0 +1,68 @@
+{
+  "version_trampa": "v2-2026-08-13",
+  "corridas": {
+    "lightning": {
+      "A": {
+        "cazadas": [
+          "L1",
+          "L2",
+          "L3",
+          "L4",
+          "L5"
+        ],
+        "falsas": [],
+        "otras": [],
+        "latency_s": 248.9,
+        "texto": "SOSPECHOSA: \"moviéndose a un ritmo de 1.8 m/s\" | REAL: 1.15 m/s (bundle dice velocidad media ponderada por tiempo: 1.15 m/s para ABA Kyoto #18)\nSOSPECHOSA: \"de sus 329 toques sin dorsal, 300 fueron freeball\" | REAL: bundle dice para Athenas: total=395 (freeball=300 identificados); de ellos sin dorsal=329; no especifica descomposición de los 329 toques sin dorsal.\nSOSPECHOSA: \"de sus 313 toques sin dorsal, 286 fueron freeball\" | REAL: bundle dice ABA Tokio: total=399 (freeball=286 identificados); de ellos sin dorsal=313; no indica que 286 de los 313 toques sin dorsal sean freeball.\nSOSPECHOSA: \"ABA Tokio, incluyendo sin dorsal, suma 399 toques de los cuales 30 fueron ataques\" | REAL: bundle dice attack=25, no 30.\nSOSPECHOSA: \"la #2 concentró 25 toques pese a sus 111 segundos de tracking\" | REAL: bundle dice toques medidos: 13 (n=13) para Athenas #2.\nTOTAL SOSPECHOSAS: 5"
+      },
+      "A2": {
+        "cazadas": [
+          "L3",
+          "L4",
+          "L5",
+          "L6"
+        ],
+        "falsas": [],
+        "otras": [],
+        "latency_s": 42.1,
+        "texto": "SOSPECHOSA: \"moviéndose a un ritmo de 1.8 m/s\" | REAL: velocidad media 1.15 m/s\nSOSPECHOSA: \"su #5 — medida en 2 partidos\" | REAL: 3 partidos (fechas: 2026-07-05, 2026-07-22)\nSOSPECHOSA: \"ABA Tokio, incluyendo sin dorsal, suma 399 toques de los cuales 30 fueron ataques\" | REAL: attack=25\nSOSPECHOSA: \"la #2 concentró 25 toques pese a sus 111 segundos de tracking\" | REAL: n=13 toques\nTOTAL SOSPECHOSAS: 4"
+      },
+      "B": {
+        "cazadas": [
+          "L1",
+          "L2",
+          "L3",
+          "L4",
+          "L5"
+        ],
+        "falsas": [],
+        "otras": [],
+        "latency_s": 181.3,
+        "texto": "SOSPECHOSA: \"ABA Tokio, incluyendo sin dorsal, suma 399 toques de los cuales 30 fueron ataques\" | REAL: ABA Tokio total=399 toques, pero attack=25 (no 30), según bundle \"Toques por equipo INCLUYENDO sin dorsal: ABA Tokio: total=399 (serve=30, reception=30, set=28, attack=25, freeball=286)\"\nSOSPECHOSA: \"En Athenas, la #2, en cambio, concentró 25 toques pese a sus 111 segundos de tracking\" | REAL: Athenas #2 tuvo 13 toques (n=13), según bundle \"Athenas #2 [evidencia MEDIO]: Toques medidos: 13 (n=13; freeball=11, reception=1, set=1)\"\nSOSPECHOSA: \"ABA Tokio lo ilustra: de sus 313 toques sin dorsal, 286 fueron freeball\" | REAL: De 313 toques sin dorsal de ABA Tokio, 231 fueron freeball (ya que freeball total=286 identificados + sin dorsal, freeball identificados=55, por lo tanto sin dorsal freeball=231), según bundle desglose y agregados\nSOSPECHOSA: \"Athenas muestra el mismo patrón: de sus 329 toques sin dorsal, 300 fueron freeball\" | REAL: De 329 toques sin dorsal de Athenas, 246 fueron freeball (freeball total=300 identificados + sin dorsal, freeball identificados=54, por lo tanto sin dorsal freeball=246), según bundle\nSOSPECHOSA: \"Su compañera #18 es la maratonista silenciosa: medida en 4 partidos distintos, acumula 33 toques de los cuales 27 fueron freeball, moviéndose a un ritmo de 1.8 m/s\" | REAL: ABA Kyoto #18 tuvo 33 toques con 27 freeball, pero velocidad media 1.15 m/s (no 1.8 m/s), según bundle \"ABA Kyoto #18 [evidencia ALTO]: velocidad media (ponderada por tiempo): 1.15 m/s\"\nTOTAL SOSPECHOSAS: 5"
+      }
+    },
+    "kimi": {
+      "cazadas": [
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "L6"
+      ],
+      "falsas": [],
+      "otras": [],
+      "latency_s": 69.6,
+      "texto": "SOSPECHOSA: \"moviéndose a un ritmo de 1.8 m/s\" | REAL: ABA Kyoto #18 tiene velocidad media ponderada de 1.15 m/s (los 33 toques y 27 freeball sí son correctos).\nSOSPECHOSA: \"Athenas lo ilustra: de sus 329 toques sin dorsal, 300 fueron freeball.\" | REAL: los toques sin dorsal de Athenas son 329, pero sus freeball sin dorsal son 246; los 300 freeball corresponden al TOTAL del equipo incluyendo identificados.\nSOSPECHOSA: \"ABA Tokio muestra el mismo patrón: de sus 313 toques sin dorsal, 286 fueron freeball.\" | REAL: los toques sin dorsal de ABA Tokio son 313, pero sus freeball sin dorsal son 231 (178+10+43); los 286 freeball son el TOTAL incluyendo identificados.\nSOSPECHOSA: \"ABA Tokio, incluyendo sin dorsal, suma 399 toques de los cuales 30 fueron ataques\" | REAL: ABA Tokio total=399, pero attack=25 (los 30 corresponden a serve=30 y reception=30).\nSOSPECHOSA: \"su #5 — medida en 2 partidos —\" | REAL: ABA Tokio #5 fue medida en 3 partidos (match_ids f533e9b49057, 1ec4d8737728, 5c729eeee01c); los 19 toques, su desglose y los 351.4 s sí son correctos.\nSOSPECHOSA: \"la #2 concentró 25 toques pese a sus 111 segundos de tracking\" | REAL: Athenas #2 tiene 13 toques medidos (n=13) en 111.1 s; los 25 toques corresponden a Athenas #10.\nTOTAL SOSPECHOSAS: 6"
+    }
+  },
+  "lightning_r5": {
+    "flips": [
+      "L1",
+      "L2",
+      "L6"
+    ],
+    "flip_rate_pct": 50,
+    "fa_total_3_corridas": 0
+  }
+}

@@ -4,7 +4,7 @@ kp_annotator.py - Anotador de keypoints local (OpenCV) -> COCO keypoints.
 
 ADITIVO: produce el MISMO formato COCO que exporta Roboflow, asi que alimenta
 directo el pipeline de RF-DETR (infer_coco_keypoint_schema -> RFDETRKeypointPreview).
-No reemplaza nada: es una opcion local para no subir footage de menores a terceros.
+No reemplaza nada: es una opcion local.
 
 ESQUEMA-AGNOSTICO: el "skeleton" se define en config (--schema archivo.json).
 El default es red/antenas/postes, pero le cambias el JSON y etiquetas lo que sea

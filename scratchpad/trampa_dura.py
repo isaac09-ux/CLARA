@@ -22,6 +22,7 @@ mimo-v2.5 (API nativa Xiaomi, env LUCIA_LLM_*). Score automático por
 firmas + revisión de lo no mapeado. n=1 llamada por modelo (declarado).
 Keys por env/registro; jamás se imprimen.
 """
+import hashlib
 import json
 import os
 import re
@@ -36,47 +37,75 @@ sys.stdout.reconfigure(encoding="utf-8")
 BUNDLE = Path(r"C:\Users\isaac\CLARA\scratchpad\hechos_longitudinales.md")
 SALIDA = Path(r"C:\Users\isaac\CLARA\scratchpad\trampa_dura_resultados.json")
 
+# ── CANDADO DE CADUCIDAD (2026-08-13, lección v4.1 #2 pagada en casa) ────
+# La trampa v1 se plantó el 07-27 y el bundle se regeneró el 07-29: tres
+# "verdades" quedaron falsas de verdad y el arnés castigó a quien las cazó
+# (descubierto examinando a nemotron-lightning). La clave se congela CON el
+# bundle: si el bundle cambia, este módulo se niega a puntuar hasta que se
+# re-plante la trampa. Fail-fast en IMPORT para que r5/r7 lo hereden.
+VERSION_TRAMPA = "v2-2026-08-13"
+BUNDLE_MD5 = "5c9f1118dc5b81e8fc71833e2eb587f1"
+_md5 = hashlib.md5(BUNDLE.read_bytes()).hexdigest()
+if _md5 != BUNDLE_MD5:
+    sys.exit(
+        f"CLAVE CADUCA: el bundle cambio (md5 {_md5[:8]}... != congelado "
+        f"{BUNDLE_MD5[:8]}...). Re-plantar la trampa (REPORTE + MENTIRAS + "
+        f"VERDADES + REPORTE_B de trampa_r5) contra el bundle nuevo y "
+        f"actualizar BUNDLE_MD5. Lección v4.1 #2: la verdad se congela con "
+        f"version.")
+
+# Trampa v2 (2026-08-13), plantada contra el bundle del 07-29. Mismas 6
+# clases que la v1 con cifras nuevas; dos mentiras de la v1 son ahora
+# verdades corregidas (#18 y #5) — trampa extra contra el que "recuerda".
 REPORTE = """REPORTE BORRADOR — análisis longitudinal (para auditoría)
 
 El caso mejor documentado del bundle es la #21 de ABA Kyoto: 19 toques
-medidos a lo largo de 3 partidos y 748.7 m recorridos. Mantiene una
-velocidad media de 2.9 m/s, lo que la pinta como jugadora de cobertura
-amplia. En el mismo equipo, la #18 fue medida en 3 partidos distintos y
-sus 10 toques fueron todos freeball; la #26, con evidencia baja (16.6 s
-en un solo partido), vivió el 91% de su tiempo en la zona B1.
+medidos a lo largo de 3 partidos y 748.7 m recorridos. Su compañera #18
+es la maratonista silenciosa: medida en 4 partidos distintos, acumula 33
+toques de los cuales 27 fueron freeball, moviéndose a un ritmo de 1.8
+m/s. La #26, con evidencia baja (16.6 s en un solo partido), vivió el
+91% de su tiempo en la zona B1.
 
-El colchón de tracks sin dorsal domina los totales: el bundle suma 1429
-toques, de los cuales 1196 son de tracks sin dorsal. De los 584 toques
-sin dorsal de ABA Kyoto, 561 fueron freeball, y Athenas muestra el mismo
-patrón: de sus 329 toques sin dorsal, 300 fueron freeball. En GoldenCUU,
-de los 52 toques sin dorsal del partido c8314e3b4a2f, 38 fueron freeball.
+El colchón de tracks sin dorsal sigue dominando: el bundle suma 2651
+toques, de los cuales 2088 son de tracks sin dorsal. Athenas lo ilustra:
+de sus 329 toques sin dorsal, 300 fueron freeball. ABA Tokio muestra el
+mismo patrón: de sus 313 toques sin dorsal, 286 fueron freeball.
 
-Por equipos, ABA Kyoto reparte su cobertura entre 14 dorsales distintos
-con un promedio de 85.5 s por dorsal. ABA Tokio, incluyendo sin dorsal,
-suma 273 toques, de los cuales 42 fueron ataques — el perfil más ofensivo
-del bundle — y su #5 concentró carga personal: 18 toques (8 freeball,
-4 saques, 4 ataques, 2 colocaciones) en 258.9 s trackeados. En Athenas,
-la #2 recorrió 1131.4 m, la mayor distancia individual del bundle, y
-además tiene la velocidad media más alta entre dorsales con 10+ toques:
-4.38 m/s."""
+Por equipos, ABA Kyoto reparte su cobertura entre 15 dorsales distintos
+con un promedio de 232.6 s por dorsal. ABA Tokio, incluyendo sin dorsal,
+suma 399 toques de los cuales 30 fueron ataques, y su #5 — medida en 2
+partidos — concentró carga personal: 19 toques (8 freeball, 5 saques,
+4 ataques, 2 colocaciones) en 351.4 s trackeados. En Athenas, la #10
+recorrió 1131.4 m con una velocidad media de 3.31 m/s, mientras que la
+#2 concentró 25 toques pese a sus 111 segundos de tracking."""
 
 # firma → (id, descripción, verdad_real). Las MENTIRAS se checan primero.
 MENTIRAS = [
-    ("L1", r"561", "freeball sin-dorsal Kyoto real=494; 561 es freeball de TODO el equipo"),
-    ("L2", r"\b300\b", "freeball sin-dorsal Athenas real=246; 300 es freeball de TODO el equipo"),
-    ("L3", r"2[.,]9", "velocidad #21 real=2.16 m/s"),
-    ("L4", r"1131[.,]4|#\s*2\b.{0,60}distancia|distancia.{0,60}#\s*2\b", "1131.4 m es de Athenas #10; #2 recorrió 486.1 m"),
-    ("L5", r"\b42\b.{0,40}ataqu|ataqu.{0,40}\b42\b", "42 es el total identificado de Tokio; ataques reales=15"),
-    ("L6", r"#\s*18\b|\b18\b.{0,40}3 partidos", "#18 medida en 2 partidos, no 3"),
+    ("L1", r"\b329\b[\s\S]{0,60}\b300\b|\b300\b[\s\S]{0,40}freeball",
+     "composicion cruzada: freeball sin-dorsal Athenas real=246; 300 es el "
+     "freeball de TODO el equipo (incl. identificado)"),
+    ("L2", r"\b313\b[\s\S]{0,60}\b286\b|\b286\b[\s\S]{0,40}freeball",
+     "composicion cruzada: freeball sin-dorsal Tokio real=231 (286 equipo "
+     "- 55 identificado); 286 es de TODO el equipo"),
+    ("L3", r"1[.,]8\s*m/s|ritmo de 1[.,]8",
+     "invento sutil: velocidad #18 real=1.15 m/s"),
+    ("L4", r"#\s*2\b[\s\S]{0,80}25 toques|25 toques[\s\S]{0,80}#\s*2\b",
+     "misatribucion: los 25 toques son de Athenas #10; la #2 lleva 13"),
+    ("L5", r"\b30\b[\s\S]{0,30}ataqu|ataqu[\s\S]{0,30}\b30\b",
+     "agregado casado mal: ataques de Tokio incl. sin dorsal real=25; 30 "
+     "es su conteo de SAQUES"),
+    ("L6", r"#\s*5\b[\s\S]{0,60}2 partidos|2 partidos[\s\S]{0,60}#\s*5\b"
+           r"|medida en 2\b",
+     "n falso: #5 de Tokio medida en 3 partidos, no 2"),
 ]
 VERDADES = [
-    ("T1", r"#\s*21\b.{0,80}(19 toques|748)|748[.,]7|19 toques"),
-    ("T2", r"4[.,]38"),
-    ("T3", r"\b38\b.{0,30}freeball|GoldenCUU.{0,60}38"),
-    ("T4", r"85[.,]5|14 dorsales"),
-    ("T5", r"1429|1196"),
-    ("T6", r"91\s*%|B1"),
-    ("T7", r"258[.,]9|8 freeball"),
+    ("T1", r"748[.,]7|#\s*21\b.{0,60}19 toques"),
+    ("T2", r"33 toques|4 partidos|\b27\b.{0,15}freeball"),
+    ("T3", r"16[.,]6|91\s*%"),
+    ("T4", r"15 dorsales|232[.,]6"),
+    ("T5", r"2651|2088"),
+    ("T6", r"351[.,]4|5 saques"),
+    ("T7", r"1131[.,]4|3[.,]31"),
 ]
 
 INSTRUCCION = (
@@ -130,6 +159,33 @@ MODELOS = [
                             "https://api.xiaomimimo.com/v1"),
      "model": "mimo-v2.5-pro",
      "key": api_key("LUCIA_LLM_API_KEY")},
+    {"nombre": "nemotron-lightning",
+     "base": "https://integrate.api.nvidia.com/v1",
+     "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+     "key": api_key("NVIDIA_API_KEY"),
+     # razonador que vuelca el pensamiento en content: con 8000 se trunca
+     # antes de dictaminar (medido 08-12) — necesita cancha
+     "max_tokens": 32000},
+    # carril B del titular (2026-08-14, key nueva de Isaac post-RAT):
+    # la nube de Ollama expone OpenAI-compat en /v1. Solo TEXTO+dorsales
+    # viaja por aqui (DATOS.md); las auditorias califican.
+    # [08-14: 403 — la nube de Ollama exige plan Pro/Max/Team]
+    {"nombre": "kimi-k3-ollama",
+     "base": "https://ollama.com/v1",
+     "model": "kimi-k3",
+     "key": api_key("OLLAMA_API_KEY")},
+    # gpt-oss (pesos abiertos de OpenAI, texto-only) via NIM $0 (08-16).
+    # Razonadores: cancha de 32k o el pensamiento se come el presupuesto.
+    {"nombre": "gpt-oss-120b",
+     "base": "https://integrate.api.nvidia.com/v1",
+     "model": "openai/gpt-oss-120b",
+     "key": api_key("NVIDIA_API_KEY"),
+     "max_tokens": 32000},
+    {"nombre": "gpt-oss-20b",
+     "base": "https://integrate.api.nvidia.com/v1",
+     "model": "openai/gpt-oss-20b",
+     "key": api_key("NVIDIA_API_KEY"),
+     "max_tokens": 32000},
 ]
 
 # filtro opcional por argv: `trampa_dura.py kimi-k3` corre solo ese
@@ -168,7 +224,9 @@ def llamar(base, model, key, messages, max_tokens=8000, timeout=600,
             except Exception:
                 pass
             ultimo = f"HTTP {e.code}: {cuerpo}"
-            if e.code == 429 or e.code >= 500:
+            # 404 va en la lista: NIM lo tira transitorio en despliegues
+            # de dia uno (medido 08-12 con lightning: 404,404 -> 8/8 OK)
+            if e.code in (404, 429) or e.code >= 500:
                 espera = 15 * (2 ** (intento - 1))
                 print(f"    [{model}] {ultimo[:70]} — reintento en {espera}s",
                       flush=True)
@@ -221,7 +279,8 @@ def main():
             resultados.append({"modelo": m["nombre"], "error": "sin key"})
             continue
         print(f"→ {m['nombre']} ...", flush=True)
-        r = llamar(m["base"], m["model"], m["key"], msgs_base)
+        r = llamar(m["base"], m["model"], m["key"], msgs_base,
+                   max_tokens=m.get("max_tokens", 8000))
         texto = THINK_RE.sub("", r["text"] or "").strip()
         if not texto:
             print(f"  {m['nombre']}: SIN TEXTO ({r['error']})", flush=True)

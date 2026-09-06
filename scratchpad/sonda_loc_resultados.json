@@ -1,0 +1,81 @@
+{
+  "A": {
+    "lateral-piso-madera": {
+      "caso": "n_scout_115746_neg11",
+      "latencia_s": 96.4,
+      "prompt_tokens": 2154,
+      "crudo": "{\"jugadoras\": [[5,410,46,556],[52,411,84,552],[80,410,110,537],[83,450,153,722],[142,451,188,644],[175,422,208,581],[154,502,260,998],[300,428,376,756],[460,437,536,683],[707,402,742,576],[749,407,798,614],[848,420,900,567],[915,438,962,762],[829,458,963,998],[240,366,266,456],[289,365,318,458],[296,398,322,462],[324,398,347,458],[299,433,327,500],[818,351,848,454]], \"balon\": [158,130,173,157]}",
+      "n_jugadoras": 20,
+      "balon": true,
+      "render": "C:\\Users\\isaac\\CLARA\\scratchpad\\sonda_loc\\A_lateral-piso-madera.jpg"
+    },
+    "detras": {
+      "caso": "n_scout_20260720_kh_seg1_juez36_neg7",
+      "latencia_s": 128.9,
+      "prompt_tokens": 2154,
+      "crudo": "{\"jugadoras\": [[96,531,121,648],[169,520,226,742],[215,532,242,677],[235,536,262,657],[271,512,318,766],[330,536,378,766],[359,517,394,714],[391,548,419,654],[453,533,492,719],[519,534,552,719],[702,551,723,648],[782,550,806,678],[838,560,863,668],[859,556,881,670],[885,557,908,663]], \"balon\": [414,270,430,297]}",
+      "n_jugadoras": 15,
+      "balon": true,
+      "render": "C:\\Users\\isaac\\CLARA\\scratchpad\\sonda_loc\\A_detras.jpg"
+    },
+    "lateral-elevada": {
+      "caso": "n_scout_20260712_p2_neg0",
+      "latencia_s": 149.2,
+      "prompt_tokens": 2154,
+      "crudo": "{\"jugadoras\": [[20,610,70,845],[145,580,190,745],[190,655,250,940],[280,540,310,680],[320,575,352,760],[345,650,410,855],[497,600,532,825],[549,595,594,800],[646,610,700,830],[712,545,751,705],[775,585,816,775],[807,660,860,895]], \"balon\": [336,165,355,185]}",
+      "n_jugadoras": 12,
+      "balon": true,
+      "render": "C:\\Users\\isaac\\CLARA\\scratchpad\\sonda_loc\\A_lateral-elevada.jpg"
+    }
+  },
+  "B": {
+    "tocadora": {
+      "verdad": {
+        "tocando": true,
+        "dorsal": null
+      },
+      "dibujada": {
+        "latencia_s": 17.8,
+        "respuesta": {
+          "tocando_balon": true,
+          "dorsal": null,
+          "color_uniforme": "negro"
+        },
+        "crudo": "{\"tocando_balon\": true, \"dorsal\": null, \"color_uniforme\": \"negro\"}"
+      },
+      "texto": {
+        "latencia_s": 19.1,
+        "respuesta": {
+          "tocando_balon": true,
+          "dorsal": null,
+          "color_uniforme": "negro"
+        },
+        "crudo": "{\"tocando_balon\": true, \"dorsal\": null, \"color_uniforme\": \"negro\"}"
+      }
+    },
+    "veinte": {
+      "verdad": {
+        "tocando": false,
+        "dorsal": "20"
+      },
+      "dibujada": {
+        "latencia_s": 10.3,
+        "respuesta": {
+          "tocando_balon": false,
+          "dorsal": "20",
+          "color_uniforme": "negro"
+        },
+        "crudo": "{\"tocando_balon\": false, \"dorsal\": \"20\", \"color_uniforme\": \"negro\"}"
+      },
+      "texto": {
+        "latencia_s": 54.3,
+        "respuesta": {
+          "tocando_balon": false,
+          "dorsal": "20",
+          "color_uniforme": "negro"
+        },
+        "crudo": "{\"tocando_balon\": false, \"dorsal\": \"20\", \"color_uniforme\": \"negro\"}"
+      }
+    }
+  }
+}

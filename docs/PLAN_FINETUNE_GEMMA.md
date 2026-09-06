@@ -74,12 +74,8 @@ El alumno rinde la MISMA batería humana v3 por la MISMA tubería de frames:
 Regla de la casa: jamás asciende sin careo ganado. Si aprueba en frames,
 sigue careo en producción sombra (shadow selector) un partido completo.
 
-## 4. Privacidad y reglas duras
+## 4. Reglas duras
 
-- Dorsales SÍ, nombres JAMÁS en el dataset (los nombres viven solo en
-  data/rosters/ local, fuera de git y fuera de Colab).
-- Dataset a Colab por el Drive privado de Isaac; borrar del Drive al
-  terminar el entrenamiento.
 - El bloque `run`/proveniencia acompaña cada ejemplo (de qué partido/run
   salió cada etiqueta — auditable).
 

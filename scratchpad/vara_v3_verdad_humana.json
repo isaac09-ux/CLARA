@@ -1,0 +1,150 @@
+{
+ "_doc": "Verdad HUMANA por ventana de la bateria de careo p1 (vara v3). Isaac mira el clip nativo y dictamina. Esto re-puntua a los jueces contra verdad real, no del detector.",
+ "_ANULACION_2026-07-26": "TODOS los veredictos de la primera ronda ANULADOS (salvo f10, cubierto por suerte): los clips se cortaron con fps=30 y p1 es 59.988 — mostraban momentos equivocados. Leccion repetida del repo: el fps SIEMPRE del scouting_data, nunca asumido. Los clips v2 (cv2_f*.mp4) estan bien cortados; re-barrido pendiente.",
+ "control_f11308": {
+  "veredicto_isaac": "toque de RED (no de jugadora)",
+  "implicacion": "contact=false era la respuesta CORRECTA; el control estaba mal etiquetado por el detector (pico de aceleracion del balon contra la red)",
+  "fecha": "2026-07-26"
+ },
+ "control_f13488": {
+  "veredicto_isaac": "la nina AGARRA el balon y lo pasa (entre rallies)",
+  "implicacion": "contacto LITERAL si, toque DE JUEGO no — la pregunta del prompt es ambigua: el titular acierta la pregunta literal en controles chatarra. Vara v3 necesita pregunta precisa (toque de juego: saque/recepcion/colocada/remate/bloqueo/defensa; excluir agarrar/red/bote)",
+  "fecha": "2026-07-26"
+ },
+ "control_f10": {
+  "veredicto_isaac": "saque (chafa pero saque)",
+  "clase": "JUEGO",
+  "fecha": "2026-07-26"
+ },
+ "control_f1422": {
+  "veredicto_isaac": "saque y recepcion",
+  "clase": "JUEGO",
+  "fecha": "2026-07-26"
+ },
+ "control_f4088": {
+  "veredicto_isaac": "acomodo bajo + toque + remate",
+  "clase": "JUEGO",
+  "fecha": "2026-07-26"
+ },
+ "control_f5830": {
+  "veredicto_isaac": "saque, recepcion, toque, toque y remate",
+  "clase": "JUEGO",
+  "fecha": "2026-07-26"
+ },
+ "control_f8976": {
+  "veredicto_isaac": "NADA — no hay toque alguno",
+  "clase": "CHATARRA",
+  "implicacion": "toque fantasma del detector; contact=false era correcto",
+  "fecha": "2026-07-26"
+ },
+ "_tally": "7 auditados: 4 JUEGO, 3 CHATARRA (43% contaminacion de controles)",
+ "_ronda2_fps_correcto": {
+  "control_f10": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "saque por debajo de la red (fallado, pero saque)",
+   "fecha": "2026-07-26"
+  },
+  "control_f1422": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "saque y recepcion (la volo)",
+   "fecha": "2026-07-26"
+  },
+  "control_f4088": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "saque (el video del clip se corta)",
+   "fecha": "2026-07-26"
+  },
+  "control_f5830": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "pasan el balon a una mujer y lo pasa al equipo para sacar (balon muerto)",
+   "fecha": "2026-07-26"
+  },
+  "control_f8976": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "chatarra",
+   "fecha": "2026-07-26"
+  },
+  "control_f11308": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "botes presaque + medio saque al final (el toque de la maquina = bote)",
+   "fecha": "2026-07-26"
+  },
+  "control_f13488": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "recepcion con la PUNTA DEL PIE del contrario (defensa legal exotica)",
+   "fecha": "2026-07-26"
+  },
+  "control_f16134": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "nada, literalmente",
+   "fecha": "2026-07-26"
+  },
+  "control_f18102": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "nada",
+   "fecha": "2026-07-26"
+  },
+  "control_f19660": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "saque y fuera",
+   "fecha": "2026-07-26"
+  },
+  "control_f21444": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "acomodo bajo + pase + intento de acomodo del contrario",
+   "fecha": "2026-07-26"
+  },
+  "control_f23706": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "saque, recepcion, acomodo y remate",
+   "fecha": "2026-07-26"
+  },
+  "control_f25718": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "balon botando en medio de la cancha",
+   "fecha": "2026-07-26"
+  },
+  "control_f27026": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "alguien agarra el balon y lo avienta",
+   "fecha": "2026-07-26"
+  },
+  "control_f29188": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "patada al balon y balon rodando",
+   "fecha": "2026-07-26"
+  }
+ },
+ "_tally_final": "15/15 controles auditados: 7 JUEGO, 8 CHATARRA (53% de contaminacion de la 'verdad del detector')",
+ "_sondas_verdad_humana": {
+  "sonda_f2395": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "nada"
+  },
+  "sonda_f6010": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "avientan el balon, recibe, agarra y lanza al contrario (balon muerto)"
+  },
+  "sonda_f6405": {
+   "clase": "CHATARRA",
+   "veredicto_isaac": "nada"
+  },
+  "sonda_f7305": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "acomodo, remate ligero, recepcion, pase y acomodo contrario"
+  },
+  "sonda_f8310": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "toque, acomodo y remate"
+  },
+  "sonda_f9775": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "saque, recepcion y acomodo"
+  },
+  "sonda_f15710": {
+   "clase": "JUEGO",
+   "veredicto_isaac": "pase, pase, acomodo por libero bajo y remate fuera"
+  }
+ },
+ "_hallazgo_sondas": "4/7 sondas contienen TOQUES DE JUEGO reales que touch_machine nunca midio (el hueco de recall del detector, cuantificado con verdad humana) — el 'veredicto humano 5/5' del careo original era erroneo o de otro alcance. Balance final de la bateria: 11 JUEGO / 11 CHATARRA de 22."
+}
