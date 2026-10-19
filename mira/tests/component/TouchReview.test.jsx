@@ -95,3 +95,26 @@ test("sin fundamento no se confirma: no se inventa", async () => {
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].toques[0].evaluacion).toBeNull();
 });
+
+test("CEL: la zona se toca en la canchita y se guarda", async () => {
+  await listo();
+  fireEvent.click(screen.getByRole("button", { name: "zona 1" }));
+  fireEvent.click(screen.getByRole("button", { name: /confirmar/ }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].toques[0].zona).toBe(1);
+});
+
+test("PC: el dígito después de la calificación es ZONA, no dorsal", async () => {
+  // el fundamento viene prellenado: "+4" = calidad + y zona 4
+  await listo();
+  tecla("+"); tecla("4"); tecla("Enter");
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].toques[0]).toMatchObject({ evaluacion: "+", zona: 4, dorsal: 7 });
+});
+
+test("PC: el dígito ANTES del fundamento sigue siendo dorsal", async () => {
+  await listo();
+  tecla("a"); tecla("1"); tecla("2"); tecla("S"); tecla("6"); tecla("Enter");
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].toques[0]).toMatchObject({ equipo: "a", dorsal: 12, fundamento: "S", zona: 6 });
+});

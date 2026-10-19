@@ -15,6 +15,8 @@ import {
   propuesta,
   dorsalTecleado,
   codigoDV,
+  REJILLA_ZONAS,
+  destinoDelDigito,
 } from "@/lib/scouting";
 
 describe("tabla de compuestos (ovscout2 ov_default_compound_table)", () => {
@@ -157,5 +159,16 @@ describe("cierres con compuesto: el tiempo decide si sigue el rally", () => {
   });
   test("un hueco largo a media secuencia también abre rally nuevo", () => {
     expect(fundamentoSugerido({ fundamento: "E", evaluacion: "+" }, 12)).toBe("S");
+  });
+});
+
+describe("zonas", () => {
+  test("la canchita va como la ve la jugadora: red arriba, 4-3-2 / 7-8-9 / 5-6-1", () => {
+    expect(REJILLA_ZONAS).toEqual([[4, 3, 2], [7, 8, 9], [5, 6, 1]]);
+  });
+  test("dígito: dorsal antes del fundamento, zona después", () => {
+    expect(destinoDelDigito(false, "7")).toBe("dorsal");
+    expect(destinoDelDigito(true, "4")).toBe("zona");
+    expect(destinoDelDigito(true, "0")).toBe("dorsal");    // no hay zona 0
   });
 });

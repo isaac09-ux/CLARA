@@ -186,6 +186,26 @@ export function propuesta(previo, actual, gapS = null) {
   return { fundamento, evaluacion };
 }
 
+// ── Zonas ─────────────────────────────────────────────────────────────────
+// Las 9 zonas de Data Volley vistas COMO LAS VE LA JUGADORA: la red arriba, su
+// derecha a la derecha. Frente 4-3-2, medio 7-8-9, atrás 5-6-1. La zona que se
+// toca aquí es DONDE ESTABA ELLA al contacto, desde su propio lado — no
+// necesita la cal: quien mira el video ve de qué lado está (LUCIA la acomoda en
+// el campo de inicio o de fin según el fundamento, como lo hace DV).
+export const REJILLA_ZONAS = [[4, 3, 2], [7, 8, 9], [5, 6, 1]];
+
+/**
+ * En PC los dígitos se reparten como en un código DV: ANTES del fundamento son
+ * el dorsal, DESPUÉS son la zona (a07A4: visita, dorsal 7, ataque desde la 4).
+ * `yaHayFundamento` dice si en este borrador ya se pasó de la parte del dorsal
+ * (se tecleó fundamento O calificación — con el fundamento prellenado, "+4" es
+ * calidad + y zona 4, no dorsal 4).
+ */
+export function destinoDelDigito(yaHayFundamento, digito) {
+  if (yaHayFundamento && /^[1-9]$/.test(digito)) return "zona";
+  return "dorsal";
+}
+
 /** Dorsal tecleado: dos dígitos como en Data Volley ("7" → 7, "07" → 7). */
 export function dorsalTecleado(buffer, digito) {
   const nuevo = (buffer + digito).slice(-2);

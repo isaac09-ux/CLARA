@@ -58,3 +58,10 @@ test("GET sin revisión previa devuelve lista vacía, no error", async () => {
   const r = await GET({ url: "http://localhost/api/save-toques?id=copa" });
   expect(await r.json()).toEqual({ toques: [] });
 });
+
+test("zona fuera de 1-9 se rechaza", () => {
+  expect(errorDeRevision({ ...valido, zona: 0 })).toMatch("zona");
+  expect(errorDeRevision({ ...valido, zona: 10 })).toMatch("zona");
+  expect(errorDeRevision({ ...valido, zona: 4 })).toBeNull();
+  expect(errorDeRevision({ ...valido, zona: null })).toBeNull();
+});

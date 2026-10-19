@@ -33,6 +33,8 @@ export function errorDeRevision(t) {
   if (t.equipo != null && !["*", "a"].includes(t.equipo)) return `equipo inválido en ${t.clave}`;
   if (t.dorsal != null && !(Number.isInteger(t.dorsal) && t.dorsal >= 0 && t.dorsal <= 99))
     return `dorsal inválido en ${t.clave}`;
+  if (t.zona != null && !(Number.isInteger(t.zona) && t.zona >= 1 && t.zona <= 9))
+    return `zona inválida en ${t.clave}`;
   return null;
 }
 

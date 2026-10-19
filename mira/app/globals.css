@@ -89,6 +89,11 @@ input {
 .toques-panel .ev-mal, .toques-panel .ev-muymal, .toques-panel .ev-error { border-color: var(--bad); }
 /* minmax(0, …) y no 1fr a secas: 1fr no encoge por debajo del ancho de su texto
    y la barra desbordaba la pantalla del cel (visto en captura a 390 px). */
+/* Canchita de zonas: 3×3 vista como la ve la jugadora, la red arriba. */
+.toques-zonas { display: grid; gap: 6px; grid-template-columns: repeat(3, minmax(0, 1fr));
+                max-width: 260px; justify-self: center; width: 100%; }
+.toques-red { grid-column: 1 / -1; text-align: center; font-size: 11px; color: var(--text-dim);
+              border-bottom: 3px solid var(--text-dim); padding-bottom: 2px; letter-spacing: 3px; }
 .toques-cierre { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); }
 .toques-cierre button { min-height: 56px; }
 .toques-acciones { display: grid; gap: 8px; grid-template-columns: 56px minmax(0, 1fr) 56px; }

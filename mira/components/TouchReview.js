@@ -21,7 +21,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   accionDeTecla, codigoDV, dorsalTecleado, propuesta, resultadoDelToque,
-  FUNDAMENTOS, EVALUACIONES, NOMBRE_FUNDAMENTO,
+  destinoDelDigito, FUNDAMENTOS, EVALUACIONES, NOMBRE_FUNDAMENTO, REJILLA_ZONAS,
 } from "@/lib/scouting";
 
 const VENTANA_S = 1.0;   // segundos antes y después del contacto en el clip
@@ -49,6 +49,9 @@ export default function TouchReview({ active = true }) {
   const videoRef = useRef(null);
   const paradaRef = useRef(null);
   const dorsalBufRef = useRef("");
+  // ¿Ya se pasó de la parte del dorsal en este código (se tecleó fundamento o
+  // calificación)? Decide si un dígito es dorsal o zona (ver destinoDelDigito).
+  const fundamentoTecleadoRef = useRef(false);
 
   // ── Carga: catálogo → propuestas → revisiones previas (para retomar) ─────
   useEffect(() => {
@@ -107,6 +110,7 @@ export default function TouchReview({ active = true }) {
   useEffect(() => {
     if (!actual) { setBorrador(null); return; }
     dorsalBufRef.current = "";
+    fundamentoTecleadoRef.current = false;
     setTecladoDorsal(false);
     const hecho = revisiones[actual.clave];
     if (hecho?.estado === "confirmado") { setBorrador({ ...hecho }); return; }
@@ -166,7 +170,8 @@ export default function TouchReview({ active = true }) {
       : { clave: actual.clave, frame: actual.frame, track_id: actual.track_id, estado,
           fundamento: borrador.fundamento, evaluacion: borrador.evaluacion || null,
           equipo: borrador.equipo || null,
-          dorsal: Number.isInteger(borrador.dorsal) ? borrador.dorsal : null };
+          dorsal: Number.isInteger(borrador.dorsal) ? borrador.dorsal : null,
+          zona: Number.isInteger(borrador.zona) ? borrador.zona : null };
     const nuevas = { ...revisiones, [actual.clave]: rev };
     setRevisiones(nuevas);
     guardar(nuevas);
@@ -176,19 +181,39 @@ export default function TouchReview({ active = true }) {
   // ── La única lógica: teclado y botones llegan aquí ──────────────────────
   const aplicar = useCallback((acc) => {
     switch (acc.tipo) {
-      case "equipo": setBorrador((b) => ({ ...b, equipo: acc.valor })); break;
+      case "equipo":
+        fundamentoTecleadoRef.current = false;     // empieza otro código
+        dorsalBufRef.current = "";
+        setBorrador((b) => ({ ...b, equipo: acc.valor }));
+        break;
       case "digito": {
+        // Como en un código DV: antes del fundamento es dorsal, después zona.
+        if (destinoDelDigito(fundamentoTecleadoRef.current, acc.valor) === "zona") {
+          setBorrador((b) => ({ ...b, zona: Number(acc.valor) }));
+          break;
+        }
         const { buffer, dorsal } = dorsalTecleado(dorsalBufRef.current, acc.valor);
         dorsalBufRef.current = buffer;
         setBorrador((b) => ({ ...b, dorsal }));
         break;
       }
+      case "zona":     // tocada en la canchita del cel (tocar la misma la quita)
+        setBorrador((b) => ({ ...b, zona: b.zona === acc.valor ? null : acc.valor }));
+        break;
       case "dorsal":   // elegido de la lista en el cel
         dorsalBufRef.current = "";
         setBorrador((b) => ({ ...b, dorsal: acc.valor }));
         break;
-      case "fundamento": setBorrador((b) => ({ ...b, fundamento: acc.valor })); break;
-      case "evaluacion": setBorrador((b) => ({ ...b, evaluacion: acc.valor })); break;
+      case "fundamento":
+        fundamentoTecleadoRef.current = true;
+        setBorrador((b) => ({ ...b, fundamento: acc.valor }));
+        break;
+      case "evaluacion":
+        // La calificación también va DESPUÉS del dorsal en un código DV: con el
+        // fundamento prellenado, "+4" tiene que leerse calidad + y zona 4.
+        fundamentoTecleadoRef.current = true;
+        setBorrador((b) => ({ ...b, evaluacion: acc.valor }));
+        break;
       case "confirmar": cerrar("confirmado"); break;
       case "rechazar": cerrar("rechazado"); break;
       case "siguiente": setIdx((i) => Math.min(i + 1, toques.length - 1)); break;
@@ -243,6 +268,7 @@ export default function TouchReview({ active = true }) {
         <small>
           {idx + 1}/{toques.length} · {actual.t.toFixed(1)} s
           {borrador.fundamento ? ` · ${NOMBRE_FUNDAMENTO[borrador.fundamento]}` : ""}
+          {Number.isInteger(borrador.zona) ? ` · zona ${borrador.zona}` : ""}
           {cierra ? ` · ${cierra === "W" ? "punto a favor" : "punto en contra"}` : ""}
         </small>
       </div>
@@ -282,6 +308,13 @@ export default function TouchReview({ active = true }) {
           <b>{e}</b><span>{EVAL_INFO[e].nombre}</span></button>)}
       </div>
 
+      <div className="toques-zonas" role="group" aria-label="Zona de la jugadora">
+        <span className="toques-red">red</span>
+        {REJILLA_ZONAS.flat().map((z) => <button key={z} className="chico"
+          aria-label={`zona ${z}`} aria-pressed={borrador.zona === z}
+          onClick={() => aplicar({ tipo: "zona", valor: z })}>{z}</button>)}
+      </div>
+
       {/* Cerrar el toque y navegar van en filas separadas: confirmar es lo que
           más se toca en el cel y merece el botón más grande. */}
       <div className="toques-cierre">
@@ -296,7 +329,8 @@ export default function TouchReview({ active = true }) {
       <p role="status" className="toques-nota">{estadoGuardado}</p>
       <p className="toques-ayuda">
         En PC teclea el código como en Data Volley: <kbd>*</kbd>/<kbd>a</kbd> · dorsal ·{" "}
-        <kbd>S R E A B D F</kbd> · <kbd># + ! - / =</kbd> · <kbd>Enter</kbd> · <kbd>x</kbd> no fue toque ·{" "}
+        <kbd>S R E A B D F</kbd> · <kbd># + ! - / =</kbd> · zona: dígito <i>después</i> del
+        fundamento · <kbd>Enter</kbd> · <kbd>x</kbd> no fue toque ·{" "}
         <kbd>r</kbd> repite · <kbd>← →</kbd>
       </p>
 
