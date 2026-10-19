@@ -76,12 +76,18 @@ export function evaluacionCompuesta(previo, actual) {
   return fila ? fila.compuesto : null;
 }
 
-// ── Símbolos ganadores (ovscout2 `ov_default_winning_symbols`) ────────────
+// ── Símbolos ganadores (la cadena [3WINNINGSYMBOLS] estándar de Data Volley) ──
 // Qué combinación fundamento+evaluación TERMINA el rally y a favor de quién:
-// W = gana el punto el equipo que hizo el toque, L = lo pierde. Es la misma
-// información que la sección [3WINNINGSYMBOLS] del .dvw. Con evaluaciones
-// confirmadas por un humano, el ganador de cada rally se vuelve DERIVABLE —
-// que es lo que faltaba para las líneas de punto del exportador.
+// W = gana el punto el equipo que hizo el toque, L = lo pierde. Con
+// evaluaciones confirmadas por un humano, el ganador de cada rally se vuelve
+// DERIVABLE — LUCIA escribe las líneas de punto con esta regla.
+//
+// Se sigue la cadena ESTÁNDAR del formato (la que escribe todo .dvw, parseada
+// como lo hace el paquete oficial `datavolley` de R), NO la tabla por defecto
+// de ovscout2: difieren en dos códigos. `D=` no cierra (el punto se atribuye al
+// ataque `A#`, para no contarlo dos veces) y `E/` sí cierra. La cadena validó
+// 125/125 puntos del partido de referencia; MIRA y LUCIA tienen que decir lo
+// mismo o el aviso "cierra el rally" mentiría (lucia/dvw.py simbolos_ganadores).
 export const SIMBOLOS_GANADORES = [
   { fundamento: "S", resultado: "L", codigo: "=" },
   { fundamento: "S", resultado: "W", codigo: "#" },
@@ -92,8 +98,8 @@ export const SIMBOLOS_GANADORES = [
   { fundamento: "B", resultado: "L", codigo: "=" },
   { fundamento: "B", resultado: "L", codigo: "/" },
   { fundamento: "B", resultado: "W", codigo: "#" },
-  { fundamento: "D", resultado: "L", codigo: "=" },
   { fundamento: "E", resultado: "L", codigo: "=" },
+  { fundamento: "E", resultado: "L", codigo: "/" },
   { fundamento: "F", resultado: "L", codigo: "=" },
 ];
 

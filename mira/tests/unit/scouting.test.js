@@ -67,14 +67,16 @@ describe("tabla de compuestos (ovscout2 ov_default_compound_table)", () => {
   });
 });
 
-describe("símbolos ganadores (ovscout2 ov_default_winning_symbols)", () => {
-  test("tiene las 12 filas del original", () => {
+describe("símbolos ganadores (cadena estándar de Data Volley)", () => {
+  test("12 cierres, idénticos a los que LUCIA lee de [3WINNINGSYMBOLS]", () => {
     expect(SIMBOLOS_GANADORES).toHaveLength(12);
   });
   test.each([
     ["S", "#", "W"], ["S", "=", "L"], ["A", "#", "W"], ["A", "/", "L"],
-    ["B", "#", "W"], ["R", "=", "L"], ["E", "=", "L"], ["D", "=", "L"],
+    ["B", "#", "W"], ["R", "=", "L"], ["E", "=", "L"],
     ["S", "+", null], ["A", "-", null], ["R", "#", null],
+    // donde la cadena estándar difiere de ovscout2: D= NO cierra, E/ SÍ
+    ["D", "=", null], ["E", "/", "L"],
   ])("%s%s → %s", (f, e, r) => {
     expect(resultadoDelToque(f, e)).toBe(r);
   });
