@@ -2799,10 +2799,14 @@ if __name__ == "__main__":
                    help="Lados de la red en cuadro: 2=análisis propio (default), "
                         "1=scouting de rival (un solo lado).")
     p.add_argument("--net-side",
-                   choices=["auto", "far", "near", "left", "right"],
+                   choices=["auto", "far", "near", "left", "right",
+                            "lateral", "esquina"],
                    default="auto",
                    help="MEDIA cancha: extremo donde está la red. auto=línea de "
-                        "ataque; far=lejana (y=0); near=cercana (y=court_h).")
+                        "ataque; far=lejana (y=0); near=cercana (y=court_h). "
+                        "CANCHA COMPLETA (modos de MIRA): lateral=cámara en las "
+                        "bandas; esquina=cámara en un rincón, cancha en diagonal "
+                        "con un fondo fuera de cuadro.")
     p.add_argument("--no-ball-gate", action="store_true",
                    help="Desactiva el prior FÍSICO de píxeles (gate de outliers "
                         "drag+Magnus, ball_trajectory_physics) que corre antes del "

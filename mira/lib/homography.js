@@ -341,6 +341,66 @@ export const REFERENCE_POINTS_FULL_LATERAL = [
   { id: "fondo_der_medio", label: "Medio del fondo DER", short: "Fd", s: 1, t: 1 / 2, corner: null },
 ];
 
+// ── Cancha COMPLETA vista desde una ESQUINA (diagonal) ─────────────────────
+// El caso del material de Copa Cuauhtémoc (2026-10-18): la cámara no está ni
+// detrás del fondo ni al costado, sino en una ESQUINA, mirando la cancha a lo
+// largo en diagonal. En imagen: un fondo cerca de la cámara (abajo, a menudo
+// recortado), el otro fondo HUYENDO hacia el borde opuesto (casi siempre FUERA
+// de cuadro), la red cruzando en diagonal, y las dos bandas convergiendo a un
+// punto de fuga.
+//
+// La homografía no distingue la orientación APARENTE — con 4 correspondencias
+// no degeneradas queda determinada — así que el mapeo (s,t)→cancha es el MISMO
+// de la cancha completa frontal: s a lo ancho (los 9 m del fondo), t hacia el
+// fondo opuesto. El primer intento le dio el mapeo de la LATERAL (s a lo largo)
+// y el overlay salía chueco: a 45° el ancla real es el fondo que se ve entero,
+// no una banda. Lo que cambia, y es la razón de existir del modo, son dos cosas:
+//
+//   1. Las ETIQUETAS. A 45° "cercana/lejana/izquierda/derecha" no significan
+//      nada: la cancha se sale por DOS bordes distintos y qué queda a la
+//      izquierda depende de hacia dónde apunte la cámara. Así que los puntos se
+//      anclan a lo que la cámara SÍ ve — "el fondo visible", "la banda que se
+//      sale" — y la ambigüedad desaparece. Una marca mal puesta por una etiqueta
+//      confusa no la caza ningún gate después.
+//   2. El orden del catálogo. Arriba el fondo visible y la banda visible (lo que
+//      en esta vista se puede clavar), abajo el fondo opuesto. El catálogo es la
+//      guía de marcado, y aquí media cancha no está en el cuadro.
+//
+// Sólo se ofrecen intersecciones de líneas PINTADAS (2 fondos, 2 bandas, la
+// central bajo la red y las 2 de ataque) más los medios de fondo, igual que los
+// demás catálogos: inventar puntos sin pintura (el centro de la cancha, los
+// medios de las líneas de ataque) sería pedir marcas que nadie puede clavar.
+//
+// OJO — el riesgo propio de este modo es la EXTRAPOLACIÓN: con el fondo lejano
+// fuera de cuadro, todas las marcas caen en los dos tercios cercanos y la
+// homografía extiende el resto. El overlay cian calza precioso junto a la
+// cámara y puede estar metros corrido al fondo. Para eso está `coberturaMarcas`.
+export const REFERENCE_POINTS_FULL_ESQUINA = [
+  // El ancla es el FONDO QUE SE VE COMPLETO (t=0) y la BANDA QUE SE VE (s=0).
+  // Se etiquetan así, y no "cercana/lejana/izquierda/derecha", porque a 45° esos
+  // nombres no significan nada: la cancha se sale por dos bordes distintos y
+  // "la izquierda" depende de hacia dónde apunte la cámara. Anclar a lo que SÍ
+  // se ve quita la ambigüedad — fue exactamente lo que falló en el primer
+  // intento de este modo.
+  // Cuál de las dos esquinas del fondo visible queda junto a la cámara depende
+  // del rincón donde se grabó, así que NINGUNA etiqueta lo afirma: se nombran
+  // por el lado de la cancha al que pertenecen y el detector de espejo avisa si
+  // el par quedó al revés. (Isaac, 2026-10-18: en Cuauhtémoc la esquina junto a
+  // la cámara es la 2, no la 1 — por eso la etiqueta vieja mentía.)
+  { id: "cercana_izq", label: "Fondo visible ∩ banda VISIBLE", short: "1", s: 0, t: 0, corner: 0 },
+  { id: "cercana_der", label: "Fondo visible ∩ banda que SE SALE", short: "2", s: 1, t: 0, corner: 1 },
+  { id: "fondo_cercano_medio", label: "Medio del fondo VISIBLE", short: "Fv", s: 1 / 2, t: 0, corner: null },
+  { id: "ataque_cerca_izq", label: "Ataque de ESTE lado ∩ banda visible", short: "Aev", s: 0, t: 1 / 3, corner: null },
+  { id: "central_izq", label: "RED (central) ∩ banda visible", short: "Rv", s: 0, t: 1 / 2, corner: null },
+  { id: "ataque_lejos_izq", label: "Ataque del OTRO lado ∩ banda visible", short: "Aov", s: 0, t: 2 / 3, corner: null },
+  { id: "ataque_cerca_der", label: "Ataque de ESTE lado ∩ banda que se sale", short: "Aes", s: 1, t: 1 / 3, corner: null },
+  { id: "central_der", label: "RED (central) ∩ banda que se sale", short: "Rs", s: 1, t: 1 / 2, corner: null },
+  { id: "ataque_lejos_der", label: "Ataque del OTRO lado ∩ banda que se sale", short: "Aos", s: 1, t: 2 / 3, corner: null },
+  { id: "lejana_izq", label: "Fondo OPUESTO ∩ banda visible", short: "4", s: 0, t: 1, corner: 3 },
+  { id: "lejana_der", label: "Fondo OPUESTO ∩ banda que se sale", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "fondo_lejano_medio", label: "Medio del fondo OPUESTO", short: "Fo", s: 1 / 2, t: 1, corner: null },
+];
+
 const HALF_CATALOGS = {
   near: REFERENCE_POINTS_HALF,
   far: REFERENCE_POINTS_HALF_FAR,
@@ -350,11 +410,103 @@ const HALF_CATALOGS = {
 
 export function referencePoints(halfCourt = false, netSide = "near") {
   if (!halfCourt) {
+    if (netSide === "esquina") return REFERENCE_POINTS_FULL_ESQUINA;
     return netSide === "lateral"
       ? REFERENCE_POINTS_FULL_LATERAL
       : REFERENCE_POINTS_FULL;
   }
   return HALF_CATALOGS[netSide] || REFERENCE_POINTS_HALF;
+}
+
+/**
+ * Qué tan frágil es la calibración ante un error de marcado de 1 píxel.
+ *
+ * El aviso de ANCLAJE que ya trae el calibrador dice si las marcas cubren poco
+ * territorio; esto dice qué TAN CARO sale ese poco. Son preguntas distintas:
+ * unas marcas apretadas pueden dar una cal decente si están bien repartidas en
+ * profundidad, y unas marcas de buen span pueden ser frágiles si caen casi
+ * colineales. La única forma honesta de saberlo es medirlo.
+ *
+ * Nace del modo ESQUINA (Copa Cuauhtémoc, 2026-10-18): con un fondo fuera de
+ * cuadro, el overlay cian calza precioso junto a la cámara y puede estar metros
+ * corrido al otro extremo, y nada lo avisaba.
+ *
+ * Devuelve `{nMarcas, esquinaPeor, cmPorPixel}` o null si no hay 4 marcas
+ * válidas / la homografía es degenerada. `points` son las marcas [{id,x,y}],
+ * `catalog` el catálogo del modo.
+ */
+export function sensibilidadMarcas(points, catalog, halfCourt = false,
+                                   netSide = "near", ppm = 40) {
+  const byId = new Map(catalog.map((p) => [p.id, p]));
+  const refs = points.map((p) => byId.get(p.id)).filter(Boolean);
+  if (refs.length < 4) return null;
+
+  // SENSIBILIDAD. Pregunta exacta que responde: "si me equivoco 1 píxel al
+  // marcar, ¿cuántos centímetros se mueve mi estimación de dónde está cada
+  // esquina de la cancha?".
+  //
+  // Método: con el ajuste base, el píxel que corresponde a una esquina de
+  // cancha es p = H⁻¹(esquina). Se perturba UNA marca 1 px, se re-ajusta, y se
+  // mira a qué punto de cancha manda el ajuste nuevo a ESE MISMO píxel p. La
+  // diferencia contra la esquina original es el desacuerdo. Se usa el MISMO
+  // solver que el export (4 puntos → DLT exacto, 5+ → mínimos cuadrados), así
+  // que el número arrastra el condicionamiento real del ajuste: con marcas
+  // apretadas en un tercio de la cancha, se dispara.
+  const src = points.map((p) => [p.x, p.y]);
+  const dst = refs.map((r) => courtPointUV(halfCourt, ppm, r.s, r.t, netSide));
+  let base, baseInv;
+  try {
+    base = solveHomography(src, dst);
+    baseInv = invert3x3(base);
+  } catch {
+    // Degenerada: pasa cuando 3+ marcas caen sobre la MISMA recta. Es el error
+    // típico del modo esquina — se marca el fondo visible y luego se sube por la
+    // única banda que se ve, y cuatro marcas terminan alineadas. Se devuelve el
+    // diagnóstico en vez de null para que la UI lo diga ANTES de exportar, y no
+    // hasta el alert del export.
+    return { nMarcas: refs.length, degenerada: true,
+             esquinaPeor: null, cmPorPixel: null };
+  }
+
+  // ESPEJO. Qué esquina del fondo visible queda junto a la cámara depende del
+  // rincón donde te paraste, y las dos asignaciones son internamente
+  // consistentes: una produce rotación propia y la otra una REFLEXIÓN, que el
+  // gate de CLARA rechaza (o peor, deja el topdown volteado sin avisar). En vez
+  // de imponer una, se detecta por el signo del jacobiano local de la H en el
+  // centroide de las marcas: imagen +x → cancha +x y imagen +y (hacia abajo) →
+  // cancha +y, así que un ajuste sano da det > 0.
+  const cxp = src.reduce((a, p) => a + p[0], 0) / src.length;
+  const cyp = src.reduce((a, p) => a + p[1], 0) / src.length;
+  const j0 = projectPoint(base, cxp, cyp);
+  const jx = projectPoint(base, cxp + 1, cyp);
+  const jy = projectPoint(base, cxp, cyp + 1);
+  const detJ = (jx[0] - j0[0]) * (jy[1] - j0[1]) -
+               (jy[0] - j0[0]) * (jx[1] - j0[1]);
+  const espejo = detJ < 0;
+
+  const esquinas = referenceCorners(halfCourt, ppm);
+  let cmPorPixel = 0;
+  let peorIdx = 0;
+  for (let i = 0; i < src.length; i++) {
+    for (const [dx, dy] of [[1, 0], [0, 1]]) {
+      const movido = src.map((p, j) => (j === i ? [p[0] + dx, p[1] + dy] : p));
+      let H2;
+      try { H2 = solveHomography(movido, dst); } catch { continue; }
+      esquinas.forEach((esq, k) => {
+        const p = projectPoint(baseInv, esq[0], esq[1]);   // píxel de la esquina
+        const q = projectPoint(H2, p[0], p[1]);            // a dónde la manda H2
+        const cm = Math.hypot(q[0] - esq[0], q[1] - esq[1]) / ppm * 100;
+        if (cm > cmPorPixel) { cmPorPixel = cm; peorIdx = k; }
+      });
+    }
+  }
+
+  return {
+    nMarcas: refs.length,
+    espejo,
+    esquinaPeor: CORNER_NAMES[peorIdx] || `esquina ${peorIdx}`,
+    cmPorPixel: Math.round(cmPorPixel * 10) / 10,
+  };
 }
 
 /**
@@ -394,6 +546,13 @@ export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
     // cercana (t=0) cae en x=cw, la red (s=1/2) queda en y=ch/2.
     return [(1 - t) * cw, s * ch];
   }
+  // OJO con "esquina": NO lleva mapeo propio — cae al de abajo (s=ancho,
+  // t=profundidad), el mismo de la cancha completa frontal. El primer intento
+  // le dio el mapeo de la lateral y el overlay salía CHUECO (Isaac, 2026-10-18):
+  // en una vista a 45° el ancla real es el FONDO que se ve completo, así que s
+  // tiene que correr a lo largo de ese fondo (los 9 m de ancho) y t alejarse
+  // hacia el fondo opuesto. Lo que el modo aporta son las etiquetas ancladas a
+  // lo que la cámara SÍ ve y el orden del catálogo, no una geometría distinta.
   // near/far y cancha completa: mapeo histórico (x=ancho, y=profundidad).
   // far: la red (t=1) cae en y=0; near: la red (t=0) cae en y=ch.
   return [s * cw, (1 - t) * ch];
@@ -410,6 +569,7 @@ export function pixelCornerOrder(halfCourt = false, netSide = "near") {
     // Mismo mapeo rotado que half-left: TL(0,0)=lejana_izq, TR(cw,0)=
     // cercana_izq, BR(cw,ch)=cercana_der, BL(0,ch)=lejana_der.
     return ["lejana_izq", "cercana_izq", "cercana_der", "lejana_der"];
+  // "esquina" comparte el mapeo frontal, así que hereda PIXEL_CORNER_ORDER.
   if (!halfCourt || netSide === "near" || netSide === "far")
     return PIXEL_CORNER_ORDER;
   return netSide === "left"

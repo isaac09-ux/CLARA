@@ -16,8 +16,11 @@ import {
   courtPointUV,
   referenceCorners,
   referencePoints,
+  sensibilidadMarcas,
   CORNER_NAMES,
   CORNER_LABELS,
+  PIXEL_CORNER_ORDER,
+  pixelCornerOrder,
 } from "@/lib/homography";
 
 const close = (a, b, tol = 1e-6) => Math.abs(a - b) < tol;
@@ -543,5 +546,180 @@ describe("constantes", () => {
     expect(CORNER_NAMES).toHaveLength(4);
     expect(CORNER_LABELS).toHaveLength(4);
     expect(CORNER_NAMES[0]).toBe("cercana_izq");
+  });
+});
+
+// ── Modo ESQUINA (cámara en diagonal; un fondo fuera de cuadro) ────────────
+// Nace del material de Copa Cuauhtémoc (2026-10-18): ni fondo ni lateral, sino
+// la cancha corriendo en diagonal con el fondo lejano recortado por el borde.
+describe("cancha COMPLETA vista en ESQUINA", () => {
+  test("el catálogo existe, es de cancha completa y antepone lo que SÍ se ve", () => {
+    const cat = referencePoints(false, "esquina");
+    expect(cat).toHaveLength(12);
+    // Las 4 esquinas siguen presentes (son opcionales al marcar, no al catálogo).
+    const corners = cat.filter((p) => p.corner !== null).map((p) => p.corner);
+    expect(corners.sort()).toEqual([0, 1, 2, 3]);
+    // Lo primero que se ofrece es el fondo CERCANO y la red: lo que una vista
+    // en esquina enseña. El fondo LEJANO queda al final porque casi nunca se ve.
+    const ids = cat.map((p) => p.id);
+    // Primero el fondo que SÍ se ve entero; el fondo opuesto, al final.
+    expect(ids.indexOf("cercana_izq")).toBeLessThan(ids.indexOf("lejana_izq"));
+    expect(ids.indexOf("cercana_der")).toBeLessThan(ids.indexOf("lejana_der"));
+    // Ninguna etiqueta usa izquierda/derecha ni cercana/lejana de banda: a 45°
+    // no significan nada y fue lo que hizo marcar mal la primera vez.
+    for (const p of cat) {
+      expect(p.label).not.toMatch(/izquierda|derecha|banda cercana|banda lejana/i);
+    }
+    // Se anclan a lo que la cámara ve.
+    expect(cat.filter((p) => /visible|CÁMARA|se sale|OPUESTO/i.test(p.label)).length)
+      .toBe(cat.length);
+  });
+
+  test("usa el mapeo FRONTAL (s=ancho, t=profundidad), NO el de la lateral", () => {
+    // Regresión del bug del 2026-10-18: con el mapeo lateral el overlay salía
+    // chueco. A 45° el ancla es el fondo que se ve completo, así que s tiene
+    // que correr a lo ancho de ese fondo.
+    for (const [s, t] of [[0, 0], [1, 0], [1, 1], [0, 1], [1 / 2, 1 / 2]]) {
+      expect(courtPointUV(false, 40, s, t, "esquina"))
+        .toEqual(courtPointUV(false, 40, s, t, "near"));
+    }
+    // (1,0) coincide por casualidad en ambos mapeos ([360,720]); (0,0) no:
+    // frontal → [0,720] (esquina de abajo-izquierda), lateral → [360,0].
+    expect(courtPointUV(false, 40, 0, 0, "esquina"))
+      .not.toEqual(courtPointUV(false, 40, 0, 0, "lateral"));
+  });
+
+  test("hereda el winding canónico de la cancha completa", () => {
+    expect(pixelCornerOrder(false, "esquina")).toEqual(PIXEL_CORNER_ORDER);
+  });
+
+  test("produce un cal de cancha COMPLETA (9×18), no media", () => {
+    const cat = referencePoints(false, "esquina");
+    const byId = Object.fromEntries(cat.map((p) => [p.id, p]));
+    // 4 marcas sintéticas consistentes con una H conocida.
+    const H = [[1.2, 0.3, 50], [0.1, 1.4, 20], [0.0002, 0.0005, 1]];
+    const Hinv = invert3x3(H);
+    const ids = ["cercana_izq", "cercana_der", "central_izq", "central_der"];
+    const points = ids.map((id) => {
+      const r = byId[id];
+      const c = courtPointUV(false, 40, r.s, r.t, "esquina");
+      const p = projectPoint(Hinv, c[0], c[1]);
+      return { id, x: p[0], y: p[1] };
+    });
+    const cal = buildCalibration({
+      points, frameShape: [1080, 1920], halfCourt: false, netSide: "esquina",
+      videoReference: "esquina.mp4", ppm: 40,
+    });
+    expect(cal.half_court).toBe(false);
+    expect(cal.court_size_m).toEqual([9, 18]);
+    expect(cal.pixels_per_meter).toBe(40);
+  });
+});
+
+describe("sensibilidadMarcas", () => {
+  const cat = referencePoints(false, "esquina");
+  const byId = Object.fromEntries(cat.map((p) => [p.id, p]));
+  // Cámara sintética: una H fija que juega de "verdad". Las marcas se generan
+  // proyectando puntos de cancha con su inversa, así que son exactas.
+  const H = [[1.1, 0.25, 40], [0.08, 1.3, 15], [0.00018, 0.00042, 1]];
+  const Hinv = invert3x3(H);
+  const marcar = (ids) => ids.map((id) => {
+    const r = byId[id];
+    const c = courtPointUV(false, 40, r.s, r.t, "esquina");
+    const p = projectPoint(Hinv, c[0], c[1]);
+    return { id, x: p[0], y: p[1] };
+  });
+
+  test("con menos de 4 marcas no inventa un número", () => {
+    expect(sensibilidadMarcas(marcar(["cercana_izq", "cercana_der"]), cat,
+      false, "esquina", 40)).toBeNull();
+  });
+
+  test("devuelve cm por píxel y nombra la esquina peor parada", () => {
+    const r = sensibilidadMarcas(
+      marcar(["cercana_izq", "lejana_izq", "cercana_der", "lejana_der"]),
+      cat, false, "esquina", 40);
+    expect(r).not.toBeNull();
+    expect(r.nMarcas).toBe(4);
+    expect(CORNER_NAMES).toContain(r.esquinaPeor);
+    expect(r.cmPorPixel).toBeGreaterThan(0);
+    expect(Number.isFinite(r.cmPorPixel)).toBe(true);
+  });
+
+  test("EL PUNTO DEL MODO: marcas apretadas en un extremo son más frágiles que marcas que abarcan la cancha", () => {
+    // Bien repartidas: las 4 esquinas de la cancha.
+    const anchas = sensibilidadMarcas(
+      marcar(["cercana_izq", "lejana_izq", "cercana_der", "lejana_der"]),
+      cat, false, "esquina", 40);
+    // Apretadas: todo en el tercio cercano (lo que pasa de verdad cuando el
+    // fondo lejano quedó fuera de cuadro).
+    const apretadas = sensibilidadMarcas(
+      marcar(["cercana_izq", "cercana_der", "ataque_cerca_izq", "ataque_cerca_der"]),
+      cat, false, "esquina", 40);
+    expect(apretadas.cmPorPixel).toBeGreaterThan(anchas.cmPorPixel);
+    // Y el salto tiene que ser grande, no cosmético: si extrapolar los dos
+    // tercios restantes costara lo mismo, el aviso no serviría de nada.
+    expect(apretadas.cmPorPixel).toBeGreaterThan(anchas.cmPorPixel * 2);
+  });
+});
+
+describe("sensibilidadMarcas: degeneradas", () => {
+  test("3+ marcas en la misma línea se reportan, no se devuelven como null", () => {
+    // El error típico del modo esquina: fondo visible + subir por la única banda
+    // que se ve → cuatro marcas alineadas en s=0.
+    const cat = referencePoints(false, "esquina");
+    const byId = Object.fromEntries(cat.map((p) => [p.id, p]));
+    const H = [[1.1, 0.25, 40], [0.08, 1.3, 15], [0.00018, 0.00042, 1]];
+    const Hinv = invert3x3(H);
+    const ids = ["cercana_izq", "ataque_cerca_izq", "central_izq", "ataque_lejos_izq"];
+    const marks = ids.map((id) => {
+      const r = byId[id];
+      const c = courtPointUV(false, 40, r.s, r.t, "esquina");
+      const p = projectPoint(Hinv, c[0], c[1]);
+      return { id, x: p[0], y: p[1] };
+    });
+    const r = sensibilidadMarcas(marks, cat, false, "esquina", 40);
+    expect(r).not.toBeNull();
+    expect(r.degenerada).toBe(true);
+    expect(r.cmPorPixel).toBeNull();
+  });
+});
+
+describe("sensibilidadMarcas: detector de ESPEJO", () => {
+  // Cuál esquina del fondo visible queda junto a la cámara depende del rincón
+  // donde se grabó (Cuauhtémoc: es la "2"). Las dos asignaciones son
+  // consistentes; una es rotación y la otra reflexión, y el gate de CLARA
+  // rechaza los espejos. El detector tiene que distinguirlas.
+  const cat = referencePoints(false, "esquina");
+  const byId = Object.fromEntries(cat.map((p) => [p.id, p]));
+  const H = [[1.1, 0.25, 40], [0.08, 1.3, 15], [0.00018, 0.00042, 1]];
+  const Hinv = invert3x3(H);
+  const pixelDe = (id) => {
+    const r = byId[id];
+    const c = courtPointUV(false, 40, r.s, r.t, "esquina");
+    return projectPoint(Hinv, c[0], c[1]);
+  };
+
+  test("marcado correcto NO se reporta como espejo", () => {
+    const ids = ["cercana_izq", "cercana_der", "lejana_der", "lejana_izq"];
+    const marks = ids.map((id) => {
+      const [x, y] = pixelDe(id);
+      return { id, x, y };
+    });
+    const r = sensibilidadMarcas(marks, cat, false, "esquina", 40);
+    expect(r.espejo).toBe(false);
+  });
+
+  test("intercambiar 1↔2 y 4↔3 SÍ se caza como espejo", () => {
+    // Mismos píxeles físicos, ids cruzados: es el error de quien se paró en el
+    // rincón contrario al que suponía la etiqueta vieja.
+    const swap = { cercana_izq: "cercana_der", cercana_der: "cercana_izq",
+                   lejana_izq: "lejana_der", lejana_der: "lejana_izq" };
+    const marks = Object.keys(swap).map((fisico) => {
+      const [x, y] = pixelDe(fisico);
+      return { id: swap[fisico], x, y };
+    });
+    const r = sensibilidadMarcas(marks, cat, false, "esquina", 40);
+    expect(r.espejo).toBe(true);
   });
 });

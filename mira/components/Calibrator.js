@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, useEffect, useCallback } from "react";
+import { useRef, useState, useEffect, useCallback, useMemo } from "react";
 import {
   buildCalibration,
   solveHomography,
@@ -9,6 +9,7 @@ import {
   courtLines,
   courtPointUV,
   referencePoints,
+  sensibilidadMarcas,
 } from "@/lib/homography";
 
 // Radio de captura para arrastrar una esquina (en px naturales de imagen)
@@ -97,6 +98,14 @@ export default function Calibrator({
   const wellAnchored =
     stMarks.length >= 4 && minT <= 0.1 && maxT >= 0.9 && sSpan >= 0.9;
   const lowSpan = stMarks.length >= 4 && !wellAnchored;
+  // Fragilidad: el anclaje dice cuánto territorio cubren las marcas; esto dice
+  // qué tan caro sale lo que NO cubren (cm de corrimiento por píxel de error
+  // al marcar). Se recalcula solo cuando cambian las marcas o el modo — el
+  // cálculo re-ajusta la homografía 2 veces por marca.
+  const sens = useMemo(
+    () => sensibilidadMarcas(marks, catalog, halfCourt, netSide, ppm),
+    [marks, catalog, halfCourt, netSide, ppm]
+  );
 
   // Flag para evitar setState si la imagen termina de decodificar después
   // del unmount (típico al cambiar de pestaña mientras carga).
@@ -197,7 +206,7 @@ export default function Calibrator({
         if (cancelled || !s.active) return;
         setClaraSession(s);
         if (typeof s.halfCourt === "boolean") setHalfCourt(s.halfCourt);
-        if (["far", "near", "left", "right", "lateral"].includes(s.netSide))
+        if (["far", "near", "left", "right", "lateral", "esquina"].includes(s.netSide))
           setNetSide(s.netSide);
         if (s.frameUrl) {
           const resp = await fetch(s.frameUrl);
@@ -632,9 +641,8 @@ export default function Calibrator({
       const j = await r.json();
       if (r.ok) {
         alert(
-          "✓ Calibración enviada a CLARA:\n" +
-            j.path +
-            "\n\nVuelve a la terminal — CLARA continuará el análisis."
+          "✓ Cancha guardada. CLARA continuará el análisis.\n\n" +
+            "Puedes volver a Revisar zonas mientras se preparan las propuestas."
         );
       } else {
         alert("Error al guardar en CLARA: " + (j.error || r.statusText));
@@ -762,6 +770,7 @@ export default function Calibrator({
               <canvas
                 ref={canvasRef}
                 className="court-canvas"
+                aria-label="Cancha para calibrar"
                 onMouseDown={onCanvasDown}
                 onMouseMove={onCanvasMove}
                 onMouseUp={onCanvasUp}
@@ -958,15 +967,31 @@ export default function Calibrator({
                     Banda (lateral) — lo normal
                   </button>
                   <button
-                    className={netSide !== "lateral" ? "seg-on" : ""}
+                    className={netSide === "esquina" ? "seg-on" : ""}
+                    onClick={() => changeNetSide("esquina")}
+                  >
+                    Esquina (diagonal)
+                  </button>
+                  <button
+                    className={
+                      netSide !== "lateral" && netSide !== "esquina"
+                        ? "seg-on"
+                        : ""
+                    }
                     onClick={() => changeNetSide("near")}
                   >
                     Fondo (profundo)
                   </button>
                 </div>
                 <p className="muted tiny">
-                  Lateral = cámara del lado de las líneas LARGAS (gradas): la
-                  red se ve vertical al centro y los dos fondos a los lados.
+                  {netSide === "esquina"
+                    ? "Esquina = cámara en un rincón, la cancha corre en DIAGONAL: " +
+                      "un fondo cerca (a menudo recortado abajo) y el otro huyendo " +
+                      "hacia el borde opuesto, casi siempre fuera de cuadro. Marca " +
+                      "el fondo cercano y la red, y sobre todo llega hasta la línea " +
+                      "de ataque del otro lado: eso es lo que baja la fragilidad."
+                    : "Lateral = cámara del lado de las líneas LARGAS (gradas): la " +
+                      "red se ve vertical al centro y los dos fondos a los lados."}
                 </p>
               </>
             )}
@@ -1097,6 +1122,36 @@ export default function Calibrator({
                 extrapola.
               </p>
             )}
+            {sens?.degenerada && (
+              <p className="verify-span">
+                ⚠ No se puede calcular la homografía: tienes{" "}
+                <strong>3 o más marcas sobre la misma línea</strong>. Pasa al
+                marcar el fondo y luego subir sólo por una banda. Necesitas
+                marcas repartidas a lo <strong>ancho</strong> y a lo{" "}
+                <strong>profundo</strong>: usa las dos esquinas del fondo que ves
+                y al menos un punto de la línea de ataque del otro lado.
+              </p>
+            )}
+            {sens?.espejo && (
+              <p className="verify-span">
+                ⚠ La cancha sale <strong>ESPEJEADA</strong>: el recorrido 1→2→3→4
+                da la vuelta al revés. Pasa según en qué rincón te paraste a
+                grabar. Arréglalo <strong>intercambiando las marcas 1 y 2</strong>{" "}
+                (y 4 con 3): el topdown saldría volteado y el gate de CLARA
+                rechaza los espejos.
+              </p>
+            )}
+            {sens && !sens.degenerada && (
+              <p className={sens.cmPorPixel > 8 ? "verify-span" : "verify-ok"}>
+                {sens.cmPorPixel > 8 ? "⚠" : "✓"} Fragilidad:{" "}
+                <strong>{sens.cmPorPixel} cm</strong> de corrimiento por cada
+                píxel que te equivoques al marcar (lo peor cae en{" "}
+                {sens.esquinaPeor.replace("_", " ")}).{" "}
+                {sens.cmPorPixel > 8
+                  ? "Está frágil: marca un punto más lejos en profundidad — la línea de ataque del otro lado suele bastar."
+                  : "Aguanta bien el error de marcado."}
+              </p>
+            )}
             {claraSession && (
               <button
                 className="btn primary"
@@ -1117,7 +1172,7 @@ export default function Calibrator({
               {claraSession ? (
                 <>
                   CLARA lanzó MIRA: usa <strong>Guardar en CLARA</strong> y
-                  vuelve a la terminal — el análisis sigue solo.
+                  vuelve a Revisar zonas — el análisis sigue solo.
                 </>
               ) : (
                 <>
@@ -1183,11 +1238,14 @@ export default function Calibrator({
           min-height: 0;
         }
         .stage {
+          align-self: start;
+          position: sticky;
+          top: 0;
           padding: 24px;
           display: flex;
           flex-direction: column;
           align-items: center;
-          justify-content: center;
+          justify-content: flex-start;
           background: var(--bg);
           overflow: auto;
           gap: 14px;
@@ -1609,6 +1667,9 @@ export default function Calibrator({
           opacity: 0.9;
         }
         @media (max-width: 820px) {
+          .stage {
+            position: static;
+          }
           .layout {
             grid-template-columns: 1fr;
           }

@@ -600,8 +600,13 @@ def run_web_ui(video_path, cal_out, half_court=False, frame_idx=None,
                CLARA_FRAME_URL=f"/clara/frame.png?ts={ts}",  # cache-bust
                CLARA_VIDEO_REF=Path(video_path).name,
                CLARA_HALF_COURT="1" if half_court else "0",
+               # "lateral" y "esquina" son modos de cancha COMPLETA (cámara en
+               # las bandas / en un rincón). Faltaban en la lista blanca y
+               # caían a "far" EN SILENCIO, que es media cancha: MIRA abría con
+               # el catálogo equivocado sin avisar.
                CLARA_NET_SIDE=(net_side if net_side in
-                               ("far", "near", "left", "right") else "far"),
+                               ("far", "near", "left", "right",
+                                "lateral", "esquina") else "far"),
                CLARA_FRAMES_JSON=json.dumps(galeria))
 
     # 3. Arrancar Next en ESE puerto (shell=True para npm.cmd en Win; -p fuerza
