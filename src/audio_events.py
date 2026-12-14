@@ -45,12 +45,6 @@ VERSION = "0.1"
 # PANNs espera audio mono a 32 kHz (así fue entrenada CNN14 en AudioSet).
 PANNS_SR = 32000
 
-# Scratchpad de la sesión para wav temporales; si no existe, cae al tempdir.
-_SCRATCHPAD = (
-    r"C:\Users\isaac\AppData\Local\Temp\claude"
-    r"\C--Users-isaac-CLARA\18ec0e28-2f26-4eb3-99dc-14fd1b5235e7\scratchpad"
-)
-
 
 # ─── Imports pesados guardados: importar el módulo NUNCA debe fallar ─────
 # panns_inference arrastra torch; librosa arrastra numba/soundfile. Si no están
@@ -71,14 +65,15 @@ except Exception:
 
 
 def _scratch_dir():
-    """Devuelve un dir escribible para wav temporales (scratchpad o tempdir)."""
-    try:
-        if os.path.isdir(_SCRATCHPAD):
-            return _SCRATCHPAD
-        os.makedirs(_SCRATCHPAD, exist_ok=True)
-        return _SCRATCHPAD
-    except Exception:
-        return tempfile.gettempdir()
+    """Devuelve un dir escribible para wav temporales (CLARA_TMP_DIR o tempdir)."""
+    override = (os.environ.get("CLARA_TMP_DIR") or "").strip()
+    if override:
+        try:
+            os.makedirs(override, exist_ok=True)
+            return override
+        except Exception:
+            pass
+    return tempfile.gettempdir()
 
 
 def _ffmpeg_bin():
@@ -127,7 +122,10 @@ def extract_audio(video_path, sr=PANNS_SR, max_seconds=None):
 
     out_dir = _scratch_dir()
     base = os.path.splitext(os.path.basename(video_path))[0]
-    wav_path = os.path.join(out_dir, f"_clara_audio_{base}_{sr}.wav")
+    import uuid
+    wav_path = os.path.join(
+        out_dir, f"_clara_audio_{base}_{sr}_{os.getpid()}_{uuid.uuid4().hex[:8]}.wav"
+    )
 
     # -vn sin video, -ac 1 mono, -ar sr, PCM 16-bit (universalmente legible).
     # -t (si max_seconds) limita la duración extraída.
@@ -195,9 +193,10 @@ def _get_panns_tagger():
         return None
     if _PANNS_TAGGER is None:
         try:
+            import torch
             from panns_inference import AudioTagging
-            # device='cpu' explícito: corremos en AMD/CPU sin CUDA.
-            _PANNS_TAGGER = AudioTagging(checkpoint_path=None, device="cpu")
+            panns_dev = "cuda" if torch.cuda.is_available() else "cpu"
+            _PANNS_TAGGER = AudioTagging(checkpoint_path=None, device=panns_dev)
         except Exception as e:
             print(f"[audio_events] No pude cargar PANNs: {e}", file=sys.stderr)
             _PANNS_TAGGER = None

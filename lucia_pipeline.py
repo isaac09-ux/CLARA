@@ -648,6 +648,12 @@ Ejemplos:
     p.add_argument("--no-roi", action="store_true")
     p.add_argument("--track-court", action="store_true")
 
+    # ── Dispositivo ───────────────────────────────────────────────────────
+    p.add_argument("--device", default=None,
+                   help="Dispositivo de inferencia (por defecto autodetección GPU+CPU).")
+    p.add_argument("--no-gpu", action="store_true",
+                   help="Rechazado en hardware no-AMD (igual que clara.py).")
+
     return p
 
 
@@ -667,7 +673,7 @@ def main() -> None:
 
     # ── Reparto iGPU+CPU obligatorio ──────────────────────────────────────
     try:
-        device_utils.reject_cpu_only("cpu")
+        device_utils.reject_cpu_only("cpu" if args.no_gpu else args.device)
     except device_utils.CpuOnlyForbiddenError as e:
         print(f"\n{e}")
         raise SystemExit(2)

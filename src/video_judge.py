@@ -764,7 +764,10 @@ def main():
                         "se vieron por otro canal, p.ej. "
                         "'sonda_f9775=s,sonda_f2395=d'")
     p.add_argument("--max-review", type=int, default=MAX_REVIEW)
-    p.add_argument("--reviewer", default=os.environ.get("USERNAME", "isaac"))
+    p.add_argument(
+        "--reviewer",
+        default=os.environ.get("USER") or os.environ.get("USERNAME") or "isaac",
+    )
     args = p.parse_args()
 
     out_dir = Path(args.out_dir)

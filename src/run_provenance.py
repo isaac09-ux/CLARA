@@ -55,21 +55,32 @@ def sha256_archivo(path):
 
 def commit_git():
     """Commit corto de CLARA; árbol sucio → 'abc1234-dirty'. Sin git/repo →
-    RunProvenanceError (el código que corrió tiene que ser identificable)."""
+    respaldo por variable de entorno CLARA_GIT_SHA (contenedores sin .git);
+    si tampoco existe → RunProvenanceError."""
+    import os
+    err = None
+    sha = ""
+    porcelain = ""
     try:
         sha = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"], capture_output=True,
             text=True, cwd=_HERE, timeout=10).stdout.strip()
-        porcelain = subprocess.run(
-            ["git", "status", "--porcelain"], capture_output=True,
-            text=True, cwd=_HERE, timeout=10).stdout.strip()
+        if sha:
+            porcelain = subprocess.run(
+                ["git", "status", "--porcelain"], capture_output=True,
+                text=True, cwd=_HERE, timeout=10).stdout.strip()
     except Exception as e:
+        err = e
+    if sha:
+        return f"{sha}-dirty" if porcelain else sha
+    env_sha = (os.environ.get("CLARA_GIT_SHA") or "").strip()
+    if env_sha:
+        return env_sha
+    if err is not None:
         raise RunProvenanceError(
-            f"[run] no puedo determinar el commit de CLARA (git falló: {e})")
-    if not sha:
-        raise RunProvenanceError(
-            "[run] no puedo determinar el commit de CLARA (¿no es repo git?)")
-    return f"{sha}-dirty" if porcelain else sha
+            f"[run] no puedo determinar el commit de CLARA (git falló: {err})")
+    raise RunProvenanceError(
+        "[run] no puedo determinar el commit de CLARA (¿no es repo git?)")
 
 
 def sha256_state_dict(model):

@@ -472,10 +472,9 @@ def rtmlib_device_backend(prefer=None):
     if ("OpenVINOExecutionProvider" in eps and
             "cuda" not in accel and "mps" not in accel):
         return ("cpu", "openvino")
-    # CUDA real (NVIDIA): EP CUDA presente, o un torch-cuda que NO sea ROCm.
-    cuda_real = ("CUDAExecutionProvider" in eps or
-                 ("cuda" in accel and not _torch_is_rocm()))
-    if cuda_real:
+    # CUDA real (NVIDIA): solo si CUDAExecutionProvider está realmente presente
+    # en onnxruntime (evita falsos positivos cuando onnxruntime es CPU-only).
+    if "CUDAExecutionProvider" in eps:
         return ("cuda", "onnxruntime")
     if "mps" in accel:
         return ("mps", "onnxruntime")
@@ -559,6 +558,21 @@ def detect_gpus():
                     found[vendor] = {"vendor": vendor,
                                      "name": _VENDOR_GPU_NAME[vendor],
                                      "kind": kind}
+            if not found:
+                t = _torch()
+                if t is not None:
+                    try:
+                        if t.cuda.is_available():
+                            vendor = "amd" if _torch_is_rocm() else "nvidia"
+                            try:
+                                gname = t.cuda.get_device_name(0) or _VENDOR_GPU_NAME[vendor]
+                            except Exception:
+                                gname = _VENDOR_GPU_NAME[vendor]
+                            found[vendor] = {"vendor": vendor,
+                                             "name": gname,
+                                             "kind": "dgpu"}
+                    except Exception:
+                        pass
         elif sysname == "Windows":
             for name in _windows_gpu_names():
                 low = name.lower()

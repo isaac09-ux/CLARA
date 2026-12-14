@@ -227,7 +227,7 @@ class TestRtmlibBackend(unittest.TestCase):
                                  ("cpu", "onnxruntime"))
 
     def test_real_nvidia_cuda_still_routes_to_cuda(self):
-        # Control: CUDA real (no ROCm) sí va a 'cuda'.
+        # Control: CUDA real (no ROCm) sí va a 'cuda' cuando CUDAExecutionProvider está presente.
         with hardware(torch_mod=_fake_torch(cuda=True),
                       ort_providers=["CUDAExecutionProvider",
                                      "CPUExecutionProvider"]):
@@ -235,6 +235,16 @@ class TestRtmlibBackend(unittest.TestCase):
                                    lambda: False):
                 self.assertEqual(device_utils.rtmlib_device_backend("auto"),
                                  ("cuda", "onnxruntime"))
+
+    def test_torch_cuda_without_cuda_ep_stays_on_cpu(self):
+        # Si torch tiene CUDA pero onnxruntime instalado es CPU-only (sin CUDAExecutionProvider),
+        # rtmlib no debe reportar 'cuda' en falso.
+        with hardware(torch_mod=_fake_torch(cuda=True),
+                      ort_providers=["CPUExecutionProvider"]):
+            with mock.patch.object(device_utils, "_torch_is_rocm",
+                                   lambda: False):
+                self.assertEqual(device_utils.rtmlib_device_backend("auto"),
+                                 ("cpu", "onnxruntime"))
 
 
 _INTEL_GPU = {"vendor": "intel", "name": "Intel iGPU", "kind": "igpu"}

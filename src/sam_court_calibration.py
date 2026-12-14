@@ -595,7 +595,8 @@ def auto_calibrate_sam(video_path, weights="sam3.pt",
     idxs = np.linspace(0, max(total - 1, 0), n_sample_frames, dtype=int)
     canon = CANONICAL_CORNERS.astype(np.float32)
     canon_px = (CANONICAL_CORNERS * ppm).astype(np.float32)
-    tmp = os.path.join(tempfile.gettempdir(), "clara_sam_frame.jpg")
+    fd, tmp = tempfile.mkstemp(prefix="clara_sam_frame_", suffix=".jpg")
+    os.close(fd)
     best = None   # (score, ordered, H_clara, frame, H_c2i)
     try:
         for fi in idxs:

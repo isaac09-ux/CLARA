@@ -63,7 +63,7 @@ class SiglipEmbedder:
     """
 
     def __init__(self, model_name=DEFAULT_SIGLIP, device="cpu",
-                 cpu_coexec=True, batch_size=16):
+                 cpu_coexec=None, batch_size=16):
         try:
             from transformers import AutoProcessor, SiglipVisionModel
             import torch
@@ -89,11 +89,13 @@ class SiglipEmbedder:
         self.batch_size = max(int(batch_size), 1)
         self.dim = int(getattr(self.model.config, "hidden_size", 768))
 
-        # 2ª copia en CPU para el reparto en paralelo (ambos trabajan a la vez).
+        # 2ª copia en CPU para reparto iGPU+CPU. En GPU discreta CUDA se apaga
+        # por default para no duplicar SigLIP en RAM ni competir por el GIL.
         self._coexec = False
         self.cpu_model = None
         self.cpu_processor = None
-        if cpu_coexec and device != "cpu":
+        use_coexec = (not device.startswith("cuda")) if cpu_coexec is None else bool(cpu_coexec)
+        if use_coexec and device != "cpu":
             try:
                 self.cpu_model = (SiglipVisionModel.from_pretrained(model_name)
                                   .to("cpu").eval())

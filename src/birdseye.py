@@ -538,14 +538,14 @@ def _main():
         out = sys.argv[sys.argv.index("--heatmap") + 1]
         render_heatmap(data, out)
 
-    # Smoke por defecto: frame del medio → PNG en el scratchpad.
+    # Smoke por defecto: frame del medio → PNG en CLARA_TMP_DIR o tempdir.
     img = render_frame(data, frame_idx)
-    scratch = Path(r"C:\Users\isaac\AppData\Local\Temp\claude"
-                   r"\C--Users-isaac-CLARA"
-                   r"\18ec0e28-2f26-4eb3-99dc-14fd1b5235e7\scratchpad")
+    import os
+    import tempfile
+    tmp_base = Path((os.environ.get("CLARA_TMP_DIR") or "").strip() or tempfile.gettempdir())
     try:
-        scratch.mkdir(parents=True, exist_ok=True)
-        out_png = scratch / "birdseye_smoke.png"
+        tmp_base.mkdir(parents=True, exist_ok=True)
+        out_png = tmp_base / "birdseye_smoke.png"
     except Exception:
         out_png = json_path.with_name("birdseye_smoke.png")
     cv2.imwrite(str(out_png), img)

@@ -112,6 +112,25 @@ def test_commit_dirty_marcado():
     assert c and (c.endswith("-dirty") or len(c) >= 7)
 
 
+def test_commit_git_fallback_clara_git_sha_en_contenedor(monkeypatch):
+    """Sin binario git / sin .git en contenedor, CLARA_GIT_SHA cubre proveniencia."""
+    import run_provenance as rp
+    monkeypatch.setattr(rp.subprocess, "run",
+                        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("no git")))
+    monkeypatch.setenv("CLARA_GIT_SHA", "deadbeef")
+    assert rp.commit_git() == "deadbeef"
+
+
+def test_commit_git_falla_sin_git_ni_env(monkeypatch):
+    """Sin git y sin CLARA_GIT_SHA sigue fallando duro con RunProvenanceError."""
+    import run_provenance as rp
+    monkeypatch.setattr(rp.subprocess, "run",
+                        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("no git")))
+    monkeypatch.delenv("CLARA_GIT_SHA", raising=False)
+    with pytest.raises(RunProvenanceError):
+        rp.commit_git()
+
+
 def test_touch_machine_rechaza_scouting_sin_run(tmp_path):
     """La otra mitad de la regla dura: touch_machine se niega a escribir un
     enriched si el scouting no trae bloque run."""
