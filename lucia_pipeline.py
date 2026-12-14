@@ -78,9 +78,7 @@ def _validate_calibration_input(args: argparse.Namespace, mode: str = "normal") 
         args.calibration is not None,
         args.court_model is not None,
         args.court_seg_model is not None,
-        args.court_motion,
         args.court_sam is not None,
-        args.court_consensus,
     ])
 
     # ── Modo scouting: relajar threshold de homografía y guarda ─────────
@@ -331,9 +329,7 @@ def ingest_match(
     # ── Auto-calibración ──────────────────────────────────────────────────
     court_model: str | None = None,
     court_seg_model: str | None = None,
-    court_motion: bool = False,
     court_sam: str | None = None,
-    court_consensus: bool = False,
     # ── Detector de balón ─────────────────────────────────────────────────
     ball_detector: str = "yolo",
     ball_model_path: str | None = None,
@@ -354,17 +350,10 @@ def ingest_match(
     roi_margin_m: float = 2.0,
     use_roi: bool = True,
     track_court: bool = False,
-    # ── Juez VLM ──────────────────────────────────────────────────────────
-    judge_host: str | None = None,
-    judge_model: str | None = None,
-    usar_juez: bool = True,
-    locator_model: str | None = None,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
     mode: str = "normal",
-    # ── Industrial ────────────────────────────────────────────────────────
-    industrial: bool = False,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -442,7 +431,7 @@ def ingest_match(
     # ═══════════════════════════════════════════════════════════════════════
     # Si hay --force sin calibración, solo reportamos metadata y salimos.
     if force and calibration_path is None and not any([
-        court_model, court_seg_model, court_motion, court_sam, court_consensus,
+        court_model, court_seg_model, court_sam,
     ]):
         print("[lucia] --force sin calibración: reportando metadata del video solamente.")
         video_info = get_video_info(processed_path)
@@ -484,7 +473,6 @@ def ingest_match(
             pose_mode=pose_mode,
             court_model=court_model,
             court_seg_model=court_seg_model,
-            court_motion=court_motion,
             court_sam=court_sam,
             vit=vit,
             vit_model=vit_model,
@@ -496,11 +484,6 @@ def ingest_match(
             use_roi=use_roi,
             track_court=track_court,
             person_imgsz=effective_imgsz,
-            court_consensus=court_consensus,
-            judge_host=judge_host,
-            judge_model=judge_model,
-            usar_juez=usar_juez,
-            locator_model=locator_model,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -590,16 +573,8 @@ Ejemplos:
         help="Modelo YOLO-seg de cancha para auto-calibracion por segmentacion."
     )
     p.add_argument(
-        "--court-motion", action="store_true",
-        help="Auto-calibracion por movimiento (sin entrenar)."
-    )
-    p.add_argument(
         "--court-sam", default=None,
         help="Pesos SAM3 para auto-calibracion por segmentacion del piso."
-    )
-    p.add_argument(
-        "--court-consensus", action="store_true",
-        help="Auto-calibracion por CONSENSO (SAM3 + lineas + juez VLM)."
     )
     p.add_argument(
         "--force", action="store_true",
@@ -673,18 +648,6 @@ Ejemplos:
     p.add_argument("--no-roi", action="store_true")
     p.add_argument("--track-court", action="store_true")
 
-    # ── Juez VLM ──────────────────────────────────────────────────────────
-    p.add_argument("--judge-host", default=None)
-    p.add_argument("--judge-model", default=None)
-    p.add_argument("--no-judge", action="store_true")
-    p.add_argument("--locator-model", default="nvidia/LocateAnything-3B")
-
-    # ── Industrial ────────────────────────────────────────────────────────
-    p.add_argument(
-        "--industrial", action="store_true",
-        help="Activa el Motor Industrial CLARA v2.0 (Multiprocessing + Shared Memory)."
-    )
-
     return p
 
 
@@ -722,9 +685,7 @@ def main() -> None:
             imgsz_override=args.imgsz_override,
             court_model=args.court_model,
             court_seg_model=args.court_seg_model,
-            court_motion=args.court_motion,
             court_sam=args.court_sam,
-            court_consensus=args.court_consensus,
             ball_detector=args.ball_detector,
             ball_model_path=args.ball_model,
             vballnet_model=args.vballnet_model,
@@ -741,13 +702,8 @@ def main() -> None:
             roi_margin_m=args.roi_margin,
             use_roi=not args.no_roi,
             track_court=args.track_court,
-            judge_host=args.judge_host,
-            judge_model=args.judge_model,
-            usar_juez=not args.no_judge,
-            locator_model=args.locator_model,
             force=args.force,
             mode=args.mode,
-            industrial=args.industrial,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")

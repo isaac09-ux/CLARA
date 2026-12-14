@@ -41,12 +41,14 @@ class CourtTracker:
     """Mantiene la homografía imagen→cancha actualizada frame a frame."""
 
     def __init__(self, base_frame, H_img2court, court_w=9.0, court_h=18.0,
-                 ppm=40, reseed_min_pts=25, max_pts=300, court_margin_m=0.5):
+                 ppm=40, reseed_min_pts=25, max_pts=300, court_margin_m=0.5,
+                 max_lk_err=35.0):
         self.H = np.asarray(H_img2court, np.float64).copy()   # imagen→cancha (px→m·ppm)
         self.court_w, self.court_h, self.ppm = court_w, court_h, ppm
         self.reseed_min_pts = reseed_min_pts
         self.max_pts = max_pts
         self.court_margin_m = court_margin_m
+        self.max_lk_err = max_lk_err
         # Anclaje a KEYFRAME: rastreamos los puntos desde un fotograma-ancla
         # (no el anterior). Así, dentro de un segmento, M es keyframe→actual
         # DIRECTO (una sola homografía) y NO se acumula deriva. Re-anclamos
@@ -102,14 +104,16 @@ class CourtTracker:
             return self.H
 
         # Rastrear los puntos del KEYFRAME hasta el frame actual (sin acumular).
-        new_pts, st, _ = cv2.calcOpticalFlowPyrLK(self.key_gray, gray, self.key_pts,
-                                                  None, winSize=(21, 21), maxLevel=3)
-        if new_pts is None:
+        new_pts, st, err = cv2.calcOpticalFlowPyrLK(self.key_gray, gray, self.key_pts,
+                                                    None, winSize=(21, 21), maxLevel=3)
+        if new_pts is None or st is None:
             self.lost = True
             return self.H
-        st = st.reshape(-1).astype(bool)
-        good_key = self.key_pts.reshape(-1, 2)[st]
-        good_cur = new_pts.reshape(-1, 2)[st]
+        valid = st.reshape(-1).astype(bool)
+        if err is not None:
+            valid &= (err.reshape(-1) <= self.max_lk_err)
+        good_key = self.key_pts.reshape(-1, 2)[valid]
+        good_cur = new_pts.reshape(-1, 2)[valid]
 
         if len(good_cur) >= self.reseed_min_pts:
             # M = homografía keyframe→actual (DIRECTA, una sola, sin deriva).
@@ -127,6 +131,6 @@ class CourtTracker:
 
         # Re-anclar cuando quedan pocos puntos rastreables desde el keyframe
         # (la cámara se alejó del ancla): el frame actual pasa a ser el keyframe.
-        if len(good_cur) < max(self.reseed_min_pts, 0.4 * len(self.key_pts)):
+        if not self.lost and len(good_cur) < max(self.reseed_min_pts, 0.4 * len(self.key_pts)):
             self._rekey(gray, self.H)
         return self.H

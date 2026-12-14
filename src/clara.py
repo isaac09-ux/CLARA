@@ -960,7 +960,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         pose_mode="none",
         court_model=None,
         court_seg_model=None,
-        court_motion=False,
         court_sam=None,
         vit=False,
         vit_model="google/siglip-base-patch16-224",
@@ -972,11 +971,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         use_roi=True,
         track_court=False,
         person_imgsz=None,
-        court_consensus=False,
-        judge_host=None,
-        judge_model=None,
-        usar_juez=False,
-        locator_model=None,
         players_per_side=6,
         sides_in_frame=2,
         court_size="auto",
@@ -996,7 +990,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Si funciona, se usa esa calibracion. Si falla, cae al cal.json manual
     # (si existe) o aborta pidiendo MIRA.
     if (court_model is not None or court_seg_model is not None
-            or court_motion or court_sam is not None or court_consensus):
+            or court_sam is not None):
         auto_cal = None
 
         if court_model is not None:
@@ -1015,41 +1009,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                           qc_path=str(out / "cal_check.jpg"),
                                           court_size=court_size, net_side=net_side)
 
-        # Fallback por MOVIMIENTO: deduce la cancha de donde se mueven las
-        # jugadoras. Robusto en gimnasios multiuso/oblicuos donde la
-        # segmentacion falla. Mismo cal.json y convencion de coordenadas.
-        if auto_cal is None and court_motion:
-            from court_motion_calibration import auto_calibrate_motion
-            print("[•] Intentando auto-calibracion por movimiento (sin entrenar)...")
-            auto_cal = auto_calibrate_motion(video_path,
-                                             vballnet_model=vballnet_model,
-                                             qc_path=str(out / "cal_check.jpg"),
-                                             court_size=court_size,
-                                             net_side=net_side)
-
-        # CONSENSO de 3 etapas (SAM3 + lineas + juez QwenVL): los detectores se
-        # vigilan entre si y el juez VLM arbitra desacuerdos viendo la semilla
-        # de SAM y footage de contexto. El mas robusto del catalogo; con
-        # OLLAMA_API_KEY el juez puede ademas rechazar a AMBOS (falla claro en
-        # vez de emitir cal basura). Pesos: --court-sam si se dio, o se
-        # resuelven solos ($CLARA_SAM3_WEIGHTS / ~/Downloads/sam3.pt).
-        if auto_cal is None and court_consensus:
-            from court_detector import auto_calibrate_consensus
-            print("[•] Intentando auto-calibracion por CONSENSO "
-                  "(SAM3 + lineas + juez)...")
-            auto_cal = auto_calibrate_consensus(
-                video_path, weights=court_sam,
-                judge_host=judge_host, judge_model=judge_model,
-                usar_juez=usar_juez,
-                qc_path=str(out / "cal_check.jpg"),
-                locator_model=locator_model,
-                court_size=court_size, net_side=net_side)
-
         # Fallback por SAM3 SOLO: segmenta el PISO con prompt de texto (ignora
         # las lineas de basket que envenenan a los otros metodos). Lento en
-        # CPU. Mismo cal.json y convencion. (Si quieres SAM vigilado por
-        # lineas+juez, usa --court-consensus.)
-        if auto_cal is None and court_sam is not None and not court_consensus:
+        # CPU. Mismo cal.json y convencion.
+        if auto_cal is None and court_sam is not None:
             from sam_court_calibration import auto_calibrate_sam
             print("[•] Intentando auto-calibracion por SAM3 (sin entrenar)...")
             auto_cal = auto_calibrate_sam(video_path, weights=court_sam,
@@ -1423,24 +1386,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print(f"✗ {e}")
         raise SystemExit(2)
 
-    # (Modo industrial v2.0 retirado de clara.py: la rama estaba rota —referenciaba
-    #  un `args` inexistente en el scope de run()— y sin tests. Para el motor
-    #  multiproceso usa industrial_engine.py directamente; aquí sigue el pipeline
-    #  estándar, que es la ruta de producción.)
-
-    # Inicialización del pipeline asíncrono y paralelo (Fase 3 - Legacy/Async)
+    # Inicialización del pipeline asíncrono y paralelo
     reader = AsyncFrameReader(video_path).start()
     pool = InferencePool()
-    executor = ThreadPoolExecutor(max_workers=3) # +1 para el Juez asíncrono
-    
-    # Juez VLM asíncrono (Fase 4: Gemma 4)
-    judge = None
-    if usar_juez:
-        from court_detector import Gemma4Judge
-        judge = Gemma4Judge(model=judge_model, host=judge_host)
-    
-    current_audit_future = None
-    current_score = cal.get("auto_calibration", {}).get("interior_score", 0.7)
+    executor = ThreadPoolExecutor(max_workers=2)
 
     # ── Invariante de ByteTrack: frames CONSECUTIVOS ──────────────────────
     # El Kalman interno de ByteTrack asocia detecciones por IoU asumiendo que ve
@@ -1519,27 +1468,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 future_vball = executor.submit(vballnet_predictor.update, 
                                                 frame_img, frame_idx)
 
-            # 3. Auditoría Cognitiva (Asíncrona y solo en puntos críticos)
-            if judge and current_audit_future is None and (frame_idx % 1000 == 0 or current_score < 0.45):
-                # Usamos una copia del frame para no bloquear el pipeline
-                current_audit_future = executor.submit(judge.audit_result, 
-                                                        frame_img.copy(), 
-                                                        cal.get("pixel_corners", []), 
-                                                        current_score)
-
             # Recolectar resultados de YOLO
             r = future_yolo.result()[0]
-            
-            # Revisar si terminó una auditoría VLM
-            if current_audit_future and current_audit_future.done():
-                status, razon = current_audit_future.result()
-                if status == "RED":
-                    print(f"\n✗ [BREACH] Gemma 4 rechazó la calibración: {razon}")
-                    # Bloqueo industrial: detenemos el proceso para evitar datos basura
-                    break
-                elif status == "YELLOW":
-                    print(f"\n⚠ [ALERTA] Gemma 4 advierte: {razon}")
-                current_audit_future = None
 
             # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
             # se desplaza poco entre frames — trackear cada 2do frame (reusando
@@ -2631,49 +2561,12 @@ if __name__ == "__main__":
                         "volleyball_analytics) para auto-calibracion por "
                         "segmentacion SIN entrenar. Se usa como fallback si "
                         "--court-model no se da o falla; mismo cal.json.")
-    p.add_argument("--court-motion", action="store_true",
-                   help="Auto-calibracion por MOVIMIENTO (sin entrenar): deduce "
-                        "la cancha de donde se mueven las jugadoras. Robusto en "
-                        "gimnasios multiuso/oblicuos donde --court-seg-model "
-                        "falla. Fallback tras keypoints/segmentacion; mismo "
-                        "cal.json. Usa --vballnet-model si se da como pista extra.")
     p.add_argument("--court-sam", default=None,
                    help="Pesos SAM3 (sam3.pt, gateado de facebook/sam3) para "
                         "auto-calibracion por SEGMENTACION DEL PISO con SAM3. El "
                         "metodo mas robusto en gimnasios multiuso/oblicuos donde "
                         "los demas fallan. Lento en CPU (~3-4 min/frame). Mismo "
                         "cal.json. Se usa como fallback final de la cadena.")
-    p.add_argument("--court-consensus", action="store_true",
-                   help="Auto-calibracion por CONSENSO de 3 etapas: SAM3 + "
-                        "deteccion de lineas + juez VLM via Ollama. Juez "
-                        "LOCAL sin API key: OLLAMA_HOST=http://localhost:11434 "
-                        "(modelo gemma4:e2b); cloud con OLLAMA_API_KEY "
-                        "(qwen3-vl:235b). Los detectores se vigilan entre si "
-                        "y el juez arbitra desacuerdos o rechaza a ambos — "
-                        "nunca emite una cal basura en silencio. Pesos SAM3: "
-                        "--court-sam si se da, o $CLARA_SAM3_WEIGHTS / "
-                        "~/Downloads/sam3.pt. Juez: --judge-host/--judge-model.")
-    p.add_argument("--judge-host", default=None,
-                   help="Host de Ollama para el juez VLM de --court-consensus. "
-                        "http://localhost:11434 = juez LOCAL sin API key "
-                        "(default gemma4:e2b). Default: $OLLAMA_HOST o cloud.")
-    p.add_argument("--judge-model", default=None,
-                   help="Modelo del juez VLM de --court-consensus (default "
-                        "segun host: gemma4:e2b local, qwen3-vl:235b cloud).")
-    p.add_argument("--locator-model", default="nvidia/LocateAnything-3B",
-                   help="Modelo de regresión de coordenadas (NVIDIA Locate Anything). "
-                        "Ruta local o ID de Hugging Face.")
-    p.add_argument("--judge", action="store_true",
-                   help="Activa el juez/validador (OFF por default): la "
-                        "auditoría de la auto-cal durante el run y el árbitro "
-                        "de --court-consensus. Antes venía activado por "
-                        "default, lo que metía el import del stack industrial "
-                        "(court_detector) en TODO run estándar.")
-    p.add_argument("--no-judge", action="store_true",
-                   help="Desactiva el juez/validador VLM de --court-consensus "
-                        "(el consenso decide solo por score). Escape si el "
-                        "juez falla o no hay Ollama disponible. (Desde el "
-                        "cambio de default solo tiene efecto junto a --judge.)")
     p.add_argument("--vit", action="store_true",
                    help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
                         "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
@@ -2854,12 +2747,11 @@ if __name__ == "__main__":
                       f"{_prep['processed_path']}")
             a.video = str(_prep["processed_path"])
     if (a.calibration is None and a.court_model is None and
-            a.court_seg_model is None and not a.court_motion
-            and a.court_sam is None and not a.court_consensus
+            a.court_seg_model is None and a.court_sam is None
             and not (a.calibrate or a.calibrate_only or a.ui)):
         p.error("Se requiere --calibration cal.json, --court-model, "
-                "--court-seg-model, --court-motion, --court-sam, "
-                "--court-consensus, --calibrate (MIRA OpenCV) o --ui (MIRA web)")
+                "--court-seg-model, --court-sam, "
+                "--calibrate (MIRA OpenCV) o --ui (MIRA web)")
     # Resolver los 3 ejes (ruleset/encuadre) con precedencia flag > categoría >
     # default. Falla ruidoso si --category no existe (no caer en 6/12 erróneo).
     try:
@@ -2907,7 +2799,6 @@ if __name__ == "__main__":
             pose_mode=a.pose,
             court_model=a.court_model,
             court_seg_model=a.court_seg_model,
-            court_motion=a.court_motion,
             court_sam=a.court_sam,
             vit=a.vit,
             vit_model=a.vit_model,
@@ -2919,10 +2810,6 @@ if __name__ == "__main__":
             use_roi=not a.no_roi,
             track_court=a.track_court,
             person_imgsz=a.imgsz,
-            court_consensus=a.court_consensus,
-            judge_host=a.judge_host,
-            judge_model=a.judge_model,
-            usar_juez=a.judge and not a.no_judge,
             players_per_side=players_per_side,
             sides_in_frame=sides_in_frame,
             court_size=court_size_sel,
