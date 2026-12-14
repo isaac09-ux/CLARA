@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =============================================================================
+# startup_clara.sh — Runner efimero en VM Spot GCP (NVIDIA L4 + Local SSD NVMe)
+# =============================================================================
+# Flujo:
+#   1. Lee metadatos de instancia (BUCKET, IMAGE_URI, MATCH_ID, DRIVE_PATH,
+#      START_S, END_S, EXTRA_ARGS).
+#   2. Instala trap EXIT: limpia secretos en /dev/shm, sube log y autodestruye VM.
+#   3. Monta Local SSD NVMe en /mnt/scratch.
+#   4. Carga secretos (clara-rclone-conf, clara-gemini-key) solo en /dev/shm.
+#   5. Sincroniza gs://$BUCKET/modelos/ -> /mnt/scratch/modelos/.
+#   6. Checkpoint: si gs://$BUCKET/preproc/${MATCH_ID}_clara.mp4 existe, salta
+#      Drive + NVENC; si no, baja de Drive, respalda en raw/, corre
+#      video_preprocessor.py en GPU (--encoder nvenc), sube checkpoint y borra raw.
+#   7. Ejecuta lucia_pipeline.py en GPU (--device cuda --skip-preprocess) y sube
+#      resultados a gs://$BUCKET/out/${MATCH_ID}/.
+
+LOG_FILE="/var/log/clara_run.log"
+SECRETS_DIR="/dev/shm/clara_secrets"
+SCRATCH="/mnt/scratch"
+META_BASE="http://metadata.google.internal/computeMetadata/v1"
+
+exec > >(tee -a "${LOG_FILE}") 2>&1
+
+log() {
+  printf '[%s] [clara-gcp] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+meta() {
+  local path="$1"
+  curl -fsS -H "Metadata-Flavor: Google" "${META_BASE}/${path}" 2>/dev/null || true
+}
+
+meta_attr() {
+  meta "instance/attributes/$1"
+}
+
+BUCKET="$(meta_attr BUCKET)"
+IMAGE_URI="$(meta_attr IMAGE_URI)"
+MATCH_ID="$(meta_attr MATCH_ID)"
+DRIVE_PATH="$(meta_attr DRIVE_PATH)"
+START_S="$(meta_attr START_S)"
+END_S="$(meta_attr END_S)"
+EXTRA_ARGS="$(meta_attr EXTRA_ARGS)"
+
+VM_NAME="$(meta instance/name)"
+VM_ZONE_FULL="$(meta instance/zone)"
+VM_ZONE="${VM_ZONE_FULL##*/}"
+
+cleanup() {
+  local rc=$?
+  set +e
+  log "Finalizando ejecucion (exit=${rc}). Limpiando secretos y subiendo log..."
+  rm -rf "${SECRETS_DIR}"
+
+  if [[ -n "${BUCKET}" && -n "${MATCH_ID}" && -f "${LOG_FILE}" ]]; then
+    gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/out/${MATCH_ID}/logs/run.log" --quiet || true
+  fi
+
+  if [[ -n "${VM_NAME}" && -n "${VM_ZONE}" ]]; then
+    log "Autodestruyendo VM ${VM_NAME} en zona ${VM_ZONE}..."
+    gcloud compute instances delete "${VM_NAME}" --zone="${VM_ZONE}" --quiet || true
+  fi
+  exit "${rc}"
+}
+trap cleanup EXIT
+
+# 1. Validar metadatos obligatorios
+for req in BUCKET IMAGE_URI MATCH_ID; do
+  if [[ -z "${!req}" ]]; then
+    log "ERROR: falta el metadato obligatorio ${req}."
+    exit 2
+  fi
+done
+
+log "Inicio de corrida: MATCH_ID=${MATCH_ID} BUCKET=${BUCKET} IMAGE=${IMAGE_URI}"
+log "VM=${VM_NAME} ZONE=${VM_ZONE} START_S=${START_S:-none} END_S=${END_S:-none}"
+
+# 2. Formatear y montar Local SSD NVMe en /mnt/scratch
+NVME_DEV="/dev/disk/by-id/google-local-nvme-ssd-0"
+if [[ ! -b "${NVME_DEV}" ]]; then
+  log "ERROR: no se encontro el disco Local SSD NVMe en ${NVME_DEV}."
+  exit 3
+fi
+
+mkdir -p "${SCRATCH}"
+if ! mountpoint -q "${SCRATCH}"; then
+  if ! blkid "${NVME_DEV}" >/dev/null 2>&1; then
+    log "Formateando ${NVME_DEV} como ext4..."
+    mkfs.ext4 -F "${NVME_DEV}"
+  fi
+  mount -o discard,defaults "${NVME_DEV}" "${SCRATCH}"
+  chmod 0777 "${SCRATCH}"
+fi
+
+mkdir -p \
+  "${SCRATCH}/raw" \
+  "${SCRATCH}/preproc" \
+  "${SCRATCH}/out/${MATCH_ID}" \
+  "${SCRATCH}/modelos" \
+  "${SCRATCH}/modelos/panns_data" \
+  "${SCRATCH}/tmp" \
+  "${SCRATCH}/cache/hf" \
+  "${SCRATCH}/cache/torch" \
+  "${SCRATCH}/cache/ultralytics"
+
+# 3. Esperar GPU NVIDIA / Docker listo
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+  log "ERROR: nvidia-smi no disponible en la imagen de VM."
+  exit 4
+fi
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+
+# 4. Cargar secretos en RAM (/dev/shm)
+mkdir -p "${SECRETS_DIR}"
+chmod 0700 "${SECRETS_DIR}"
+
+RCLONE_CONF="${SECRETS_DIR}/rclone.conf"
+if gcloud secrets versions access latest --secret="clara-rclone-conf" > "${RCLONE_CONF}" 2>/dev/null; then
+  chmod 0600 "${RCLONE_CONF}"
+  log "Secreto clara-rclone-conf cargado en /dev/shm."
+else
+  rm -f "${RCLONE_CONF}"
+  log "AVISO: no se pudo leer clara-rclone-conf (solo necesario si no existe checkpoint en preproc/)."
+fi
+
+GEMINI_KEY_FILE="${SECRETS_DIR}/gemini.key"
+GEMINI_API_KEY=""
+if gcloud secrets versions access latest --secret="clara-gemini-key" > "${GEMINI_KEY_FILE}" 2>/dev/null; then
+  chmod 0600 "${GEMINI_KEY_FILE}"
+  GEMINI_API_KEY="$(tr -d '\r\n' < "${GEMINI_KEY_FILE}")"
+  log "Secreto clara-gemini-key cargado en /dev/shm."
+else
+  rm -f "${GEMINI_KEY_FILE}"
+  log "AVISO: no se pudo leer clara-gemini-key (las rutas CV locales siguen funcionando)."
+fi
+
+# 5. Autenticar Docker contra Artifact Registry y descargar imagen
+AR_HOST="${IMAGE_URI%%/*}"
+log "Autenticando Docker contra ${AR_HOST}..."
+gcloud auth configure-docker "${AR_HOST}" --quiet
+log "Descargando imagen ${IMAGE_URI}..."
+docker pull "${IMAGE_URI}"
+
+# 6. Sincronizar pesos y caches de modelos desde GCS al NVMe
+log "Sincronizando gs://${BUCKET}/modelos/ -> ${SCRATCH}/modelos/..."
+gcloud storage rsync -r "gs://${BUCKET}/modelos/" "${SCRATCH}/modelos/" --quiet || \
+  log "AVISO: gs://${BUCKET}/modelos/ vacio o inaccesible; se descargaran pesos faltantes en runtime."
+mkdir -p "${SCRATCH}/modelos/panns_data"
+
+# Construir volumenes y variables exactas esperadas por CLARA (WORKDIR=/app)
+DOCKER_BASE_ARGS=(
+  --rm
+  --gpus all
+  --entrypoint /opt/venv/bin/python
+  -v "${SCRATCH}:${SCRATCH}"
+  -v "${SCRATCH}/modelos:/app/modelos:ro"
+  -v "${SCRATCH}/modelos:/app/models"
+  -v "${SCRATCH}/modelos/panns_data:/root/panns_data"
+  -e "HF_HOME=${SCRATCH}/cache/hf"
+  -e "TORCH_HOME=${SCRATCH}/cache/torch"
+  -e "CLARA_TMP_DIR=${SCRATCH}/tmp"
+  -e "YOLO_CONFIG_DIR=${SCRATCH}/cache/ultralytics"
+)
+
+if [[ -n "${GEMINI_API_KEY}" ]]; then
+  DOCKER_BASE_ARGS+=(-e "GEMINI_API_KEY=${GEMINI_API_KEY}")
+fi
+
+# Montar pesos de raiz (/app/yolo26m.pt, /app/sam3.pt, /app/court_best.pt) si existen en modelos/
+for w in yolo26m.pt sam3.pt court_best.pt; do
+  if [[ -f "${SCRATCH}/modelos/${w}" ]]; then
+    DOCKER_BASE_ARGS+=(-v "${SCRATCH}/modelos/${w}:/app/${w}:ro")
+  fi
+done
+
+# 7. Checkpoint de pre-procesamiento
+PREPROC_GCS="gs://${BUCKET}/preproc/${MATCH_ID}_clara.mp4"
+PREPROC_LOCAL="${SCRATCH}/preproc/${MATCH_ID}_clara.mp4"
+
+if gcloud storage ls "${PREPROC_GCS}" >/dev/null 2>&1; then
+  log "Checkpoint encontrado en ${PREPROC_GCS}; saltando Drive y NVENC."
+  gcloud storage cp "${PREPROC_GCS}" "${PREPROC_LOCAL}" --quiet
+else
+  if [[ -z "${DRIVE_PATH}" ]]; then
+    log "ERROR: no hay checkpoint en ${PREPROC_GCS} y DRIVE_PATH esta vacio."
+    exit 5
+  fi
+  if [[ ! -s "${RCLONE_CONF}" ]]; then
+    log "ERROR: falta clara-rclone-conf para descargar desde Google Drive."
+    exit 6
+  fi
+  if ! command -v rclone >/dev/null 2>&1; then
+    log "Instalando rclone..."
+    apt-get update -qq && apt-get install -y -qq rclone
+  fi
+
+  RAW_LOCAL="${SCRATCH}/raw/${MATCH_ID}.mp4"
+  log "Descargando desde Drive (${DRIVE_PATH}) -> ${RAW_LOCAL}..."
+  rclone copyto --config "${RCLONE_CONF}" --stats=30s --stats-one-line "${DRIVE_PATH}" "${RAW_LOCAL}"
+
+  log "Respaldando raw en gs://${BUCKET}/raw/${MATCH_ID}.mp4..."
+  gcloud storage cp "${RAW_LOCAL}" "gs://${BUCKET}/raw/${MATCH_ID}.mp4" --quiet
+
+  PREPROC_ARGS=(
+    /app/video_preprocessor.py
+    "${RAW_LOCAL}"
+    --encoder nvenc
+    --max-height 1080
+    --no-faststart
+    --timeout 0
+  )
+  if [[ -n "${START_S}" ]]; then
+    PREPROC_ARGS+=(--desde "${START_S}")
+  fi
+  if [[ -n "${END_S}" ]]; then
+    PREPROC_ARGS+=(--hasta "${END_S}")
+  fi
+
+  log "Ejecutando video_preprocessor.py en GPU (NVENC)..."
+  PREPROC_LOG="${SCRATCH}/tmp/preproc_stdout.log"
+  docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${PREPROC_ARGS[@]}" | tee "${PREPROC_LOG}"
+
+  PRODUCED_PATH="$(sed -n 's/^\[preprocessor\] Listo: //p' "${PREPROC_LOG}" | tail -n 1 | tr -d '\r')"
+  if [[ -z "${PRODUCED_PATH}" || ! -f "${PRODUCED_PATH}" ]]; then
+    # Fallback por si el video ya era SDR <=1080p sin recorte o ruta alternativa
+    PRODUCED_PATH="${RAW_LOCAL}"
+  fi
+
+  if [[ "${PRODUCED_PATH}" != "${PREPROC_LOCAL}" ]]; then
+    mv -f "${PRODUCED_PATH}" "${PREPROC_LOCAL}"
+  fi
+
+  log "Subiendo checkpoint a ${PREPROC_GCS}..."
+  gcloud storage cp "${PREPROC_LOCAL}" "${PREPROC_GCS}" --quiet
+
+  log "Liberando espacio NVMe: borrando raw local..."
+  rm -rf "${SCRATCH}/raw/"*
+fi
+
+# 8. Ejecutar lucia_pipeline.py en GPU NVIDIA
+OUT_LOCAL="${SCRATCH}/out/${MATCH_ID}"
+mkdir -p "${OUT_LOCAL}"
+
+LUCIA_ARGS=(
+  /app/lucia_pipeline.py
+  "${PREPROC_LOCAL}"
+  --out "${OUT_LOCAL}"
+  --skip-preprocess
+  --device cuda
+)
+
+if [[ -n "${EXTRA_ARGS}" ]]; then
+  # Permite pasar flags extra desde metadatos (ej. --calibration /mnt/scratch/modelos/cal.json --pose rtmlib)
+  # shellcheck disable=SC2206
+  EXTRA_ARR=( ${EXTRA_ARGS} )
+  LUCIA_ARGS+=("${EXTRA_ARR[@]}")
+fi
+
+log "Ejecutando lucia_pipeline.py: ${LUCIA_ARGS[*]}"
+docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${LUCIA_ARGS[@]}"
+
+# 9. Subir resultados a GCS
+log "Subiendo resultados a gs://${BUCKET}/out/${MATCH_ID}/..."
+gcloud storage rsync -r "${OUT_LOCAL}/" "gs://${BUCKET}/out/${MATCH_ID}/" --quiet
+log "Corrida completada con exito para ${MATCH_ID}."

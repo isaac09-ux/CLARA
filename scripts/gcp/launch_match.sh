@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =============================================================================
+# launch_match.sh — Lanza una VM Spot NVIDIA L4 (g2-standard-8 + Local SSD NVMe)
+# para procesar un partido en CLARA y autodestruirse al terminar.
+# =============================================================================
+# Uso:
+#   BUCKET=mi-bucket-clara ./scripts/gcp/launch_match.sh \
+#     <MATCH_ID> <DRIVE_PATH> [START_S] [END_S] [EXTRA_ARGS]
+#
+# Ejemplo:
+#   BUCKET=clara-scouting-prod ./scripts/gcp/launch_match.sh \
+#     copa_20261010 "gdrive:Volley/20261010_174417.mp4" 300 2100 \
+#     "--mode scouting --pose rtmlib --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx"
+
+if [[ $# -lt 2 ]]; then
+  cat >&2 <<'EOF'
+Uso:
+  BUCKET=<bucket> ./scripts/gcp/launch_match.sh <MATCH_ID> <DRIVE_PATH> [START_S] [END_S] [EXTRA_ARGS]
+
+Variables de entorno configurables:
+  BUCKET          (obligatoria) Bucket GCS para raw/, preproc/, modelos/, out/ y scripts/
+  PROJECT_ID      Proyecto GCP (default: gcloud config get-value project)
+  REGION          Region Artifact Registry (default: us-central1)
+  ZONE            Zona de la VM Spot (default: us-central1-a)
+  REPO            Repositorio Artifact Registry (default: clara-repo)
+  IMAGE_TAG       Tag de imagen Docker (default: latest)
+  IMAGE_FAMILY    Familia de imagen CUDA (default: common-cu124-ubuntu-2204)
+  IMAGE_PROJECT   Proyecto de la imagen CUDA (default: deeplearning-platform-release)
+  MACHINE_TYPE    Tipo de maquina G2 con L4 integrada (default: g2-standard-8)
+  MAX_RUN_DURATION Duracion maxima de seguridad (default: 3h)
+  SERVICE_ACCOUNT Email de Service Account de la VM (opcional; usa default si se omite)
+EOF
+  exit 1
+fi
+
+MATCH_ID="$1"
+DRIVE_PATH="$2"
+START_S="${3:-}"
+END_S="${4:-}"
+EXTRA_ARGS="${5:-}"
+
+BUCKET="${BUCKET:?Define la variable de entorno BUCKET (ej. BUCKET=clara-scouting)}"
+PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"
+if [[ -z "${PROJECT_ID}" ]]; then
+  echo "ERROR: define PROJECT_ID o ejecuta 'gcloud config set project <ID>'." >&2
+  exit 2
+fi
+
+REGION="${REGION:-us-central1}"
+ZONE="${ZONE:-us-central1-a}"
+REPO="${REPO:-clara-repo}"
+IMAGE_TAG="${IMAGE_TAG:-latest}"
+IMAGE_FAMILY="${IMAGE_FAMILY:-common-cu124-ubuntu-2204}"
+IMAGE_PROJECT="${IMAGE_PROJECT:-deeplearning-platform-release}"
+MACHINE_TYPE="${MACHINE_TYPE:-g2-standard-8}"
+MAX_RUN_DURATION="${MAX_RUN_DURATION:-3h}"
+SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-}"
+
+IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/clara:${IMAGE_TAG}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STARTUP_LOCAL="${SCRIPT_DIR}/startup_clara.sh"
+STARTUP_GCS="gs://${BUCKET}/scripts/startup_clara.sh"
+
+# Nombre de instancia valido en GCE (minusculas, digitos y guiones, max 63 chars)
+SAFE_ID="$(printf '%s' "${MATCH_ID}" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-40)"
+VM_NAME="clara-${SAFE_ID}-$(date -u +'%m%d%H%M')"
+
+echo "[launch] Subiendo ${STARTUP_LOCAL} -> ${STARTUP_GCS}..."
+gcloud storage cp "${STARTUP_LOCAL}" "${STARTUP_GCS}" --quiet
+
+# Nota GCP: g2-standard-8 ya incluye 1x NVIDIA L4 integrada (no usar --accelerator).
+GCLOUD_ARGS=(
+  compute instances create "${VM_NAME}"
+  --project="${PROJECT_ID}"
+  --zone="${ZONE}"
+  --machine-type="${MACHINE_TYPE}"
+  --provisioning-model=SPOT
+  --instance-termination-action=DELETE
+  --max-run-duration="${MAX_RUN_DURATION}"
+  --maintenance-policy=TERMINATE
+  --local-ssd=interface=NVME
+  --image-family="${IMAGE_FAMILY}"
+  --image-project="${IMAGE_PROJECT}"
+  --boot-disk-size=100GB
+  --boot-disk-type=pd-balanced
+  --scopes=https://www.googleapis.com/auth/cloud-platform
+  --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}"
+)
+
+if [[ -n "${SERVICE_ACCOUNT}" ]]; then
+  GCLOUD_ARGS+=(--service-account="${SERVICE_ACCOUNT}")
+fi
+
+echo "[launch] Creando VM Spot ${VM_NAME} (${MACHINE_TYPE}, ${ZONE}, imagen=${IMAGE_FAMILY})..."
+gcloud "${GCLOUD_ARGS[@]}"
+
+echo "[launch] VM lanzada."
+echo "  Log en vivo: gcloud compute ssh ${VM_NAME} --zone=${ZONE} --command='tail -f /var/log/clara_run.log'"
+echo "  Log final:   gs://${BUCKET}/out/${MATCH_ID}/logs/run.log"
+echo "  Salida:      gs://${BUCKET}/out/${MATCH_ID}/"
