@@ -592,6 +592,159 @@ class TestPrepareForClara(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+#  Tests: Etapa 4 — >50 GB en GCP (recorte, NVENC, max-height, faststart, timeout)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestGCPBatchPreprocessor(unittest.TestCase):
+    """Cubre las opciones para videos >50 GB en GCP sin depender de GPU/ffmpeg reales."""
+
+    def _run_preprocess(self, orig_info, **kwargs):
+        out_info = {
+            "width": orig_info.get("width", 1920),
+            "height": kwargs.get("max_height") or orig_info.get("height", 1080),
+            "duration": orig_info.get("duration", 600.0),
+            "fps": orig_info.get("fps", 60.0),
+            "codec": "h264",
+            "size_mb": 500.0,
+            "bitrate": 12000000,
+        }
+        mock_proc = mock.MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.stdout = []
+        with mock.patch("video_preprocessor.get_video_info",
+                        side_effect=[orig_info, out_info]), \
+             mock.patch("video_preprocessor.shutil.which",
+                        return_value="/usr/bin/ffmpeg"), \
+             mock.patch("video_preprocessor.shutil.disk_usage",
+                        return_value=mock.MagicMock(free=200 * 1024**3)), \
+             mock.patch("video_preprocessor.subprocess.Popen",
+                        return_value=mock_proc) as mock_popen, \
+             mock.patch.object(Path, "exists", side_effect=[False, True]), \
+             mock.patch.object(Path, "stat",
+                               return_value=mock.MagicMock(st_size=5_000_000)):
+            out = vp.preprocess_video(Path("/fake/match_50gb.mp4"), **kwargs)
+        cmd = mock_popen.call_args[0][0]
+        return out, cmd, mock_proc
+
+    def test_recorte_ss_antes_de_i_y_duracion_exacta(self):
+        info = {"width": 1920, "height": 1080, "duration": 3600.0, "fps": 60.0,
+                "codec": "h264", "size_mb": 50000.0, "bitrate": None, "is_hdr": False}
+        with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=False):
+            out, cmd, _ = self._run_preprocess(info, start_s=300.0, end_s=1200.0)
+        self.assertEqual(out.name, "match_50gb_t300_1200_clara.mp4")
+        self.assertIn("-ss", cmd)
+        self.assertIn("-i", cmd)
+        self.assertLess(cmd.index("-ss"), cmd.index("-i"))
+        self.assertEqual(cmd[cmd.index("-ss") + 1], "300")
+        self.assertIn("-t", cmd)
+        self.assertEqual(cmd[cmd.index("-t") + 1], "900")
+
+    def test_recorte_invalido_lanza_value_error(self):
+        with self.assertRaises(ValueError):
+            vp.preprocess_video(Path("/fake/v.mp4"), start_s=-5)
+        with self.assertRaises(ValueError):
+            vp.preprocess_video(Path("/fake/v.mp4"), start_s=200, end_s=100)
+
+    def test_encoder_auto_usa_h264_nvenc_con_gpu_nvidia(self):
+        info = {"width": 3840, "height": 2160, "duration": 120.0, "fps": 60.0,
+                "codec": "hevc", "size_mb": 2000.0, "bitrate": None, "is_hdr": True}
+        with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=True), \
+             mock.patch("video_preprocessor._ffmpeg_has_nvenc", return_value=True):
+            _, cmd, _ = self._run_preprocess(info, encoder="auto")
+        self.assertIn("h264_nvenc", cmd)
+        self.assertIn("-preset", cmd)
+        self.assertEqual(cmd[cmd.index("-preset") + 1], "p4")
+        self.assertIn("-cq", cmd)
+        self.assertEqual(cmd[cmd.index("-cq") + 1], "20")
+        self.assertIn("-rc", cmd)
+        self.assertEqual(cmd[cmd.index("-rc") + 1], "vbr")
+        self.assertIn("-maxrate", cmd)
+        self.assertIn("-bufsize", cmd)
+        self.assertNotIn("libx264", cmd)
+
+    def test_encoder_auto_fallback_a_libx264_sin_nvenc(self):
+        info = {"width": 3840, "height": 2160, "duration": 120.0, "fps": 60.0,
+                "codec": "hevc", "size_mb": 2000.0, "bitrate": None, "is_hdr": True}
+        with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=True), \
+             mock.patch("video_preprocessor._ffmpeg_has_nvenc", return_value=False):
+            _, cmd, _ = self._run_preprocess(info, encoder="auto")
+        self.assertIn("libx264", cmd)
+        self.assertNotIn("h264_nvenc", cmd)
+
+    def test_max_height_1080_escala_4k_en_una_pasada(self):
+        info = {"width": 3840, "height": 2160, "duration": 60.0, "fps": 60.0,
+                "codec": "h264", "size_mb": 1000.0, "bitrate": None, "is_hdr": False}
+        self.assertEqual(vp._preprocess_reasons(info, max_height=1080), ["escala"])
+        self.assertEqual(vp._build_filter_chain(info, max_height=1080), "scale=-2:1080")
+        with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=False):
+            _, cmd, _ = self._run_preprocess(info, max_height=1080)
+        self.assertIn("-vf", cmd)
+        self.assertEqual(cmd[cmd.index("-vf") + 1], "scale=-2:1080")
+
+    def test_no_faststart_y_timeout_cero(self):
+        info = {"width": 3840, "height": 2160, "duration": 3600.0, "fps": 60.0,
+                "codec": "hevc", "size_mb": 50000.0, "bitrate": None, "is_hdr": True}
+        with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=False):
+            _, cmd, mock_proc = self._run_preprocess(
+                info, faststart=False, timeout_s=0
+            )
+        self.assertNotIn("-movflags", cmd)
+        self.assertNotIn("+faststart", cmd)
+        mock_proc.wait.assert_called_once_with(timeout=None)
+
+    def test_check_disk_space_aborta_en_critico_o_strict(self):
+        with mock.patch("video_preprocessor.shutil.disk_usage",
+                        return_value=mock.MagicMock(free=40 * 1024**3)):
+            # Crítico: 40 GB libres < 50 GB entrada → RuntimeError aunque strict_disk=False
+            with self.assertRaises(RuntimeError):
+                vp._check_disk_space(Path("/fake/big.mp4"), 50 * 1024.0, strict_disk=False)
+        with mock.patch("video_preprocessor.shutil.disk_usage",
+                        return_value=mock.MagicMock(free=70 * 1024**3)):
+            # 70 GB libres >= 50 GB pero < 100 GB (2x): pasa sin strict, aborta con strict
+            vp._check_disk_space(Path("/fake/big.mp4"), 50 * 1024.0, strict_disk=False)
+            with self.assertRaises(RuntimeError):
+                vp._check_disk_space(Path("/fake/big.mp4"), 50 * 1024.0, strict_disk=True)
+
+    @mock.patch("video_preprocessor.preprocess_video")
+    @mock.patch("video_preprocessor.get_video_info")
+    def test_prepare_for_clara_propaga_desde_hasta_y_max_height(
+        self, mock_get_info, mock_preprocess
+    ):
+        orig = {"width": 3840, "height": 2160, "duration": 1800.0, "fps": 60.0,
+                "codec": "h264", "size_mb": 20000.0, "bitrate": None, "is_hdr": False}
+        out_info = {"width": 1920, "height": 1080, "duration": 600.0, "fps": 60.0,
+                    "codec": "h264", "size_mb": 1000.0, "bitrate": None, "is_hdr": False}
+        mock_get_info.side_effect = [orig, out_info]
+        mock_preprocess.return_value = Path("/fake/4k_t100_700_clara.mp4")
+
+        res = vp.prepare_for_clara(
+            Path("/fake/4k.mp4"), start_s=100.0, end_s=700.0,
+            max_height=1080, encoder="nvenc", faststart=False, timeout_s=0,
+        )
+        mock_preprocess.assert_called_once_with(
+            Path("/fake/4k.mp4"),
+            start_s=100.0, end_s=700.0, max_height=1080,
+            encoder="nvenc", faststart=False, timeout_s=0, strict_disk=False,
+        )
+        self.assertTrue(res["was_processed"])
+        self.assertEqual(res["imgsz"], 640)
+
+    def test_cli_argparser_flags_gcp(self):
+        args = vp._build_argparser().parse_args([
+            "partido.mp4", "--desde", "120", "--hasta", "1800",
+            "--encoder", "nvenc", "--max-height", "1080",
+            "--no-faststart", "--timeout", "0", "--strict-disk",
+        ])
+        self.assertEqual(args.start_s, 120.0)
+        self.assertEqual(args.end_s, 1800.0)
+        self.assertEqual(args.encoder, "nvenc")
+        self.assertEqual(args.max_height, 1080)
+        self.assertTrue(args.no_faststart)
+        self.assertEqual(args.timeout_s, 0)
+        self.assertTrue(args.strict_disk)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 #  Test de integración con ffprobe real (si está instalado y hay video)
 # ═══════════════════════════════════════════════════════════════════════════════
 

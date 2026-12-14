@@ -19,6 +19,7 @@ Uso principal:
     # result = {"processed_path": Path(...), "imgsz": 1280, "was_processed": True}
 """
 
+import argparse
 import json
 import logging
 import shutil
@@ -31,8 +32,10 @@ logger = logging.getLogger("clara.preprocessor")
 # ── Constantes ────────────────────────────────────────────────────────────────
 _FALLBACK_FPS = 30.0
 _DURATION_TOLERANCE_S = 0.5
-_MIN_FREE_SPACE_RATIO = 2.0   # advertir si el disco libre es < 2x el tamaño original
+_MIN_FREE_SPACE_RATIO = 2.0   # advertir si el disco libre es < 2x el tamaño esperado
 _CLARA_SUFFIX = "_clara.mp4"
+_DEFAULT_TIMEOUT_S = 7200
+_VALID_ENCODERS = ("auto", "nvenc", "cpu")
 
 # Tonemap HDR→SDR (BT.2020/PQ o HLG → BT.709 8-bit). hable conserva sombras y
 # no quema los ventanales del gimnasio; desat=0 evita lavar los uniformes.
@@ -202,42 +205,191 @@ def get_video_info(video_path: Path) -> dict:
 #  DETECCIÓN DE NECESIDAD DE PRE-PROCESAMIENTO
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _preprocess_reasons(info: dict, target_width: int = 3840) -> list:
+def _preprocess_reasons(
+    info: dict,
+    target_width: int = 3840,
+    max_height: int | None = None,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> list:
     """Motivos (lista de str) por los que un video debe pre-procesarse.
 
     Vacía = el video entra directo al pipeline. Motivos posibles:
       - "hdr": transferencia HDR (PQ/HLG) — OpenCV lo decodifica lavado.
-      - "escala": ancho mayor al límite del pipeline (4K).
+      - "escala": ancho mayor al límite del pipeline (4K) o alto > max_height.
+      - "recorte": se pidió recortar un tramo (--desde / --hasta).
     """
     reasons = []
     if info.get("is_hdr"):
         reasons.append("hdr")
     width = info.get("width")
+    height = info.get("height")
+    needs_scale = False
     if width is None:
         logger.warning("No se pudo determinar el ancho del video; asumiendo "
                        "que NO necesita escalado.")
     elif width > target_width:
+        needs_scale = True
+    if max_height is not None and height is not None and height > max_height:
+        needs_scale = True
+    if needs_scale:
         reasons.append("escala")
+    if start_s is not None or end_s is not None:
+        reasons.append("recorte")
     return reasons
 
 
-def needs_preprocessing(video_path: Path) -> bool:
+def needs_preprocessing(
+    video_path: Path,
+    target_width: int = 3840,
+    max_height: int | None = None,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> bool:
     """Determina si el video requiere pre-proceso antes de la inferencia
-    (>4K de ancho, o HDR que hay que tonemapear a SDR)."""
-    return bool(_preprocess_reasons(get_video_info(video_path)))
+    (>4K de ancho, >max_height, recorte o HDR que hay que tonemapear a SDR)."""
+    return bool(
+        _preprocess_reasons(
+            get_video_info(video_path),
+            target_width=target_width,
+            max_height=max_height,
+            start_s=start_s,
+            end_s=end_s,
+        )
+    )
 
 
-def _build_filter_chain(info: dict, target_width: int = 3840) -> str:
-    """Cadena -vf según los motivos: tonemap HDR→SDR y/o escalado a 4K.
-    Devuelve "" si el video no necesita nada (pura, testeable sin ffmpeg)."""
-    reasons = _preprocess_reasons(info, target_width)
+def _build_filter_chain(
+    info: dict,
+    target_width: int = 3840,
+    max_height: int | None = None,
+) -> str:
+    """Cadena -vf según los motivos: tonemap HDR→SDR y/o escalado.
+    Devuelve "" si el video no necesita filtros (pura, testeable sin ffmpeg)."""
+    reasons = _preprocess_reasons(info, target_width=target_width, max_height=max_height)
     parts = []
     if "hdr" in reasons:
         parts.append(_HDR_TONEMAP_FILTER)
     if "escala" in reasons:
-        # height=-2: ffmpeg calcula la altura a múltiplo de 2 (libx264)
-        parts.append(f"scale={target_width}:-2")
+        width = info.get("width")
+        height = info.get("height")
+        if max_height is not None and height is not None and height > max_height:
+            scaled_w = (width * max_height / height) if width else 0
+            if not width or scaled_w <= target_width:
+                # width=-2: ffmpeg calcula el ancho a múltiplo de 2
+                parts.append(f"scale=-2:{max_height}")
+            else:
+                parts.append(f"scale={target_width}:-2")
+        else:
+            # height=-2: ffmpeg calcula la altura a múltiplo de 2 (libx264/nvenc)
+            parts.append(f"scale={target_width}:-2")
     return ",".join(parts)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  DETECCIÓN DE ENCODER (NVIDIA NVENC vs CPU libx264)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _has_nvidia_cuda() -> bool:
+    """True si hay GPU NVIDIA CUDA disponible (best-effort, nunca lanza)."""
+    try:
+        import torch
+        if torch.cuda.is_available() and not getattr(torch.version, "hip", None):
+            return True
+    except Exception:
+        pass
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            r = subprocess.run(
+                [nvidia_smi, "-L"], capture_output=True, text=True, timeout=5
+            )
+            if r.returncode == 0 and "GPU " in (r.stdout or ""):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _ffmpeg_has_nvenc(ffmpeg_bin: str) -> bool:
+    """True si el binario ffmpeg soporta h264_nvenc."""
+    try:
+        r = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return r.returncode == 0 and "h264_nvenc" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def _resolve_video_encoder(encoder: str, ffmpeg_bin: str) -> str:
+    """Resuelve el codec de video ('h264_nvenc' o 'libx264') con fallback seguro."""
+    mode = (encoder or "auto").strip().lower()
+    if mode not in _VALID_ENCODERS:
+        raise ValueError(
+            f"encoder inválido: {encoder!r} (usa uno de {_VALID_ENCODERS})"
+        )
+    if mode == "cpu":
+        return "libx264"
+    if mode == "nvenc":
+        if not _ffmpeg_has_nvenc(ffmpeg_bin):
+            raise RuntimeError(
+                "Se pidió --encoder nvenc, pero ffmpeg no tiene soporte para h264_nvenc."
+            )
+        return "h264_nvenc"
+    # mode == "auto"
+    if _has_nvidia_cuda() and _ffmpeg_has_nvenc(ffmpeg_bin):
+        return "h264_nvenc"
+    return "libx264"
+
+
+def _build_ffmpeg_cmd(
+    ffmpeg_bin: str,
+    video_path: Path,
+    output_path: Path,
+    vf_chain: str,
+    codec: str,
+    crf: int = 18,
+    preset: str = "fast",
+    start_s: float | None = None,
+    end_s: float | None = None,
+    faststart: bool = True,
+    output_height: int | None = None,
+) -> list[str]:
+    """Construye el comando ffmpeg completo (puro, testeable sin ejecutar)."""
+    cmd = [ffmpeg_bin, "-y", "-v", "error"]
+    # -ss ANTES de -i para fast-seek sin decodificar desde t=0 (clave en >50 GB)
+    if start_s is not None and start_s > 0:
+        cmd += ["-ss", f"{start_s:g}"]
+    cmd += ["-i", str(video_path)]
+    if end_s is not None:
+        clip_dur = end_s - (start_s or 0.0)
+        cmd += ["-t", f"{clip_dur:g}"]
+    if vf_chain:
+        cmd += ["-vf", vf_chain]
+    if codec == "h264_nvenc":
+        # Tope de bitrate sensato según resolución para controlar peso en nube
+        if output_height is not None and output_height <= 1080:
+            maxrate, bufsize = "12M", "24M"
+        else:
+            maxrate, bufsize = "25M", "50M"
+        cmd += [
+            "-c:v", "h264_nvenc",
+            "-preset", "p4",
+            "-rc", "vbr",
+            "-cq", "20",
+            "-b:v", "0",
+            "-maxrate", maxrate,
+            "-bufsize", bufsize,
+        ]
+    else:
+        cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset]
+    cmd += ["-c:a", "aac", "-b:a", "128k"]
+    if faststart:
+        cmd += ["-movflags", "+faststart"]
+    cmd += ["-progress", "pipe:1", "-nostats", str(output_path)]
+    return cmd
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -272,50 +424,88 @@ def preprocess_video(
     target_width: int = 3840,
     crf: int = 18,
     preset: str = "fast",
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    max_height: int | None = None,
+    encoder: str = "auto",
+    faststart: bool = True,
+    timeout_s: int | None = _DEFAULT_TIMEOUT_S,
+    strict_disk: bool = False,
 ) -> Path:
-    """Corrige un video para el pipeline con UNA pasada de ffmpeg: tonemap
-    HDR→SDR si es HDR, y/o escalado a target_width si excede 4K.
+    """Corrige un video para el pipeline con UNA pasada de ffmpeg: recorte
+    opcional (--desde/--hasta), tonemap HDR→SDR y/o escalado.
 
-    El archivo de salida se guarda como {nombre_original}_clara.mp4 en el mismo
-    directorio. Si ya existe un archivo procesado con la misma duración (dentro
-    de 0.5 s), se salta el re-proceso.
+    El archivo de salida se guarda como {nombre_original}_clara.mp4 (o con
+    sufijo de tramo si hay recorte) en el mismo directorio. Si ya existe un
+    archivo procesado con la misma duración esperada (dentro de 0.5 s), se
+    salta el re-proceso.
 
     Args:
         video_path: Ruta al video original.
-        target_width: Ancho objetivo en píxeles (default 3840 = 4K).
+        target_width: Ancho máximo objetivo en píxeles (default 3840 = 4K).
         crf: Constant Rate Factor para libx264 (default 18, visually lossless).
         preset: Preset de velocidad de libx264 (default 'fast').
+        start_s: Segundo inicial para recorte previo (-ss antes de -i).
+        end_s: Segundo final para recorte previo.
+        max_height: Alto máximo opcional (ej. 1080 para bajar 4K→1080p).
+        encoder: 'auto' (NVENC si hay NVIDIA + soporte, si no libx264),
+                 'nvenc' o 'cpu'.
+        faststart: Si True añade -movflags +faststart (False evita doble
+                   escritura en corridas batch con archivos >50 GB).
+        timeout_s: Timeout en segundos para ffmpeg (None o 0 = sin límite).
+        strict_disk: Si True aborta si el espacio libre es < 2x el tamaño esperado.
 
     Returns:
         Path al archivo procesado (_clara.mp4).
 
     Raises:
-        RuntimeError: si ffmpeg falla y no hay fallback posible.
+        ValueError: si los parámetros de recorte o encoder son inválidos.
+        RuntimeError: si ffmpeg falla, falta espacio crítico o no hay fallback.
     """
+    if start_s is not None and start_s < 0:
+        raise ValueError(f"start_s debe ser >= 0 (recibido: {start_s})")
+    if end_s is not None and end_s <= 0:
+        raise ValueError(f"end_s debe ser > 0 (recibido: {end_s})")
+    if start_s is not None and end_s is not None and end_s <= start_s:
+        raise ValueError(f"end_s ({end_s}) debe ser mayor que start_s ({start_s})")
+
     video_path = Path(video_path)
     info = get_video_info(video_path)
     original_duration = info.get("duration")
-    original_width = info.get("width", 0)
+
+    # Duración esperada del tramo de salida (para progreso y skip de caché)
+    if start_s is not None or end_s is not None:
+        t0 = start_s or 0.0
+        t1 = end_s if end_s is not None else original_duration
+        expected_duration = max(0.0, t1 - t0) if t1 is not None else None
+    else:
+        expected_duration = original_duration
 
     # ── Nombre de salida ──────────────────────────────────────────────────
     stem = video_path.stem  # nombre sin extensión
-    output_path = video_path.with_name(f"{stem}_clara.mp4")
+    if start_s is not None or end_s is not None:
+        s_tag = f"{start_s:g}" if start_s is not None else "0"
+        e_tag = f"{end_s:g}" if end_s is not None else "end"
+        output_path = video_path.with_name(f"{stem}_t{s_tag}_{e_tag}_clara.mp4")
+    else:
+        output_path = video_path.with_name(f"{stem}_clara.mp4")
 
-    # ── Skip si ya existe y tiene la misma duración ───────────────────────
+    # ── Skip si ya existe y tiene la misma duración esperada ──────────────
     if output_path.exists():
         try:
             existing_info = get_video_info(output_path)
             existing_duration = existing_info.get("duration")
             if (
-                original_duration is not None
+                expected_duration is not None
                 and existing_duration is not None
-                and abs(original_duration - existing_duration) <= _DURATION_TOLERANCE_S
+                and abs(expected_duration - existing_duration) <= _DURATION_TOLERANCE_S
             ):
                 logger.warning(
                     "⚠ [preprocessor] %s ya existe con la misma duración "
-                    "(orig %.1fs, exist %.1fs). Saltando re-proceso.",
+                    "(esp %.1fs, exist %.1fs). Saltando re-proceso.",
                     output_path.name,
-                    original_duration,
+                    expected_duration,
                     existing_duration,
                 )
                 return output_path
@@ -326,21 +516,37 @@ def preprocess_video(
                 output_path.name,
             )
 
-    # ── Verificar espacio en disco ────────────────────────────────────────
-    if info.get("size_mb") is not None:
-        _check_disk_space(video_path, info["size_mb"])
-
-    # ── Cadena de filtros según lo que el video necesite ──────────────────
+    # ── Motivos y cadena de filtros ───────────────────────────────────────
     orig_w = info.get("width", 1920)
     orig_h = info.get("height", 1080)
-    vf_chain = _build_filter_chain(info, target_width)
-    if not vf_chain:
+    reasons = _preprocess_reasons(
+        info,
+        target_width=target_width,
+        max_height=max_height,
+        start_s=start_s,
+        end_s=end_s,
+    )
+    if not reasons:
         logger.info(
-            "[preprocessor] El video ya es SDR y ≤ %d px de ancho. "
-            "No necesita pre-proceso.",
-            target_width,
+            "[preprocessor] El video ya es SDR y dentro de los límites. "
+            "No necesita pre-proceso."
         )
         return video_path  # devolver el original; no necesita _clara.mp4
+
+    vf_chain = _build_filter_chain(
+        info, target_width=target_width, max_height=max_height
+    )
+
+    # ── Verificar espacio en disco ────────────────────────────────────────
+    if info.get("size_mb") is not None:
+        est_size_mb = info["size_mb"]
+        if (
+            original_duration
+            and expected_duration is not None
+            and expected_duration < original_duration
+        ):
+            est_size_mb = info["size_mb"] * (expected_duration / original_duration)
+        _check_disk_space(video_path, est_size_mb, strict_disk=strict_disk)
 
     # ── Comando ffmpeg ────────────────────────────────────────────────────
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -352,36 +558,37 @@ def preprocess_video(
             "  macOS:   brew install ffmpeg"
         )
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",                           # sobrescribir si existe
-        "-v", "error",                  # solo errores a stderr (va fusionado)
-        "-i", str(video_path),
-        "-vf", vf_chain,
-        "-c:v", "libx264",
-        "-crf", str(crf),
-        "-preset", preset,
-        "-c:a", "aac",                  # audio AAC (compatible universalmente)
-        "-b:a", "128k",
-        "-movflags", "+faststart",      # optimiza para streaming/web
-        "-progress", "pipe:1",          # progreso parseable por stdout
-        "-nostats",                     # no imprimir estadísticas duplicadas
-        str(output_path),
-    ]
+    codec = _resolve_video_encoder(encoder, ffmpeg_bin)
+    out_h = min(orig_h, max_height) if (max_height and orig_h) else orig_h
+    cmd = _build_ffmpeg_cmd(
+        ffmpeg_bin=ffmpeg_bin,
+        video_path=video_path,
+        output_path=output_path,
+        vf_chain=vf_chain,
+        codec=codec,
+        crf=crf,
+        preset=preset,
+        start_s=start_s,
+        end_s=end_s,
+        faststart=faststart,
+        output_height=out_h,
+    )
 
     logger.info(
-        "🎬 [preprocessor] Pre-proceso (%s): %dx%d %s (CRF=%d, preset=%s).\n"
+        "🎬 [preprocessor] Pre-proceso (%s): %dx%d %s (codec=%s, faststart=%s).\n"
         "    Origen:  %s\n    Destino: %s",
-        " + ".join(_preprocess_reasons(info, target_width)),
+        " + ".join(reasons),
         orig_w,
         orig_h,
         f"[{info.get('color_transfer') or info.get('pix_fmt') or '?'}]"
         if info.get("is_hdr") else "",
-        crf,
-        preset,
+        codec,
+        faststart,
         video_path.name,
         output_path.name,
     )
+
+    wait_timeout = None if (timeout_s is None or timeout_s <= 0) else timeout_s
 
     try:
         # stderr FUSIONADO a stdout: con stderr=PIPE sin drenar, ffmpeg se
@@ -409,8 +616,8 @@ def preprocess_video(
                     time_us = int(line.split("=")[1])
                 except ValueError:
                     continue
-                if original_duration and original_duration > 0:
-                    pct = min(100, (time_us / 1_000_000) / original_duration * 100)
+                if expected_duration and expected_duration > 0:
+                    pct = min(100, (time_us / 1_000_000) / expected_duration * 100)
                     if int(pct) != last_pct:
                         last_pct = int(pct)
                         sys.stdout.write(
@@ -418,7 +625,7 @@ def preprocess_video(
                         )
                         sys.stdout.flush()
 
-        process.wait(timeout=7200)  # timeout de 2 horas para videos largos
+        process.wait(timeout=wait_timeout)
 
         # Limpiar línea de progreso
         if last_pct >= 0:
@@ -463,40 +670,72 @@ def preprocess_video(
         )
 
 
-def _check_disk_space(video_path: Path, size_mb: float) -> None:
-    """Advierte si el disco tiene menos de 2x el tamaño del video original."""
+def _check_disk_space(
+    video_path: Path, size_mb: float, strict_disk: bool = False
+) -> None:
+    """Verifica espacio libre antes de transcodificar.
+
+    Aborta con RuntimeError si el espacio libre es críticamente menor al tamaño
+    de entrada (free < size_mb), o si strict_disk=True y free < 2x size_mb.
+    En otro caso bajo (< 2x), emite una advertencia.
+    """
     try:
         disk_usage = shutil.disk_usage(video_path.parent)
-        free_mb = disk_usage.free / (1024 * 1024)
-        needed_mb = size_mb * _MIN_FREE_SPACE_RATIO
-        if free_mb < needed_mb:
-            logger.warning(
-                "⚠ [preprocessor] ESPACIO BAJO EN DISCO: %.0f MB libres, "
-                "se necesitan ~%.0f MB (%.1fx el tamaño del video original "
-                "de %.0f MB). El procesamiento puede fallar si se llena el disco.",
-                free_mb,
-                needed_mb,
-                _MIN_FREE_SPACE_RATIO,
-                size_mb,
-            )
     except Exception:
-        # No bloqueante: si no podemos verificar el disco, seguimos
-        pass
+        # No bloqueante: si no podemos consultar el disco, seguimos
+        return
+    free_mb = disk_usage.free / (1024 * 1024)
+    needed_mb = size_mb * _MIN_FREE_SPACE_RATIO
+    if free_mb < size_mb or (strict_disk and free_mb < needed_mb):
+        raise RuntimeError(
+            f"ESPACIO INSUFICIENTE EN DISCO en {video_path.parent}: "
+            f"{free_mb:.0f} MB libres vs {size_mb:.0f} MB estimados "
+            f"(recomendado {needed_mb:.0f} MB). Libera espacio, recorta con "
+            f"--desde/--hasta o baja resolución con --max-height."
+        )
+    if free_mb < needed_mb:
+        logger.warning(
+            "⚠ [preprocessor] ESPACIO BAJO EN DISCO: %.0f MB libres, "
+            "se necesitan ~%.0f MB (%.1fx el tamaño estimado de %.0f MB). "
+            "El procesamiento puede fallar si se llena el disco.",
+            free_mb,
+            needed_mb,
+            _MIN_FREE_SPACE_RATIO,
+            size_mb,
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  FUNCIÓN PRINCIPAL — orquestación del pre-procesamiento
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def prepare_for_clara(video_path: Path, skip_preprocess: bool = False) -> dict:
+def prepare_for_clara(
+    video_path: Path,
+    skip_preprocess: bool = False,
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    max_height: int | None = None,
+    encoder: str = "auto",
+    faststart: bool = True,
+    timeout_s: int | None = _DEFAULT_TIMEOUT_S,
+    strict_disk: bool = False,
+) -> dict:
     """Función principal de pre-procesamiento para CLARA.
 
-    Detecta la resolución del video, lo escala si es necesario, y devuelve
-    la ruta procesada junto con el imgsz óptimo para YOLO.
+    Detecta la resolución/HDR del video, aplica recorte/tonemap/escala si es
+    necesario, y devuelve la ruta procesada junto con el imgsz óptimo para YOLO.
 
     Args:
         video_path: Ruta al video original.
-        skip_preprocess: Si True, no escala el video aunque lo necesite.
+        skip_preprocess: Si True, no pre-procesa el video aunque lo necesite.
+        start_s: Segundo inicial opcional para recorte previo.
+        end_s: Segundo final opcional para recorte previo.
+        max_height: Alto máximo opcional (ej. 1080).
+        encoder: 'auto' | 'nvenc' | 'cpu'.
+        faststart: Si False omite -movflags +faststart (batch en nube).
+        timeout_s: Timeout en segundos (0 o None = sin límite).
+        strict_disk: Si True exige 2x espacio libre en disco.
 
     Returns:
         dict con:
@@ -535,7 +774,12 @@ def prepare_for_clara(video_path: Path, skip_preprocess: bool = False) -> dict:
     processed_path = video_path
     was_processed = False
 
-    reasons = _preprocess_reasons(info)
+    reasons = _preprocess_reasons(
+        info,
+        max_height=max_height,
+        start_s=start_s,
+        end_s=end_s,
+    )
     if skip_preprocess:
         logger.info("[preprocessor] --skip-preprocess activo: se omite el pre-proceso.")
         if "hdr" in reasons:
@@ -552,7 +796,16 @@ def prepare_for_clara(video_path: Path, skip_preprocess: bool = False) -> dict:
             " + ".join(reasons),
         )
         try:
-            processed_path = preprocess_video(video_path)
+            processed_path = preprocess_video(
+                video_path,
+                start_s=start_s,
+                end_s=end_s,
+                max_height=max_height,
+                encoder=encoder,
+                faststart=faststart,
+                timeout_s=timeout_s,
+                strict_disk=strict_disk,
+            )
             was_processed = (processed_path != video_path)
             if was_processed:
                 # Recalcular imgsz después del escalado
@@ -585,3 +838,53 @@ def prepare_for_clara(video_path: Path, skip_preprocess: bool = False) -> dict:
         "was_processed": was_processed,
         "original_info": info,
     }
+
+
+def _build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="video_preprocessor.py",
+        description="Aduana de video CLARA (recorte, HDR→SDR, escala, NVENC).",
+    )
+    p.add_argument("video", help="Ruta al video de entrada.")
+    p.add_argument("--desde", type=float, default=None, dest="start_s",
+                   help="Segundo inicial para recortar (-ss antes de -i).")
+    p.add_argument("--hasta", type=float, default=None, dest="end_s",
+                   help="Segundo final del recorte.")
+    p.add_argument("--encoder", choices=list(_VALID_ENCODERS), default="auto",
+                   help="Encoder de video: auto (NVENC si hay NVIDIA), nvenc o cpu.")
+    p.add_argument("--max-height", type=int, default=None, dest="max_height",
+                   help="Alto máximo de salida (ej. 1080 para bajar 4K a 1080p).")
+    p.add_argument("--target-width", type=int, default=3840, dest="target_width",
+                   help="Ancho máximo de salida (default: 3840).")
+    p.add_argument("--no-faststart", action="store_true",
+                   help="Omite -movflags +faststart (evita doble escritura en >50 GB).")
+    p.add_argument("--timeout", type=int, default=_DEFAULT_TIMEOUT_S, dest="timeout_s",
+                   help="Timeout en segundos para ffmpeg (0 = sin límite).")
+    p.add_argument("--strict-disk", action="store_true",
+                   help="Aborta si el espacio libre es < 2x el tamaño estimado.")
+    p.add_argument("--crf", type=int, default=18, help="CRF para libx264 (default 18).")
+    p.add_argument("--preset", default="fast", help="Preset para libx264 (default fast).")
+    return p
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    args = _build_argparser().parse_args()
+    out = preprocess_video(
+        Path(args.video),
+        target_width=args.target_width,
+        crf=args.crf,
+        preset=args.preset,
+        start_s=args.start_s,
+        end_s=args.end_s,
+        max_height=args.max_height,
+        encoder=args.encoder,
+        faststart=not args.no_faststart,
+        timeout_s=args.timeout_s,
+        strict_disk=args.strict_disk,
+    )
+    print(f"[preprocessor] Listo: {out}")
+
+
+if __name__ == "__main__":
+    main()
