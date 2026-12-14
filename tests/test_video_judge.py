@@ -81,7 +81,7 @@ class TestValidarDictamen(unittest.TestCase):
         self.assertNotIn("visibility", v)
 
     def test_prompt_v3_pregunta_toque_de_juego(self):
-        self.assertEqual(vj.PROMPT_VERSION, "v3")
+        self.assertEqual(vj.PROMPT_VERSION, "v4")
         self.assertIn("TOQUE DE JUEGO", vj.PROMPT)
         self.assertIn("botes pre-saque", vj.PROMPT)
         self.assertIn("visibility", vj.PROMPT)

@@ -100,6 +100,7 @@ mira/public/clara/
 data/videos/
 mira/dev.log
 mira/dev.err
+mira/.clara-session.json
 
 # 2026-08-01: candados de la noche-fabrica
 data/rosters/

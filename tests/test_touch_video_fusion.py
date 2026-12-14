@@ -467,8 +467,8 @@ class TestSeleccionVentanas(unittest.TestCase):
         import video_judge as vj
         _, p60 = vj.seleccionar_ventanas(self._enriched(60.0), 0, 5, 60.0)
         _, p120 = vj.seleccionar_ventanas(self._enriched(120.0), 0, 5, 120.0)
-        self.assertEqual(p60["ventana_f"], 90)      # ceil(1.5*60): criterio v2
-        self.assertEqual(p120["ventana_f"], 180)    # a 120fps la exclusión
+        self.assertEqual(p60["ventana_f"], 150)     # ceil(2.5*60): CLIP_S=5s
+        self.assertEqual(p120["ventana_f"], 300)    # a 120fps la exclusión
         self.assertEqual(p120["sep_min_f"], 480)    # sigue igualando al clip
 
     def test_exclusion_iguala_al_clip_a_120fps(self):

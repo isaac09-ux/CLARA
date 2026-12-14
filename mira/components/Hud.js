@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Calibrator from "./Calibrator";
 import VideoFrames from "./VideoFrames";
+import CoachZones from "./CoachZones";
 
 // Pestañas del HUD — la primera es la activa por defecto.
 // El `sub` se muestra en la cabecera como subtítulo de la marca.
@@ -17,12 +18,18 @@ const TABS = [
     label: "Video / Frames",
     sub: "Extractor de frames · CLARA",
   },
+  {
+    id: "zones",
+    label: "Revisar zonas",
+    sub: "Revisión del coach · CLARA",
+  },
 ];
 
 export default function Hud() {
   const [tab, setTab] = useState(TABS[0].id);
   // Frame que el extractor de video manda al calibrador.
   const [pendingFrame, setPendingFrame] = useState(null);
+  const [zonesVisited, setZonesVisited] = useState(false);
 
   const active = TABS.find((t) => t.id === tab) || TABS[0];
 
@@ -47,7 +54,7 @@ export default function Hud() {
           <button
             key={t.id}
             className={"nav-btn" + (tab === t.id ? " active" : "")}
-            onClick={() => setTab(t.id)}
+            onClick={() => { setTab(t.id); if (t.id === "zones") setZonesVisited(true); }}
             aria-current={tab === t.id ? "page" : undefined}
           >
             {t.label}
@@ -64,6 +71,9 @@ export default function Hud() {
           />
         )}
         {tab === "video" && <VideoFrames onUseFrame={handleUseFrame} />}
+        {zonesVisited && <div hidden={tab !== "zones"}>
+          <CoachZones active={tab === "zones"} />
+        </div>}
       </div>
 
       <style jsx>{`

@@ -68,10 +68,10 @@ describe("Calibrator — estado inicial", () => {
 
   test("muestra las 4 esquinas con la primera marcada como 'siguiente'", () => {
     render(<Calibrator />);
-    expect(screen.getByText("Cercana izquierda")).toBeInTheDocument();
-    expect(screen.getByText("Cercana derecha")).toBeInTheDocument();
-    expect(screen.getByText("Lejana derecha")).toBeInTheDocument();
-    expect(screen.getByText("Lejana izquierda")).toBeInTheDocument();
+    expect(screen.getByText("Fondo IZQ ∩ banda cercana (abajo-izq)")).toBeInTheDocument();
+    expect(screen.getByText("Fondo DER ∩ banda cercana (abajo-der)")).toBeInTheDocument();
+    expect(screen.getByText("Fondo DER ∩ banda lejana (arriba-der)")).toBeInTheDocument();
+    expect(screen.getByText("Fondo IZQ ∩ banda lejana (arriba-izq)")).toBeInTheDocument();
     expect(screen.getByText(/← marca este/)).toBeInTheDocument();
   });
 
@@ -92,27 +92,27 @@ describe("Calibrator — estado inicial", () => {
 describe("Calibrator — puntos de referencia flexibles", () => {
   test("cancha completa ofrece puntos internos además de las esquinas", () => {
     render(<Calibrator />);
-    expect(screen.getByText("Central ∩ banda izq.")).toBeInTheDocument();
-    expect(screen.getByText("Central ∩ banda der.")).toBeInTheDocument();
-    expect(screen.getByText("Ataque (cerca) ∩ banda izq.")).toBeInTheDocument();
-    expect(screen.getByText("Medio fondo lejano")).toBeInTheDocument();
+    expect(screen.getByText("RED (central) ∩ banda cercana")).toBeInTheDocument();
+    expect(screen.getByText("RED (central) ∩ banda lejana")).toBeInTheDocument();
+    expect(screen.getByText("Ataque IZQ ∩ banda cercana")).toBeInTheDocument();
+    expect(screen.getByText("Medio del fondo IZQ")).toBeInTheDocument();
   });
 
   test("cambiar a media cancha cambia el catálogo de puntos", () => {
     render(<Calibrator />);
     // En completa existe la línea central; en media no.
-    expect(screen.getByText("Central ∩ banda izq.")).toBeInTheDocument();
+    expect(screen.getByText("RED (central) ∩ banda cercana")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Media 9×9/i }));
-    expect(screen.queryByText("Central ∩ banda izq.")).not.toBeInTheDocument();
+    expect(screen.queryByText("RED (central) ∩ banda cercana")).not.toBeInTheDocument();
     expect(screen.getByText("Medio de la red")).toBeInTheDocument();
   });
 
   test("seleccionar un punto en la lista lo marca como 'siguiente'", () => {
     render(<Calibrator />);
     // Por defecto la esquina cercana izquierda es la seleccionada.
-    fireEvent.click(screen.getByText("Lejana derecha"));
+    fireEvent.click(screen.getByText("Fondo DER ∩ banda lejana (arriba-der)"));
     // Esa fila ahora muestra el indicador de "marca este".
-    const row = screen.getByText("Lejana derecha").closest("li");
+    const row = screen.getByText("Fondo DER ∩ banda lejana (arriba-der)").closest("li");
     expect(row).toHaveClass("sel");
   });
 });

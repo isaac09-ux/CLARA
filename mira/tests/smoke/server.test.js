@@ -37,8 +37,11 @@ async function waitFor(url, timeoutMs = 30000) {
 }
 
 beforeAll(async () => {
-  server = spawn("node_modules/.bin/next", ["start", "-p", String(PORT)], {
+  const isWin = process.platform === "win32";
+  const nextBin = path.join(ROOT, "node_modules", ".bin", isWin ? "next.cmd" : "next");
+  server = spawn(nextBin, ["start", "-p", String(PORT)], {
     cwd: ROOT,
+    shell: isWin,
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, NODE_ENV: "production" },
   });
@@ -69,7 +72,7 @@ describe("smoke E2E: next start sirve la página principal", () => {
     expect(html).toMatch(/MIRA/);
     expect(html).toMatch(/Calibrador de cancha/);
     expect(html).toMatch(/Carga un frame del video/);
-    expect(html).toMatch(/Cercana izquierda/);
+    expect(html).toMatch(/Fondo IZQ ∩ banda cercana/);
     // Botón de exportar debe venir disabled (sin esquinas marcadas)
     expect(html).toMatch(/Exportar cal\.json/);
   });

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLARA · Zonas para el coach</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#0a0a0f;color:#f0ede3}
+*{box-sizing:border-box}body{max-width:1100px;margin:auto;padding:24px}h1{margin:6px 0;font-size:28px}
+p{color:#b8c6b9;line-height:1.5}button,.file{font:inherit;color:inherit;background:#26362a;border:1px solid #58715c;border-radius:10px;padding:11px 15px;cursor:pointer}
+button:hover,.file:hover{background:#354d3b}button:focus-visible,.file:focus-within{outline:3px solid #f0c86c;outline-offset:3px}
+button:disabled{opacity:.4;cursor:default}.primary{background:#f0006c;color:white;border-color:#f0006c;font-weight:700}
+header,.toolbar,.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:24px}
+.layout{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(270px,1fr);gap:24px}video{display:block;width:100%;background:#050906;border-radius:14px;max-height:62vh}
+.card{border:1px solid #344939;border-radius:16px;padding:18px;background:#18231b}.toolbar{margin:14px 0}.file{display:inline-block}.file input{position:absolute;width:1px;height:1px;opacity:0}
+.court{max-width:300px;margin:14px auto}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:3px}.zone{min-height:43px;border-radius:4px;background:#35573c}
+.zone.proposed{outline:2px dashed #f0c86c;outline-offset:-4px}.zone.selected{background:#b4df95;color:#13220f;font-weight:800;outline:3px solid white;outline-offset:-4px}
+.net{text-align:center;border-top:3px solid #f4ede1;border-bottom:3px solid #f4ede1;margin:6px 0;font-size:12px;padding:3px}.side{text-align:center;font-size:13px;color:#b8c6b9;margin:5px}
+#proposal{font-size:19px;color:#edf4e8}#feedback{min-height:24px;color:#f0c86c}.small{font-size:13px}#progress{color:#b4df95}select{font:inherit;padding:10px;border-radius:8px;background:#26362a;color:white;border:1px solid #58715c}
+@media(max-width:720px){body{padding:14px}.layout{grid-template-columns:1fr}video{max-height:40vh}.court{max-width:280px}.zone{min-height:42px}}
+</style>
+<header><div><span class="small">CLARA · TU PARTIDO</span><h1>Ver, confirmar y seguir</h1></div>
+<div class="toolbar"><button id="download">Guardar revisión</button><label class="file">Recuperar revisión<input id="import" type="file" accept="application/json,.json"></label></div></header>
+<p>CLARA propone dónde estaba la jugadora al contacto. Mira el video y confirma, o toca otro cuadro. Puedes dejar cualquier momento para después.</p><p id="preview" class="small"></p>
+<div class="layout"><section>
+<video id="video" controls playsinline preload="metadata"></video>
+<div class="toolbar"><label class="file">Elegir video<input id="videoFile" type="file" accept="video/*"></label><button id="replay">Ver jugada</button><button id="slower">Velocidad: normal</button></div>
+<p id="videoHint" class="small"></p>
+<div class="card"><strong id="moment"></strong><p id="player"></p><p id="proposal"></p><p id="decision" class="small"></p></div>
+<div class="toolbar"><label for="filter">Mostrar</label><select id="filter"><option value="pending">Pendientes</option><option value="all">Todos</option></select><button id="prev">Anterior</button><button id="next">Siguiente</button></div>
+<p id="progress" aria-live="polite"></p><p id="feedback" role="status"></p><p id="storage" class="small"></p>
+</section><section class="card">
+<strong>Ubicación de la jugadora</strong><p class="small">A y B son las dos mitades de la cancha. Cada cuadro muestra su zona de scouting.</p>
+<div id="court" class="court"></div>
+<p id="selected" class="small"></p>
+<div class="actions"><button id="confirm" class="primary">Confirmar y seguir</button><button id="later">Después</button><button id="reject">No hubo contacto</button><button id="undo">Quitar revisión</button></div>
+<p class="small">El borde amarillo marca la propuesta. Tu selección aparece en verde claro. Las zonas 7, 8 y 9 distinguen la profundidad; también conservamos las seis zonas habituales.</p>
+</section></div>
+<script id="coach-data" type="application/json">__COACH_DATA__</script>
+<script>
+'use strict';
+const data=JSON.parse(document.getElementById('coach-data').textContent);
+const $=id=>document.getElementById(id), video=$('video');
+const videoOffset=data.video_time_offset_s??0;
+const key='clara-coach-zones-v1:'+data.source_sha256+(videoOffset?':offset:'+videoOffset:'');
+const zone6={1:1,2:2,3:3,4:4,5:5,6:6,7:5,8:6,9:1};
+const validZones=new Set((data.half_court?['A']:['A','B']).flatMap(side=>Object.keys(zone6).map(z=>side+z)));
+const eventIds=new Set(data.events.map(e=>e.id));
+let reviews={}, currentId=data.events[0]?.id??null, selected=null, stopAt=null, objectUrl=null;
+function validate(bundle){
+ if(bundle.version!==1||bundle.scope!==data.scope||bundle.source_sha256!==data.source_sha256||!Array.isArray(bundle.reviews))throw Error('Esa revisión pertenece a otro archivo o tiene un formato distinto.');
+ if((bundle.video_time_offset_s??0)!==videoOffset)throw Error('Esa revisión corresponde a otro inicio dentro del video.');
+ const out={};
+ for(const r of bundle.reviews){
+  if(!eventIds.has(r.event_id)||Object.hasOwn(out,r.event_id)||!['confirmed','corrected','not_contact'].includes(r.status))throw Error('La revisión contiene momentos o estados inválidos.');
+  if(r.status!=='not_contact'&&!validZones.has(r.zone9))throw Error('La revisión contiene una zona inválida.');
+  const e=data.events.find(e=>e.id===r.event_id);
+  if(r.status==='confirmed'&&r.zone9!==e.proposed?.zone9)throw Error('La confirmación no coincide con la propuesta.');
+  out[r.event_id]={event_id:r.event_id,status:r.status,zone9:r.status==='not_contact'?null:r.zone9,zone6:r.status==='not_contact'?null:r.zone9[0]+zone6[r.zone9[1]]};
+ }
+ return out;
+}
+function bundle(){return {version:1,scope:data.scope,source_sha256:data.source_sha256,source_run_id:data.source_run_id,video:data.video,video_time_offset_s:videoOffset,reviews:Object.values(reviews)};}
+function save(){try{localStorage.setItem(key,JSON.stringify(bundle()));$('storage').textContent='Guardado en este navegador. Usa “Guardar revisión” para conservar un archivo.';}catch{ $('storage').textContent='Este navegador no pudo guardar los cambios. Usa “Guardar revisión” antes de cerrar.';}}
+try{const raw=localStorage.getItem(key);if(raw)reviews=validate(JSON.parse(raw));}catch{$('storage').textContent='No se pudo recuperar el guardado del navegador. Puedes recuperar tu archivo de revisión.';}
+function pool(){return data.events.filter(e=>$('filter').value==='all'||!reviews[e.id]);}
+function current(){return data.events.find(e=>e.id===currentId);}
+function time(t){return Math.floor(t/60)+':'+(t%60).toFixed(1).padStart(4,'0');}
+function drawCourt(){
+ $('court').replaceChildren();
+ const halves=data.half_court?[['A',[[4,3,2],[7,8,9],[5,6,1]]]]:[['A',[[5,6,1],[7,8,9],[4,3,2]]],['B',[[2,3,4],[9,8,7],[1,6,5]]]];
+ if(data.half_court){const net=document.createElement('div');net.className='net';net.textContent='RED';$('court').append(net);}
+ for(const [side,rows] of halves){
+  const label=document.createElement('div');label.className='side';label.textContent='Lado '+side;$('court').append(label);
+  const grid=document.createElement('div');grid.className='grid';
+  for(const n of rows.flat()){const z=side+n,b=document.createElement('button');b.type='button';b.className='zone';b.dataset.zone=z;b.textContent=n;b.setAttribute('aria-label','Lado '+side+', zona '+n);b.onclick=()=>{selected=z;paint();};grid.append(b);}
+  $('court').append(grid);
+  if(!data.half_court&&side==='A'){const net=document.createElement('div');net.className='net';net.textContent='RED';$('court').append(net);}
+ }
+}
+function paint(){
+ const e=current();
+ document.querySelectorAll('.zone').forEach(b=>{b.classList.toggle('proposed',b.dataset.zone===e?.proposed?.zone9);b.classList.toggle('selected',b.dataset.zone===selected);b.setAttribute('aria-pressed',String(b.dataset.zone===selected));b.disabled=!e;});
+ $('selected').textContent=selected?'Seleccionaste '+selected+' · zona habitual '+zone6[selected[1]]:'Toca un cuadro si puedes ubicar a la jugadora.';
+ $('confirm').disabled=!e||!selected;
+}
+function show(id){
+ const candidates=pool();currentId=candidates.some(e=>e.id===id)?id:(candidates[0]?.id??null);
+ const e=current(),r=e?reviews[e.id]:null;
+ selected=r?.zone9??e?.proposed?.zone9??null;
+ $('moment').textContent=e?'Momento '+(data.events.indexOf(e)+1)+' de '+data.events.length+' · '+time(e.time_s):data.events.length?'Terminaste los pendientes':'Todavía no hay contactos para revisar';
+ $('player').textContent=e?(e.player_number!=null?'Jugadora #'+e.player_number:'Jugadora sin identificar'+(e.track_id!=null?' · etiqueta del video '+e.track_id:'')):'';
+ $('proposal').textContent=e?(e.proposed?'Propuesta: '+e.proposed.zone9+' · zona habitual '+e.proposed.zone6[1]:'Sin propuesta de ubicación'):'Puedes guardar tu revisión o volver a mostrar todos los momentos.';
+ $('decision').textContent=r?(r.status==='not_contact'?'Marcaste que no hubo contacto.':'Tu revisión: '+r.zone9):e?'Pendiente de tu revisión.':'';
+ $('progress').textContent=Object.keys(reviews).length+' revisados · '+(data.events.length-Object.keys(reviews).length)+' pendientes';
+ for(const id of ['replay','later','reject','undo'])$(id).disabled=!e||(id==='undo'&&!r);
+ const i=candidates.findIndex(v=>v.id===currentId);$('prev').disabled=i<=0;$('next').disabled=i<0||i>=candidates.length-1;
+ paint();if(e&&video.readyState>=1){video.pause();video.currentTime=Math.max(0,e.time_s-1.5);stopAt=null;}
+}
+function navigate(delta){const list=pool(),i=list.findIndex(e=>e.id===currentId);show(list[i+delta]?.id??currentId);}
+function finish(status){
+ const e=current();if(!e)return;
+ if(video.readyState<1){$('feedback').textContent='Primero elige el video para revisar este momento.';return;}
+ if(e.time_s>=video.duration){$('feedback').textContent='Ese momento queda fuera del video seleccionado. Elige el mismo clip del análisis.';return;}
+ if(status!=='not_contact'&&!selected)return;
+ const next=pool().find(e2=>e2.frame>e.frame||(e2.frame===e.frame&&e2.source_index>e.source_index));
+ reviews[e.id]={event_id:e.id,status,zone9:status==='not_contact'?null:selected,zone6:status==='not_contact'?null:selected[0]+zone6[selected[1]]};
+ save();$('feedback').textContent='Revisión guardada.';show(next?.id??null);
+}
+$('confirm').onclick=()=>finish(selected===current()?.proposed?.zone9?'confirmed':'corrected');
+$('reject').onclick=()=>finish('not_contact');
+$('later').onclick=()=>{navigate(1);$('feedback').textContent='Queda pendiente; puedes volver cuando quieras.';};
+$('undo').onclick=()=>{const id=currentId;delete reviews[id];save();show(id);};
+$('prev').onclick=()=>navigate(-1);$('next').onclick=()=>navigate(1);$('filter').onchange=()=>show(currentId);
+$('replay').onclick=()=>{const e=current();if(!e)return;if(video.readyState<1){$('feedback').textContent='Elige el video del partido.';return;}video.currentTime=Math.max(0,e.time_s-1.5);stopAt=e.time_s+1.5;video.play().catch(()=>$('feedback').textContent='Pulsa reproducir en el video.');};
+video.addEventListener('timeupdate',()=>{if(stopAt!==null&&video.currentTime>=stopAt){video.pause();stopAt=null;}});
+window.addEventListener('message',event=>{if(event.origin===window.location.origin&&event.data?.type==='clara-coach-pause'){video.pause();stopAt=null;}});
+video.addEventListener('loadedmetadata',()=>{if(data.events.some(e=>e.time_s>=video.duration))$('feedback').textContent='Hay momentos fuera de la duración del video. Elige el mismo clip usado para el análisis.';show(currentId);});
+video.addEventListener('error',()=>{$('feedback').textContent='No se pudo abrir el video. Pulsa “Elegir video” y selecciona el clip analizado.';});
+$('slower').onclick=()=>{video.playbackRate=video.playbackRate===1?.5:1;$('slower').textContent='Velocidad: '+(video.playbackRate===1?'normal':'lenta');};
+$('videoFile').onchange=event=>{const file=event.target.files[0];if(!file)return;video.pause();stopAt=null;if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=URL.createObjectURL(file);video.src=objectUrl;$('videoHint').textContent='Video seleccionado: '+file.name;};
+$('download').onclick=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(bundle(),null,2)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='revision_zonas_'+data.source_sha256.slice(0,8)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);$('feedback').textContent='Revisión descargada. Conserva ese archivo para recuperarla después.';};
+$('import').onchange=async event=>{const file=event.target.files[0];if(!file)return;try{const imported=validate(JSON.parse(await file.text()));reviews=imported;save();show(null);$('feedback').textContent='Revisión recuperada.';}catch(error){$('feedback').textContent=error.message;}event.target.value='';};
+drawCourt();show(currentId);
+if(data.preview_seconds)$('preview').textContent='Prueba con los primeros '+data.preview_seconds+' segundos de un partido real. Las marcas del video son propuestas de CLARA.';
+if(data.analysis_window_s)$('preview').textContent='Propuestas disponibles de '+time(data.analysis_window_s[0])+' a '+time(data.analysis_window_s[1])+'. Puedes recorrer el video completo.';
+$('videoHint').textContent='Selecciona el mismo clip analizado: '+(data.video||'video del scouting')+'.';
+if(data.video_url)video.src=data.video_url;
+if(data.video_url)$('videoHint').textContent='Video del partido cargado. Usa “Ver jugada” para ir al momento seleccionado.';
+</script>
+</html>

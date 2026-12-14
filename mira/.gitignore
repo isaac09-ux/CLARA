@@ -5,3 +5,4 @@
 *.log
 .env*.local
 .vercel
+.clara-session.json

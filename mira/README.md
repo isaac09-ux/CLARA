@@ -1,5 +1,13 @@
 # MIRA
 
+**Prueba local nueva: Revisar zonas.** La pestaña combina propuestas de CLARA
+con correcciones del coach sobre el video. También está disponible en `/zonas`.
+CLARA prepara el HTML en `public/clara/coach-zones.html`, siguiendo el mismo
+puente local que los frames del calibrador. La revisión guarda las seis zonas
+habituales y las nueve de scouting. Consulta la [guía del prototipo](../docs/coach_zones.md).
+Los archivos de cada partido son locales; esta pestaña no implica publicación
+del video en Vercel.
+
 **Interfaz del sistema de analítica de Las Chispas.**
 
 CLARA *ve* — procesa el video. MIRA es por donde **tú** miras hacia CLARA: la

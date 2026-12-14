@@ -31,7 +31,7 @@ describe("Hud — barra de navegación y pestañas", () => {
     render(<Hud />);
     expect(screen.getByText(/Calibrador de cancha · CLARA/i)).toBeInTheDocument();
     expect(screen.getByText(/Carga un frame del video/i)).toBeInTheDocument();
-    expect(screen.getByText(/Cercana izquierda/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Fondo IZQ ∩ banda cercana/i).length).toBeGreaterThan(0);
   });
 
   test("cambiar a 'Video / Frames' muestra el dropzone de video", () => {
@@ -40,7 +40,7 @@ describe("Hud — barra de navegación y pestañas", () => {
     expect(screen.getByText(/Carga un video/i)).toBeInTheDocument();
     expect(screen.getByText(/Extractor de frames · CLARA/i)).toBeInTheDocument();
     // Y el calibrador ya no debe estar visible
-    expect(screen.queryByText(/Cercana izquierda/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Fondo IZQ ∩ banda cercana/i)).not.toBeInTheDocument();
   });
 
   test("la pestaña activa se marca con aria-current=page", () => {

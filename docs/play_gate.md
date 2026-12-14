@@ -93,8 +93,10 @@ aguas abajo cambia; sólo cambia de dónde sale la decisión PLAY/NO-PLAY:
 El ecosistema [openvolley](https://github.com/openvolley) (ovml/ovmlpy/ovva) gira
 en torno al estándar de scouting **DataVolley** (`.dvw`). No es un detector mejor
 que el nuestro; su valor es que, si LUCÍA exportara los rallies/toques al formato
-DataVolley, las herramientas de análisis/visualización de openvolley funcionarían
-sobre datos de CLARA sin más. `play_segments[]` + los `touches[]` de
+DataVolley, las herramientas de análisis/visualización de openvolley podrían
+consumir esos datos tras validar su semántica y compatibilidad. `play_segments[]` + los `touches[]` de
 `touch_machine` (con dorsal vía `--identify`) son la materia prima natural para
 ese exportador. Pendiente, prioridad baja — se documenta aquí para no perder el
-hilo.
+hilo. La [investigación de integración](openvolley_integration.md) detalla el
+mapeo actual, los campos pendientes y la validación necesaria; todavía no hay
+un exportador `.dvw` implementado.
