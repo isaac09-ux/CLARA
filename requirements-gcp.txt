@@ -12,8 +12,8 @@ opencv-python-headless>=4.8.0
 numpy>=1.26,<2
 
 # ONNX Runtime con CUDAExecutionProvider (CUDA 12.x + cuDNN 9) para VballNet y RTMPose.
-# Pineado a 1.20.1: 1.21+ exige CUDA 12.8+ y 1.27+ cambio default PyPI a CUDA 13.0.
-onnxruntime-gpu==1.20.1
+# Pineado a 1.20.2: 1.21+ exige CUDA 12.8+ y 1.27+ cambio default PyPI a CUDA 13.0.
+onnxruntime-gpu==1.20.2
 rtmlib>=0.0.13
 
 # Identificación por dorsal (PARSeq-small + GLM-OCR)

@@ -36,7 +36,7 @@ COPY requirements-gcp.txt /app/requirements-gcp.txt
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r /app/requirements-gcp.txt \
     && pip uninstall -y onnxruntime \
-    && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.20.1 \
+    && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.20.2 \
     && python -c "import os, pathlib, subprocess, onnxruntime as ort; \
 eps = ort.get_available_providers(); \
 print('ORT providers:', eps); \
