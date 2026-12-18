@@ -29,8 +29,26 @@ ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /app
 
 COPY requirements-gcp.txt /app/requirements-gcp.txt
+# rtmlib declara `onnxruntime` (CPU) como dependencia y pisa a onnxruntime-gpu en
+# el mismo site-packages/onnxruntime/. Se desinstala el CPU y se reinstala GPU
+# sin deps, y luego verificamos en build-time (sin GPU de host en Cloud Build)
+# que CUDAExecutionProvider existe y las libs CUDA/cuDNN del contenedor resuelven.
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r /app/requirements-gcp.txt
+    && pip install --no-cache-dir -r /app/requirements-gcp.txt \
+    && pip uninstall -y onnxruntime \
+    && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.20.1 \
+    && python -c "import os, pathlib, subprocess, onnxruntime as ort; \
+eps = ort.get_available_providers(); \
+print('ORT providers:', eps); \
+assert 'CUDAExecutionProvider' in eps, f'CUDAExecutionProvider ausente: {eps}'; \
+capi = pathlib.Path(ort.__file__).resolve().parent / 'capi'; \
+so = capi / 'libonnxruntime_providers_cuda.so'; \
+assert so.is_file(), f'Falta {so}'; \
+env = dict(os.environ, LD_LIBRARY_PATH=str(capi) + ':' + os.environ.get('LD_LIBRARY_PATH', '')); \
+out = subprocess.check_output(['ldd', str(so)], text=True, env=env); \
+print(out); \
+missing = [ln.strip() for ln in out.splitlines() if 'not found' in ln and not any(h in ln for h in ('libcuda.so', 'libnvidia-'))]; \
+assert not missing, f'Libs CUDA/cuDNN faltantes en imagen: {missing}'"
 
 COPY src/ /app/src/
 COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/

@@ -963,6 +963,25 @@ def signature_params(ball_detector, vballnet_threshold, stride,
     return p
 
 
+def _track_reliability(n_samples, t_span, fps, stride):
+    """Fiabilidad del track normalizada por duración y tasa de muestreo.
+
+    En el régimen histórico (stride=5 @ 30fps = 6 samples/s), 50 samples ≈ 8.3s
+    ('alta') y 25 samples ≈ 4.2s ('media'). Con stride=1 @ 60fps (60 samples/s)
+    exigimos tanto el mínimo de samples escalado como la duración real para no
+    inflar fragmentos sub-segundo a 'alta'.
+    """
+    eff_rate = (float(fps) / max(int(stride), 1)) if fps and fps > 0 else 6.0
+    dur_s = float(t_span) + (1.0 / eff_rate)
+    min_alta = max(50, int(round(8.0 * eff_rate)))
+    min_media = max(25, int(round(4.0 * eff_rate)))
+    if n_samples >= min_alta and dur_s >= 8.0:
+        return "alta"
+    if n_samples >= min_media and dur_s >= 4.0:
+        return "media"
+    return "baja"
+
+
 # ============================================================
 #  PIPELINE PRINCIPAL
 # ============================================================
@@ -975,6 +994,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_threshold=0.5,
         vballnet_cache=True,
         pose_mode="none",
+        pose_quality="balanced",
         court_model=None,
         court_seg_model=None,
         court_sam=None,
@@ -998,7 +1018,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         birdseye=False,
         audio=False,
         visual_qc=None,
-        allow_uncalibrated=False):
+        allow_uncalibrated=False,
+        annotate=True):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1198,7 +1219,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     else:
         print(f"│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
     print(f"│ Balón: {ball_detector}")
-    print(f"│ Pose:  {pose_mode}")
+    print(f"│ Pose:  {pose_mode}" + (f" ({pose_quality})" if pose_mode != "none" else ""))
     print(f"│ Stride: {stride}")
     print(f"└──────────────────────────────────────────\n")
 
@@ -1237,7 +1258,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         try:
             from pose_rtmlib import PoseEstimator
             pose_dev, pose_backend = device_utils.rtmlib_device_backend()
-            pose_estimator = PoseEstimator(mode="balanced",
+            pose_estimator = PoseEstimator(mode=pose_quality,
                                            device=pose_dev, backend=pose_backend)
         except ImportError:
             print("⚠ rtmlib no disponible. pip install rtmlib")
@@ -1424,7 +1445,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     "[run] rtmlib sin versión (ni __version__ ni metadata) "
                     "— pose sin identidad estable, no se acepta")
             registro.modelo("pose", nombre="RTMPose (rtmlib)",
-                            version=_rtm_v, mode="balanced")
+                            version=_rtm_v, mode=pose_quality)
         else:
             registro.modelo("pose", habilitado=False)
 
@@ -1811,10 +1832,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     regime_fragment_lens = [len(s) for s in raw_tracks.values()]
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
-    (out / "raw_tracks.json").write_text(json.dumps(
-        {str(tid): [{k: v for k, v in samp.items() if k != "vit_emb"}
-                    for samp in s]
-         for tid, s in raw_tracks.items()}, indent=2))
+    # Streaming directo a disco (sin construir un string gigante en RAM) y JSON
+    # compacto en corridas grandes (p.ej. stride=1 @ 60fps → >50k samples).
+    _n_raw_samples = sum(len(s) for s in raw_tracks.values())
+    _raw_payload = {
+        str(tid): [{k: v for k, v in samp.items() if k != "vit_emb"}
+                   for samp in s]
+        for tid, s in raw_tracks.items()
+    }
+    with open(out / "raw_tracks.json", "w", encoding="utf-8") as _rf:
+        if _n_raw_samples > 50_000:
+            json.dump(_raw_payload, _rf, separators=(",", ":"))
+        else:
+            json.dump(_raw_payload, _rf, indent=2)
+    del _raw_payload
     # Oclusiones de voleibol (red, bloqueos) pasan facil de 1.5 s y la jugadora
     # se mueve mas de 2.5 m durante una larga. Barrido sobre raw_tracks.json de
     # test.mp4: 3s/4m deja 14 tracks (6 jugadoras reales), 5s/6m baja a 8 SIN
@@ -2085,6 +2116,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "expected_tracks": expected_tracks,
         "ball_detector": ball_detector,
         "pose_mode": pose_mode,
+        "pose_quality": (pose_quality if pose_estimator else None),
         "identify": bool(identifier),
         "id_engine": (id_engine if identifier else None),
         "id_engines_active": (identifier.engines if identifier else None),
@@ -2190,9 +2222,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         team = (teams.get(tid) or side) if team_sep >= 0.15 else side
         emb = track_emb.get(tid)
         # Fiabilidad del track: distingue una jugadora bien seguida de un
-        # fragmento corto, para que el coach sepa de cuales datos fiarse.
-        reliability = ("alta" if len(samples) >= 50 else
-                       "media" if len(samples) >= 25 else "baja")
+        # fragmento corto (normalizado por duración y tasa de muestreo).
+        reliability = _track_reliability(len(samples), t_span, fps, stride)
         metrics["tracks"].append({
             "id": tid, "samples": len(samples),
             "seconds_tracked": round(t_span, 1),
@@ -2279,8 +2310,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             save_pose_sample(video_path, filtered,
                               out / "pose_sample.png")
 
-    with open(out / "scouting_data.json", "w") as f:
-        json.dump(metrics, f, indent=2)
+    _compact_scouting = sum(len(ss) for ss in filtered.values()) > 50_000
+    with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
+        if _compact_scouting:
+            json.dump(metrics, f, separators=(",", ":"))
+        else:
+            json.dump(metrics, f, indent=2)
 
     # ── Eventos por AUDIO (opt-in --audio): silbatos (rallies) + golpes al balón ──
     # Inmune a la resolución (jugadoras a 38px). Adjunta whistles/hits/rallies al
@@ -2292,8 +2327,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             ev = audio_events.analyze(video_path, fps=metrics.get("fps"))
             ev["rallies"] = audio_events.rallies_from_whistles(ev.get("whistles") or [])
             metrics["audio_events"] = ev
-            with open(out / "scouting_data.json", "w") as f:
-                json.dump(metrics, f, indent=2)
+            with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
+                if _compact_scouting:
+                    json.dump(metrics, f, separators=(",", ":"))
+                else:
+                    json.dump(metrics, f, indent=2)
             print(f"│ Audio: {len(ev.get('whistles') or [])} silbatos, "
                   f"{len(ev.get('hits') or [])} golpes, "
                   f"{len(ev.get('rallies') or [])} rallies")
@@ -2316,10 +2354,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # calculó, usando sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink. Pura
     # visualización: NO afecta el scouting_data.json (es un output extra que el coach
     # puede ver). annotate_video es defensiva: si supervision falla, el análisis no
-    # se ve afectado.
-    import detections_adapter
-    detections_adapter.annotate_video(
-        video_path, raw_tracks, ball_track, str(out / "annotated.mp4"))
+    # se ve afectado. Con --no-annotate se omite (útil en partidos 40min @ 60fps).
+    if annotate:
+        import detections_adapter
+        detections_adapter.annotate_video(
+            video_path, raw_tracks, ball_track, str(out / "annotated.mp4"))
+    else:
+        print("[supervision] video anotado omitido (--no-annotate)")
 
     quality_label = ("EXCELENTE" if score >= 80 else
                      "BUENO" if score >= 60 else
@@ -2614,23 +2655,15 @@ def save_pose_sample(video_path, filtered_tracks, path):
     except ImportError:
         return
 
-    best_frame_idx = None
-    best_count = 0
-    for tid, samples in filtered_tracks.items():
-        for s in samples:
-            if "pose" in s:
-                fi = s["frame"]
-                count = sum(1 for tid2, samples2 in filtered_tracks.items()
-                           for s2 in samples2
-                           if s2["frame"] == fi and "pose" in s2)
-                if count > best_count:
-                    best_count = count
-                    best_frame_idx = fi
-                if best_count >= 6:
-                    break
-
-    if best_frame_idx is None:
+    frame_counts = Counter(
+        s["frame"]
+        for samples in filtered_tracks.values()
+        for s in samples
+        if "pose" in s
+    )
+    if not frame_counts:
         return
+    best_frame_idx, _ = frame_counts.most_common(1)[0]
 
     cap = cv2.VideoCapture(video_path)
     try:
@@ -2765,6 +2798,12 @@ if __name__ == "__main__":
     p.add_argument("--pose", choices=["none", "rtmlib"], default="none",
                    help="Keypoints por jugadora: rtmlib (RTMPose, 17 pts COCO) "
                         "o none (default, solo bounding boxes)")
+    p.add_argument("--pose-mode",
+                   choices=["lightweight", "balanced", "performance"],
+                   default="balanced",
+                   help="Calidad del modelo RTMPose: lightweight (rtmpose-s), "
+                        "balanced (rtmpose-m 256x192, default) o performance "
+                        "(rtmpose-x 384x288, máxima precisión en GPU)")
     p.add_argument("--identify", action="store_true",
                    help="Identifica a cada jugadora por su número de jersey: "
                         "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "
@@ -2841,6 +2880,9 @@ if __name__ == "__main__":
                    help="Detecta eventos por audio: silbatos (rallies) + golpes "
                         "al balón (onsets). Inmune a la resolución; requiere "
                         "ffmpeg + panns_inference/librosa. Se adjunta al scouting.")
+    p.add_argument("--no-annotate", action="store_true",
+                   help="Omite la escritura de annotated.mp4 (ahorra re-codificación "
+                        "CPU en partidos completos 60fps).")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -2928,6 +2970,7 @@ if __name__ == "__main__":
             vballnet_threshold=a.vballnet_threshold,
             vballnet_cache=not a.no_vballnet_cache,
             pose_mode=a.pose,
+            pose_quality=a.pose_mode,
             court_model=a.court_model,
             court_seg_model=a.court_seg_model,
             court_sam=a.court_sam,
@@ -2949,7 +2992,8 @@ if __name__ == "__main__":
             ball_physics_gate=not a.no_ball_gate,
             birdseye=a.birdseye,
             audio=a.audio,
-            visual_qc={"true": True, "false": False}.get(a.visual_qc))
+            visual_qc={"true": True, "false": False}.get(a.visual_qc),
+            annotate=not a.no_annotate)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

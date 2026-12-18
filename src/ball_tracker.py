@@ -130,8 +130,12 @@ class BallKalmanTracker:
 class BallTrajectoryOptimizer:
     """Orquestador de alto nivel para el tracking del balón."""
 
-    def __init__(self, fps=30):
-        self.tracker = BallKalmanTracker(dt=1.0 / fps)
+    def __init__(self, fps=30, max_missed=None):
+        if max_missed is None:
+            # 0.5 s de tolerancia a oclusiones (15 frames a 30 fps, 30 a 60 fps),
+            # con piso histórico de MAX_MISSED_FRAMES (15) para compatibilidad.
+            max_missed = max(MAX_MISSED_FRAMES, int(round(0.5 * fps)))
+        self.tracker = BallKalmanTracker(dt=1.0 / fps, max_missed=max_missed)
 
     def process(self, frame_idx, x, y):
         """
@@ -206,6 +210,7 @@ def filter_ball_detections(detections, fps=30):
             det_map[f] = (d['img_x'], d['img_y'], c, d.get('area'), d.get('peak'))
 
     optimizer = BallTrajectoryOptimizer(fps=fps)
+    half_life = 3.0 * max(1.0, float(fps) / 30.0)
     smoothed = []
 
     for f in range(start_f, end_f + 1):
@@ -218,7 +223,7 @@ def filter_ball_detections(detections, fps=30):
             if res['x'] is None:
                 continue  # gap demasiado grande → no interpolamos
             gap = res.get('gap_frames', 1)
-            res['conf'] = _interpolation_confidence(gap)
+            res['conf'] = _interpolation_confidence(gap, half_life=half_life)
             area, peak = None, None
 
         smoothed.append({

@@ -352,6 +352,7 @@ def ingest_match(
     vballnet_cache: bool = True,
     # ── Pose ──────────────────────────────────────────────────────────────
     pose_mode: str = "none",
+    pose_quality: str = "balanced",
     # ── Apariencia / Identificación ───────────────────────────────────────
     vit: bool = False,
     vit_model: str = "google/siglip-base-patch16-224",
@@ -360,9 +361,11 @@ def ingest_match(
     id_stride: int = 1,
     id_engine: str = "cascade",
     # ── Filtros ───────────────────────────────────────────────────────────
+    min_track_samples: int = 15,
     roi_margin_m: float = 2.0,
     use_roi: bool = True,
     track_court: bool = False,
+    annotate: bool = True,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -489,6 +492,7 @@ def ingest_match(
             stride,
             person_conf,
             ball_conf,
+            min_track_samples=min_track_samples,
             person_model_path=person_model_path,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
@@ -497,6 +501,7 @@ def ingest_match(
             vballnet_threshold=vballnet_threshold,
             vballnet_cache=vballnet_cache,
             pose_mode=pose_mode,
+            pose_quality=pose_quality,
             court_model=court_model,
             court_seg_model=court_seg_model,
             court_sam=court_sam,
@@ -511,6 +516,7 @@ def ingest_match(
             track_court=effective_track_court,
             person_imgsz=effective_imgsz,
             allow_uncalibrated=allow_uncalibrated,
+            annotate=annotate,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -650,6 +656,10 @@ Ejemplos:
         "--ball-conf", type=float, default=0.10,
         help="Confianza minima de deteccion de balon (default 0.10)."
     )
+    p.add_argument(
+        "--min-track-samples", type=int, default=15,
+        help="Minimo de samples para que un track sobreviva el filtrado (default 15; en stride=1 @ 60fps considerar 60+)."
+    )
 
     # ── Balón ─────────────────────────────────────────────────────────────
     p.add_argument(
@@ -667,6 +677,10 @@ Ejemplos:
         "--pose", choices=["none", "rtmlib"], default="none",
         help="Keypoints por jugadora: rtmlib (RTMPose, 17 pts COCO) o none."
     )
+    p.add_argument(
+        "--pose-mode", choices=["lightweight", "balanced", "performance"], default="balanced",
+        help="Calidad RTMPose: lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) o performance (rtmpose-x 384x288)."
+    )
 
     # ── Apariencia / Identificación ───────────────────────────────────────
     p.add_argument("--vit", action="store_true", help="Embeddings de apariencia (ViT).")
@@ -680,6 +694,8 @@ Ejemplos:
     p.add_argument("--roi-margin", type=float, default=2.0)
     p.add_argument("--no-roi", action="store_true")
     p.add_argument("--track-court", action="store_true")
+    p.add_argument("--no-annotate", action="store_true",
+                   help="Omite la generacion de annotated.mp4 (ahorra re-codificacion CPU en partidos largos 60fps).")
 
     # ── Dispositivo ───────────────────────────────────────────────────────
     p.add_argument("--device", default=None,
@@ -733,15 +749,18 @@ def main() -> None:
             vballnet_threshold=args.vballnet_threshold,
             vballnet_cache=not args.no_vballnet_cache,
             pose_mode=args.pose,
+            pose_quality=args.pose_mode,
             vit=args.vit,
             vit_model=args.vit_model,
             identify=args.identify,
             roster_path=args.roster,
             id_stride=args.id_stride,
             id_engine=args.id_engine,
+            min_track_samples=args.min_track_samples,
             roi_margin_m=args.roi_margin,
             use_roi=not args.no_roi,
             track_court=args.track_court,
+            annotate=not args.no_annotate,
             force=args.force,
             mode=args.mode,
         )

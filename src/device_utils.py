@@ -425,11 +425,29 @@ def make_ort_session(model_path, prefer=None, sess_options=None):
     ort = _ort()
     if ort is None:
         raise ImportError("onnxruntime no instalado. pip install onnxruntime")
+    preload = getattr(ort, "preload_dlls", None)
+    if callable(preload):
+        try:
+            preload()
+        except Exception:
+            pass
     providers, options = onnx_providers(prefer)
     try:
-        return ort.InferenceSession(
+        sess = ort.InferenceSession(
             str(model_path), sess_options=sess_options,
             providers=providers, provider_options=options)
+        # ORT puede descartar CUDAExecutionProvider en silencio (dlopen fallido)
+        # sin lanzar excepción, quedando solo CPUExecutionProvider. Avisar fuerte.
+        requested_gpu = [p for p in providers if p != _CPU_EP]
+        if requested_gpu and hasattr(sess, "get_providers"):
+            active = set(sess.get_providers())
+            if not any(ep in active for ep in requested_gpu):
+                print("\n" + "=" * 62)
+                print("⚠⚠ ONNX: el EP acelerado fue descartado en silencio por ORT")
+                print(f"   Pedido: {', '.join(requested_gpu)} | Activo: {', '.join(sess.get_providers())}")
+                print("   Verifica CUDA/cuDNN y onnxruntime-gpu (sin onnxruntime CPU).")
+                print("=" * 62 + "\n")
+        return sess
     except Exception as e:
         if providers == [_CPU_EP]:
             raise
@@ -874,14 +892,23 @@ def describe(prefer=None):
         cpu_line = f"  CPU (resto + fallback): {cpu_brand}  [AMD · {zt}]"
     else:
         cpu_line = f"  CPU (resto + fallback): {cpu_brand}"
+    is_nvidia_cuda = (plan["torch_device"] == "cuda" and not _torch_is_rocm())
+    header = ("GPU discreta NVIDIA (CUDA) + CPU:"
+              if (is_nvidia_cuda and plan["onnx_on_gpu"])
+              else "Reparto iGPU+CPU (fijo, sin elección de dispositivo):")
     lines = [
-        "Reparto iGPU+CPU (fijo, sin elección de dispositivo):",
+        header,
         f"  PyTorch (YOLO/ViT/SAM): {torch_dev}{torch_note}",
         f"  ONNX (VballNet):        {' + '.join(plan['onnx_providers'])}{ort_note}",
         f"  RTMPose:                device={plan['rtmlib_device']}, "
         f"backend={plan['rtmlib_backend']}",
         cpu_line,
     ]
+    if is_nvidia_cuda and not plan["onnx_on_gpu"]:
+        lines.append(
+            "  ⚠ PyTorch usa CUDA pero ONNX Runtime NO tiene CUDAExecutionProvider — "
+            "VballNet/RTMPose corren en CPU (verifica onnxruntime-gpu sin onnxruntime CPU)."
+        )
     if not plan["any_gpu"]:
         if plan["cpu_is_amd"]:
             lines.append("  ✓ Sin GPU utilizable, pero el CPU es AMD: objetivo "

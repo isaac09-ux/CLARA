@@ -32,50 +32,97 @@ except ImportError as e:
 
 _ROOT = Path(__file__).resolve().parent.parent
 
-# Modelos RTMPose disponibles (todos ONNX, vía rtmlib). Cache local primero, zip
-# suelto en la raíz como fallback, y la URL (descarga en la 1ª corrida) al final.
-#   'body'      17 keypoints COCO — default, barato.
-#   'wholebody' 133 keypoints (17 cuerpo + 6 pies + 68 cara + 2×21 manos). Es lo
-#               que CANIBALIZAMOS de OpenPose (su único diferenciador real:
-#               manos/cara/pies), pero por la vía correcta para CLARA — el modelo
-#               RTMW corre en el MISMO runtime ONNX/DirectML, Apache 2.0, sin CUDA.
-#               Los índices 0-16 son idénticos a COCO, así que TODAS las métricas
-#               de cuerpo (torso/stance/rodilla/salto) siguen igual sin tocarlas.
+# Modelos RTMPose disponibles (todos ONNX, vía rtmlib). Se busca primero el
+# archivo .onnx extraído en models/ (montado desde gs://<BUCKET>/modelos/ en
+# GCP), luego modelos/ o raíz, y al final la URL de OpenMMLab (que rtmlib
+# descarga y descomprime). NUNCA pasamos un .zip local directo a RTMPose porque
+# rtmlib.BaseTool solo descomprime si el archivo local NO existe.
+#   'body'      17 keypoints COCO — lightweight (s), balanced (m), performance (x 384x288).
+#   'wholebody' 133 keypoints (17 cuerpo + 6 pies + 68 cara + 2×21 manos).
+_VALID_MODES = ("lightweight", "balanced", "performance")
+
 _POSE_MODELS = {
     "body": {
-        "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
-                "rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_"
-                "420e-256x192-e48f03d0_20230504.zip"),
-        "cache_name": "rtmpose-m_body7.zip",
-        "input_size": (192, 256),
-        "n_kpts": 17,
+        "lightweight": {
+            "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
+                    "rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_"
+                    "420e-256x192-acd4a1ef_20230504.zip"),
+            "onnx_names": (
+                "rtmpose-s_body7.onnx",
+                "rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.onnx",
+            ),
+            "input_size": (192, 256),
+            "n_kpts": 17,
+        },
+        "balanced": {
+            "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
+                    "rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_"
+                    "420e-256x192-e48f03d0_20230504.zip"),
+            "onnx_names": (
+                "rtmpose-m_body7.onnx",
+                "rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.onnx",
+            ),
+            "input_size": (192, 256),
+            "n_kpts": 17,
+        },
+        "performance": {
+            "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
+                    "rtmposev1/onnx_sdk/rtmpose-x_simcc-body7_pt-body7_"
+                    "700e-384x288-71d7b7e9_20230629.zip"),
+            "onnx_names": (
+                "rtmpose-x_body7.onnx",
+                "rtmpose-x_simcc-body7_pt-body7_700e-384x288-71d7b7e9_20230629.onnx",
+            ),
+            "input_size": (288, 384),
+            "n_kpts": 17,
+        },
     },
     "wholebody": {
-        # RTMW (cocktail14, 133 kp COCO-WholeBody). El rtmpose-m wholebody viejo
-        # (rtmposev1/onnx_sdk/...-coco-wholebody_...20230123.zip) quedó 404 en
-        # openmmlab; rtmlib ya migró su solución Wholebody a RTMW (rtmw/onnx_sdk).
-        # Variante lightweight (dw-l-m, ~114 MB) porque RTMPose corre en CPU; para
-        # más precisión en GPU está rtmw-dw-x-l (~203 MB, misma ruta). Los índices
-        # 0-16 siguen siendo COCO → las métricas de cuerpo no cambian.
-        "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
-                "rtmw/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_"
-                "270e-256x192_20231122.zip"),
-        "cache_name": "rtmw-dw-l-m_wholebody.zip",
-        "input_size": (192, 256),
-        "n_kpts": 133,
+        "lightweight": {
+            "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
+                    "rtmw/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_"
+                    "270e-256x192_20231122.zip"),
+            "onnx_names": (
+                "rtmw-dw-l-m_wholebody.onnx",
+                "rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122.onnx",
+            ),
+            "input_size": (192, 256),
+            "n_kpts": 133,
+        },
+        "balanced": {
+            "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
+                    "rtmw/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_"
+                    "270e-256x192_20231122.zip"),
+            "onnx_names": (
+                "rtmw-dw-l-m_wholebody.onnx",
+                "rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122.onnx",
+            ),
+            "input_size": (192, 256),
+            "n_kpts": 133,
+        },
+        "performance": {
+            "url": ("https://download.openmmlab.com/mmpose/v1/projects/"
+                    "rtmw/onnx_sdk/rtmw-dw-x-l_simcc-cocktail14_"
+                    "270e-384x288_20231122.zip"),
+            "onnx_names": (
+                "rtmw-dw-x-l_wholebody.onnx",
+                "rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.onnx",
+            ),
+            "input_size": (288, 384),
+            "n_kpts": 133,
+        },
     },
 }
 
 
-def _resolve_pose_model(keypoint_set="body"):
-    """Ruta al modelo del set pedido: cache en models/, zip suelto en la raíz, o URL."""
-    spec = _POSE_MODELS[keypoint_set]
-    cache = _ROOT / "models" / spec["cache_name"]
-    if cache.exists():
-        return str(cache)
-    alt = _ROOT / spec["cache_name"]
-    if alt.exists():
-        return str(alt)
+def _resolve_pose_model(keypoint_set="body", mode="balanced"):
+    """Ruta al modelo .onnx del set y modo pedidos: models/, modelos/, raíz, o URL."""
+    spec = _POSE_MODELS[keypoint_set][mode]
+    for base_dir in (_ROOT / "models", _ROOT / "modelos", _ROOT):
+        for fname in spec["onnx_names"]:
+            cand = base_dir / fname
+            if cand.is_file():
+                return str(cand)
     return spec["url"]
 
 
@@ -133,13 +180,31 @@ class PoseEstimator:
         if keypoint_set not in _POSE_MODELS:
             raise ValueError(
                 f"keypoint_set debe ser uno de {list(_POSE_MODELS)}")
+        if mode not in _VALID_MODES:
+            raise ValueError(
+                f"mode debe ser uno de {list(_VALID_MODES)} (recibido: {mode!r})")
         self.keypoint_set = keypoint_set
-        spec = _POSE_MODELS[keypoint_set]
+        self.mode = mode
+        self.backend = backend
+        self.device = device
+        spec = _POSE_MODELS[keypoint_set][mode]
         self.n_kpts = spec["n_kpts"]
-        model_path = _resolve_pose_model(keypoint_set)
+        self.input_size = spec["input_size"]
+        model_path = _resolve_pose_model(keypoint_set, mode=mode)
+        self.model_path = model_path
         print(f"[RTMPose] Cargando modelo (set={keypoint_set}, "
-              f"mode={mode}, device={device})...")
+              f"mode={mode}, input={spec['input_size']}, device={device})...")
         print(f"[RTMPose]   modelo: {model_path}")
+
+        if backend == "onnxruntime" and device == "cuda":
+            try:
+                import onnxruntime as ort
+                preload = getattr(ort, "preload_dlls", None)
+                if callable(preload):
+                    preload()
+            except Exception:
+                pass
+
         try:
             self.pose_model = RTMPose(
                 onnx_model=model_path,
@@ -148,14 +213,49 @@ class PoseEstimator:
                 device=device,
             )
         except Exception as e:
-            if model_path.startswith("http"):
+            if device == "cuda":
+                print(f"⚠ [RTMPose] Falló inicialización CUDA ({e}); reintentando en CPU.")
+                try:
+                    self.device = "cpu"
+                    self.pose_model = RTMPose(
+                        onnx_model=model_path,
+                        model_input_size=spec["input_size"],
+                        backend=backend,
+                        device="cpu",
+                    )
+                except Exception as e2:
+                    if model_path.startswith("http"):
+                        raise RuntimeError(
+                            f"No se pudo descargar/cargar el modelo de pose ({keypoint_set}/{mode}) "
+                            f"desde {model_path}. Versión offline: coloca el .onnx extraído en "
+                            f"{_ROOT / 'models' / spec['onnx_names'][0]}. Error: {e2}"
+                        ) from e2
+                    raise
+            elif model_path.startswith("http"):
                 raise RuntimeError(
-                    f"No se pudo descargar el modelo de pose ({keypoint_set}) "
-                    f"desde {model_path}. Versión offline: descarga ese zip "
-                    f"manualmente y colócalo en "
-                    f"{_ROOT / 'models' / spec['cache_name']}. Error: {e}"
+                    f"No se pudo descargar el modelo de pose ({keypoint_set}/{mode}) "
+                    f"desde {model_path}. Versión offline: coloca el .onnx extraído en "
+                    f"{_ROOT / 'models' / spec['onnx_names'][0]}. Error: {e}"
                 ) from e
-            raise
+            else:
+                raise
+
+        self._dynamic_batch = False
+        sess = getattr(self.pose_model, "session", None)
+        if backend == "onnxruntime" and sess is not None:
+            if hasattr(sess, "get_providers"):
+                active_eps = sess.get_providers()
+                print(f"[RTMPose]   providers activos: {active_eps}")
+                if self.device == "cuda" and "CUDAExecutionProvider" not in active_eps:
+                    print("⚠⚠ [RTMPose] Se pidió CUDA pero ORT activó solo "
+                          f"{active_eps}. Revisa onnxruntime-gpu y CUDA/cuDNN.")
+            if hasattr(sess, "get_inputs"):
+                try:
+                    shape = sess.get_inputs()[0].shape
+                    d0 = shape[0] if shape else 1
+                    self._dynamic_batch = (isinstance(d0, str) or d0 is None)
+                except Exception:
+                    self._dynamic_batch = False
 
     def _validate_bbox(self, bbox, frame_h, frame_w):
         """Normaliza y recorta un bbox a los bordes del frame.
@@ -208,6 +308,29 @@ class PoseEstimator:
             "avg_score": float(scs.mean()),
         }
 
+    def _run_ort_batch(self, frame, valid_bboxes):
+        """Ejecuta inferencia RTMPose en un solo batch ONNX (N, 3, H, W) cuando
+        el modelo soporta eje batch dinámico (evita N kernel launches/frame)."""
+        sess = self.pose_model.session
+        prepped = [self.pose_model.preprocess(frame, bb) for bb in valid_bboxes]
+        batch = np.stack(
+            [np.ascontiguousarray(img.transpose(2, 0, 1), dtype=np.float32)
+             for img, _, _ in prepped],
+            axis=0,
+        )
+        in_name = sess.get_inputs()[0].name
+        out_names = [o.name for o in sess.get_outputs()]
+        outputs = sess.run(out_names, {in_name: batch})
+        simcc_x, simcc_y = outputs[0], outputs[1]
+        kpts_list, scs_list = [], []
+        for i, (_, center, scale) in enumerate(prepped):
+            kpts, scs = self.pose_model.postprocess(
+                [simcc_x[i:i + 1], simcc_y[i:i + 1]], center, scale
+            )
+            kpts_list.append(kpts)
+            scs_list.append(scs)
+        return np.concatenate(kpts_list, axis=0), np.concatenate(scs_list, axis=0)
+
     def estimate_batch(self, frame, bboxes):
         """Estima keypoints para múltiples personas en un solo frame.
         Los bboxes invalidos se descartan silenciosamente."""
@@ -222,7 +345,18 @@ class PoseEstimator:
         if not valid_bboxes:
             return []
         bboxes_arr = np.array(valid_bboxes, dtype=np.float32)
-        keypoints, scores = self.pose_model(frame, bboxes_arr)
+        if (self._dynamic_batch and len(valid_bboxes) > 1
+                and self.backend == "onnxruntime"
+                and getattr(self.pose_model, "session", None) is not None):
+            try:
+                keypoints, scores = self._run_ort_batch(frame, valid_bboxes)
+            except Exception as e:
+                print(f"⚠ [RTMPose] Batch dinámico no soportado en runtime ({e}); "
+                      "usando inferencia 1-a-1.")
+                self._dynamic_batch = False
+                keypoints, scores = self.pose_model(frame, bboxes_arr)
+        else:
+            keypoints, scores = self.pose_model(frame, bboxes_arr)
         out = []
         for kps, scs in zip(keypoints, scores):
             out.append({
