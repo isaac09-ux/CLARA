@@ -146,10 +146,20 @@ class RegistroRun:
                 "(640 vs 960 cambió n_dorsales 8→6)")
         self._resolucion = int(inference_resolution)
 
-    def calibracion(self, artefacto, gate_score, visual_qc):
+    def calibracion(self, artefacto=None, gate_score=None, visual_qc=None,
+                    habilitado=True):
         """artefacto = el cal.json realmente usado (se hashea); gate_score =
         métricas del gate geométrico; visual_qc SOLO true|false|None y None
-        significa 'nadie miró' — JAMÁS se defaultea a true."""
+        significa 'nadie miró' — JAMÁS se defaultea a true.
+        habilitado=False registra explícitamente una corrida sin calibración
+        (p.ej. modo scouting sin cal.json), produciendo un régimen distinto."""
+        if not habilitado:
+            self._calibracion = {"habilitado": False, "visual_qc": None}
+            self.modelo("calibracion", habilitado=False)
+            return
+        if artefacto is None:
+            raise RunProvenanceError(
+                "[run] artefacto de calibración ausente (habilitado=True)")
         if visual_qc not in (True, False, None):
             raise RunProvenanceError(
                 f"[run] visual_qc inválido: {visual_qc!r} (true|false|null)")

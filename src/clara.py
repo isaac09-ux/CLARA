@@ -693,7 +693,8 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
 #  TRACK STITCHING
 # ============================================================
 def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
-                  track_embeddings=None, min_sim=0.55, aliases=None):
+                  track_embeddings=None, min_sim=0.55, aliases=None,
+                  max_jump_px=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos.
@@ -747,7 +748,8 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                 continue
             a = tracks[tid_a]
             a_end_frame = a[-1]["frame"]
-            a_end_pos = (a[-1]["court_x"], a[-1]["court_y"])
+            a_end_pos = (a[-1].get("court_x"), a[-1].get("court_y"))
+            a_end_bb = a[-1].get("bbox")
 
             best_match = None
             best_gap = None
@@ -762,11 +764,24 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                 gap = b_start_frame - a_end_frame
                 if gap <= 0 or gap > max_gap_frames:
                     continue
-                # distancia espacial entre fin de A e inicio de B
-                b_start_pos = (b[0]["court_x"], b[0]["court_y"])
-                dist = np.hypot(a_end_pos[0] - b_start_pos[0],
-                                a_end_pos[1] - b_start_pos[1])
-                if dist > max_jump_m:
+                # distancia espacial entre fin de A e inicio de B (metros si hay
+                # calibración; fallback a píxeles de bbox si corre sin cal).
+                b_start_pos = (b[0].get("court_x"), b[0].get("court_y"))
+                if (a_end_pos[0] is not None and a_end_pos[1] is not None
+                        and b_start_pos[0] is not None and b_start_pos[1] is not None):
+                    dist = np.hypot(a_end_pos[0] - b_start_pos[0],
+                                    a_end_pos[1] - b_start_pos[1])
+                    if dist > max_jump_m:
+                        continue
+                elif max_jump_px is not None and a_end_bb and b[0].get("bbox"):
+                    b_start_bb = b[0]["bbox"]
+                    ax = (a_end_bb[0] + a_end_bb[2]) / 2.0
+                    ay = a_end_bb[3]
+                    bx = (b_start_bb[0] + b_start_bb[2]) / 2.0
+                    by = b_start_bb[3]
+                    if np.hypot(ax - bx, ay - by) > max_jump_px:
+                        continue
+                else:
                     continue
                 # Gate de apariencia (ViT): no unir fragmentos que se ven distintos.
                 if cos is not None:
@@ -982,7 +997,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         save_diagnostic=True,
         birdseye=False,
         audio=False,
-        visual_qc=None):
+        visual_qc=None,
+        allow_uncalibrated=False):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -991,6 +1007,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # (segmentacion pre-entrenada, sin entrenar), intentar calibrar solo.
     # Si funciona, se usa esa calibracion. Si falla, cae al cal.json manual
     # (si existe) o aborta pidiendo MIRA.
+    calibrated = True
+    cal = None
+    cal_src = None
+    cal_artefacto = None
     if (court_model is not None or court_seg_model is not None
             or court_sam is not None):
         auto_cal = None
@@ -1042,6 +1062,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             cal = json.loads(Path(calibration_path).read_text())
             cal_src = str(calibration_path)
             cal_artefacto = Path(calibration_path)
+        elif allow_uncalibrated:
+            print("⚠ Auto-calibracion fallo — continuando SIN calibración "
+                  "(solo coords de imagen; analíticas espaciales desactivadas).")
+            calibrated = False
         else:
             raise RuntimeError(
                 "Auto-calibracion fallo y no se dio --calibration manual. "
@@ -1049,69 +1073,97 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
     else:
         if calibration_path is None:
-            raise RuntimeError(
-                "Falta calibracion: pasa --calibration cal.json o "
-                "--court-model modelo.pt"
-            )
-        cal = json.loads(Path(calibration_path).read_text())
-        cal_src = str(calibration_path)
-        cal_artefacto = Path(calibration_path)
-    # Frame representativo para el gate geométrico (alineación de líneas + umbral
-    # de reproyección escalado al frame). Si no se puede leer, el gate corre en
-    # modo shape+reproyección, sin alineación de líneas.
-    gate_frame, max_reproj = None, None
-    try:
-        _gc = cv2.VideoCapture(video_path)
-        _gc.set(cv2.CAP_PROP_POS_FRAMES,
-                max(0, int(_gc.get(cv2.CAP_PROP_FRAME_COUNT)) // 2))
-        _ok, gate_frame = _gc.read()
-        _gc.release()
-        if not _ok:
-            gate_frame = None
+            if allow_uncalibrated:
+                calibrated = False
+            else:
+                raise RuntimeError(
+                    "Falta calibracion: pasa --calibration cal.json o "
+                    "--court-model modelo.pt"
+                )
         else:
-            max_reproj = court_constants.reproj_threshold_px(gate_frame.shape)
-    except Exception:
-        gate_frame = None
-    # RE-AJUSTE EN PYTHON (Isaac, 2026-07-12): si la cal trae marked_points
-    # con court_px (MIRA nueva), cv2 re-estima la homografía con refinamiento
-    # GEOMÉTRICO (Levenberg-Marquardt) — igual o mejor que el DLT de JS,
-    # siempre. MIRA marca, Python calcula. Solo se adopta si MEJORA el RMS.
-    cal = refit_homography_from_marks(cal)
-    # Falla claro y temprano si la cal es inválida (clave faltante, homografía
-    # singular/mal condicionada, court_size↔half_court inconsistente, esquinas
-    # que no reproyectan) — antes esto era un KeyError críptico o, peor, datos
-    # basura silenciosos en el marco de coordenadas equivocado.
-    cal_gate = validate_calibration(cal, source=cal_src, frame=gate_frame,
-                                    max_reproj_px=max_reproj)
-    # Fin de la fase de calibración. Suelta la VRAM que reservaron SAM3 /
-    # LocateAnything (el caching allocator de torch la retiene aunque el modelo
-    # ya salió de scope) para que el tracking arranque con la GPU limpia — clave
-    # en GPUs de 8 GB, donde calibración + tracking no deben sumar.
-    device_utils.free_torch_memory()
-    H = np.array(cal["homography_matrix"])
-    # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
-    # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
-    # a frame (court_tracker.CourtTracker). Así la cal SIGUE a la cámara sin
-    # re-calibrar. _court_tracker se crea perezosamente con el 1er frame.
-    H_base = H.copy()
-    _court_tracker = None
-    court_w, court_h = cal["court_size_m"]
-    ppm = cal["pixels_per_meter"]
-    half_court = cal.get("half_court", False)
-    court_horizon_y = cal.get("court_horizon_y", None)
-    # Borde donde está la red (metros). En media cancha define qué extremo es
-    # frente vs zaga; lo fija la calibración (ver detect_net_side). Default 0.0
-    # = red en y=0 (compatibilidad con cal.json viejos).
-    net_y = cal.get("net_y", 0.0)
+            cal = json.loads(Path(calibration_path).read_text())
+            cal_src = str(calibration_path)
+            cal_artefacto = Path(calibration_path)
 
-    # ROI de zona de juego en píxeles de imagen. Descarta público/banca/equipo
-    # lejano que se proyecta dentro del rango de cancha pero está fuera de la
-    # cancha EN LA IMAGEN. Ver court_roi_polygon() para el porqué.
-    roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m) if use_roi else None
-    if use_roi and roi_poly is None:
-        print("⚠ ROI desactivado: homografía no invertible.")
-    max_h_ratio = cal.get("max_person_height_ratio", 0.55)
-    max_w_ratio = cal.get("max_person_width_ratio", 0.40)
+    if calibrated:
+        # Frame representativo para el gate geométrico (alineación de líneas + umbral
+        # de reproyección escalado al frame). Si no se puede leer, el gate corre en
+        # modo shape+reproyección, sin alineación de líneas.
+        gate_frame, max_reproj = None, None
+        try:
+            _gc = cv2.VideoCapture(video_path)
+            _gc.set(cv2.CAP_PROP_POS_FRAMES,
+                    max(0, int(_gc.get(cv2.CAP_PROP_FRAME_COUNT)) // 2))
+            _ok, gate_frame = _gc.read()
+            _gc.release()
+            if not _ok:
+                gate_frame = None
+            else:
+                max_reproj = court_constants.reproj_threshold_px(gate_frame.shape)
+        except Exception:
+            gate_frame = None
+        # RE-AJUSTE EN PYTHON (Isaac, 2026-07-12): si la cal trae marked_points
+        # con court_px (MIRA nueva), cv2 re-estima la homografía con refinamiento
+        # GEOMÉTRICO (Levenberg-Marquardt) — igual o mejor que el DLT de JS,
+        # siempre. MIRA marca, Python calcula. Solo se adopta si MEJORA el RMS.
+        cal = refit_homography_from_marks(cal)
+        # Falla claro y temprano si la cal es inválida (clave faltante, homografía
+        # singular/mal condicionada, court_size↔half_court inconsistente, esquinas
+        # que no reproyectan) — antes esto era un KeyError críptico o, peor, datos
+        # basura silenciosos en el marco de coordenadas equivocado.
+        cal_gate = validate_calibration(cal, source=cal_src, frame=gate_frame,
+                                        max_reproj_px=max_reproj)
+        # Fin de la fase de calibración. Suelta la VRAM que reservaron SAM3 /
+        # LocateAnything (el caching allocator de torch la retiene aunque el modelo
+        # ya salió de scope) para que el tracking arranque con la GPU limpia — clave
+        # en GPUs de 8 GB, donde calibración + tracking no deben sumar.
+        device_utils.free_torch_memory()
+        H = np.array(cal["homography_matrix"])
+        # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
+        # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
+        # a frame (court_tracker.CourtTracker). Así la cal SIGUE a la cámara sin
+        # re-calibrar. _court_tracker se crea perezosamente con el 1er frame.
+        H_base = H.copy()
+        _court_tracker = None
+        court_w, court_h = cal["court_size_m"]
+        ppm = cal["pixels_per_meter"]
+        half_court = cal.get("half_court", False)
+        court_horizon_y = cal.get("court_horizon_y", None)
+        # Borde donde está la red (metros). En media cancha define qué extremo es
+        # frente vs zaga; lo fija la calibración (ver detect_net_side). Default 0.0
+        # = red en y=0 (compatibilidad con cal.json viejos).
+        net_y = cal.get("net_y", 0.0)
+
+        # ROI de zona de juego en píxeles de imagen. Descarta público/banca/equipo
+        # lejano que se proyecta dentro del rango de cancha pero está fuera de la
+        # cancha EN LA IMAGEN. Ver court_roi_polygon() para el porqué.
+        roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m) if use_roi else None
+        if use_roi and roi_poly is None:
+            print("⚠ ROI desactivado: homografía no invertible.")
+        max_h_ratio = cal.get("max_person_height_ratio", 0.55)
+        max_w_ratio = cal.get("max_person_width_ratio", 0.40)
+    else:
+        device_utils.free_torch_memory()
+        cal = {}
+        cal_gate = None
+        H = None
+        H_base = None
+        _court_tracker = None
+        court_w, court_h = None, None
+        ppm = None
+        half_court = False
+        court_horizon_y = None
+        net_y = None
+        roi_poly = None
+        use_roi = False
+        if track_court:
+            print("⚠ --track-court desactivado: requiere calibración de cancha.")
+            track_court = False
+        if birdseye:
+            print("⚠ --birdseye desactivado: requiere calibración de cancha.")
+            birdseye = False
+        max_h_ratio = 0.55
+        max_w_ratio = 0.40
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -1141,7 +1193,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     print(f"\n┌─ CLARA v0.8 ─────────────────────────────")
     print(f"│ Video: {Path(video_path).name}")
     print(f"│ {W}x{Hf} @ {fps:.1f}fps | {total_frames/fps/60:.2f} min")
-    print(f"│ Cancha: {court_w}x{court_h}m {'[HALF]' if half_court else '[FULL]'}")
+    if calibrated:
+        print(f"│ Cancha: {court_w}x{court_h}m {'[HALF]' if half_court else '[FULL]'}")
+    else:
+        print(f"│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
     print(f"│ Balón: {ball_detector}")
     print(f"│ Pose:  {pose_mode}")
     print(f"│ Stride: {stride}")
@@ -1380,10 +1435,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             registro.modelo("ocr", habilitado=False)
 
-        registro.calibracion(
-            cal_artefacto,
-            gate_score=json.loads(json.dumps(cal_gate, default=str)),
-            visual_qc=visual_qc)
+        if calibrated:
+            registro.calibracion(
+                cal_artefacto,
+                gate_score=json.loads(json.dumps(cal_gate, default=str)),
+                visual_qc=visual_qc)
+        else:
+            registro.calibracion(habilitado=False)
         run_block = registro.bloque()
         print(f"[run] régimen completo — run_id={run_block['run_id']} "
               f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}, "
@@ -1496,12 +1554,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 det = future_vball.result()
                 if det:
                     vballnet_new_raw_dets.append(det)
-                    cx_m, cy_m = project(H, det["x"], det["y"])
+                    if calibrated:
+                        cx_m, cy_m = project(H, det["x"], det["y"])
+                        bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                    else:
+                        bx_m, by_m = None, None
                     ball_detections.append({
                         "frame": det["frame"],
                         "img_x": float(det["x"]), "img_y": float(det["y"]),
-                        "court_x": float(cx_m) / ppm,
-                        "court_y": float(cy_m) / ppm,
+                        "court_x": bx_m,
+                        "court_y": by_m,
                         "conf": det["confidence"],
                         "area": det.get("area"), "peak": det.get("peak"),
                     })
@@ -1511,12 +1573,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 while vballnet_cached_dets and vballnet_cached_dets[0]["frame"] <= frame_idx:
                     d = vballnet_cached_dets.pop(0)
                     if d["frame"] == frame_idx:
-                        cx_m, cy_m = project(H, d["x"], d["y"])
+                        if calibrated:
+                            cx_m, cy_m = project(H, d["x"], d["y"])
+                            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                        else:
+                            bx_m, by_m = None, None
                         ball_detections.append({
                             "frame": d["frame"],
                             "img_x": float(d["x"]), "img_y": float(d["y"]),
-                            "court_x": float(cx_m) / ppm,
-                            "court_y": float(cy_m) / ppm,
+                            "court_x": bx_m,
+                            "court_y": by_m,
                             "conf": d["confidence"],
                             "area": d.get("area"), "peak": d.get("peak"),
                         })
@@ -1537,15 +1603,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                        if r.boxes.id is not None else [None] * len(cls))
 
                 # Optimización Fase 3: Proyección fast (Memory Pooling)
-                pts_to_project = []
-                for c, box in zip(cls, xyxy):
-                    x1, y1, x2, y2 = box
-                    cx = (x1 + x2) / 2.0
-                    gy = y2 if c == 0 else (y1 + y2) / 2.0
-                    pts_to_project.append([cx, gy])
-                
-                projected = pool.project_fast(H, pts_to_project)
-                
+                projected = None
+                if calibrated:
+                    pts_to_project = []
+                    for c, box in zip(cls, xyxy):
+                        x1, y1, x2, y2 = box
+                        cx = (x1 + x2) / 2.0
+                        gy = y2 if c == 0 else (y1 + y2) / 2.0
+                        pts_to_project.append([cx, gy])
+
+                    projected = pool.project_fast(H, pts_to_project)
+
                 if ball_model is not None:
                     ball_res = ball_model(frame_img, verbose=False, conf=ball_conf)[0]
                     if ball_res.boxes is not None and len(ball_res.boxes) > 0:
@@ -1561,21 +1629,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                 continue
                             cx = (x1 + x2) / 2.0
                             cy = (y1 + y2) / 2.0
-                            cx_m, cy_m = project(H, cx, cy)
+                            if calibrated:
+                                cx_m, cy_m = project(H, cx, cy)
+                                bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                            else:
+                                bx_m, by_m = None, None
                             ball_detections.append({
                                 "frame": actual_frame,
                                 "img_x": float(cx), "img_y": float(cy),
-                                "court_x": float(cx_m) / ppm,
-                                "court_y": float(cy_m) / ppm,
+                                "court_x": bx_m,
+                                "court_y": by_m,
                                 "conf": conf,
                             })
 
                 valid_persons = []
                 for i, (c, box, conf, tid) in enumerate(zip(cls, xyxy, confs, ids)):
                     x1, y1, x2, y2 = box
-                    cx_m, cy_m = projected[i]
-                    court_x = float(cx_m) / ppm
-                    court_y = float(cy_m) / ppm
+                    if calibrated:
+                        cx_m, cy_m = projected[i]
+                        court_x = float(cx_m) / ppm
+                        court_y = float(cy_m) / ppm
+                    else:
+                        court_x, court_y = None, None
 
                     if c == 0:
                         if tid is not None:
@@ -1717,9 +1792,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         for d in ball_detections:
             # Reproyectar TODOS a coords de cancha para suavidad (incluye interpolados;
             # el flag is_interpolated se conserva aguas abajo — ver F7).
-            cx_m, cy_m = project(H, d["img_x"], d["img_y"])
-            d["court_x"] = float(cx_m) / ppm
-            d["court_y"] = float(cy_m) / ppm
+            if calibrated:
+                cx_m, cy_m = project(H, d["img_x"], d["img_y"])
+                d["court_x"] = float(cx_m) / ppm
+                d["court_y"] = float(cy_m) / ppm
+            else:
+                d["court_x"] = None
+                d["court_y"] = None
 
     # ─── Track stitching: cose tracks fragmentados ───
     # ByteTrack parte una jugadora en varios IDs cuando hay oclusion.
@@ -1750,7 +1829,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     raw_tracks = stitch_tracks(raw_tracks, fps,
                                max_gap_s=5.0, max_jump_m=6.0,
                                track_embeddings=track_emb_pre or None,
-                               aliases=stitch_aliases)
+                               aliases=stitch_aliases,
+                               max_jump_px=(0.25 * W if not calibrated else None))
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
 
     # ─── Identidades por jersey ───
@@ -1795,6 +1875,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     for tid, samples in raw_tracks.items():
         if len(samples) < min_samples:
             continue
+        if not calibrated:
+            filtered[tid] = samples
+            continue
         in_court = [s for s in samples
                     if is_in_court(s["court_x"], s["court_y"], court_w, court_h)]
         if not in_court:
@@ -1821,19 +1904,23 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Se filtra con el píxel del balón contra la cancha-en-imagen estirada
     # hacia arriba. court_x/court_y se conservan: son fiables cuando el balón
     # está cerca del piso (para saber en qué zona cayó la jugada).
-    ball_region = ball_valid_region(cal, Hf, W)
-    if ball_region is not None:
-        ball_clean = [b for b in ball_detections
-                      if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
-        ball_filter_mode = "pixel_polygon"
+    if not calibrated:
+        ball_clean = list(ball_detections)
+        ball_filter_mode = "uncalibrated_image_only"
     else:
-        # Calibración sin pixel_corners (cal viejo): cae al filtro anterior.
-        print("⚠ cal.json sin pixel_corners — balón filtrado por proyección "
-              "(modo previo). Recalibra con MIRA para el filtro en píxeles.")
-        ball_clean = [b for b in ball_detections
-                      if is_in_court(b["court_x"], b["court_y"],
-                                     court_w, court_h, margin=2)]
-        ball_filter_mode = "court_projection_fallback"
+        ball_region = ball_valid_region(cal, Hf, W)
+        if ball_region is not None:
+            ball_clean = [b for b in ball_detections
+                          if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
+            ball_filter_mode = "pixel_polygon"
+        else:
+            # Calibración sin pixel_corners (cal viejo): cae al filtro anterior.
+            print("⚠ cal.json sin pixel_corners — balón filtrado por proyección "
+                  "(modo previo). Recalibra con MIRA para el filtro en píxeles.")
+            ball_clean = [b for b in ball_detections
+                          if is_in_court(b["court_x"], b["court_y"],
+                                         court_w, court_h, margin=2)]
+            ball_filter_mode = "court_projection_fallback"
     ball_before_tracking = len(ball_clean)
     # max_gap escala con el stride del DETECTOR DE BALÓN activo: vballnet corre
     # a vballnet_stride (típicamente 1), no al stride de personas — usar el de
@@ -1874,7 +1961,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
     rallies, play_summary = segment_rallies(
-        ball_clean, fps, court_h=court_h, half_court=half_court)
+        ball_clean, fps, court_h=court_h or 18.0, half_court=half_court)
 
     # ─── Score de calidad ───
     # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
@@ -1941,7 +2028,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     ball_track = sorted(
         ({"frame": b["frame"],
           "img_x": round(b["img_x"], 1), "img_y": round(b["img_y"], 1),
-          "court_x": round(b["court_x"], 2), "court_y": round(b["court_y"], 2),
+          "court_x": round(b["court_x"], 2) if b["court_x"] is not None else None,
+          "court_y": round(b["court_y"], 2) if b["court_y"] is not None else None,
           "conf": round(float(b["conf"]), 3),
           # Señal de deformación del balón (VballNet): area=píxeles del blob,
           # peak=máx del heatmap. None en frames interpolados / detector YOLO.
@@ -1978,10 +2066,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # necesitan — antes touch_machine INFERÍA el fps del último frame con
         # balón (mal si el balón no llega al final del clip).
         "fps": round(float(fps), 3),
+        "frame_size_px": [int(W), int(Hf)],
+        "calibrated": calibrated,
         "pixels_per_meter": ppm,
         "stride": stride,
         "samples_processed": samples_processed,
-        "court_size_m": [court_w, court_h],
+        "court_size_m": [court_w, court_h] if calibrated else None,
         "half_court": half_court,
         # net_y de la calibración: los post-procesadores lo necesitan para
         # geometría de saque (touch_machine C1 — sin él, en media cancha no
@@ -2034,7 +2124,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # ball_track (real) y ball_track_reconstructed (densa).
         "ball_trajectory": [[b["frame"], round(b["court_x"], 2),
                              round(b["court_y"], 2)]
-                            for b in sorted(ball_clean, key=lambda b: b["frame"])],
+                            for b in sorted(ball_clean, key=lambda b: b["frame"])
+                            if b["court_x"] is not None and b["court_y"] is not None],
         "ball_track": ball_track,
         # Trayectoria densa: detecciones reales + frames interpolados por vuelo
         # (interp=True). NO afecta recall ni score; densifica para zonas/tempo.
@@ -2052,26 +2143,42 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     }
 
     for tid, samples in filtered.items():
-        xs = np.array([s["court_x"] for s in samples])
-        ys = np.array([s["court_y"] for s in samples])
-        dist_m = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
         t_span = (samples[-1]["frame"] - samples[0]["frame"]) / fps
-        speed = round(dist_m / t_span, 2) if t_span > 0 else None
-        zones = defaultdict(int)
-        for s in samples:
-            z = zone_for_court_pos(s["court_x"], s["court_y"],
-                                    court_w, court_h, half_court, margin=0.5,
-                                    net_y=net_y)
-            if z:
-                zones[z] += 1
-        dom = max(zones.items(), key=lambda x: x[1])[0] if zones else None
-        # Perfil de zonas (% del tiempo en cada zona): el coach lee la
-        # tendencia posicional de la jugadora, no solo su zona dominante.
-        ztot = sum(zones.values())
-        zone_profile = ({z: round(c / ztot * 100) for z, c in
-                         sorted(zones.items(), key=lambda x: -x[1])}
-                        if ztot else {})
-        side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
+        img_pts = [((s["bbox"][0] + s["bbox"][2]) / 2.0, s["bbox"][3])
+                   for s in samples if s.get("bbox")]
+        avg_img_pos = ([round(float(np.mean([p[0] for p in img_pts])), 1),
+                        round(float(np.mean([p[1] for p in img_pts])), 1)]
+                       if img_pts else None)
+        if calibrated:
+            xs = np.array([s["court_x"] for s in samples])
+            ys = np.array([s["court_y"] for s in samples])
+            _raw_dist = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+            dist_m = round(_raw_dist, 1)
+            speed = round(_raw_dist / t_span, 2) if t_span > 0 else None
+            zones = defaultdict(int)
+            for s in samples:
+                z = zone_for_court_pos(s["court_x"], s["court_y"],
+                                        court_w, court_h, half_court, margin=0.5,
+                                        net_y=net_y)
+                if z:
+                    zones[z] += 1
+            dom = max(zones.items(), key=lambda x: x[1])[0] if zones else None
+            # Perfil de zonas (% del tiempo en cada zona): el coach lee la
+            # tendencia posicional de la jugadora, no solo su zona dominante.
+            ztot = sum(zones.values())
+            zone_profile = ({z: round(c / ztot * 100) for z, c in
+                             sorted(zones.items(), key=lambda x: -x[1])}
+                            if ztot else {})
+            side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
+            avg_court_pos = [round(float(xs.mean()), 2),
+                             round(float(ys.mean()), 2)]
+        else:
+            dist_m = None
+            speed = None
+            dom = None
+            zone_profile = {}
+            side = None
+            avg_court_pos = None
         # Equipo por APARIENCIA (ViT) si el clustering separó bien (team_sep);
         # si los uniformes NO separan (team_sep bajo: práctica/scrimmage con un
         # solo kit, o ambos equipos de color parecido) cae a la GEOMETRÍA del
@@ -2090,12 +2197,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "id": tid, "samples": len(samples),
             "seconds_tracked": round(t_span, 1),
             "reliability": reliability,
-            "distance_m": round(dist_m, 1),
+            "distance_m": dist_m,
             "avg_speed_m_per_s": speed,
             "side": side, "team": team, "dominant_zone": dom,
             "zone_profile_pct": zone_profile,
-            "avg_court_pos_m": [round(float(xs.mean()), 2),
-                                round(float(ys.mean()), 2)],
+            "avg_court_pos_m": avg_court_pos,
+            "avg_img_pos_px": avg_img_pos,
             "pose_stats": pose_stats.get(tid),
             # Identidad por número de jersey (cascade OCR + votación + roster).
             # None sin --identify; {number,name,confidence,votes,weight} con él.
@@ -2119,38 +2226,51 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Muestras frame a frame de cada track (court coords). touch_machine.py las
     # usa para atribuir cada toque del balón a la jugadora más cercana; sólo
     # necesita frame + court_x/court_y, así que el resto del sample se omite.
-    metrics["track_samples"] = [
-        {"id": tid,
-         "samples": [{"frame": s["frame"],
-                      "court_x": round(s["court_x"], 2),
-                      "court_y": round(s["court_y"], 2)} for s in ss]}
-        for tid, ss in filtered.items()
-    ]
+    # Sin calibración se incluye también bbox en píxeles de imagen.
+    if calibrated:
+        metrics["track_samples"] = [
+            {"id": tid,
+             "samples": [{"frame": s["frame"],
+                          "court_x": round(s["court_x"], 2),
+                          "court_y": round(s["court_y"], 2)} for s in ss]}
+            for tid, ss in filtered.items()
+        ]
+    else:
+        metrics["track_samples"] = [
+            {"id": tid,
+             "samples": [{"frame": s["frame"],
+                          "court_x": None,
+                          "court_y": None,
+                          "bbox": [round(float(v), 1) for v in s["bbox"]]}
+                         for s in ss]}
+            for tid, ss in filtered.items()
+        ]
 
     # ─── Topdowns ───
-    # El topdown es un mapa del PISO: sólo tiene sentido dibujar balones que
-    # estaban cerca del piso, donde su proyección a cancha es fiable. Los
+    # El topdown es un mapa del PISO: sólo tiene sentido con calibración y con
+    # balones cerca del piso, donde su proyección a cancha es fiable. Los
     # balones aéreos siguen en ball_track (JSON) para la máquina de toques.
-    ball_floor = [b for b in ball_clean
-                  if is_in_court(b["court_x"], b["court_y"],
-                                 court_w, court_h, margin=1.0)]
-    save_topdown(filtered, ball_floor, court_w, court_h, ppm,
-                 out / "topdown.png", title="Total",
-                 metrics=metrics, half_court=half_court, net_y=net_y)
-    first = {tid: [s for s in ss if s["frame"] < half_frame]
-             for tid, ss in filtered.items()}
-    first = {k: v for k, v in first.items() if len(v) >= 5}
-    save_topdown(first, [b for b in ball_floor if b["frame"] < half_frame],
-                 court_w, court_h, ppm,
-                 out / "topdown_first_half.png", title="Primera mitad",
-                 half_court=half_court, net_y=net_y)
-    second = {tid: [s for s in ss if s["frame"] >= half_frame]
-              for tid, ss in filtered.items()}
-    second = {k: v for k, v in second.items() if len(v) >= 5}
-    save_topdown(second, [b for b in ball_floor if b["frame"] >= half_frame],
-                 court_w, court_h, ppm,
-                 out / "topdown_second_half.png", title="Segunda mitad",
-                 half_court=half_court, net_y=net_y)
+    if calibrated:
+        ball_floor = [b for b in ball_clean
+                      if is_in_court(b["court_x"], b["court_y"],
+                                     court_w, court_h, margin=1.0)]
+        save_topdown(filtered, ball_floor, court_w, court_h, ppm,
+                     out / "topdown.png", title="Total",
+                     metrics=metrics, half_court=half_court, net_y=net_y)
+        first = {tid: [s for s in ss if s["frame"] < half_frame]
+                 for tid, ss in filtered.items()}
+        first = {k: v for k, v in first.items() if len(v) >= 5}
+        save_topdown(first, [b for b in ball_floor if b["frame"] < half_frame],
+                     court_w, court_h, ppm,
+                     out / "topdown_first_half.png", title="Primera mitad",
+                     half_court=half_court, net_y=net_y)
+        second = {tid: [s for s in ss if s["frame"] >= half_frame]
+                  for tid, ss in filtered.items()}
+        second = {k: v for k, v in second.items() if len(v) >= 5}
+        save_topdown(second, [b for b in ball_floor if b["frame"] >= half_frame],
+                     court_w, court_h, ppm,
+                     out / "topdown_second_half.png", title="Segunda mitad",
+                     half_court=half_court, net_y=net_y)
 
     if save_diagnostic:
         save_diagnostic_frame(video_path, cal, rejected_counts,

@@ -137,7 +137,8 @@ def _segment_flights(run, min_pts_fit, max_residual_px, depth=0, max_depth=6):
 def _pt(frame, ix, iy, cxm, cym, interp, flight):
     return {"frame": int(frame),
             "img_x": round(float(ix), 1), "img_y": round(float(iy), 1),
-            "court_x": round(float(cxm), 2), "court_y": round(float(cym), 2),
+            "court_x": round(float(cxm), 2) if cxm is not None else None,
+            "court_y": round(float(cym), 2) if cym is not None else None,
             "interp": bool(interp), "flight": int(flight)}
 
 
@@ -204,7 +205,10 @@ def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
                 if f in real_frames:
                     continue
                 ix, iy = float(fx(f - f0)), float(fy(f - f0))
-                cxm, cym = _project_to_court(H, ix, iy, ppm)
+                if H is not None and ppm:
+                    cxm, cym = _project_to_court(H, ix, iy, ppm)
+                else:
+                    cxm, cym = None, None
                 dense.append(_pt(f, ix, iy, cxm, cym, True, flight_id))
                 interpolated += 1
 

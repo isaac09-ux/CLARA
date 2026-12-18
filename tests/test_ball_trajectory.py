@@ -161,6 +161,27 @@ class TestBallTrajectoryEdgeCases(unittest.TestCase):
         )
         self.assertEqual(summary["flights"], 1)
 
+    def test_uncalibrated_none_homography_reconstructs_in_pixels(self):
+        """Sin calibración (H=None, court_x/y=None), reconstruye vuelo en px sin fallar."""
+        ball_pts = [
+            {"frame": 0, "img_x": 100.0, "img_y": 200.0, "court_x": None, "court_y": None},
+            # Frame 1 faltante -> debe interpolarse en píxeles con court_x/y=None
+            {"frame": 2, "img_x": 120.0, "img_y": 164.0, "court_x": None, "court_y": None},
+            {"frame": 3, "img_x": 130.0, "img_y": 152.0, "court_x": None, "court_y": None},
+            {"frame": 4, "img_x": 140.0, "img_y": 144.0, "court_x": None, "court_y": None},
+        ]
+        dense, summary = bt.reconstruct_trajectory(
+            ball_pts, fps=30, H=None, ppm=None, min_pts_fit=3, frame_w=1280
+        )
+        self.assertEqual(summary["real"], 4)
+        self.assertEqual(summary["interpolated"], 1)
+        interp = [p for p in dense if p["interp"]]
+        self.assertEqual(len(interp), 1)
+        self.assertEqual(interp[0]["frame"], 1)
+        self.assertIsNone(interp[0]["court_x"])
+        self.assertIsNone(interp[0]["court_y"])
+        self.assertAlmostEqual(interp[0]["img_x"], 110.0, delta=1.0)
+
 
 class TestBallTrajectoryFailureModes(unittest.TestCase):
     def test_missing_court_coordinates_key(self):

@@ -277,7 +277,7 @@ else
   fi
   if ! command -v rclone >/dev/null 2>&1; then
     log "Instalando rclone..."
-    apt-get update -qq && apt-get install -y -qq rclone
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
   fi
 
   RAW_LOCAL="${SCRATCH}/raw/${MATCH_ID}.mp4"
@@ -304,18 +304,41 @@ else
 
   log "Ejecutando video_preprocessor.py en GPU (NVENC)..."
   PREPROC_LOG="${SCRATCH}/tmp/preproc_stdout.log"
-  docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${PREPROC_ARGS[@]}" | tee "${PREPROC_LOG}"
+  docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${PREPROC_ARGS[@]}" 2>&1 | tee "${PREPROC_LOG}"
 
-  PRODUCED_PATH="$(sed -n 's/^\[preprocessor\] Listo: //p' "${PREPROC_LOG}" | tail -n 1 | tr -d '\r')"
-  if [[ -z "${PRODUCED_PATH}" || ! -f "${PRODUCED_PATH}" ]]; then
-    # Fallback por si el video ya era SDR <=1080p sin recorte o ruta alternativa
-    PRODUCED_PATH="${RAW_LOCAL}"
+  # Convertir \r -> \n porque la barra de progreso escribe "\r...\r" sin \n antes de "[preprocessor] Listo:"
+  PRODUCED_PATH="$(tr '\r' '\n' < "${PREPROC_LOG}" | sed -n 's/^\[preprocessor\] Listo: //p' | tail -n 1)"
+
+  # Si el parseo fallo o apunto al raw cuando hubo recorte, buscar el *_clara.mp4 real (incl. _t{start}_{end}_clara.mp4)
+  if [[ -z "${PRODUCED_PATH}" || ! -s "${PRODUCED_PATH}" || ( "${PRODUCED_PATH}" == "${RAW_LOCAL}" && ( -n "${START_S}" || -n "${END_S}" ) ) ]]; then
+    CANDIDATE_PATH="$(find "${SCRATCH}/raw" -maxdepth 1 -type f -name "${MATCH_ID}*_clara.mp4" -size +0c -printf '%T@ %p\n' \
+      | sort -n | tail -n 1 | cut -d' ' -f2-)"
+    if [[ -n "${CANDIDATE_PATH}" && -s "${CANDIDATE_PATH}" ]]; then
+      PRODUCED_PATH="${CANDIDATE_PATH}"
+    fi
+  fi
+
+  if [[ -z "${PRODUCED_PATH}" || ! -s "${PRODUCED_PATH}" ]]; then
+    log "ERROR: no se encontro el archivo preprocesado (*_clara.mp4) tras ejecutar video_preprocessor.py."
+    ls -lh "${SCRATCH}/raw" || true
+    exit 7
+  fi
+
+  # Nunca subir el raw HDR sin procesar por accidente: solo aceptar RAW_LOCAL si no hubo recorte y se confirmo passthrough SDR.
+  if [[ "${PRODUCED_PATH}" == "${RAW_LOCAL}" ]]; then
+    if [[ -n "${START_S}" || -n "${END_S}" ]] || ! grep -q "No necesita pre-proceso" "${PREPROC_LOG}"; then
+      log "ERROR: video_preprocessor.py no produjo un *_clara.mp4 valido (PRODUCED_PATH=${PRODUCED_PATH}, START_S=${START_S:-none}, END_S=${END_S:-none})."
+      ls -lh "${SCRATCH}/raw" || true
+      exit 7
+    fi
+    log "Video original ya SDR dentro de limites (passthrough confirmado); usando ${RAW_LOCAL}."
   fi
 
   if [[ "${PRODUCED_PATH}" != "${PREPROC_LOCAL}" ]]; then
     mv -f "${PRODUCED_PATH}" "${PREPROC_LOCAL}"
   fi
 
+  log "Archivo preprocesado listo: ${PREPROC_LOCAL} ($(du -h "${PREPROC_LOCAL}" | cut -f1))"
   log "Subiendo checkpoint a ${PREPROC_GCS}..."
   gcloud storage cp "${PREPROC_LOCAL}" "${PREPROC_GCS}" --quiet
 

@@ -90,10 +90,8 @@ def _validate_calibration_input(args: argparse.Namespace, mode: str = "normal") 
         )
         if not has_cal and not args.force:
             logger.warning(
-                "⚠ [lucia] Modo scouting sin calibración — activando --force "
-                "automáticamente (threshold=%.2f). "
-                "El reporte usará solo coordenadas de imagen.",
-                _SCOUTING_CAL_MIN_SCORE,
+                "⚠ [lucia] Modo scouting sin calibración — ejecutando pase CV "
+                "completo en coordenadas de imagen (sin homografía/zonas de cancha)."
             )
             args.force = True
 
@@ -104,11 +102,9 @@ def _validate_calibration_input(args: argparse.Namespace, mode: str = "normal") 
             "     --calibration cal.json         (manual, vía MIRA)\n"
             "     --court-model modelo.pt        (auto, keypoints)\n"
             "     --court-seg-model best.pt      (auto, segmentación)\n"
-            "     --court-motion                 (auto, movimiento)\n"
             "     --court-sam sam3.pt            (auto, SAM3)\n"
-            "     --court-consensus              (auto, SAM3+lineas+juez)\n"
             "     --force                        (omitir calibración, solo diagnóstico)\n"
-            "     --mode scouting                (relaja la guarda automáticamente)\n"
+            "     --mode scouting                (corre pase CV sin calibración)\n"
         )
         sys.exit(1)
 
@@ -118,7 +114,7 @@ def _validate_calibration_input(args: argparse.Namespace, mode: str = "normal") 
             "la calibración se usará normalmente."
         )
 
-    if not has_cal and args.force:
+    if not has_cal and args.force and mode != "scouting":
         logger.warning(
             "⚠ [lucia] Ejecutando SIN calibración (--force). "
             "Las analíticas espaciales estarán DESACTIVADAS. "
@@ -187,18 +183,22 @@ def _build_scouting_report(
         return report
 
     try:
-        data = json.loads(scouting_json.read_text())
+        data = json.loads(scouting_json.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as e:
         logger.error("[lucia] Error leyendo scouting_data.json: %s", e)
         report["_warning"] = f"Error de lectura: {e}"
         return report
 
     # ── Extraer datos base ─────────────────────────────────────────────
+    is_calibrated = bool(data.get("calibrated", True))
+    report["venue"]["calibrated"] = is_calibrated
     tracks = data.get("tracks", [])
     touches = data.get("touches", [])
     rallies = data.get("rallies", [])
-    court_size = data.get("court_size_m", [9, 18])
+    court_size = data.get("court_size_m") or [9, 18]
     court_w = court_size[0] if court_size else 9.0
+    frame_size = data.get("frame_size_px") or []
+    frame_w = float(frame_size[0]) if len(frame_size) >= 1 and frame_size[0] else None
 
     if not tracks:
         logger.warning("[lucia] scouting_data.json sin tracks — reporte vacío.")
@@ -209,8 +209,8 @@ def _build_scouting_report(
     # Los equipos se separan por el eje Y respecto a la RED (no por el ancho X:
     # ambos equipos abarcan todo el ancho). Se usa el campo `side` (A/B) que
     # clara ya calcula (mediana de court_y vs court_h/2); fallback a la mediana
-    # de Y vs net_y. En MEDIA cancha sólo hay UN equipo en cuadro -> todo va a
-    # team_a y team_b queda vacío (no se fabrica un rival inexistente).
+    # de Y vs net_y. Sin calibración se cae a team (ViT) o mitad izq/der de la
+    # imagen. En MEDIA cancha sólo hay UN equipo en cuadro -> todo va a team_a.
     half = bool(data.get("half_court", False))
     court_l = float(court_size[1]) if len(court_size) > 1 else 18.0
     net_y = data.get("net_y")
@@ -236,6 +236,12 @@ def _build_scouting_report(
                 ys = [float(avg[1])] if avg and len(avg) >= 2 else []
             if ys:
                 side = "A" if sorted(ys)[len(ys) // 2] <= ref_y else "B"
+            elif track.get("team") in ("A", "B"):
+                side = track["team"]
+            elif (frame_w is not None
+                  and isinstance(track.get("avg_img_pos_px"), list)
+                  and len(track["avg_img_pos_px"]) >= 1):
+                side = "A" if float(track["avg_img_pos_px"][0]) <= frame_w / 2.0 else "B"
             else:
                 side = "A"          # sin datos -> equipo analizado
         if half:
@@ -248,10 +254,10 @@ def _build_scouting_report(
         n_samples = track_entry.get("samples", 0)
         dom_zone = track_entry.get("dominant_zone")
         zone_pct = track_entry.get("zone_profile_pct", {})
-        avg_pos = track_entry.get("avg_court_pos_m", [])
+        avg_pos = track_entry.get("avg_court_pos_m")
         dist = track_entry.get("distance_m")
         speed = track_entry.get("avg_speed_m_per_s")
-        return {
+        entry = {
             "n_samples": n_samples,
             "seconds_tracked": track_entry.get("seconds_tracked"),
             "dominant_zone": dom_zone,
@@ -261,6 +267,11 @@ def _build_scouting_report(
             "avg_speed_m_per_s": speed,
             "reliability": track_entry.get("reliability"),
         }
+        if track_entry.get("avg_img_pos_px") is not None:
+            entry["avg_img_pos_px"] = track_entry["avg_img_pos_px"]
+        if track_entry.get("pose_stats") is not None:
+            entry["pose_stats"] = track_entry["pose_stats"]
+        return entry
 
     report["team_a"]["metrics_per_player"] = {
         str(tid): _player_metrics(t) for tid, t in left_tracks.items()
@@ -431,10 +442,13 @@ def ingest_match(
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 1-5: Delegar a clara.run() el pipeline de inferencia
     # ═══════════════════════════════════════════════════════════════════════
-    # Si hay --force sin calibración, solo reportamos metadata y salimos.
-    if force and calibration_path is None and not any([
-        court_model, court_seg_model, court_sam,
-    ]):
+    has_auto_cal = any([court_model, court_seg_model, court_sam])
+    has_cal = (calibration_path is not None) or has_auto_cal
+
+    # En modo normal, --force sin calibración solo reporta metadata y sale.
+    # En modo scouting, sin calibración corre el pase CV completo (YOLO + balón
+    # + pose) desactivando únicamente la homografía/analíticas espaciales.
+    if force and mode != "scouting" and not has_cal:
         print("[lucia] --force sin calibración: reportando metadata del video solamente.")
         video_info = get_video_info(processed_path)
         duration_s = video_info.get("duration", 0)
@@ -452,6 +466,15 @@ def ingest_match(
             "calibration_source": None,
             "force_no_cal": True,
         }
+
+    allow_uncalibrated = (mode == "scouting")
+    effective_use_roi = use_roi if has_cal else False
+    effective_track_court = track_court if has_cal else False
+    if allow_uncalibrated and not has_cal:
+        logger.info(
+            "[lucia] Modo scouting sin calibración: ejecutando pase CV completo "
+            "(detección + balón + pose) sin homografía de cancha."
+        )
 
     # ── Delegar a clara.run() ─────────────────────────────────────────────
     from clara import run as clara_run
@@ -484,9 +507,10 @@ def ingest_match(
             id_stride=id_stride,
             id_engine=id_engine,
             roi_margin_m=roi_margin_m,
-            use_roi=use_roi,
-            track_court=track_court,
+            use_roi=effective_use_roi,
+            track_court=effective_track_court,
             person_imgsz=effective_imgsz,
+            allow_uncalibrated=allow_uncalibrated,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -506,8 +530,8 @@ def ingest_match(
         "was_preprocessed": was_preprocessed,
         "original_resolution": f"{original_info.get('width')}x{original_info.get('height')}",
         "duration_s": original_info.get("duration", 0),
-        "calibration_source": calibration_path or "auto",
-        "force_no_cal": False,
+        "calibration_source": calibration_path or ("auto" if has_auto_cal else None),
+        "force_no_cal": not has_cal,
         "mode": mode,
     }
 
@@ -520,11 +544,12 @@ def ingest_match(
             scouting_report = _build_scouting_report(
                 out,
                 homography_score=homography_score,
-                forced=force,
+                forced=(force or not has_cal),
             )
             scouting_path = out / "scouting_rival.json"
             scouting_path.write_text(
-                json.dumps(scouting_report, indent=2, ensure_ascii=False)
+                json.dumps(scouting_report, indent=2, ensure_ascii=False),
+                encoding="utf-8",
             )
             print(f"🔭 [lucia] Reporte de scouting rival: {scouting_path}")
             result["scouting_report_path"] = str(scouting_path)

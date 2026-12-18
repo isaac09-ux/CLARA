@@ -131,6 +131,35 @@ def test_commit_git_falla_sin_git_ni_env(monkeypatch):
         rp.commit_git()
 
 
+def test_calibracion_deshabilitada_scouting(tmp_path):
+    """Sin cal.json (modo scouting), calibracion(habilitado=False) produce un
+    régimen completo y un run_id distinto al de una corrida calibrada."""
+    v, c, k = _archivos(tmp_path)
+    cal_run = _registro(tmp_path).bloque()
+
+    r = RegistroRun()
+    r.fuente(v)
+    r.resolucion(960)
+    r.modelo("deteccion", nombre="YOLO26m",
+             checkpoint_sha256=sha256_archivo(k))
+    r.modelo("tracking", nombre="ByteTrack (ultralytics)", version="8.4.0",
+             config="bytetrack_clara.yaml")
+    r.modelo("ball", nombre="VballNet", checkpoint_sha256=sha256_archivo(k))
+    r.modelo("pose", habilitado=False)
+    r.modelo("ocr", nombre="cascade(parseq+glm)",
+             parseq={"hub": "baudm/parseq", "ckpt_sha256": "aa" * 8},
+             glm={"modelo": "zai-org/GLM-OCR", "revision": "bb" * 20})
+    r.calibracion(habilitado=False)
+    uncal_run = r.bloque()
+
+    assert uncal_run["calibracion"] == {"habilitado": False, "visual_qc": None}
+    assert uncal_run["modelos"]["calibracion"] == {"habilitado": False}
+    assert uncal_run["run_id"] != cal_run["run_id"]
+
+    with pytest.raises(RunProvenanceError, match="artefacto"):
+        RegistroRun().calibracion(None, gate_score={}, visual_qc=None)
+
+
 def test_touch_machine_rechaza_scouting_sin_run(tmp_path):
     """La otra mitad de la regla dura: touch_machine se niega a escribir un
     enriched si el scouting no trae bloque run."""
