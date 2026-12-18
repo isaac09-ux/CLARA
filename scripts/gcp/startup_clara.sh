@@ -113,6 +113,53 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
 fi
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
+# Verificar libnvidia-encode.so.1 en el host (necesario para h264_nvenc en contenedores)
+NVENC_LIB="$(ldconfig -p | awk '/libnvidia-encode\.so\.1/ {if (!f) f=$NF} END {print f}')"
+if [[ -n "${NVENC_LIB}" ]]; then
+  log "NVENC host OK: ${NVENC_LIB}"
+else
+  log "libnvidia-encode.so.1 ausente en el host; detectando rama del driver NVIDIA..."
+  DRV_SUFFIX="$({ dpkg-query -W -f='${Status}\t${Package}\n' 'libnvidia-compute-*' 'nvidia-utils-*' 2>/dev/null || true; } \
+    | awk '$1=="install" && $2=="ok" && $3=="installed" {if (!s) {pkg=$4; sub(/:.*/, "", pkg); sub(/^(libnvidia-compute|nvidia-utils)-/, "", pkg); sub(/-open$/, "", pkg); s=pkg}} END {print s}')"
+  if [[ -z "${DRV_SUFFIX}" ]]; then
+    DRV_SUFFIX="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | awk -F. 'NR==1 {gsub(/[^0-9]/, "", $1); print $1}')"
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  ENCODE_PKG=""
+  if [[ -n "${DRV_SUFFIX}" ]]; then
+    for cand in \
+      "libnvidia-encode-${DRV_SUFFIX}" \
+      "libnvidia-encode-${DRV_SUFFIX}-server" \
+      "libnvidia-encode-${DRV_SUFFIX%-server}"; do
+      if apt-cache show "${cand}" >/dev/null 2>&1; then
+        ENCODE_PKG="${cand}"
+        break
+      fi
+    done
+  fi
+  if [[ -n "${ENCODE_PKG}" ]]; then
+    DRV_VER="$({ dpkg-query -W -f='${Status}\t${Version}\n' "libnvidia-compute-${ENCODE_PKG#libnvidia-encode-}" 2>/dev/null || true; } \
+      | awk '$1=="install" && $2=="ok" && $3=="installed" {if (!v) v=$4} END {print v}')"
+    ENCODE_SPEC="${ENCODE_PKG}"
+    if [[ -n "${DRV_VER}" ]] && apt-cache madison "${ENCODE_PKG}" 2>/dev/null \
+      | awk -F'|' -v v="${DRV_VER}" '{gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2 == v) found=1} END {exit !found}'; then
+      ENCODE_SPEC="${ENCODE_PKG}=${DRV_VER}"
+    fi
+    log "Instalando ${ENCODE_SPEC} para habilitar NVENC en contenedores..."
+    apt-get install -y -qq --no-install-recommends "${ENCODE_SPEC}"
+    ldconfig
+  else
+    log "AVISO: no se encontro paquete libnvidia-encode-* para sufijo '${DRV_SUFFIX}'."
+  fi
+  NVENC_LIB="$(ldconfig -p | awk '/libnvidia-encode\.so\.1/ {if (!f) f=$NF} END {print f}')"
+  if [[ -n "${NVENC_LIB}" ]]; then
+    log "NVENC host listo: ${NVENC_LIB}"
+  else
+    log "AVISO: libnvidia-encode.so.1 sigue ausente en el host tras instalar ${ENCODE_PKG:-ningun paquete}."
+  fi
+fi
+
 NEED_DOCKER_CONFIG=0
 if ! command -v docker >/dev/null 2>&1; then
   log "Docker no instalado; instalando docker.io..."
@@ -194,6 +241,7 @@ DOCKER_BASE_ARGS=(
   -v "${SCRATCH}/modelos:/app/modelos:ro"
   -v "${SCRATCH}/modelos:/app/models"
   -v "${SCRATCH}/modelos/panns_data:/root/panns_data"
+  -e "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video"
   -e "HF_HOME=${SCRATCH}/cache/hf"
   -e "TORCH_HOME=${SCRATCH}/cache/torch"
   -e "CLARA_TMP_DIR=${SCRATCH}/tmp"
