@@ -433,25 +433,40 @@ def knee_flexion(keypoints, scores, side="left", min_score=0.5):
     return float(np.degrees(np.arccos(cos)))
 
 
-def draw_pose(frame, keypoints, scores, min_score=0.5,
-              kp_color=(60, 220, 230), bone_color=(40, 40, 165)):
-    """Dibuja keypoints + skeleton. Soporta body (17) y wholebody (133): en
-    wholebody añade ambas manos y omite la cara (demasiados puntos para la viz)."""
+def draw_pose(frame, keypoints, scores, min_score=0.40,
+              kp_color=(60, 220, 230), bone_color=(40, 40, 165),
+              bbox_h=None):
+    """Dibuja keypoints + skeleton escalados al tamaño de la jugadora.
+
+    Soporta body (17) y wholebody (133): en wholebody añade ambas manos y omite
+    la cara. `bbox_h` (alto del bbox en px) escala grosor de hueso y radio de
+    keypoint para que jugadoras lejanas no queden cubiertas por puntos grandes.
+    """
     wb = len(keypoints) >= 133
     pairs = WB_SKELETON_PAIRS if wb else SKELETON_PAIRS
 
+    # Estimar escala vertical desde el bbox o los keypoints visibles
+    if bbox_h is None or bbox_h <= 0:
+        vis_y = [float(kp[1]) for kp, sc in zip(keypoints, scores) if sc >= min_score]
+        bbox_h = (max(vis_y) - min(vis_y)) if len(vis_y) >= 2 else 150.0
+
+    bone_thick = max(1, min(3, int(round(float(bbox_h) / 110.0))))
+    kp_radius = max(1, min(4, int(round(float(bbox_h) / 75.0))))
+    hand_radius = max(1, kp_radius - 1)
+
     for a, b in pairs:
         if scores[a] >= min_score and scores[b] >= min_score:
-            pa = (int(keypoints[a][0]), int(keypoints[a][1]))
-            pb = (int(keypoints[b][0]), int(keypoints[b][1]))
-            cv2.line(frame, pa, pb, bone_color, 2)
+            pa = (int(round(keypoints[a][0])), int(round(keypoints[a][1])))
+            pb = (int(round(keypoints[b][0])), int(round(keypoints[b][1])))
+            cv2.line(frame, pa, pb, bone_color, bone_thick, cv2.LINE_AA)
 
     for i, (kp, sc) in enumerate(zip(keypoints, scores)):
         if wb and i in WB_FACE:        # demasiados puntos de cara para la viz
             continue
         if sc >= min_score:
-            r = 2 if (wb and (i in WB_LEFT_HAND or i in WB_RIGHT_HAND)) else 4
-            cv2.circle(frame, (int(kp[0]), int(kp[1])), r, kp_color, -1)
+            r = hand_radius if (wb and (i in WB_LEFT_HAND or i in WB_RIGHT_HAND)) else kp_radius
+            cv2.circle(frame, (int(round(kp[0])), int(round(kp[1]))), r,
+                       kp_color, -1, cv2.LINE_AA)
 
     return frame
 

@@ -503,43 +503,45 @@ def filter_ball_tracks(detections, stride, frame_w, max_gap=None,
 
 
 def classify_detection(bbox, frame_h, frame_w, court_horizon_y=None,
-                       max_height_ratio=0.55, max_width_ratio=0.40,
-                       is_ball=False, edge_reject_height_ratio=0.35):
-    """Filtro pre-homografía: descarta cajas obviamente inválidas por tamaño
-    o por tocar el borde inferior siendo además grandes (público cercano).
+                       max_height_ratio=0.55, max_width_ratio=0.28,
+                       is_ball=False, edge_reject_height_ratio=0.35,
+                       edge_margin_frac=0.04, edge_reject_width_ratio=0.12,
+                       edge_min_aspect_ratio=1.35, fg_filter=True):
+    """Filtro pre-homografía (funciona calibrado Y sin calibración): descarta
+    oclusores en primer plano (espectadores frente al tripié, niños en el borde
+    inferior, gente cruzando frente al lente) ANTES de correr RTMPose/tracking.
 
-    court_horizon_y queda aceptado por compatibilidad con calibraciones
-    previas pero ya no se usa: la banda fija en píxeles (±5%/+10% del alto)
-    asumía cámara casi frontal, donde la cancha ocupa una franja delgada.
-    En ángulos elevados u oblicuos la cancha cubre cientos de píxeles
-    verticales y la banda rechaza jugadoras reales (un día rechazó 1911
-    detecciones, dejando 1 sola jugadora). El filtro correcto es
-    is_in_court() después de proyectar a coords de cancha, que ya se aplica
-    al armar `filtered` y `ball_clean`.
-
-    fg_at_edge (corregido v0.6.2): antes rechazaba CUALQUIER caja cuyo
-    borde inferior tocara el frame. En video de baja resolución (848x478)
-    las jugadoras llenan buena parte del alto y muchas tocan el borde en
-    algún frame — el filtro mataba miles de detecciones válidas (3699 en
-    un caso real, dejando 0 tracks). Ahora solo rechaza si la caja toca el
-    borde Y ADEMÁS es grande (>35% del alto), que es el patrón de un
-    espectador/entrenador cortado en primer plano. Una jugadora lejana
-    cuyos pies se cortan un poco en el borde es una detección válida y se
-    conserva; si quedara fuera de cancha, is_in_court() la filtra después.
+    Reglas para personas (`not is_ball` y `fg_filter=True`):
+      a) Oversized foreground passerby: altura > 55% del frame o ancho > 28%
+         del frame (imposible para una jugadora en cancha fija).
+      b) Bottom-edge foreground crop: `y2 >= (1 - edge_margin_frac) * frame_h`
+         (>= 96% del alto) Y cualquiera de:
+           - caja ancha o alta (`bbox_w >= 12%` del ancho o `bbox_h >= 35%` del alto),
+           - o cabeza/hombros truncados (`bbox_h / max(bbox_w, 1) < 1.35`).
     """
+    if is_ball or not fg_filter or frame_h <= 0 or frame_w <= 0:
+        return "ok", None
+
     x1, y1, x2, y2 = bbox
-    bbox_h = y2 - y1
-    bbox_w = x2 - x1
-    if not is_ball:
-        if bbox_h / frame_h > max_height_ratio:
-            return "fg_too_large", f"altura {bbox_h/frame_h:.0%}"
-        if bbox_w / frame_w > max_width_ratio:
-            return "fg_too_large", f"ancho {bbox_w/frame_w:.0%}"
-    if y2 >= frame_h - 5:
-        # Solo rechazar si además es grande (primer plano cortado).
-        # Cajas normales/chicas en el borde = jugadora lejana válida.
-        if not is_ball and bbox_h / frame_h > edge_reject_height_ratio:
-            return "fg_at_edge", f"borde + grande ({bbox_h/frame_h:.0%})"
+    bbox_h = max(0.0, float(y2) - float(y1))
+    bbox_w = max(0.0, float(x2) - float(x1))
+
+    # (b) Persona sobredimensionada pasando frente a la cámara (incluso a media toma)
+    if bbox_h / frame_h > max_height_ratio:
+        return "fg_occluder_oversized", f"altura {bbox_h/frame_h:.0%}"
+    if bbox_w / frame_w > max_width_ratio:
+        return "fg_occluder_oversized", f"ancho {bbox_w/frame_w:.0%}"
+
+    # (a) Oclusor recortado en la franja inferior (espectador sentado/niño en borde)
+    if float(y2) >= (1.0 - edge_margin_frac) * frame_h:
+        if (bbox_w >= edge_reject_width_ratio * frame_w
+                or bbox_h >= edge_reject_height_ratio * frame_h):
+            return "fg_occluder_edge", (
+                f"borde + grande ({bbox_w/frame_w:.0%}w, {bbox_h/frame_h:.0%}h)")
+        aspect = bbox_h / max(bbox_w, 1.0)
+        if aspect < edge_min_aspect_ratio:
+            return "fg_occluder_edge", f"borde + truncado (aspect {aspect:.2f})"
+
     return "ok", None
 
 
@@ -820,24 +822,113 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
 # ============================================================
 #  SEGMENTACION DE RALLIES (heuristica sobre el balon)
 # ============================================================
+def _filter_active_ball_points(pts, fps, frame_w,
+                               min_speed_frac_per_s=0.09,
+                               min_window_span_frac=0.055,
+                               active_window_s=0.6):
+    """Filtra detecciones de balón muerto (sostenido, rebotado en el lugar o
+    rodando lento entre puntos) conservando solo puntos con movimiento activo
+    de juego dentro de una ventana temporal local (±active_window_s/2).
+
+    Requiere img_x/img_y y frame_w > 0; independiente de calibración y de fps.
+    """
+    if len(pts) < 2 or not frame_w or frame_w <= 0 or not fps or fps <= 0:
+        return pts
+
+    half_win_f = max(2.0, 0.5 * active_window_s * float(fps))
+    max_pair_dt_f = max(2.0, 0.5 * float(fps))
+    min_speed_px_s = float(min_speed_frac_per_s) * float(frame_w)
+    min_span_px = float(min_window_span_frac) * float(frame_w)
+
+    frames = np.array([p["frame"] for p in pts], dtype=np.float64)
+    xs = np.array([float(p["img_x"]) for p in pts], dtype=np.float64)
+    ys = np.array([float(p["img_y"]) for p in pts], dtype=np.float64)
+
+    # Velocidad instantánea entre detecciones reales consecutivas (px/s),
+    # descartando saltos no físicos (glitches de 1 frame > 3.5 * frame_w / s).
+    df = np.diff(frames)
+    dist = np.hypot(np.diff(xs), np.diff(ys))
+    raw_speed = dist / np.maximum(df, 1e-6) * float(fps)
+    max_phys_speed_px_s = 3.5 * float(frame_w)
+    valid_seg = (df > 0) & (df <= max_pair_dt_f) & (raw_speed <= max_phys_speed_px_s)
+    seg_speed = np.where(valid_seg, raw_speed, np.nan)
+
+    active = []
+    n = len(pts)
+    lo = 0
+    hi = 0
+    for i in range(n):
+        fi = frames[i]
+        while lo < n and frames[lo] < fi - half_win_f:
+            lo += 1
+        while hi < n and frames[hi] <= fi + half_win_f:
+            hi += 1
+        win_len = hi - lo
+        if win_len < 2:
+            continue
+        wx = xs[lo:hi]
+        wy = ys[lo:hi]
+        if win_len >= 5:
+            # Recorte simétrico (drop k extremos) para que un glitch de 1-2
+            # frames en medio de balón muerto no infle el desplazamiento.
+            k = max(1, win_len // 10)
+            s_x = np.sort(wx)[k:-k]
+            s_y = np.sort(wy)[k:-k]
+            span_x = float(s_x[-1] - s_x[0])
+            span_y = float(s_y[-1] - s_y[0])
+        else:
+            span_x = float(wx.max() - wx.min())
+            span_y = float(wy.max() - wy.min())
+        if float(np.hypot(span_x, span_y)) < min_span_px:
+            continue
+        win_speeds = seg_speed[lo:hi - 1]
+        win_speeds = win_speeds[np.isfinite(win_speeds)]
+        if len(win_speeds) == 0:
+            continue
+        if float(np.median(win_speeds)) >= min_speed_px_s:
+            active.append(pts[i])
+    return active
+
+
 def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
-                    min_points=3, court_h=18.0, half_court=False):
+                    min_points=3, court_h=18.0, half_court=False,
+                    frame_w=None, min_speed_frac_per_s=0.09,
+                    min_window_span_frac=0.055, active_window_s=0.6):
     """Agrupa las detecciones de balon en rallies (periodos de juego continuo).
 
-    Idea: entre rallies el balon esta quieto/sostenido y VballNet (motion-based)
-    no lo detecta -> hueco temporal grande. Dentro del rally el balon se mueve y
-    se detecta casi continuo (huecos chicos por misses). Un hueco > max_gap_s
-    corta el rally. Sin entrenamiento, solo geometria + tiempo.
+    Idea: entre rallies el balon esta quieto/sostenido o rebotando lento. Cuando
+    hay coordenadas de imagen (`img_x`/`img_y`) y `frame_w`, descartamos primero
+    frames interpolados por Kalman y detecciones de balón muerto (velocidad
+    local < `min_speed_frac_per_s * frame_w` o desplazamiento < `min_window_span_frac * frame_w`)
+    para que el rebote entre puntos no fusione rallies consecutivos. Un hueco
+    > `max_gap_s` corta el rally.
 
-    ball_pts: lista de {'frame','court_x','court_y'} (cualquier orden).
-    Devuelve (rallies, summary). Cada rally trae start/end frame, duracion,
-    n_points, posicion de inicio y el lado que saca (aprox, por la y de inicio).
+    ball_pts: lista de {'frame','court_x','court_y', ...} (cualquier orden).
+    Devuelve (rallies, summary).
     """
+    empty_summary = {"n_rallies": 0, "n_serves": 0, "avg_rally_s": 0,
+                     "longest_rally_s": 0, "total_play_s": 0, "serves_by_side": {}}
     if not ball_pts:
-        return [], {"n_rallies": 0, "n_serves": 0, "avg_rally_s": 0,
-                    "longest_rally_s": 0, "total_play_s": 0, "serves_by_side": {}}
+        return [], empty_summary
 
-    pts = sorted(ball_pts, key=lambda b: b["frame"])
+    # Ignorar puntos interpolados por Kalman al delimitar rallies (no deben
+    # puentear balón muerto). Si todos carecen del flag, todos son reales.
+    real_pts = [p for p in ball_pts if not p.get("is_interpolated", False)]
+    if not real_pts:
+        return [], empty_summary
+
+    pts = sorted(real_pts, key=lambda b: b["frame"])
+    has_img = all("img_x" in p and "img_y" in p for p in pts)
+    if has_img and frame_w and min_speed_frac_per_s > 0:
+        pts = _filter_active_ball_points(
+            pts, fps, frame_w,
+            min_speed_frac_per_s=min_speed_frac_per_s,
+            min_window_span_frac=min_window_span_frac,
+            active_window_s=active_window_s,
+        )
+        if not pts:
+            return [], empty_summary
+
     max_gap_f = max_gap_s * fps
     groups = [[pts[0]]]
     for p in pts[1:]:
@@ -963,6 +1054,69 @@ def signature_params(ball_detector, vballnet_threshold, stride,
     return p
 
 
+def _compute_pose_stats(samples, torso_lean_fn, stance_fn, knee_fn,
+                        min_score=0.5, max_lean_deg=85.0):
+    """Calcula métricas biomecánicas agregadas para los samples de un track.
+
+    - Exige confianza mínima (`min_score`, default 0.5 >= 0.45) por keypoint.
+    - Descarta picos físicamente imposibles de inclinación de torso (> `max_lean_deg`).
+    - Reporta `torso_lean_deg_avg` y `torso_lean_deg_max` en magnitud (`abs()`),
+      usando p95 cuando hay >=10 muestras para suprimir outliers aislados.
+    """
+    abs_leans, stance_vals, knee_vals = [], [], []
+    n_pose = 0
+    for s in samples:
+        p = s.get("pose")
+        if not p:
+            continue
+        n_pose += 1
+        kp, sc = p["kp"], p["sc"]
+        try:
+            lean = torso_lean_fn(kp, sc, min_score=min_score)
+        except TypeError:
+            lean = torso_lean_fn(kp, sc)
+        if lean is not None and abs(float(lean)) <= max_lean_deg:
+            abs_leans.append(abs(float(lean)))
+        try:
+            sw = stance_fn(kp, sc, min_score=min_score)
+        except TypeError:
+            sw = stance_fn(kp, sc)
+        if sw is not None:
+            stance_vals.append(float(sw))
+        kf_sides = []
+        for side in ("left", "right"):
+            try:
+                kv = knee_fn(kp, sc, side=side, min_score=min_score)
+            except TypeError:
+                kv = knee_fn(kp, sc, side=side)
+            if kv is not None:
+                kf_sides.append(float(kv))
+        if kf_sides:
+            knee_vals.append(float(np.mean(kf_sides)))
+
+    if not (abs_leans or stance_vals or knee_vals):
+        return None
+    if abs_leans:
+        lean_avg = round(float(np.mean(abs_leans)), 1)
+        lean_max = round(
+            float(np.percentile(abs_leans, 95) if len(abs_leans) >= 10
+                  else np.max(abs_leans)),
+            1,
+        )
+    else:
+        lean_avg = None
+        lean_max = None
+    return {
+        "samples_with_pose": n_pose,
+        "torso_lean_deg_avg": lean_avg,
+        "torso_lean_deg_max": lean_max,
+        "stance_width_px_avg": (round(float(np.mean(stance_vals)), 1)
+                                if stance_vals else None),
+        "knee_flexion_deg_avg": (round(float(np.mean(knee_vals)), 1)
+                                 if knee_vals else None),
+    }
+
+
 def _track_reliability(n_samples, t_span, fps, stride):
     """Fiabilidad del track normalizada por duración y tasa de muestreo.
 
@@ -1019,7 +1173,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         audio=False,
         visual_qc=None,
         allow_uncalibrated=False,
-        annotate=True):
+        annotate=True,
+        fg_filter=True):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1162,7 +1317,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if use_roi and roi_poly is None:
             print("⚠ ROI desactivado: homografía no invertible.")
         max_h_ratio = cal.get("max_person_height_ratio", 0.55)
-        max_w_ratio = cal.get("max_person_width_ratio", 0.40)
+        max_w_ratio = cal.get("max_person_width_ratio", 0.28)
     else:
         device_utils.free_torch_memory()
         cal = {}
@@ -1184,7 +1339,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print("⚠ --birdseye desactivado: requiere calibración de cancha.")
             birdseye = False
         max_h_ratio = 0.55
-        max_w_ratio = 0.40
+        max_w_ratio = 0.28
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -1684,6 +1839,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         status, _ = classify_detection(
                             box, Hf, W, court_horizon_y,
                             max_h_ratio, max_w_ratio, is_ball=False,
+                            fg_filter=fg_filter,
                         )
                         if status != "ok":
                             rejected_counts[status] += 1
@@ -1992,7 +2148,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
     rallies, play_summary = segment_rallies(
-        ball_clean, fps, court_h=court_h or 18.0, half_court=half_court)
+        ball_clean, fps, court_h=court_h or 18.0, half_court=half_court,
+        frame_w=W)
 
     # ─── Score de calidad ───
     # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
@@ -2011,43 +2168,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         try:
             from pose_rtmlib import torso_lean_angle, stance_width, knee_flexion
             for tid, samples in filtered.items():
-                lean_vals, stance_vals, knee_vals = [], [], []
-                for s in samples:
-                    p = s.get("pose")
-                    if not p:
-                        continue
-                    lean = torso_lean_angle(p["kp"], p["sc"])
-                    if lean is not None:
-                        lean_vals.append(lean)
-                    sw = stance_width(p["kp"], p["sc"])
-                    if sw is not None:
-                        stance_vals.append(sw)
-                    # Promediar las dos rodillas — con la jugadora de perfil
-                    # una pierna suele estar ocluida; si sólo medimos la
-                    # izquierda perdemos la mitad de las muestras útiles.
-                    kf_sides = [
-                        v for v in (
-                            knee_flexion(p["kp"], p["sc"], side="left"),
-                            knee_flexion(p["kp"], p["sc"], side="right"),
-                        ) if v is not None
-                    ]
-                    if kf_sides:
-                        knee_vals.append(float(np.mean(kf_sides)))
-                n_pose = sum(1 for s in samples if s.get("pose"))
-                if lean_vals or stance_vals or knee_vals:
-                    pose_stats[tid] = {
-                        # Muestras con pose VÁLIDA (cualquier métrica) — antes
-                        # contaba solo los éxitos de torso_lean, subestimando.
-                        "samples_with_pose": n_pose,
-                        "torso_lean_deg_avg": (round(float(np.mean(lean_vals)), 1)
-                                                if lean_vals else None),
-                        "torso_lean_deg_max": (round(float(np.max(lean_vals)), 1)
-                                                if lean_vals else None),
-                        "stance_width_px_avg": (round(float(np.mean(stance_vals)), 1)
-                                                 if stance_vals else None),
-                        "knee_flexion_deg_avg": (round(float(np.mean(knee_vals)), 1)
-                                                  if knee_vals else None),
-                    }
+                stats = _compute_pose_stats(
+                    samples, torso_lean_angle, stance_width, knee_flexion,
+                    min_score=0.5, max_lean_deg=85.0,
+                )
+                if stats is not None:
+                    pose_stats[tid] = stats
         except ImportError:
             pass
 
@@ -2304,8 +2430,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                      half_court=half_court, net_y=net_y)
 
     if save_diagnostic:
-        save_diagnostic_frame(video_path, cal, rejected_counts,
-                              out / "diagnostic.png", H, ppm, roi_poly=roi_poly)
+        save_diagnostic_frame(
+            video_path, cal, rejected_counts,
+            out / "diagnostic.png", H, ppm, roi_poly=roi_poly,
+            filtered_tracks=filtered, ball_detections=ball_clean,
+            calibrated=calibrated,
+        )
         if pose_estimator:
             save_pose_sample(video_path, filtered,
                               out / "pose_sample.png")
@@ -2397,7 +2527,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print(f"│   #{idy['number']:<3} {idy['name']:<18} "
                   f"track {t['id']} · conf {idy['confidence']} · "
                   f"peso {idy['weight']}")
-    print(f"│ Rechazos: {sum(rejected_counts.values())}")
+    _fg_occ = (rejected_counts.get("fg_occluder_edge", 0)
+               + rejected_counts.get("fg_occluder_oversized", 0))
+    _rej_extra = f" (fg_occluder: {_fg_occ})" if _fg_occ else ""
+    print(f"│ Rechazos: {sum(rejected_counts.values())}{_rej_extra}")
     print(f"│")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
     for k, v in score_breakdown.items():
@@ -2605,8 +2738,48 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
     cv2.imwrite(str(path), img)
 
 
+def _draw_hud_box(frame, lines, x0=12, y0=12, font_scale=0.6, alpha=0.68):
+    """Dibuja un recuadro HUD oscuro semitransparente detrás del texto para
+    garantizar legibilidad sobre vigas, ventanas o fondo claro."""
+    if not lines:
+        return
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    pad = max(10, int(round(14 * font_scale)))
+    line_gap = max(6, int(round(9 * font_scale)))
+
+    measured = []
+    max_w = 0
+    total_h = 0
+    for text, color, scale_mul, thick in lines:
+        sc = font_scale * scale_mul
+        (tw, th), baseline = cv2.getTextSize(text, font, sc, thick)
+        measured.append((text, color, sc, thick, th, baseline))
+        if tw > max_w:
+            max_w = tw
+        total_h += th + baseline + line_gap
+
+    Hf, Wf = frame.shape[:2]
+    x1 = max(0, x0)
+    y1 = max(0, y0)
+    x2 = min(Wf - 1, x1 + max_w + pad * 2)
+    y2 = min(Hf - 1, y1 + total_h + pad * 2 - line_gap)
+    if x2 > x1 and y2 > y1:
+        roi = frame[y1:y2, x1:x2]
+        backdrop = np.full_like(roi, (16, 16, 20))
+        cv2.addWeighted(backdrop, alpha, roi, 1.0 - alpha, 0, dst=roi)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (80, 84, 96), 1, cv2.LINE_AA)
+
+    cy = y1 + pad
+    for text, color, sc, thick, th, baseline in measured:
+        cy += th
+        cv2.putText(frame, text, (x1 + pad, cy), font, sc, color, thick,
+                    cv2.LINE_AA)
+        cy += baseline + line_gap
+
+
 def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
-                          roi_poly=None):
+                          roi_poly=None, filtered_tracks=None,
+                          ball_detections=None, calibrated=True):
     cap = cv2.VideoCapture(video_path)
     try:
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -2615,34 +2788,91 @@ def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
         if not ok:
             return
         Hf, Wf = frame.shape[:2]
-        corners = cal.get("pixel_corners", [])
+        corners = cal.get("pixel_corners", []) if cal else []
         if corners:
             pts = np.array(corners, dtype=np.int32)
-            cv2.polylines(frame, [pts], True, (60, 220, 230), 2)
+            cv2.polylines(frame, [pts], True, (60, 220, 230), 2, cv2.LINE_AA)
             for x, y in corners:
-                cv2.circle(frame, (int(x), int(y)), 6, (60, 220, 230), -1)
+                cv2.circle(frame, (int(x), int(y)), 6, (60, 220, 230), -1,
+                           cv2.LINE_AA)
         # ROI de zona de juego (verde): todo punto de pie fuera de aquí se descarta.
         if roi_poly is not None:
             cv2.polylines(frame, [roi_poly.reshape(-1, 1, 2)], True,
                           (90, 156, 122), 2, cv2.LINE_AA)
-        hor = cal.get("court_horizon_y")
+        hor = cal.get("court_horizon_y") if cal else None
         if hor is not None:
             cv2.line(frame, (0, int(hor)), (Wf, int(hor)),
                      (60, 156, 220), 1, cv2.LINE_AA)
-        y_off = 30
-        cv2.putText(frame, "DIAGNOSTICO CLARA",
-                    (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (232, 224, 208), 1)
-        y_off += 24
-        cv2.putText(frame, f"Rechazos: {sum(rejected_counts.values())}",
-                    (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                    (232, 224, 208), 1)
-        y_off += 18
-        for reason, count in rejected_counts.items():
-            cv2.putText(frame, f"  {reason}: {count}",
-                        (10, y_off), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                        (60, 156, 220), 1)
-            y_off += 16
+
+        # En modo sin calibración: dibujar trayectoria de balón detectada y
+        # puntos de pie de los tracks limpios + guía del borde inferior FG (96%).
+        if not calibrated:
+            fg_y = int(round(0.96 * Hf))
+            cv2.line(frame, (0, fg_y), (Wf, fg_y), (70, 90, 210), 1, cv2.LINE_AA)
+
+            if ball_detections:
+                real_balls = sorted(
+                    (b for b in ball_detections
+                     if not b.get("is_interpolated", False)
+                     and b.get("img_x") is not None and b.get("img_y") is not None),
+                    key=lambda b: b["frame"],
+                )
+                prev_b = None
+                for b in real_balls:
+                    pt = (int(round(b["img_x"])), int(round(b["img_y"])))
+                    if prev_b is not None and (b["frame"] - prev_b[0]) <= 6:
+                        cv2.line(frame, prev_b[1], pt, (0, 220, 255), 1, cv2.LINE_AA)
+                    cv2.circle(frame, pt, 2, (0, 240, 255), -1, cv2.LINE_AA)
+                    prev_b = (b["frame"], pt)
+
+            if filtered_tracks:
+                overlay = frame.copy()
+                palette = [(80, 190, 255), (100, 230, 140), (240, 160, 80),
+                           (220, 110, 230), (90, 140, 255), (180, 230, 90)]
+                for idx_t, (tid, samples) in enumerate(filtered_tracks.items()):
+                    color = palette[idx_t % len(palette)]
+                    foot_pts = [
+                        ((s["bbox"][0] + s["bbox"][2]) / 2.0, s["bbox"][3])
+                        for s in samples if s.get("bbox")
+                    ]
+                    if not foot_pts:
+                        continue
+                    step = max(1, len(foot_pts) // 80)
+                    for fx, fy in foot_pts[::step]:
+                        cv2.circle(overlay, (int(round(fx)), int(round(fy))),
+                                   3, color, -1, cv2.LINE_AA)
+                cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, dst=frame)
+                for idx_t, (tid, samples) in enumerate(filtered_tracks.items()):
+                    color = palette[idx_t % len(palette)]
+                    foot_pts = [
+                        ((s["bbox"][0] + s["bbox"][2]) / 2.0, s["bbox"][3])
+                        for s in samples if s.get("bbox")
+                    ]
+                    if not foot_pts:
+                        continue
+                    mx = int(round(float(np.mean([p[0] for p in foot_pts]))))
+                    my = int(round(float(np.mean([p[1] for p in foot_pts]))))
+                    cv2.circle(frame, (mx, my), 5, color, -1, cv2.LINE_AA)
+                    cv2.putText(frame, f"#{tid}", (mx + 6, my - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245),
+                                1, cv2.LINE_AA)
+
+        mode_tag = "CALIBRADO" if calibrated else "SIN CALIBRACION"
+        hud_lines = [
+            (f"DIAGNOSTICO CLARA [{mode_tag}]", (240, 236, 224), 1.15, 2),
+        ]
+        if filtered_tracks is not None or ball_detections is not None:
+            n_tr = len(filtered_tracks) if filtered_tracks is not None else 0
+            n_b = len(ball_detections) if ball_detections is not None else 0
+            hud_lines.append((f"Tracks limpios: {n_tr} | Balones: {n_b}",
+                              (170, 235, 195), 0.9, 1))
+        hud_lines.append((f"Rechazos: {sum(rejected_counts.values())}",
+                          (240, 236, 224), 0.9, 1))
+        for reason, count in sorted(rejected_counts.items(), key=lambda kv: -kv[1]):
+            hud_lines.append((f"  {reason}: {count}", (100, 210, 255), 0.82, 1))
+
+        base_scale = max(0.55, min(0.95, Hf / 1350.0))
+        _draw_hud_box(frame, hud_lines, x0=12, y0=12, font_scale=base_scale)
         cv2.imwrite(str(path), frame)
     finally:
         cap.release()
@@ -2675,11 +2905,22 @@ def save_pose_sample(video_path, filtered_tracks, path):
         for tid, samples in filtered_tracks.items():
             for s in samples:
                 if s["frame"] == best_frame_idx and "pose" in s:
-                    draw_pose(frame, s["pose"]["kp"], s["pose"]["sc"])
+                    bb = s.get("bbox")
+                    bbox_h = (float(bb[3]) - float(bb[1])) if bb else None
+                    try:
+                        draw_pose(frame, s["pose"]["kp"], s["pose"]["sc"],
+                                  min_score=0.40, bbox_h=bbox_h)
+                    except TypeError:
+                        draw_pose(frame, s["pose"]["kp"], s["pose"]["sc"])
 
-        # Solo ASCII: cv2.putText no sabe UTF-8 (un '·' sale como '??').
-        cv2.putText(frame, f"CLARA pose sample - frame {best_frame_idx}",
-                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (232, 224, 208), 2)
+        Hf = frame.shape[0]
+        base_scale = max(0.55, min(0.90, Hf / 1400.0))
+        _draw_hud_box(
+            frame,
+            [(f"CLARA pose sample - frame {best_frame_idx}",
+              (240, 236, 224), 1.05, 2)],
+            x0=12, y0=12, font_scale=base_scale,
+        )
         cv2.imwrite(str(path), frame)
     finally:
         cap.release()
@@ -2883,6 +3124,9 @@ if __name__ == "__main__":
     p.add_argument("--no-annotate", action="store_true",
                    help="Omite la escritura de annotated.mp4 (ahorra re-codificación "
                         "CPU en partidos completos 60fps).")
+    p.add_argument("--no-fg-filter", action="store_true",
+                   help="Desactiva el filtro de oclusores en primer plano (espectadores "
+                        "frente al tripié / borde inferior / cajas sobredimensionadas).")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -2993,7 +3237,8 @@ if __name__ == "__main__":
             birdseye=a.birdseye,
             audio=a.audio,
             visual_qc={"true": True, "false": False}.get(a.visual_qc),
-            annotate=not a.no_annotate)
+            annotate=not a.no_annotate,
+            fg_filter=not a.no_fg_filter)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

@@ -366,6 +366,7 @@ def ingest_match(
     use_roi: bool = True,
     track_court: bool = False,
     annotate: bool = True,
+    fg_filter: bool = True,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -517,6 +518,7 @@ def ingest_match(
             person_imgsz=effective_imgsz,
             allow_uncalibrated=allow_uncalibrated,
             annotate=annotate,
+            fg_filter=fg_filter,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -696,6 +698,8 @@ Ejemplos:
     p.add_argument("--track-court", action="store_true")
     p.add_argument("--no-annotate", action="store_true",
                    help="Omite la generacion de annotated.mp4 (ahorra re-codificacion CPU en partidos largos 60fps).")
+    p.add_argument("--no-fg-filter", action="store_true",
+                   help="Desactiva el filtro de oclusores en primer plano (borde inferior / cajas gigantes).")
 
     # ── Dispositivo ───────────────────────────────────────────────────────
     p.add_argument("--device", default=None,
@@ -761,6 +765,7 @@ def main() -> None:
             use_roi=not args.no_roi,
             track_court=args.track_court,
             annotate=not args.no_annotate,
+            fg_filter=not args.no_fg_filter,
             force=args.force,
             mode=args.mode,
         )
