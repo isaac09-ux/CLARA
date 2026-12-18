@@ -19,6 +19,7 @@ Uso:
 import argparse
 import json
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -330,7 +331,8 @@ def ingest_match(
     court_model: str | None = None,
     court_seg_model: str | None = None,
     court_sam: str | None = None,
-    # ── Detector de balón ─────────────────────────────────────────────────
+    # ── Detector de personas / balón ──────────────────────────────────────
+    person_model_path: str | None = None,
     ball_detector: str = "yolo",
     ball_model_path: str | None = None,
     vballnet_model: str | None = None,
@@ -464,6 +466,7 @@ def ingest_match(
             stride,
             person_conf,
             ball_conf,
+            person_model_path=person_model_path,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
             vballnet_model=vballnet_model,
@@ -614,6 +617,11 @@ Ejemplos:
         help="Confianza minima de deteccion de jugadoras (default 0.4)."
     )
     p.add_argument(
+        "--person-model",
+        default=os.environ.get("CLARA_YOLO_MODEL", "yolo26m.pt"),
+        help="Pesos YOLO de deteccion de jugadoras (default: $CLARA_YOLO_MODEL o yolo26m.pt; ej. yolo26x.pt)."
+    )
+    p.add_argument(
         "--ball-conf", type=float, default=0.10,
         help="Confianza minima de deteccion de balon (default 0.10)."
     )
@@ -692,6 +700,7 @@ def main() -> None:
             court_model=args.court_model,
             court_seg_model=args.court_seg_model,
             court_sam=args.court_sam,
+            person_model_path=args.person_model,
             ball_detector=args.ball_detector,
             ball_model_path=args.ball_model,
             vballnet_model=args.vballnet_model,

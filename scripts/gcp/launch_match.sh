@@ -26,8 +26,8 @@ Variables de entorno configurables:
   ZONE            Zona de la VM Spot (default: us-central1-a)
   REPO            Repositorio Artifact Registry (default: clara-repo)
   IMAGE_TAG       Tag de imagen Docker (default: latest)
-  IMAGE_FAMILY    Familia de imagen CUDA (default: common-cu124-ubuntu-2204)
-  IMAGE_PROJECT   Proyecto de la imagen CUDA (default: deeplearning-platform-release)
+  IMAGE_FAMILY    Familia de imagen CUDA (default: ubuntu-accelerator-2404-amd64-with-nvidia-580)
+  IMAGE_PROJECT   Proyecto de la imagen CUDA (default: ubuntu-os-accelerator-images)
   MACHINE_TYPE    Tipo de maquina G2 con L4 integrada (default: g2-standard-8)
   MAX_RUN_DURATION Duracion maxima de seguridad (default: 3h)
   SERVICE_ACCOUNT Email de Service Account de la VM (opcional; usa default si se omite)
@@ -52,8 +52,8 @@ REGION="${REGION:-us-central1}"
 ZONE="${ZONE:-us-central1-a}"
 REPO="${REPO:-clara-repo}"
 IMAGE_TAG="${IMAGE_TAG:-latest}"
-IMAGE_FAMILY="${IMAGE_FAMILY:-common-cu124-ubuntu-2204}"
-IMAGE_PROJECT="${IMAGE_PROJECT:-deeplearning-platform-release}"
+IMAGE_FAMILY="${IMAGE_FAMILY:-ubuntu-accelerator-2404-amd64-with-nvidia-580}"
+IMAGE_PROJECT="${IMAGE_PROJECT:-ubuntu-os-accelerator-images}"
 MACHINE_TYPE="${MACHINE_TYPE:-g2-standard-8}"
 MAX_RUN_DURATION="${MAX_RUN_DURATION:-3h}"
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-}"

@@ -106,12 +106,47 @@ mkdir -p \
   "${SCRATCH}/cache/torch" \
   "${SCRATCH}/cache/ultralytics"
 
-# 3. Esperar GPU NVIDIA / Docker listo
+# 3. Verificar GPU NVIDIA y asegurar Docker + NVIDIA Container Toolkit
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   log "ERROR: nvidia-smi no disponible en la imagen de VM."
   exit 4
 fi
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+
+NEED_DOCKER_CONFIG=0
+if ! command -v docker >/dev/null 2>&1; then
+  log "Docker no instalado; instalando docker.io..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends docker.io ca-certificates curl gnupg
+  systemctl enable --now docker
+  NEED_DOCKER_CONFIG=1
+else
+  systemctl is-active --quiet docker || systemctl start docker
+fi
+
+if ! command -v nvidia-ctk >/dev/null 2>&1 && ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
+  log "nvidia-ctk/runtime NVIDIA no instalado; instalando nvidia-container-toolkit..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  if ! apt-cache show nvidia-container-toolkit >/dev/null 2>&1; then
+    apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg
+    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+      | gpg --batch --yes --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+    curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+      | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+      > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    apt-get update -qq
+  fi
+  apt-get install -y -qq --no-install-recommends nvidia-container-toolkit
+  NEED_DOCKER_CONFIG=1
+fi
+
+if [[ "${NEED_DOCKER_CONFIG}" -eq 1 ]] || ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
+  log "Configurando runtime NVIDIA en Docker..."
+  nvidia-ctk runtime configure --runtime=docker
+  systemctl restart docker
+fi
 
 # 4. Cargar secretos en RAM (/dev/shm)
 mkdir -p "${SECRETS_DIR}"
@@ -169,8 +204,8 @@ if [[ -n "${GEMINI_API_KEY}" ]]; then
   DOCKER_BASE_ARGS+=(-e "GEMINI_API_KEY=${GEMINI_API_KEY}")
 fi
 
-# Montar pesos de raiz (/app/yolo26m.pt, /app/sam3.pt, /app/court_best.pt) si existen en modelos/
-for w in yolo26m.pt sam3.pt court_best.pt; do
+# Montar pesos de raiz (/app/yolo26*.pt, /app/sam3.pt, /app/court_best.pt) si existen en modelos/
+for w in yolo26m.pt yolo26l.pt yolo26x.pt sam3.pt court_best.pt; do
   if [[ -f "${SCRATCH}/modelos/${w}" ]]; then
     DOCKER_BASE_ARGS+=(-v "${SCRATCH}/modelos/${w}:/app/${w}:ro")
   fi

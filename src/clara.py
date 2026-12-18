@@ -37,6 +37,7 @@ Selectores de pose:
 import cv2
 import numpy as np
 import json
+import os
 import argparse
 import sys
 import time
@@ -953,6 +954,7 @@ def signature_params(ball_detector, vballnet_threshold, stride,
 def run(video_path, calibration_path, output_dir="out", stride=5,
         person_conf=0.4, ball_conf=0.10,
         min_track_samples=15,
+        person_model_path=None,
         ball_detector="yolo", ball_model_path=None, vballnet_model=None,
         vballnet_stride=1,
         vballnet_threshold=0.5,
@@ -1162,7 +1164,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # 'm' es el punto medio para CPU; en GPU se puede subir a 'yolo26x'.
     # YOLO26 es end-to-end (sin NMS) y hasta ~43% mas rapido en CPU que YOLO11,
     # lo que favorece el procesado offline de CLARA.
-    person_model = YOLO("yolo26m.pt")
+    _person_weights = (
+        person_model_path or os.environ.get("CLARA_YOLO_MODEL", "yolo26m.pt")
+    )
+    person_model = YOLO(_person_weights)
     # Mueve la red a la GPU integrada/discreta si la hay. .to() valida el device
     # ya (cuda/mps/xpu); si falla, caemos a CPU sin tumbar el pipeline.
     if yolo_device != "cpu":
@@ -1319,8 +1324,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _orig if (_orig is not None and _orig.exists()) else None))
         registro.resolucion(eff_imgsz)
 
-        _yolo_ckpt = getattr(person_model, "ckpt_path", None) or "yolo26m.pt"
-        registro.modelo("deteccion", nombre="YOLO26m",
+        _yolo_ckpt = getattr(person_model, "ckpt_path", None) or _person_weights
+        _yolo_name = Path(str(_yolo_ckpt)).stem
+        registro.modelo("deteccion", nombre=_yolo_name,
                         checkpoint=Path(str(_yolo_ckpt)).name,
                         checkpoint_sha256=sha256_archivo(_yolo_ckpt))
         import ultralytics
@@ -1341,7 +1347,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             checkpoint_sha256=sha256_archivo(ball_model_path))
         elif ball_detector == "yolo":
             registro.modelo("ball",
-                            nombre="YOLO26m clase sports-ball (checkpoint de "
+                            nombre=f"{_yolo_name} clase sports-ball (checkpoint de "
                                    "deteccion)",
                             checkpoint_sha256=sha256_archivo(_yolo_ckpt))
         else:
@@ -2602,6 +2608,10 @@ if __name__ == "__main__":
                         "el tracking SIEMPRE procesa todos los frames)")
     p.add_argument("--person-conf", type=float, default=0.4,
                    help="Confianza mínima de detección de jugadoras (default 0.4)")
+    p.add_argument("--person-model",
+                   default=os.environ.get("CLARA_YOLO_MODEL", "yolo26m.pt"),
+                   help="Pesos YOLO de detección de jugadoras "
+                        "(default: $CLARA_YOLO_MODEL o yolo26m.pt; ej. yolo26x.pt)")
     p.add_argument("--ball-conf", type=float, default=0.10,
                    help="Confianza mínima de detección de balón (default 0.10)")
     p.add_argument("--min-track-samples", type=int, default=15,
@@ -2790,6 +2800,7 @@ if __name__ == "__main__":
         run(a.video, a.calibration, a.out, a.stride,
             a.person_conf, a.ball_conf,
             min_track_samples=a.min_track_samples,
+            person_model_path=a.person_model,
             ball_detector=a.ball_detector,
             ball_model_path=a.ball_model,
             vballnet_model=a.vballnet_model,
