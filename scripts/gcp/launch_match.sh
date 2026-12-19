@@ -9,7 +9,16 @@ set -euo pipefail
 #   BUCKET=mi-bucket-clara ./scripts/gcp/launch_match.sh \
 #     <MATCH_ID> <DRIVE_PATH> [START_S] [END_S] [EXTRA_ARGS]
 #
-# Ejemplo:
+# Si se omite EXTRA_ARGS, usa por defecto el perfil de producción L4 scouting:
+#   --mode scouting --pose yolo --yolo-half --ball-detector vballnet \
+#   --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx
+#
+# Ejemplos:
+#   # Scouting GPU default (single-pass yolo26x-pose FP16 + VballNet):
+#   BUCKET=clara-scouting-prod ./scripts/gcp/launch_match.sh \
+#     copa_20261010 "gdrive:Volley/20261010_174417.mp4" 300 2100
+#
+#   # Override explícito (ej. calibrado o fallback A/B con --pose rtmlib):
 #   BUCKET=clara-scouting-prod ./scripts/gcp/launch_match.sh \
 #     copa_20261010 "gdrive:Volley/20261010_174417.mp4" 300 2100 \
 #     "--mode scouting --pose yolo --yolo-half --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx"
@@ -30,16 +39,19 @@ Variables de entorno configurables:
   IMAGE_PROJECT   Proyecto de la imagen CUDA (default: ubuntu-os-accelerator-images)
   MACHINE_TYPE    Tipo de maquina G2 con L4 integrada (default: g2-standard-8)
   MAX_RUN_DURATION Duracion maxima de seguridad (default: 3h)
+  DEFAULT_EXTRA_ARGS Flags por defecto si se omite EXTRA_ARGS (default: scouting + --pose yolo --yolo-half + vballnet)
   SERVICE_ACCOUNT Email de Service Account de la VM (opcional; usa default si se omite)
 EOF
   exit 1
 fi
 
+DEFAULT_EXTRA_ARGS="${DEFAULT_EXTRA_ARGS:---mode scouting --pose yolo --yolo-half --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx}"
+
 MATCH_ID="$1"
 DRIVE_PATH="$2"
 START_S="${3:-}"
 END_S="${4:-}"
-EXTRA_ARGS="${5:-}"
+EXTRA_ARGS="${5:-${DEFAULT_EXTRA_ARGS}}"
 
 BUCKET="${BUCKET:?Define la variable de entorno BUCKET (ej. BUCKET=clara-scouting)}"
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"

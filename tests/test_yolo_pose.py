@@ -348,7 +348,8 @@ def test_pose_yolo_end_to_end_index_alignment_schema_analytics_and_provenance(tm
     # dependencia de rtmlib / PoseEstimator / sesión ORT extra, incluso al
     # calcular pose_stats y dibujar pose_sample.png.
     monkeypatch.setitem(sys.modules, "rtmlib", None)
-    monkeypatch.delitem(sys.modules, "pose_rtmlib", raising=False)
+    monkeypatch.setitem(sys.modules, "pose_rtmlib", None)
+    sys.modules.pop("pose_rtmlib", None)
 
     # Video sintético 1920x1080 (6 frames) + cal.json calibrado
     video = tmp_path / "match.mp4"
@@ -583,7 +584,8 @@ def test_pose_yolo_handles_none_empty_and_missing_conf_keypoints_in_loop(tmp_pat
     """En el loop de frames, r.keypoints=None, vacío y conf=None no rompen el pipeline."""
     clara = _import_clara_safe(monkeypatch)
     monkeypatch.setitem(sys.modules, "rtmlib", None)
-    monkeypatch.delitem(sys.modules, "pose_rtmlib", raising=False)
+    monkeypatch.setitem(sys.modules, "pose_rtmlib", None)
+    sys.modules.pop("pose_rtmlib", None)
 
     video = tmp_path / "edge.mp4"
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (640, 360))

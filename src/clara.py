@@ -40,6 +40,7 @@ import numpy as np
 import json
 import os
 import argparse
+import heapq
 import sys
 import time
 import queue
@@ -756,30 +757,76 @@ def build_runtime_tracker_cfg(base_cfg_path: Path, out_dir: Path, fps: float,
 # ============================================================
 #  TRACK STITCHING
 # ============================================================
+def _track_net_side(samples, from_tail, net_y, margin_m, window=5):
+    """Determina el lado de cancha ('A' o 'B') de un track respecto a `net_y`.
+
+    Evalúa la mediana de los últimos/primeros `window` samples calibrados para
+    no dejarse engañar por 1 frame ruidoso; si esa ventana cae dentro de la
+    banda neutra de red (`±margin_m`, p.ej. bloqueadora pegada a la red), usa
+    la mediana global del track. Devuelve `'A'`, `'B'` o `None` (incierto).
+    """
+    if net_y is None or not np.isfinite(net_y):
+        return None
+    ys = [float(s["court_y"]) for s in samples
+          if s.get("court_y") is not None and np.isfinite(s["court_y"])]
+    if not ys:
+        return None
+    edge = ys[-window:] if from_tail else ys[:window]
+    edge_med = float(np.median(edge))
+    if edge_med < net_y - margin_m:
+        return "A"
+    if edge_med > net_y + margin_m:
+        return "B"
+    full_med = float(np.median(ys))
+    if full_med < net_y - margin_m:
+        return "A"
+    if full_med > net_y + margin_m:
+        return "B"
+    return None
+
+
 def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                   track_embeddings=None, min_sim=0.55, aliases=None,
-                  max_jump_px=None):
+                  max_jump_px=None,
+                  half_court=False, net_y=9.0, net_margin_m=0.35,
+                  base_jump_m=1.2, max_speed_mps=4.5):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
-    cuando se ocluye; esta funcion une los pedazos.
+    cuando se ocluye; esta funcion une los pedazos con ranking global
+    best-first (independiente del orden del dict).
 
-    Dos tracks A y B se unen si:
-      - B empieza DESPUES de que A termina (sin solaparse)
-      - el hueco temporal es <= max_gap_s segundos
-      - la distancia entre el ultimo punto de A y el primero de B es
-        <= max_jump_m metros (la jugadora no se teletransporta)
+    Dos tracks A y B pueden unirse si:
+      - B empieza DESPUES de que A termina (sin solaparse) y gap <= max_gap_s
+      - En cancha completa calibrada (`half_court=False` y `net_y` válido),
+        la cola de A y la cabeza de B NO están firmemente en lados opuestos
+        de la red (`net_y ± net_margin_m`)
+      - La distancia espacial cumple el límite cinemático por velocidad:
+        `allowed_m = min(max_jump_m, base_jump_m + max_speed_mps * dt)`
+        (o `dist_px <= max_jump_px` en modo sin calibración)
+      - Si ambos tienen embedding ViT, `cosine(ea, eb) >= min_sim`
+
+    Entre todos los pares válidos se fusiona iterativamente el de menor costo
+    compuesto normalizado (espacio + tiempo + disimilitud de apariencia),
+    actualizando el embedding del superviviente con promedio ponderado por
+    número de muestras y re-evaluando solo los pares afectados.
 
     Args:
         raw_tracks: dict {tid: [samples]} — cada sample tiene 'frame',
                     'court_x', 'court_y'
         fps: frames por segundo del video
         max_gap_s: hueco temporal maximo para considerar union
-        max_jump_m: salto espacial maximo permitido
+        max_jump_m: techo duro de salto espacial permitido (metros)
+        track_embeddings: dict opcional {tid: embedding} (no se muta in-place)
+        min_sim: similitud coseno minima para permitir union cuando hay ViT
         aliases: dict OPCIONAL que se RELLENA in-place con el mapa
                  {tid_fusionado: tid_superviviente} (ya path-compressed para
-                 cadenas B->A->C). Lo usa la identificacion por jersey para
-                 sumar los votos de OCR de un track partido por ByteTrack al
-                 superviviente tras coserlo. No cambia el valor de retorno.
+                 cadenas B->A->C).
+        max_jump_px: salto maximo en pixeles (fallback sin calibracion)
+        half_court: True en media cancha (desactiva la barrera física de red)
+        net_y: coordenada Y (metros) de la red en cancha completa (default 9.0)
+        net_margin_m: semiancho de banda neutra alrededor de la red (default 0.35m)
+        base_jump_m: tolerancia espacial base para gaps cortos (default 1.2m)
+        max_speed_mps: velocidad maxima fisica para el limite cinematico (4.5 m/s)
 
     Returns:
         dict {tid: [samples]} con los tracks cosidos.
@@ -787,84 +834,180 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
     if len(raw_tracks) < 2:
         return raw_tracks
 
-    # Gate de apariencia opcional (ViT): solo se importa si hay embeddings.
+    eff_fps = float(fps) if _valid_fps(fps) else 30.0
+    max_gap_s_f = max(float(max_gap_s), 1e-6)
+    max_gap_frames = max_gap_s_f * eff_fps
+    apply_net_barrier = (
+        not half_court and net_y is not None and np.isfinite(net_y)
+    )
+    net_y_f = float(net_y) if apply_net_barrier else None
+
+    # Ordenar samples de cada track por frame (copias independientes)
+    tracks = {
+        tid: sorted(samples, key=lambda s: s["frame"])
+        for tid, samples in raw_tracks.items()
+    }
+
+    # Gate de apariencia opcional (ViT): copia superficial L2-normalizada para
+    # refrescar embeddings en uniones encadenadas sin mutar el dict del caller.
     cos = None
+    embs = None
+    emb_weights = {}
     if track_embeddings:
         from vit_processor import cosine as cos
-
-    # Ordenar samples de cada track por frame
-    tracks = {}
-    for tid, samples in raw_tracks.items():
-        tracks[tid] = sorted(samples, key=lambda s: s["frame"])
-
-    max_gap_frames = max_gap_s * fps
-
-    # Repetir hasta que no haya mas uniones (un track puede coser
-    # varios pedazos en cadena)
-    merged_any = True
-    while merged_any:
-        merged_any = False
-        tids = list(tracks.keys())
-
-        for i in range(len(tids)):
-            tid_a = tids[i]
-            if tid_a not in tracks:
+        embs = {}
+        for tid, vec in track_embeddings.items():
+            if vec is None:
                 continue
-            a = tracks[tid_a]
-            a_end_frame = a[-1]["frame"]
-            a_end_pos = (a[-1].get("court_x"), a[-1].get("court_y"))
-            a_end_bb = a[-1].get("bbox")
+            arr = np.asarray(vec, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm >= 1e-6:
+                embs[tid] = (arr / norm).astype(np.float32)
+                emb_weights[tid] = max(1, len(tracks.get(tid, ())))
+        if not embs:
+            embs = None
 
-            best_match = None
-            best_gap = None
+    def _pair_sort_key(tid_a, tid_b):
+        a = tracks[tid_a]
+        b = tracks[tid_b]
+        if not a or not b:
+            return None
 
-            for j in range(len(tids)):
-                tid_b = tids[j]
-                if tid_b == tid_a or tid_b not in tracks:
-                    continue
-                b = tracks[tid_b]
-                b_start_frame = b[0]["frame"]
-                # B debe empezar despues de que A termina
-                gap = b_start_frame - a_end_frame
-                if gap <= 0 or gap > max_gap_frames:
-                    continue
-                # distancia espacial entre fin de A e inicio de B (metros si hay
-                # calibración; fallback a píxeles de bbox si corre sin cal).
-                b_start_pos = (b[0].get("court_x"), b[0].get("court_y"))
-                if (a_end_pos[0] is not None and a_end_pos[1] is not None
-                        and b_start_pos[0] is not None and b_start_pos[1] is not None):
-                    dist = np.hypot(a_end_pos[0] - b_start_pos[0],
-                                    a_end_pos[1] - b_start_pos[1])
-                    if dist > max_jump_m:
-                        continue
-                elif max_jump_px is not None and a_end_bb and b[0].get("bbox"):
-                    b_start_bb = b[0]["bbox"]
-                    ax = (a_end_bb[0] + a_end_bb[2]) / 2.0
-                    ay = a_end_bb[3]
-                    bx = (b_start_bb[0] + b_start_bb[2]) / 2.0
-                    by = b_start_bb[3]
-                    if np.hypot(ax - bx, ay - by) > max_jump_px:
-                        continue
-                else:
-                    continue
-                # Gate de apariencia (ViT): no unir fragmentos que se ven distintos.
-                if cos is not None:
-                    ea = track_embeddings.get(tid_a)
-                    eb = track_embeddings.get(tid_b)
-                    if ea is not None and eb is not None and cos(ea, eb) < min_sim:
-                        continue
-                # de los candidatos, preferir el de menor hueco temporal
-                if best_gap is None or gap < best_gap:
-                    best_gap = gap
-                    best_match = tid_b
+        a_end_frame = a[-1]["frame"]
+        b_start_frame = b[0]["frame"]
+        gap = b_start_frame - a_end_frame
+        if gap <= 0 or gap > max_gap_frames:
+            return None
 
-            if best_match is not None:
-                # coser B dentro de A
-                tracks[tid_a] = a + tracks[best_match]
-                del tracks[best_match]
-                if aliases is not None:
-                    aliases[best_match] = tid_a
-                merged_any = True
+        dt = float(gap) / eff_fps
+
+        # 1. Barrera física de red (cancha completa calibrada)
+        if apply_net_barrier:
+            side_a = _track_net_side(a, True, net_y_f, net_margin_m)
+            side_b = _track_net_side(b, False, net_y_f, net_margin_m)
+            if side_a is not None and side_b is not None and side_a != side_b:
+                return None
+
+        # 2. Límite espacial cinemático por velocidad (metros) o fallback píxeles
+        a_end_pos = (a[-1].get("court_x"), a[-1].get("court_y"))
+        b_start_pos = (b[0].get("court_x"), b[0].get("court_y"))
+        if (a_end_pos[0] is not None and a_end_pos[1] is not None
+                and b_start_pos[0] is not None and b_start_pos[1] is not None
+                and np.isfinite(a_end_pos[0]) and np.isfinite(a_end_pos[1])
+                and np.isfinite(b_start_pos[0]) and np.isfinite(b_start_pos[1])):
+            dist = float(np.hypot(
+                float(a_end_pos[0]) - float(b_start_pos[0]),
+                float(a_end_pos[1]) - float(b_start_pos[1]),
+            ))
+            allowed_m = min(
+                float(max_jump_m),
+                float(base_jump_m) + float(max_speed_mps) * dt,
+            )
+            if allowed_m <= 0.0 or dist > allowed_m:
+                return None
+            spatial_norm = dist / allowed_m
+        elif max_jump_px is not None and a[-1].get("bbox") and b[0].get("bbox"):
+            a_end_bb = a[-1]["bbox"]
+            b_start_bb = b[0]["bbox"]
+            ax = (a_end_bb[0] + a_end_bb[2]) / 2.0
+            ay = a_end_bb[3]
+            bx = (b_start_bb[0] + b_start_bb[2]) / 2.0
+            by = b_start_bb[3]
+            dist_px = float(np.hypot(ax - bx, ay - by))
+            if max_jump_px <= 0.0 or dist_px > float(max_jump_px):
+                return None
+            spatial_norm = dist_px / float(max_jump_px)
+        else:
+            return None
+
+        temporal_norm = dt / max_gap_s_f
+
+        # 3. Gate de apariencia (ViT) + costo compuesto normalizado
+        if embs is not None:
+            ea = embs.get(tid_a)
+            eb = embs.get(tid_b)
+        else:
+            ea = eb = None
+
+        if ea is not None and eb is not None:
+            sim = float(cos(ea, eb))
+            if sim < min_sim:
+                return None
+            app_dissim = max(0.0, 1.0 - sim)
+            cost = 0.45 * spatial_norm + 0.20 * temporal_norm + 0.35 * app_dissim
+        else:
+            cost = 0.65 * spatial_norm + 0.35 * temporal_norm
+
+        # Clave determinista e invariante al orden del dict de entrada
+        return (
+            round(cost, 9),
+            int(gap),
+            int(a[0]["frame"]),
+            int(b[0]["frame"]),
+            str(tid_a),
+            str(tid_b),
+        )
+
+    # Best-first global con min-heap + invalidación perezosa por versión
+    version = {tid: 0 for tid in tracks}
+    heap = []
+    push_seq = 0
+
+    def _push_if_valid(tid_a, tid_b):
+        nonlocal push_seq
+        skey = _pair_sort_key(tid_a, tid_b)
+        if skey is not None:
+            push_seq += 1
+            heapq.heappush(
+                heap,
+                (skey, version[tid_a], version[tid_b], push_seq, tid_a, tid_b),
+            )
+
+    init_tids = list(tracks.keys())
+    for tid_a in init_tids:
+        for tid_b in init_tids:
+            if tid_a != tid_b:
+                _push_if_valid(tid_a, tid_b)
+
+    while heap:
+        _, ver_a, ver_b, _, tid_a, tid_b = heapq.heappop(heap)
+        if tid_a not in tracks or tid_b not in tracks:
+            continue
+        if version[tid_a] != ver_a or version[tid_b] != ver_b:
+            continue
+
+        # Coser B dentro de A
+        n_a = len(tracks[tid_a])
+        n_b = len(tracks[tid_b])
+        tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
+        del tracks[tid_b]
+        if aliases is not None:
+            aliases[tid_b] = tid_a
+
+        # Refrescar embedding del superviviente (promedio ponderado por samples, L2-norm)
+        if embs is not None:
+            has_a = tid_a in embs
+            has_b = tid_b in embs
+            if has_a and has_b:
+                wa = emb_weights.get(tid_a, max(1, n_a))
+                wb = emb_weights.get(tid_b, max(1, n_b))
+                merged_v = embs[tid_a] * float(wa) + embs[tid_b] * float(wb)
+                norm = float(np.linalg.norm(merged_v))
+                if norm >= 1e-6:
+                    embs[tid_a] = (merged_v / norm).astype(np.float32)
+                    emb_weights[tid_a] = wa + wb
+                del embs[tid_b]
+                emb_weights.pop(tid_b, None)
+            elif has_b:
+                embs[tid_a] = embs.pop(tid_b)
+                emb_weights[tid_a] = emb_weights.pop(tid_b, max(1, n_b))
+
+        # Invalidar entradas obsoletas de tid_a y re-evaluar solo pares afectados
+        version[tid_a] += 1
+        for other in tracks:
+            if other != tid_a:
+                _push_if_valid(tid_a, other)
+                _push_if_valid(other, tid_a)
 
     # Path-compression: una cadena B->A->C debe dejar B->C y A->C, para que el
     # consumidor mapee cualquier tid fusionado directo a su superviviente final.
@@ -1479,6 +1622,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     pose_stride = int(pose_stride)
     if pose_stride < 1:
         raise ValueError(f"pose_stride debe ser >= 1 (recibido: {pose_stride})")
+    if pose_mode is None:
+        pose_mode = "none"
+    yolo_half = bool(yolo_half)
     if pose_mode not in ("none", "rtmlib", "yolo"):
         raise ValueError(
             f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')"
@@ -2418,11 +2564,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit_embedder:
         from vit_processor import aggregate_track_embeddings
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
+    _stitch_net_y = None
+    if calibrated and not half_court and court_h:
+        _stitch_net_y = (
+            float(net_y)
+            if (net_y is not None and 0.0 < float(net_y) < float(court_h))
+            else float(court_h) / 2.0
+        )
     raw_tracks = stitch_tracks(raw_tracks, fps,
                                max_gap_s=5.0, max_jump_m=6.0,
                                track_embeddings=track_emb_pre or None,
                                aliases=stitch_aliases,
-                               max_jump_px=(0.25 * W if not calibrated else None))
+                               max_jump_px=(0.25 * W if not calibrated else None),
+                               half_court=half_court,
+                               net_y=_stitch_net_y)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
 
     # ─── Identidades por jersey ───
@@ -3622,9 +3777,13 @@ if __name__ == "__main__":
     p.add_argument("--no-fg-filter", action="store_true",
                    help="Desactiva el filtro de oclusores en primer plano (espectadores "
                         "frente al tripié / borde inferior / cajas sobredimensionadas).")
-    p.add_argument("--yolo-half", action="store_true",
-                   help="Ejecuta YOLO en FP16 (Tensor Cores) solo cuando corre en CUDA. "
-                        "VballNet y RTMPose permanecen en FP32.")
+    half_grp = p.add_mutually_exclusive_group()
+    half_grp.add_argument("--yolo-half", dest="yolo_half", action="store_true",
+                          default=False,
+                          help="Ejecuta YOLO en FP16 (Tensor Cores) solo cuando corre en CUDA. "
+                               "VballNet y RTMPose permanecen en FP32.")
+    half_grp.add_argument("--no-yolo-half", dest="yolo_half", action="store_false",
+                          help="Desactiva FP16 en YOLO (fuerza FP32 incluso en CUDA).")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro

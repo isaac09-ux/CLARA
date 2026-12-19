@@ -54,6 +54,65 @@ logger = logging.getLogger("lucia.pipeline")
 # (más laxo que el normal porque no necesitamos precisión milimétrica para
 # scouting rival — nos basta con zonas de ataque aproximadas).
 _SCOUTING_CAL_MIN_SCORE = 0.45
+_DEFAULT_SCOUTING_GPU_POSE_MODEL = "yolo26x-pose.pt"
+
+
+def _cuda_acceleration_active() -> bool:
+    """True si PyTorch tiene aceleración CUDA activa en este host."""
+    try:
+        return str(device_utils.pick_torch_device()).startswith("cuda")
+    except Exception:
+        return False
+
+
+def _resolve_scouting_gpu_defaults(
+    *,
+    mode: str,
+    pose_mode: str | None,
+    person_model_path: str | None,
+    ball_detector: str,
+    ball_model_path: str | None,
+    yolo_half: bool | None,
+    cuda_active: bool | None = None,
+) -> tuple[str, str | None, bool, bool]:
+    """Resuelve los defaults de producción GPU para `--mode scouting`.
+
+    Cuando `--mode scouting` corre con aceleración CUDA activa y el usuario NO
+    pasó explícitamente `--pose` ni `--person-model` (y el detector de balón es
+    compatible con YOLO-pose, es decir NO es `--ball-detector yolo` sin
+    `--ball-model`), promueve automáticamente:
+      - `pose_mode = "yolo"`
+      - `person_model_path = "yolo26x-pose.pt"`
+      - `yolo_half = True` (respetando `--no-yolo-half` / `yolo_half=False`)
+
+    En cualquier otro caso (CPU, `--mode normal`, `--pose` o `--person-model`
+    explícitos, o `--ball-detector yolo` sin `--ball-model`), mantiene los
+    defaults históricos (`pose_mode="none"`, `yolo_half=False`).
+
+    Returns:
+        `(eff_pose_mode, eff_person_model_path, eff_yolo_half, auto_applied)`
+    """
+    if cuda_active is None:
+        cuda_active = _cuda_acceleration_active()
+
+    ball_compat = not (ball_detector == "yolo" and not ball_model_path)
+    auto_applied = (
+        mode == "scouting"
+        and bool(cuda_active)
+        and pose_mode is None
+        and person_model_path is None
+        and ball_compat
+    )
+    if auto_applied:
+        eff_pose = "yolo"
+        eff_person_model: str | None = _DEFAULT_SCOUTING_GPU_POSE_MODEL
+        eff_yolo_half = True if yolo_half is None else bool(yolo_half)
+    else:
+        eff_pose = "none" if pose_mode is None else pose_mode
+        eff_person_model = person_model_path
+        eff_yolo_half = bool(yolo_half) if yolo_half is not None else False
+
+    return eff_pose, eff_person_model, eff_yolo_half, auto_applied
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  CALIBRATION GUARD
@@ -351,7 +410,7 @@ def ingest_match(
     vballnet_threshold: float = 0.5,
     vballnet_cache: bool = True,
     # ── Pose ──────────────────────────────────────────────────────────────
-    pose_mode: str = "none",
+    pose_mode: str | None = None,
     pose_quality: str = "balanced",
     pose_stride: int = 1,
     # ── Apariencia / Identificación ───────────────────────────────────────
@@ -368,7 +427,7 @@ def ingest_match(
     track_court: bool = False,
     annotate: bool = True,
     fg_filter: bool = True,
-    yolo_half: bool = False,
+    yolo_half: bool | None = None,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -407,15 +466,31 @@ def ingest_match(
     video_path = Path(video_path)
     start_ts = time.time()
 
-    if pose_mode not in ("none", "rtmlib", "yolo"):
-        raise ValueError(
-            f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')."
+    eff_pose_mode, eff_person_model, eff_yolo_half, scouting_gpu_auto = (
+        _resolve_scouting_gpu_defaults(
+            mode=mode,
+            pose_mode=pose_mode,
+            person_model_path=person_model_path,
+            ball_detector=ball_detector,
+            ball_model_path=ball_model_path,
+            yolo_half=yolo_half,
         )
-    if pose_mode == "yolo" and ball_detector == "yolo" and not ball_model_path:
+    )
+    if eff_pose_mode not in ("none", "rtmlib", "yolo"):
+        raise ValueError(
+            f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')."
+        )
+    if eff_pose_mode == "yolo" and ball_detector == "yolo" and not ball_model_path:
         raise ValueError(
             "--pose yolo usa un modelo YOLO-pose (solo clase 0 'person', sin clase 32 "
             "'sports ball'). Usa --ball-detector vballnet (con --vballnet-model) o pasa "
             "un detector de balón separado con --ball-model <ruta .pt>."
+        )
+    if scouting_gpu_auto:
+        logger.info(
+            "[lucia] Scouting GPU (CUDA): default single-pass pose=yolo "
+            "(%s, yolo_half=%s).",
+            eff_person_model, eff_yolo_half,
         )
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -454,6 +529,9 @@ def ingest_match(
     print(f"│ Mode: {mode}")
     if mode == "scouting":
         print(f"│ === MODO SCOUTING ACTIVO === team_a: left | team_b: right")
+    if scouting_gpu_auto:
+        print(f"│ GPU Scouting default: pose={eff_pose_mode} "
+              f"({eff_person_model}, yolo_half={eff_yolo_half})")
     print(f"└──────────────────────────────────────────────\n")
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -507,14 +585,14 @@ def ingest_match(
             person_conf,
             ball_conf,
             min_track_samples=min_track_samples,
-            person_model_path=person_model_path,
+            person_model_path=eff_person_model,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
             vballnet_model=vballnet_model,
             vballnet_stride=vballnet_stride,
             vballnet_threshold=vballnet_threshold,
             vballnet_cache=vballnet_cache,
-            pose_mode=pose_mode,
+            pose_mode=eff_pose_mode,
             pose_quality=pose_quality,
             pose_stride=pose_stride,
             court_model=court_model,
@@ -533,7 +611,7 @@ def ingest_match(
             allow_uncalibrated=allow_uncalibrated,
             annotate=annotate,
             fg_filter=fg_filter,
-            yolo_half=yolo_half,
+            yolo_half=eff_yolo_half,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -691,8 +769,8 @@ Ejemplos:
 
     # ── Pose ──────────────────────────────────────────────────────────────
     p.add_argument(
-        "--pose", choices=["none", "rtmlib", "yolo"], default="none",
-        help="Keypoints por jugadora: yolo (single-pass YOLO-pose COCO-17, recomendado en GPU), rtmlib (RTMPose 17 pts COCO, fallback A/B) o none."
+        "--pose", choices=["none", "rtmlib", "yolo"], default=None,
+        help="Keypoints por jugadora: yolo (single-pass YOLO-pose COCO-17; default en --mode scouting con CUDA), rtmlib (RTMPose 17 pts COCO, fallback A/B) o none (default en CPU / modo normal)."
     )
     p.add_argument(
         "--pose-mode", choices=["lightweight", "balanced", "performance"], default="balanced",
@@ -719,8 +797,15 @@ Ejemplos:
                    help="Omite la generacion de annotated.mp4 (ahorra re-codificacion CPU en partidos largos 60fps).")
     p.add_argument("--no-fg-filter", action="store_true",
                    help="Desactiva el filtro de oclusores en primer plano (borde inferior / cajas gigantes).")
-    p.add_argument("--yolo-half", action="store_true",
-                   help="Ejecuta YOLO en FP16 (Tensor Cores) solo cuando corre en CUDA; VballNet y RTMPose quedan en FP32.")
+    half_grp = p.add_mutually_exclusive_group()
+    half_grp.add_argument(
+        "--yolo-half", dest="yolo_half", action="store_true", default=None,
+        help="Ejecuta YOLO en FP16 (Tensor Cores) en CUDA (activo por defecto en --mode scouting CUDA con single-pass yolo26x-pose; VballNet y RTMPose quedan en FP32)."
+    )
+    half_grp.add_argument(
+        "--no-yolo-half", dest="yolo_half", action="store_false",
+        help="Desactiva FP16 en YOLO (fuerza FP32 incluso en --mode scouting CUDA)."
+    )
 
     # ── Dispositivo ───────────────────────────────────────────────────────
     p.add_argument("--device", default=None,
