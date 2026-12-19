@@ -2553,12 +2553,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             json.dump(_raw_payload, _rf, indent=2)
     del _raw_payload
-    # Oclusiones de voleibol (red, bloqueos) pasan facil de 1.5 s y la jugadora
-    # se mueve mas de 2.5 m durante una larga. Barrido sobre raw_tracks.json de
-    # test.mp4: 3s/4m deja 14 tracks (6 jugadoras reales), 5s/6m baja a 8 SIN
-    # subir el spread espacial maximo (4.08 m, identico) -> fusiona fragmentos
-    # sin unir jugadoras distintas; 8s/8m ya colapsa a 4 (over-merge). 5/6 es
-    # el optimo medido.
+    # En cancha completa calibrada, la barrera de red evita unir lados opuestos
+    # y el límite de velocidad descarta saltos imposibles en huecos cortos.
+    # En raw_tracks.json de v4, pasar de 5 a 8 s con un tope de 6 m redujo
+    # los tracks de 31 a 21 sin bajar peak95 (9). Con 10 s y 7.5 m bajó a 8.
     # Embeddings de apariencia por track (mediana) para el gate de cosido.
     track_emb_pre = {}
     if vit_embedder:
@@ -2572,7 +2570,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             else float(court_h) / 2.0
         )
     raw_tracks = stitch_tracks(raw_tracks, fps,
-                               max_gap_s=5.0, max_jump_m=6.0,
+                               max_gap_s=8.0, max_jump_m=6.0,
                                track_embeddings=track_emb_pre or None,
                                aliases=stitch_aliases,
                                max_jump_px=(0.25 * W if not calibrated else None),
