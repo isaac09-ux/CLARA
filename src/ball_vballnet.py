@@ -297,7 +297,10 @@ class VballNetPredictor:
         _check_compatible_model(self.session, model_path)
         self.input_name = self.session.get_inputs()[0].name
         self.threshold = threshold
-        self.buffer = []
+        # Anillo con copia contigua: cada ventana de nueve planos es una vista
+        # C-contigua. Solo se escribe el plano nuevo en vez de apilar los nueve.
+        self._planes = np.empty((2 * SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
+        self._next = 0
         self.buffer_indices = []
         self.center = SEQ_LEN // 2
 
@@ -308,17 +311,17 @@ class VballNetPredictor:
         frame_idx: índice del frame actual en el video original.
         """
         proc = _preprocess_frame(frame)
-        self.buffer.append(proc)
+        self._planes[self._next] = proc
+        self._planes[self._next + SEQ_LEN] = proc
+        self._next = (self._next + 1) % SEQ_LEN
         self.buffer_indices.append(frame_idx)
 
         # Mantener solo los últimos SEQ_LEN frames
-        if len(self.buffer) > SEQ_LEN:
-            self.buffer.pop(0)
+        if len(self.buffer_indices) > SEQ_LEN:
             self.buffer_indices.pop(0)
 
-        if len(self.buffer) == SEQ_LEN:
-            # Stack en formato (1, SEQ_LEN, H, W) - channels-first
-            input_tensor = np.stack(self.buffer, axis=0)[np.newaxis, ...]
+        if len(self.buffer_indices) == SEQ_LEN:
+            input_tensor = self._planes[None, self._next:self._next + SEQ_LEN]
             output = self.session.run(None, {self.input_name: input_tensor})[0]
 
             # El frame central tiene contexto pasado y futuro balanceado

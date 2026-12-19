@@ -428,6 +428,7 @@ def ingest_match(
     annotate: bool = True,
     fg_filter: bool = True,
     yolo_half: bool | None = None,
+    yolo_group_size: int = 1,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -612,6 +613,7 @@ def ingest_match(
             annotate=annotate,
             fg_filter=fg_filter,
             yolo_half=eff_yolo_half,
+            yolo_group_size=yolo_group_size,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -806,6 +808,9 @@ Ejemplos:
         "--no-yolo-half", dest="yolo_half", action="store_false",
         help="Desactiva FP16 en YOLO (fuerza FP32 incluso en --mode scouting CUDA)."
     )
+    p.add_argument("--yolo-group-size", type=int, default=1,
+                   help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
+                        "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
 
     # ── Dispositivo ───────────────────────────────────────────────────────
     p.add_argument("--device", default=None,
@@ -874,6 +879,7 @@ def main() -> None:
             annotate=not args.no_annotate,
             fg_filter=not args.no_fg_filter,
             yolo_half=args.yolo_half,
+            yolo_group_size=args.yolo_group_size,
             force=args.force,
             mode=args.mode,
         )

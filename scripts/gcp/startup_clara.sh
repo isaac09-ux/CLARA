@@ -44,8 +44,15 @@ DRIVE_PATH="$(meta_attr DRIVE_PATH)"
 START_S="$(meta_attr START_S)"
 END_S="$(meta_attr END_S)"
 EXTRA_ARGS="$(meta_attr EXTRA_ARGS)"
+BENCHMARK_L4="$(meta_attr BENCHMARK_L4)"
 
 VM_NAME="$(meta instance/name)"
+OUTPUT_PREFIX="out/${MATCH_ID}"
+RUNNER=/app/lucia_pipeline.py
+if [[ "${BENCHMARK_L4}" == 1 ]]; then
+  OUTPUT_PREFIX="benchmarks/${VM_NAME}"
+  RUNNER=/app/scripts/gcp/benchmark_l4.py
+fi
 VM_ZONE_FULL="$(meta instance/zone)"
 VM_ZONE="${VM_ZONE_FULL##*/}"
 
@@ -56,7 +63,7 @@ cleanup() {
   rm -rf "${SECRETS_DIR}"
 
   if [[ -n "${BUCKET}" && -n "${MATCH_ID}" && -f "${LOG_FILE}" ]]; then
-    gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/out/${MATCH_ID}/logs/run.log" --quiet || true
+    gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/${OUTPUT_PREFIX}/logs/run.log" --quiet || true
   fi
 
   if [[ -n "${VM_NAME}" && -n "${VM_ZONE}" ]]; then
@@ -268,6 +275,9 @@ PREPROC_LOCAL="${SCRATCH}/preproc/${MATCH_ID}_clara.mp4"
 if gcloud storage ls "${PREPROC_GCS}" >/dev/null 2>&1; then
   log "Checkpoint encontrado en ${PREPROC_GCS}; saltando Drive y NVENC."
   gcloud storage cp "${PREPROC_GCS}" "${PREPROC_LOCAL}" --quiet
+elif [[ "${BENCHMARK_L4}" == 1 ]]; then
+  log "ERROR: la comparación requiere el mismo checkpoint en ${PREPROC_GCS}."
+  exit 5
 else
   if [[ -z "${DRIVE_PATH}" ]]; then
     log "ERROR: no hay checkpoint en ${PREPROC_GCS} y DRIVE_PATH esta vacio."
@@ -353,7 +363,7 @@ OUT_LOCAL="${SCRATCH}/out/${MATCH_ID}"
 mkdir -p "${OUT_LOCAL}"
 
 LUCIA_ARGS=(
-  /app/lucia_pipeline.py
+  "${RUNNER}"
   "${PREPROC_LOCAL}"
   --out "${OUT_LOCAL}"
   --skip-preprocess
@@ -367,10 +377,17 @@ if [[ -n "${EXTRA_ARGS}" ]]; then
   LUCIA_ARGS+=("${EXTRA_ARR[@]}")
 fi
 
-log "Ejecutando lucia_pipeline.py: ${LUCIA_ARGS[*]}"
-docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${LUCIA_ARGS[@]}"
+log "Ejecutando ${LUCIA_ARGS[*]}"
+rc=0
+docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${LUCIA_ARGS[@]}" || rc=$?
+if [[ "${rc}" != 0 && "${BENCHMARK_L4}" != 1 ]]; then
+  exit "${rc}"
+fi
 
-# 9. Subir resultados a GCS
-log "Subiendo resultados a gs://${BUCKET}/out/${MATCH_ID}/..."
-gcloud storage rsync -r "${OUT_LOCAL}/" "gs://${BUCKET}/out/${MATCH_ID}/" --quiet
+# 9. Conservar la comparación incluso si no pasa la meta de fps o de paridad.
+log "Subiendo resultados a gs://${BUCKET}/${OUTPUT_PREFIX}/..."
+gcloud storage rsync -r "${OUT_LOCAL}/" "gs://${BUCKET}/${OUTPUT_PREFIX}/" --quiet
+if [[ "${rc}" != 0 ]]; then
+  exit "${rc}"
+fi
 log "Corrida completada con exito para ${MATCH_ID}."

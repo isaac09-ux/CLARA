@@ -37,6 +37,7 @@ Selectores de pose:
 """
 import cv2
 import numpy as np
+import hashlib
 import json
 import os
 import argparse
@@ -49,7 +50,7 @@ import yaml
 from concurrent.futures import ThreadPoolExecutor
 from numbers import Real
 from pathlib import Path
-from collections import defaultdict, Counter
+from collections import defaultdict, Counter, deque
 from ultralytics import YOLO
 
 import device_utils
@@ -271,8 +272,8 @@ class AsyncFrameReader:
         """Hilo productor industrial con Backpressure para evitar desborde de RAM."""
         self.cap = cv2.VideoCapture(str(video_path))
         self.q = queue.Queue(maxsize=queue_size)
-        self.stopped = False
-        self.cond = threading.Condition()
+        self.stopped = threading.Event()
+        self.error = None
         self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self.thread = threading.Thread(target=self._produce, daemon=True)
 
@@ -280,35 +281,79 @@ class AsyncFrameReader:
         self.thread.start()
         return self
 
+    def _put(self, frame):
+        while not self.stopped.is_set():
+            try:
+                self.q.put(frame, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
     def _produce(self):
-        while not self.stopped:
-            with self.cond:
-                while self.q.full() and not self.stopped:
-                    self.cond.wait(timeout=0.1)
-                if self.stopped: break
-                
+        # No mantener un cerrojo del consumidor durante la decodificación.
+        try:
+            while not self.stopped.is_set():
                 ok, frame = self.cap.read()
                 if not ok:
-                    self.stopped = True
-                    self.cond.notify_all()
                     break
-                self.q.put(frame)
-                self.cond.notify_all()
+                self._put(frame)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self._put(None)
 
     def get(self):
-        with self.cond:
-            while self.q.empty() and not self.stopped:
-                if not self.cond.wait(timeout=5.0): return None
-            if self.q.empty(): return None
-            frame = self.q.get()
-            self.cond.notify_all()
-            return frame
+        frame = self.q.get()
+        if frame is None and self.error is not None:
+            raise self.error
+        return frame
 
     def stop(self):
-        with self.cond:
-            self.stopped = True
-            self.cond.notify_all()
+        self.stopped.set()
+        self.thread.join()
         self.cap.release()
+
+
+def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride):
+    """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
+
+    El consumidor recibe cuadros en orden. El grupo siguiente se puede inferir
+    mientras CPU hace flujo óptico, proyección, pose y analítica del anterior.
+    """
+    pending = deque()
+    with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
+        start = 0
+        while start < total_frames or pending:
+            while start < total_frames and len(pending) < (2 if group_size > 1 else 1):
+                t0 = time.perf_counter()
+                frames = []
+                for i in range(start, min(start + group_size, total_frames)):
+                    frame = reader.get()
+                    if frame is None:
+                        raise RuntimeError(f"Video incompleto: decodificados {i}/{total_frames} frames")
+                    frames.append(frame)
+                decode_s = time.perf_counter() - t0
+                tracked = yolo.submit(track, frames)
+                if start == 0 and group_size > 1:
+                    # Durante la captura CUDA no se permite otra inferencia en paralelo.
+                    tracked.result()
+                balls = [
+                    ball.submit(detect_ball, img, i)
+                    if detect_ball is not None and i % ball_stride == 0 else None
+                    for i, img in enumerate(frames, start)
+                ]
+                pending.append((start, frames, decode_s, tracked, balls))
+                start += len(frames)
+
+            first, images, decode_s, tracked, balls = pending.popleft()
+            results, track_s = tracked.result()
+            if len(results) != len(images):
+                raise RuntimeError(f"YOLO devolvió {len(results)} resultados para {len(images)} frames")
+            for offset, (img, result, future) in enumerate(zip(images, results, balls)):
+                if group_size > 1 and getattr(result, "orig_img", img) is not img:
+                    raise RuntimeError("YOLO alteró el orden de los frames")
+                yield (first + offset, img, result, future, decode_s / len(images),
+                       track_s / len(images), offset == 0)
 
 
 class InferenceWorker:
@@ -785,6 +830,32 @@ def _track_net_side(samples, from_tail, net_y, margin_m, window=5):
     return None
 
 
+def _write_raw_tracks(path, tracks):
+    """Conserva el JSON pre-cosido. Codifica por bloques para acotar la RAM."""
+    def clean(samples):
+        return [{k: v for k, v in s.items() if k != "vit_emb"} if "vit_emb" in s else s
+                for s in samples]
+
+    with open(path, "w", encoding="utf-8") as f:
+        if sum(map(len, tracks.values())) <= 50_000:
+            json.dump({str(tid): clean(ss) for tid, ss in tracks.items()}, f, indent=2)
+            return
+        # dumps usa el codificador C. dump recorre en Python cada coordenada
+        # de las 17 articulaciones de cada jugadora en cada cuadro.
+        f.write("{")
+        for i, (tid, samples) in enumerate(tracks.items()):
+            if i:
+                f.write(",")
+            f.write(json.dumps(str(tid)) + ":[")
+            for j in range(0, len(samples), 1024):
+                if j:
+                    f.write(",")
+                chunk = clean(samples[j:j + 1024])
+                f.write(json.dumps(chunk, separators=(",", ":"))[1:-1])
+            f.write("]")
+        f.write("}")
+
+
 def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                   track_embeddings=None, min_sim=0.55, aliases=None,
                   max_jump_px=None,
@@ -847,6 +918,15 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         tid: sorted(samples, key=lambda s: s["frame"])
         for tid, samples in raw_tracks.items()
     }
+    # Un mismo fragmento participa en muchos pares. Su mediana solo cambia
+    # cuando se fusiona. Invalidar ambos extremos en cada unión.
+    sides = {}
+
+    def _side(tid, tail):
+        key = (tid, tail)
+        if key not in sides:
+            sides[key] = _track_net_side(tracks[tid], tail, net_y_f, net_margin_m)
+        return sides[key]
 
     # Gate de apariencia opcional (ViT): copia superficial L2-normalizada para
     # refrescar embeddings en uniones encadenadas sin mutar el dict del caller.
@@ -883,8 +963,8 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
 
         # 1. Barrera física de red (cancha completa calibrada)
         if apply_net_barrier:
-            side_a = _track_net_side(a, True, net_y_f, net_margin_m)
-            side_b = _track_net_side(b, False, net_y_f, net_margin_m)
+            side_a = _side(tid_a, True)
+            side_b = _side(tid_b, False)
             if side_a is not None and side_b is not None and side_a != side_b:
                 return None
 
@@ -981,6 +1061,8 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         n_b = len(tracks[tid_b])
         tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
         del tracks[tid_b]
+        sides.pop((tid_a, True), None)
+        sides.pop((tid_a, False), None)
         if aliases is not None:
             aliases[tid_b] = tid_a
 
@@ -1246,7 +1328,7 @@ def regime_metrics(fragment_lens, sample_heights_px, person_confs_prefilter,
 def signature_params(ball_detector, vballnet_threshold, stride,
                      vballnet_stride, ball_conf, person_conf,
                      min_track_samples=15, yolo_half=False,
-                     pose_stride=1, pose_mode=None):
+                     pose_stride=1, pose_mode=None, yolo_group_size=1):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1259,6 +1341,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["min_track_samples"] = min_track_samples
     if yolo_half:
         p["yolo_half"] = True
+    if yolo_group_size != 1:
+        p["yolo_group_size"] = yolo_group_size
     if pose_stride != 1:
         p["pose_stride"] = pose_stride
     if pose_mode == "yolo":
@@ -1615,7 +1699,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         allow_uncalibrated=False,
         annotate=True,
         fg_filter=True,
-        yolo_half=False):
+        yolo_half=False, yolo_group_size=1):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1625,6 +1709,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if pose_mode is None:
         pose_mode = "none"
     yolo_half = bool(yolo_half)
+    if not isinstance(yolo_group_size, int) or not 1 <= yolo_group_size <= 16:
+        raise ValueError("yolo_group_size debe estar entre 1 y 16")
+    if yolo_group_size > 1 and pose_mode != "yolo":
+        raise ValueError("--yolo-group-size > 1 requiere --pose yolo")
     if pose_mode not in ("none", "rtmlib", "yolo"):
         raise ValueError(
             f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')"
@@ -2008,10 +2096,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     vballnet_new_raw_dets = []
     vballnet_cached_dets = None
     if ball_detector == "vballnet":
-        vballnet_cached_dets = _load_vballnet_cache(video_path, vballnet_model,
-                                                    vballnet_threshold,
-                                                    vballnet_stride)
+        if vballnet_cache:
+            vballnet_cached_dets = _load_vballnet_cache(video_path, vballnet_model,
+                                                        vballnet_threshold,
+                                                        vballnet_stride)
         if vballnet_cached_dets is not None:
+            vballnet_cached_dets = deque(vballnet_cached_dets)
             print(f"[VballNet] cache HIT: {len(vballnet_cached_dets)} detecciones "
                   "— proyectando en el loop")
         else:
@@ -2043,6 +2133,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         registro.modelo("deteccion", nombre=_yolo_name,
                         checkpoint=Path(str(_yolo_ckpt)).name,
                         checkpoint_sha256=sha256_archivo(_yolo_ckpt),
+                        group_size=yolo_group_size if yolo_group_size > 1 else None,
                         precision=("fp16" if _eff_yolo_half else None))
         import ultralytics
         registro.modelo(
@@ -2124,9 +2215,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         raise SystemExit(2)
 
     # Inicialización del pipeline asíncrono y paralelo
-    reader = AsyncFrameReader(video_path).start()
     pool = InferencePool()
-    executor = ThreadPoolExecutor(max_workers=2)
 
     # Acumuladores ligeros de tiempo por etapa (perf_counter, <0.01 ms/frame)
     _t_decode_s = 0.0
@@ -2138,11 +2227,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _vball_calls = 0
     _rtmpose_calls = 0
     _yolo_extra_kw = _yolo_fp16_kwargs(_eff_yolo_half)
+    if yolo_group_size > 1:
+        from yolo_pipeline import SequentialPosePredictor
+        _yolo_extra_kw["predictor"] = SequentialPosePredictor
+        print(f"[YOLO] Grupos de {yolo_group_size} frames consecutivos, batch de red = 1")
 
-    def _run_yolo_timed(img):
+    def _run_yolo_timed(images):
         _t0 = time.perf_counter()
         _res = person_model.track(
-            img, persist=True, tracker=tracker_arg,
+            images if yolo_group_size > 1 else images[0],
+            persist=True, tracker=tracker_arg,
             classes=classes_to_track,
             conf=min(person_conf, ball_conf),
             device=yolo_device, imgsz=eff_imgsz,
@@ -2162,7 +2256,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # la jugadora se desplaza ~stride veces más en píxeles entre dos frames vistos,
     # el costo puede superar match_thresh y ByteTrack le inventa un ID nuevo →
     # tracks fragmentados. Lo peor: ocurre EN SILENCIO. Este contador convierte
-    # cualquier salto futuro en un fallo ruidoso (ver guardia antes del submit).
+    # cualquier salto futuro en un fallo ruidoso al consumir los resultados.
     _prev_tracked_idx = -1
 
     # ── Marcador de PROGRESO ────────────────────────────────────────────────
@@ -2171,74 +2265,56 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # 1h de run sin poder saber si iba a la mitad o al 90%). Dos canales:
     #   - línea flusheada cada ~10 s (legible en el log en vivo), y
     #   - out/progress.json cada ~2 s (parseable por UI/agente/monitor).
-    _prog_t0 = time.time()
+    _prog_t0 = time.perf_counter()
     _prog_last_json = 0.0
     _prog_last_print = 0.0
 
+    def _publish_progress(_done):
+        nonlocal _prog_last_json, _prog_last_print
+        _now = time.perf_counter()
+        if (_now - _prog_last_json >= 2.0) or _done == total_frames:
+            _prog_last_json = _now
+            _fps_ef = _done / max(_now - _prog_t0, 1e-6)
+            _eta_s = int((total_frames - _done) / max(_fps_ef, 1e-6))
+            _live_timing = _format_timing_summary(
+                _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
+                _t_rtmpose_s, 0.0, _yolo_calls, _vball_calls, _rtmpose_calls,
+            )
+            try:
+                (out / "progress.json").write_text(json.dumps({
+                    "frame": _done, "total": total_frames,
+                    "phase": "post_loop" if _done == total_frames else "inference",
+                    "pct": round(100.0 * _done / total_frames, 1),
+                    "fps_efectivo": round(_fps_ef, 2),
+                    "eta_s": _eta_s,
+                    "elapsed_s": int(_now - _prog_t0),
+                    "timing_ms_per_frame": _live_timing["ms_per_frame"]}))
+            except OSError:
+                pass  # el progreso nunca debe tumbar el análisis
+            if _now - _prog_last_print >= 10.0 or _done == total_frames:
+                _prog_last_print = _now
+                print(f"[progreso] {_done}/{total_frames} "
+                      f"({100.0 * _done / total_frames:.1f}%) · "
+                      f"{_fps_ef:.1f} fps efectivos · "
+                      f"ETA {_eta_s // 60}m{_eta_s % 60:02d}s",
+                      flush=True)
+
+    reader = AsyncFrameReader(video_path).start()
+    inference = _ordered_inference(
+        reader, total_frames, yolo_group_size, _run_yolo_timed,
+        _run_vball_timed if vballnet_predictor is not None else None, vballnet_stride,
+    )
     try:
-        for frame_idx in range(total_frames):
-            _t0_dec = time.perf_counter()
-            frame_img = reader.get()
-            _t_decode_s += time.perf_counter() - _t0_dec
-            if frame_img is None:
-                break
-            _frames_read += 1
-
-            _now = time.time()
-            if (_now - _prog_last_json >= 2.0) or frame_idx + 1 == total_frames:
-                _prog_last_json = _now
-                _done = frame_idx + 1
-                _fps_ef = _done / max(_now - _prog_t0, 1e-6)
-                _eta_s = int((total_frames - _done) / max(_fps_ef, 1e-6))
-                _live_timing = _format_timing_summary(
-                    _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
-                    _t_rtmpose_s, 0.0, _yolo_calls, _vball_calls, _rtmpose_calls,
-                )
-                try:
-                    (out / "progress.json").write_text(json.dumps({
-                        "frame": _done, "total": total_frames,
-                        "pct": round(100.0 * _done / total_frames, 1),
-                        "fps_efectivo": round(_fps_ef, 2),
-                        "eta_s": _eta_s,
-                        "elapsed_s": int(_now - _prog_t0),
-                        "timing_ms_per_frame": _live_timing["ms_per_frame"]}))
-                except OSError:
-                    pass  # el progreso nunca debe tumbar el análisis
-                if _now - _prog_last_print >= 10.0 or _done == total_frames:
-                    _prog_last_print = _now
-                    print(f"[progreso] {_done}/{total_frames} "
-                          f"({100.0 * _done / total_frames:.1f}%) · "
-                          f"{_fps_ef:.1f} fps efectivos · "
-                          f"ETA {_eta_s // 60}m{_eta_s % 60:02d}s",
-                          flush=True)
-
-            # Disparo paralelo de inferencia (CPU vs GPU/DML)
-            # 1. YOLO Tracker (Estado secuencial)
-            # Guardia de la invariante de arriba: NO saltarse frames antes del
-            # tracker. Si esto revienta, alguien metió un decimado/vid_stride que
-            # rompería en silencio la asociación del Kalman interno de jugadoras.
+        for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
             if frame_idx != _prev_tracked_idx + 1:
                 raise RuntimeError(
-                    f"ByteTrack recibió frames NO consecutivos "
-                    f"({_prev_tracked_idx} → {frame_idx}): saltar frames rompe en "
-                    f"silencio la asociación del Kalman interno de jugadoras (costo "
-                    f"> match_thresh → IDs nuevos). No introducir vid_stride ni "
-                    f"decimar frames antes de person_model.track; el submuestreo "
-                    f"para analítica va DESPUÉS, dentro del loop."
+                    f"ByteTrack recibió frames NO consecutivos ({_prev_tracked_idx} → {frame_idx})"
                 )
             _prev_tracked_idx = frame_idx
-            future_yolo = executor.submit(_run_yolo_timed, frame_img)
-            
-            # 2. VballNet (Independiente)
-            future_vball = None
-            if vballnet_predictor and frame_idx % vballnet_stride == 0:
-                future_vball = executor.submit(_run_vball_timed, frame_img, frame_idx)
-
-            # Recolectar resultados de YOLO
-            _yolo_res, _dt_yolo = future_yolo.result()
-            _t_yolo_s += _dt_yolo
-            _yolo_calls += 1
-            r = _yolo_res[0]
+            _frames_read += 1
+            _t_decode_s += dt_dec
+            _t_yolo_s += dt_yolo
+            _yolo_calls += int(group_start)
 
             # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
             # se desplaza poco entre frames — trackear cada 2do frame (reusando
@@ -2278,7 +2354,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             # 3. Inyectar VballNet desde cache si existe (para proyectar con H actual)
             if vballnet_cached_dets:
                 while vballnet_cached_dets and vballnet_cached_dets[0]["frame"] <= frame_idx:
-                    d = vballnet_cached_dets.pop(0)
+                    d = vballnet_cached_dets.popleft()
                     if d["frame"] == frame_idx:
                         if calibrated:
                             cx_m, cy_m = project(H, d["x"], d["y"])
@@ -2296,6 +2372,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
             # Solo recolectamos un sample para analitica cada `stride` frames
             if frame_idx % stride != 0:
+                _publish_progress(_frames_read)
                 continue
             actual_frame = frame_idx
 
@@ -2476,22 +2553,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                 print(f"⚠ ID error frame {actual_frame}: {e}")
 
             samples_processed += 1
+            _publish_progress(_frames_read)
             if samples_processed % 200 == 0:
                 pct = actual_frame / total_frames * 100
                 print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
     finally:
-        # Limpieza de recursos (Fase 3)
+        inference.close()
         reader.stop()
-        executor.shutdown()
-
-        # Guardar cache de VballNet si se generó nuevo
-        if vballnet_new_raw_dets and vballnet_cache:
-            _save_vballnet_cache(video_path, vballnet_model,
-                                 vballnet_threshold, vballnet_stride,
-                                 vballnet_new_raw_dets)
-            print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
     _t0_post = time.perf_counter()
+    _loop_s = _t0_post - _prog_t0
+    _vball_hash = None
+    if vballnet_predictor is not None and not vballnet_cache:
+        # Verificar también la señal original, antes del filtro físico y del Kalman.
+        _vball_hash = hashlib.sha256(json.dumps(
+            vballnet_new_raw_dets, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+    # Una corrida interrumpida nunca debe dejar un caché parcial para la siguiente.
+    if vballnet_new_raw_dets and vballnet_cache:
+        if _save_vballnet_cache(video_path, vballnet_model,
+                                vballnet_threshold, vballnet_stride,
+                                vballnet_new_raw_dets):
+            print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
     # ─── Prior FÍSICO de píxeles (gate de outliers) ANTES del Kalman ───
     # ball_trajectory_physics.gate_outliers descarta detecciones físicamente
@@ -2539,20 +2622,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     regime_fragment_lens = [len(s) for s in raw_tracks.values()]
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
-    # Streaming directo a disco (sin construir un string gigante en RAM) y JSON
-    # compacto en corridas grandes (p.ej. stride=1 @ 60fps → >50k samples).
-    _n_raw_samples = sum(len(s) for s in raw_tracks.values())
-    _raw_payload = {
-        str(tid): [{k: v for k, v in samp.items() if k != "vit_emb"}
-                   for samp in s]
-        for tid, s in raw_tracks.items()
-    }
-    with open(out / "raw_tracks.json", "w", encoding="utf-8") as _rf:
-        if _n_raw_samples > 50_000:
-            json.dump(_raw_payload, _rf, separators=(",", ":"))
-        else:
-            json.dump(_raw_payload, _rf, indent=2)
-    del _raw_payload
+    _write_raw_tracks(out / "raw_tracks.json", raw_tracks)
     # En cancha completa calibrada, la barrera de red evita unir lados opuestos
     # y el límite de velocidad descarta saltos imposibles en huecos cortos.
     # En raw_tracks.json de v4, pasar de 5 a 8 s con un tope de 6 m redujo
@@ -2781,6 +2851,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 ball_conf, person_conf,
                 min_track_samples=min_track_samples,
                 yolo_half=_eff_yolo_half,
+                yolo_group_size=yolo_group_size,
                 pose_stride=(pose_stride if pose_enabled else 1),
                 pose_mode=pose_mode)),
         "video": Path(video_path).name,
@@ -3062,12 +3133,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # visualización: NO afecta el scouting_data.json (es un output extra que el coach
     # puede ver). annotate_video es defensiva: si supervision falla, el análisis no
     # se ve afectado. Con --no-annotate se omite (útil en partidos 40min @ 60fps).
+    _t0_annotate = time.perf_counter()
     if annotate:
         import detections_adapter
         detections_adapter.annotate_video(
             video_path, raw_tracks, ball_track, str(out / "annotated.mp4"))
     else:
         print("[supervision] video anotado omitido (--no-annotate)")
+    _annotation_s = time.perf_counter() - _t0_annotate if annotate else 0.0
 
     # Actualizar post_loop final (incluye birdseye/annotate si corrieron)
     metrics["timing"] = _format_timing_summary(
@@ -3078,17 +3151,32 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if (birdseye or annotate) and not _compact_scouting:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             json.dump(metrics, f, indent=2)
+    _elapsed_s = time.perf_counter() - _prog_t0
+    _loop_fps = _frames_read / max(_loop_s, 1e-6)
+    _end_fps = _frames_read / max(_elapsed_s, 1e-6)
+    predictor = getattr(person_model, "predictor", None)
+    vball_session = getattr(vballnet_predictor, "session", None)
+    print(f"[rendimiento] {_frames_read} frames · bucle {_loop_fps:.2f} fps · "
+          f"con posprocesado {_end_fps:.2f} fps ({_elapsed_s:.3f} s)")
     try:
-        _end_now = time.time()
-        _end_done = _frames_read or total_frames
-        _end_fps = _end_done / max(_end_now - _prog_t0, 1e-6)
         (out / "progress.json").write_text(json.dumps({
-            "frame": _end_done,
+            "frame": _frames_read,
+            "phase": "done",
             "total": total_frames,
             "pct": 100.0,
             "fps_efectivo": round(_end_fps, 2),
             "eta_s": 0,
-            "elapsed_s": int(_end_now - _prog_t0),
+            "elapsed_s": int(_elapsed_s),
+            "elapsed_ms": _elapsed_s * 1000,
+            "fps_bucle": round(_loop_fps, 2),
+            "annotation_s": _annotation_s,
+            "yolo_group_size": yolo_group_size,
+            "yolo_cuda_graph": getattr(predictor, "graph", None) is not None,
+            "yolo_device": str(getattr(predictor, "device", yolo_device)),
+            "yolo_fp16": getattr(getattr(predictor, "model", None), "fp16", None),
+            "vballnet_providers": vball_session.get_providers() if vball_session else [],
+            "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
+            "vballnet_raw_sha256": _vball_hash,
             "timing_ms_per_frame": metrics["timing"]["ms_per_frame"],
             "timing": metrics["timing"],
         }))
@@ -3782,6 +3870,9 @@ if __name__ == "__main__":
                                "VballNet y RTMPose permanecen en FP32.")
     half_grp.add_argument("--no-yolo-half", dest="yolo_half", action="store_false",
                           help="Desactiva FP16 en YOLO (fuerza FP32 incluso en CUDA).")
+    p.add_argument("--yolo-group-size", type=int, default=1,
+                   help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
+                        "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -3895,7 +3986,7 @@ if __name__ == "__main__":
             visual_qc={"true": True, "false": False}.get(a.visual_qc),
             annotate=not a.no_annotate,
             fg_filter=not a.no_fg_filter,
-            yolo_half=a.yolo_half)
+            yolo_half=a.yolo_half, yolo_group_size=a.yolo_group_size)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

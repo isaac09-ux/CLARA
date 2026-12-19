@@ -143,3 +143,48 @@ Si una VM Spot es interrumpida después del pre-proceso o quieres re-correr con 
 gcloud storage cat "gs://${BUCKET}/out/copa_20261010/logs/run.log"
 gcloud storage rsync -r "gs://${BUCKET}/out/copa_20261010/" "./out/copa_20261010/"
 ```
+
+## 3. Medir el perfil de YOLO26x-pose en una L4
+
+El modo `BENCHMARK_L4=1` usa una sola VM y dos procesos nuevos sobre el mismo
+`preproc/${MATCH_ID}_clara.mp4`. Requiere que ya exista ese video. Guarda las
+dos salidas y el log en `gs://${BUCKET}/benchmarks/<VM_NAME>/`. El lanzamiento
+normal conserva su configuración y su carpeta `out/`.
+
+Desde Cloud Shell, usa el ID del clip y los argumentos de la corrida de
+referencia. Conserva la calibración, `--imgsz`, los umbrales y la opción de
+video anotado. El valor de `--imgsz` se puede consultar en
+`run.inference_resolution` de `scouting_data.json`. Si se omite, LUCIA puede
+elegir 640 para video 1080p. Usa los valores de la sección 1 para proyecto,
+bucket, repositorio y cuenta de servicio.
+
+```bash
+export IMAGE_TAG="l4-ab-$(date -u +%Y%m%d-%H%M%S)"
+export SERVICE_ACCOUNT="${SA_EMAIL}"
+gcloud builds submit --config cloudbuild.yaml \
+  --substitutions="_REGION=${REGION},_REPO=${REPO},_TAG=${IMAGE_TAG},_GIT_SHA=$(git describe --always --dirty)"
+
+# MATCH_ID y EXTRA_ARGS corresponden a la misma corrida de referencia.
+BENCHMARK_L4=1 ./scripts/gcp/launch_match.sh \
+  "${MATCH_ID:?ID del checkpoint}" "" "" "" "${EXTRA_ARGS:?Flags de referencia}"
+```
+
+El comparador usa `--stride 1 --pose-stride 1 --vballnet-stride 1` y desactiva
+la lectura y escritura del caché de balón. Mantiene YOLO26x-pose con la
+precisión elegida, VballNet FP32 y un único ByteTrack. Prueba primero la ruta
+original y después grupos de cuatro imágenes. Cada pasada de la red sigue
+recibiendo una imagen. CUDA Graph solo se activa tras comprobar igualdad exacta
+con el cálculo directo. El campo `cuda_graph` indica si se activó.
+
+Lee `benchmark.json` en la ruta que imprime el lanzador. `fps_loop` mide el
+bucle. `fps_final` incluye posprocesado, escritura y video anotado si estaba
+activo. `fps_process` incluye además el arranque de Python, los modelos y el
+reporte de LUCIA. Ninguna cifra incluye la creación de la VM o la descarga.
+Los tiempos de YOLO y VballNet se solapan, por lo que no se suman.
+
+La prueba exige todos los cuadros, el mismo video, pesos, precisión, calibración,
+tracks crudos, poses, detecciones de balón y métricas. `passed` requiere además
+`candidate.fps_final > 30` sin redondear. Para 10 800 cuadros el límite es
+menos de 360 s. Si no se alcanza, se conserva el informe y la VM devuelve error.
+Si pasa y mejora la referencia, añade `--yolo-group-size 4` a los argumentos
+normales. Para volver a la ruta original, omítelo o usa `--yolo-group-size 1`.
