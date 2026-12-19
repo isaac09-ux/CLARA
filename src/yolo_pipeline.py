@@ -79,6 +79,12 @@ class SequentialPosePredictor(PosePredictor):
             raise RuntimeError("Se requiere un único ByteTrack para todo el video")
         forward = super().inference
         frames = im.split(1)
+        is_pt = getattr(self.model, "format", "pt") == "pt"
+        if not is_pt:
+            # En backends compilados (ej. TensorRT .engine), el tensor de salida es un
+            # buffer estático reutilizado por ejecución: clonar cada salida antes de la siguiente.
+            self._initialized = True
+            return torch.cat([_prediction(forward(x, *args, **kwargs)).clone() for x in frames])
         if not self._initialized:
             self._initialized = True
             if im.is_cuda:

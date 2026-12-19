@@ -55,12 +55,30 @@ if [[ "${BENCHMARK_L4}" == 1 ]]; then
 fi
 VM_ZONE_FULL="$(meta instance/zone)"
 VM_ZONE="${VM_ZONE_FULL##*/}"
+TRT_ENGINES_LOCAL="${SCRATCH}/modelos/engines"
+ENGINES_SYNCED=0
+
+sync_trt_engines_to_gcs() {
+  if [[ "${ENGINES_SYNCED}" == 1 ]]; then
+    return 0
+  fi
+  if [[ -n "${BUCKET}" && -d "${TRT_ENGINES_LOCAL}" ]] && compgen -G "${TRT_ENGINES_LOCAL}/*.engine" >/dev/null; then
+    log "Sincronizando engines TensorRT ${TRT_ENGINES_LOCAL}/*.engine -> gs://${BUCKET}/modelos/engines/..."
+    if gcloud storage cp "${TRT_ENGINES_LOCAL}"/*.engine "gs://${BUCKET}/modelos/engines/" --quiet; then
+      ENGINES_SYNCED=1
+    else
+      log "AVISO: no se pudieron subir los engines TensorRT a gs://${BUCKET}/modelos/engines/."
+    fi
+  fi
+}
 
 cleanup() {
   local rc=$?
   set +e
   log "Finalizando ejecucion (exit=${rc}). Limpiando secretos y subiendo log..."
   rm -rf "${SECRETS_DIR}"
+
+  sync_trt_engines_to_gcs || true
 
   if [[ -n "${BUCKET}" && -n "${MATCH_ID}" && -f "${LOG_FILE}" ]]; then
     gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/${OUTPUT_PREFIX}/logs/run.log" --quiet || true
@@ -237,7 +255,10 @@ docker pull "${IMAGE_URI}"
 log "Sincronizando gs://${BUCKET}/modelos/ -> ${SCRATCH}/modelos/..."
 gcloud storage rsync -r "gs://${BUCKET}/modelos/" "${SCRATCH}/modelos/" --quiet || \
   log "AVISO: gs://${BUCKET}/modelos/ vacio o inaccesible; se descargaran pesos faltantes en runtime."
-mkdir -p "${SCRATCH}/modelos/panns_data"
+mkdir -p "${SCRATCH}/modelos/panns_data" "${TRT_ENGINES_LOCAL}"
+log "Sincronizando cache de engines TensorRT gs://${BUCKET}/modelos/engines/ -> ${TRT_ENGINES_LOCAL}/..."
+gcloud storage rsync -r "gs://${BUCKET}/modelos/engines/" "${TRT_ENGINES_LOCAL}/" --quiet || \
+  log "AVISO: gs://${BUCKET}/modelos/engines/ vacio o inexistente; se exportara en runtime si aplica."
 
 # Construir volumenes y variables exactas esperadas por CLARA (WORKDIR=/app)
 DOCKER_BASE_ARGS=(
@@ -249,6 +270,7 @@ DOCKER_BASE_ARGS=(
   -v "${SCRATCH}/modelos:/app/models"
   -v "${SCRATCH}/modelos/panns_data:/root/panns_data"
   -e "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video"
+  -e "CLARA_TRT_CACHE_DIR=/mnt/scratch/modelos/engines"
   -e "HF_HOME=${SCRATCH}/cache/hf"
   -e "TORCH_HOME=${SCRATCH}/cache/torch"
   -e "CLARA_TMP_DIR=${SCRATCH}/tmp"
@@ -380,6 +402,7 @@ fi
 log "Ejecutando ${LUCIA_ARGS[*]}"
 rc=0
 docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${LUCIA_ARGS[@]}" || rc=$?
+sync_trt_engines_to_gcs || true
 if [[ "${rc}" != 0 && "${BENCHMARK_L4}" != 1 ]]; then
   exit "${rc}"
 fi

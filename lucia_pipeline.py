@@ -65,6 +65,44 @@ def _cuda_acceleration_active() -> bool:
         return False
 
 
+def _tensorrt_importable() -> bool:
+    """True si `tensorrt` está disponible en este entorno Python."""
+    try:
+        import tensorrt as trt
+        return bool(trt is not None and getattr(trt, "__version__", None))
+    except Exception:
+        return False
+
+
+def _resolve_yolo_trt_default(
+    *,
+    mode: str,
+    yolo_trt: bool | None,
+    eff_yolo_half: bool,
+    yolo_half_raw: bool | None = None,
+    cuda_active: bool | None = None,
+    trt_available: bool | None = None,
+) -> bool:
+    """Resuelve el flag efectivo de TensorRT FP16 para YOLO:
+    - Si se pidió `--no-yolo-half` (`yolo_half_raw is False`), TRT FP16 queda desactivado.
+    - Si el usuario pasó `--yolo-trt` o `--no-yolo-trt` explícito, se respeta.
+    - Si se omitió (`yolo_trt is None`), auto-activa `True` en `--mode scouting`
+      con CUDA activo, `eff_yolo_half=True` y `tensorrt` importable."""
+    if yolo_half_raw is False:
+        if yolo_trt is True:
+            logger.warning(
+                "⚠ [lucia] --yolo-trt ignorado porque se pidió --no-yolo-half (FP32)."
+            )
+        return False
+    if yolo_trt is not None:
+        return bool(yolo_trt)
+    if cuda_active is None:
+        cuda_active = _cuda_acceleration_active()
+    if trt_available is None:
+        trt_available = _tensorrt_importable()
+    return bool(mode == "scouting" and cuda_active and eff_yolo_half and trt_available)
+
+
 def _resolve_scouting_gpu_defaults(
     *,
     mode: str,
@@ -429,6 +467,8 @@ def ingest_match(
     fg_filter: bool = True,
     yolo_half: bool | None = None,
     yolo_group_size: int = 1,
+    yolo_trt: bool | None = None,
+    trt_cache_dir: str | None = None,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -467,6 +507,7 @@ def ingest_match(
     video_path = Path(video_path)
     start_ts = time.time()
 
+    cuda_active_now = _cuda_acceleration_active()
     eff_pose_mode, eff_person_model, eff_yolo_half, scouting_gpu_auto = (
         _resolve_scouting_gpu_defaults(
             mode=mode,
@@ -475,7 +516,17 @@ def ingest_match(
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
             yolo_half=yolo_half,
+            cuda_active=cuda_active_now,
         )
+    )
+    if yolo_trt is True and yolo_half is None and cuda_active_now:
+        eff_yolo_half = True
+    eff_yolo_trt = _resolve_yolo_trt_default(
+        mode=mode,
+        yolo_trt=yolo_trt,
+        eff_yolo_half=eff_yolo_half,
+        yolo_half_raw=yolo_half,
+        cuda_active=cuda_active_now,
     )
     if eff_pose_mode not in ("none", "rtmlib", "yolo"):
         raise ValueError(
@@ -614,6 +665,8 @@ def ingest_match(
             fg_filter=fg_filter,
             yolo_half=eff_yolo_half,
             yolo_group_size=yolo_group_size,
+            yolo_trt=eff_yolo_trt,
+            trt_cache_dir=trt_cache_dir,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -808,6 +861,21 @@ Ejemplos:
         "--no-yolo-half", dest="yolo_half", action="store_false",
         help="Desactiva FP16 en YOLO (fuerza FP32 incluso en --mode scouting CUDA)."
     )
+    trt_grp = p.add_mutually_exclusive_group()
+    trt_grp.add_argument(
+        "--yolo-trt", dest="yolo_trt", action="store_true", default=None,
+        help="Usa/exporta engine TensorRT FP16 cacheado para YOLO en CUDA "
+             "(activo por defecto en --mode scouting CUDA cuando tensorrt está disponible y yolo_half=True; "
+             "cae a .pt FP16 si TensorRT falta o falla la exportación)."
+    )
+    trt_grp.add_argument(
+        "--no-yolo-trt", dest="yolo_trt", action="store_false",
+        help="Desactiva TensorRT en YOLO (fuerza PyTorch .pt incluso en --mode scouting CUDA)."
+    )
+    p.add_argument(
+        "--trt-cache-dir", default=None,
+        help="Directorio de caché para engines TensorRT (default: $CLARA_TRT_CACHE_DIR o junto al peso .pt)."
+    )
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
@@ -880,6 +948,8 @@ def main() -> None:
             fg_filter=not args.no_fg_filter,
             yolo_half=args.yolo_half,
             yolo_group_size=args.yolo_group_size,
+            yolo_trt=args.yolo_trt,
+            trt_cache_dir=args.trt_cache_dir,
             force=args.force,
             mode=args.mode,
         )

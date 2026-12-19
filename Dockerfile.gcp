@@ -39,8 +39,12 @@ COPY requirements-gcp.txt /app/requirements-gcp.txt
 # que CUDAExecutionProvider existe y las libs CUDA/cuDNN del contenedor resuelven.
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r /app/requirements-gcp.txt \
+    && pip install --no-cache-dir "tensorrt>=10.3.0,<11.0.0" "onnx>=1.16.0,<2.0.0" "onnxslim>=0.1.82" \
     && pip uninstall -y onnxruntime \
     && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.20.2 \
+    && python -c "import tensorrt as trt, onnx, onnxslim; \
+print('TensorRT:', trt.__version__, 'ONNX:', onnx.__version__); \
+assert int(trt.__version__.split('.')[0]) >= 10" \
     && python -c "import os, pathlib, subprocess, onnxruntime as ort; \
 eps = ort.get_available_providers(); \
 print('ORT providers:', eps); \

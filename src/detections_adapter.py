@@ -15,8 +15,132 @@ cuando se cableen las utilidades (evitan TypeError con ejemplos viejos):
   - VideoSink:  with sv.VideoSink(out, sv.VideoInfo.from_video_path(src)) as s:
                     s.write_frame(frame_bgr)
 """
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import numpy as np
 import supervision as sv
+
+
+_NVENC_PROBE_CACHE: dict[str, bool] = {}
+# Límites hardware de H.264 NVENC (generaciones modernas soportan 146..4096 × 50..4096;
+# yuv420p requiere dimensiones pares).
+_NVENC_MIN_W, _NVENC_MAX_W = 146, 4096
+_NVENC_MIN_H, _NVENC_MAX_H = 50, 4096
+
+
+def _probe_nvenc_available(ffmpeg_bin: str | None = None) -> tuple[bool, str | None]:
+    """Verifica con un micro-encode real (1 cuadro 256x256 rawvideo -> null) que
+    `ffmpeg` está disponible y que `h264_nvenc` (libnvidia-encode) inicializa en el host.
+    Cachea el resultado por ruta de binario para no repetir el probe."""
+    bin_path = ffmpeg_bin or shutil.which("ffmpeg")
+    if not bin_path:
+        return False, None
+    cached = _NVENC_PROBE_CACHE.get(bin_path)
+    if cached is not None:
+        return cached, (bin_path if cached else None)
+
+    cmd = [
+        bin_path, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", "256x256", "-r", "30", "-i", "-",
+        "-frames:v", "1",
+        "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "23", "-pix_fmt", "yuv420p",
+        "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            input=bytes(256 * 256 * 3),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        ok = (res.returncode == 0)
+    except Exception:
+        ok = False
+    _NVENC_PROBE_CACHE[bin_path] = ok
+    return ok, (bin_path if ok else None)
+
+
+def _nvenc_supports_resolution(width: int, height: int) -> bool:
+    """True si las dimensiones son pares y caen dentro del rango H.264 NVENC."""
+    return (
+        _NVENC_MIN_W <= width <= _NVENC_MAX_W
+        and _NVENC_MIN_H <= height <= _NVENC_MAX_H
+        and (width % 2 == 0)
+        and (height % 2 == 0)
+    )
+
+
+class _NvencVideoWriter:
+    """Escritor de video por pipe a `ffmpeg` usando `h264_nvenc` (raw `bgr24`)."""
+
+    def __init__(self, out_path: str | Path, width: int, height: int,
+                 fps: float, ffmpeg_bin: str):
+        self.out_path = str(out_path)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = float(fps) if (fps and fps > 0) else 30.0
+        self.ffmpeg_bin = ffmpeg_bin
+        self._proc: subprocess.Popen | None = None
+
+    def __enter__(self):
+        Path(self.out_path).parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{self.width}x{self.height}",
+            "-r", f"{self.fps:.6f}",
+            "-i", "-",
+            "-an",
+            "-c:v", "h264_nvenc",
+            "-preset", "p2",
+            "-cq", "23",
+            "-pix_fmt", "yuv420p",
+            self.out_path,
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        return self
+
+    def write_frame(self, frame: np.ndarray) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("h264_nvenc pipe no inicializado")
+        buf = np.ascontiguousarray(frame, dtype=np.uint8)
+        self._proc.stdin.write(memoryview(buf).cast("B"))
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return False
+        stderr_txt = ""
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if exc_type is not None:
+                proc.kill()
+            _, err_bytes = proc.communicate(timeout=30)
+            if err_bytes:
+                stderr_txt = err_bytes.decode("utf-8", errors="replace").strip()
+        except Exception:
+            proc.kill()
+            proc.wait()
+        if exc_type is None and proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg h264_nvenc salió con código {proc.returncode}"
+                + (f": {stderr_txt}" if stderr_txt else "")
+            )
+        return False
 
 
 def players_to_sv(boxes_xyxy, confidences=None, class_ids=None):
@@ -66,34 +190,62 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path):
         ball = {int(b["frame"]): (b["img_x"], b["img_y"])
                 for b in (ball_track or []) if b.get("img_x") is not None}
 
-        box = sv.BoxAnnotator(thickness=2)
-        lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
-        ball_box = sv.BoxAnnotator(color=sv.Color.RED, thickness=2)
         info = sv.VideoInfo.from_video_path(str(video_path))
-        cap = cv2.VideoCapture(str(video_path))
-        n = 0
+        width, height = int(info.width), int(info.height)
+        fps = float(info.fps) if getattr(info, "fps", None) else 30.0
+
+        def _render_into_sink(sink_obj) -> int:
+            box = sv.BoxAnnotator(thickness=2)
+            lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
+            ball_box = sv.BoxAnnotator(color=sv.Color.RED, thickness=2)
+            cap = cv2.VideoCapture(str(video_path))
+            count = 0
+            try:
+                idx = 0
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    items = players.get(idx, [])
+                    if items:
+                        xyxy = np.asarray([it[0] for it in items], float)
+                        tids = np.asarray([it[1] for it in items], int)
+                        det = sv.Detections(xyxy=xyxy,
+                                            class_id=np.zeros(len(items), int),
+                                            tracker_id=tids)
+                        frame = box.annotate(frame, det)
+                        frame = lab.annotate(frame, det, labels=[f"#{t}" for t in tids])
+                    if idx in ball:
+                        frame = ball_box.annotate(frame, ball_to_sv(ball[idx], radius_px=8))
+                    sink_obj.write_frame(frame)
+                    idx += 1
+                    count += 1
+            finally:
+                cap.release()
+            return count
+
+        nvenc_ok, ffmpeg_bin = (
+            _probe_nvenc_available()
+            if _nvenc_supports_resolution(width, height)
+            else (False, None)
+        )
+        if nvenc_ok and ffmpeg_bin is not None:
+            try:
+                with _NvencVideoWriter(out_path, width, height, fps, ffmpeg_bin) as sink:
+                    n = _render_into_sink(sink)
+                print(f"[supervision] video anotado (h264_nvenc): {out_path} ({n} frames)")
+                return str(out_path)
+            except Exception as nv_err:
+                print(f"⚠ anotación h264_nvenc falló ({nv_err}); cayendo a sv.VideoSink")
+                try:
+                    if os.path.exists(out_path):
+                        os.remove(out_path)
+                except OSError:
+                    pass
+
         with sv.VideoSink(str(out_path), info) as sink:
-            idx = 0
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                items = players.get(idx, [])
-                if items:
-                    xyxy = np.asarray([it[0] for it in items], float)
-                    tids = np.asarray([it[1] for it in items], int)
-                    det = sv.Detections(xyxy=xyxy,
-                                        class_id=np.zeros(len(items), int),
-                                        tracker_id=tids)
-                    frame = box.annotate(frame, det)
-                    frame = lab.annotate(frame, det, labels=[f"#{t}" for t in tids])
-                if idx in ball:
-                    frame = ball_box.annotate(frame, ball_to_sv(ball[idx], radius_px=8))
-                sink.write_frame(frame)
-                idx += 1
-                n += 1
-        cap.release()
-        print(f"[supervision] video anotado: {out_path} ({n} frames)")
+            n = _render_into_sink(sink)
+        print(f"[supervision] video anotado (sv.VideoSink): {out_path} ({n} frames)")
         return str(out_path)
     except Exception as e:
         print(f"⚠ anotación supervision falló ({e}); el análisis no se ve afectado")
