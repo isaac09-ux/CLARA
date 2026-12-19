@@ -12,7 +12,7 @@ set -euo pipefail
 # Ejemplo:
 #   BUCKET=clara-scouting-prod ./scripts/gcp/launch_match.sh \
 #     copa_20261010 "gdrive:Volley/20261010_174417.mp4" 300 2100 \
-#     "--mode scouting --pose rtmlib --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx"
+#     "--mode scouting --pose yolo --yolo-half --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx"
 
 if [[ $# -lt 2 ]]; then
   cat >&2 <<'EOF'

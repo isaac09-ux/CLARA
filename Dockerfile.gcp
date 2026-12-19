@@ -54,6 +54,16 @@ print(out); \
 missing = [ln.strip() for ln in out.splitlines() if 'not found' in ln and not any(h in ln for h in ('libcuda.so', 'libnvidia-'))]; \
 assert not missing, f'Libs CUDA/cuDNN faltantes en imagen: {missing}'"
 
+# Pre-descargar yolo26x-pose.pt en /app (WORKDIR; /app/models y /app/modelos
+# se sobre-montan en runtime por startup_clara.sh) para que las VMs Spot nunca
+# se bloqueen ni fallen descargandolo en runtime con --pose yolo.
+RUN python -c "from pathlib import Path; from ultralytics import YOLO; \
+m = YOLO('/app/yolo26x-pose.pt'); \
+p = Path('/app/yolo26x-pose.pt'); \
+assert p.is_file() and p.stat().st_size > 1_000_000, f'yolo26x-pose.pt faltante o corrupto: {p}'; \
+task = getattr(m, 'task', None); \
+assert task == 'pose', f'Task inesperado para yolo26x-pose.pt: {task}'"
+
 COPY src/ /app/src/
 COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/
 COPY scripts/ /app/scripts/

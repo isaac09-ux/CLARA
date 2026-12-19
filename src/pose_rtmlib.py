@@ -25,10 +25,10 @@ from pathlib import Path
 
 try:
     from rtmlib import RTMPose
-except ImportError as e:
-    raise ImportError(
-        "rtmlib no instalado. Instala con: pip install rtmlib"
-    ) from e
+except ImportError as _rtmlib_import_err:
+    RTMPose = None
+else:
+    _rtmlib_import_err = None
 
 try:
     from rtmlib.tools.pose_estimation.pre_processings import (
@@ -187,6 +187,10 @@ class PoseEstimator:
               el modelo RTMW (mismo ONNX/DirectML, Apache 2.0, sin CUDA). Las
               métricas de cuerpo NO cambian: los índices 0-16 son idénticos a COCO.
         """
+        if RTMPose is None:
+            raise ImportError(
+                "rtmlib no instalado. Instala con: pip install rtmlib"
+            ) from _rtmlib_import_err
         if keypoint_set not in _POSE_MODELS:
             raise ValueError(
                 f"keypoint_set debe ser uno de {list(_POSE_MODELS)}")

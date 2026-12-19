@@ -5,8 +5,8 @@ lucia_pipeline.py — Orquestador principal CLARA → LUCIA.
 Flujo completo:
   1. Pre-procesamiento de video (escalado de >4K a 4K) vía video_preprocessor
   2. Calibración de cancha (auto o manual)
-  3. Detección YOLO26m + ByteTrack tracking
-  4. RTMPose pose estimation + VballNet detección de balón
+  3. Detección YOLO26m/x + ByteTrack tracking (+ pose single-pass opcional con --pose yolo)
+  4. Pose estimation (YOLO-pose o RTMPose) + VballNet detección de balón
   5. Scouting cognitivo (juez VLM opcional)
 
 Uso:
@@ -407,6 +407,17 @@ def ingest_match(
     video_path = Path(video_path)
     start_ts = time.time()
 
+    if pose_mode not in ("none", "rtmlib", "yolo"):
+        raise ValueError(
+            f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')."
+        )
+    if pose_mode == "yolo" and ball_detector == "yolo" and not ball_model_path:
+        raise ValueError(
+            "--pose yolo usa un modelo YOLO-pose (solo clase 0 'person', sin clase 32 "
+            "'sports ball'). Usa --ball-detector vballnet (con --vballnet-model) o pasa "
+            "un detector de balón separado con --ball-model <ruta .pt>."
+        )
+
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 0: Pre-procesamiento de video
     # ═══════════════════════════════════════════════════════════════════════
@@ -655,8 +666,8 @@ Ejemplos:
     )
     p.add_argument(
         "--person-model",
-        default=os.environ.get("CLARA_YOLO_MODEL", "yolo26m.pt"),
-        help="Pesos YOLO de deteccion de jugadoras (default: $CLARA_YOLO_MODEL o yolo26m.pt; ej. yolo26x.pt)."
+        default=None,
+        help="Pesos YOLO de deteccion de jugadoras (default: $CLARA_YOLO_MODEL o yolo26m.pt; con --pose yolo: yolo26x-pose.pt)."
     )
     p.add_argument(
         "--ball-conf", type=float, default=0.10,
@@ -680,16 +691,16 @@ Ejemplos:
 
     # ── Pose ──────────────────────────────────────────────────────────────
     p.add_argument(
-        "--pose", choices=["none", "rtmlib"], default="none",
-        help="Keypoints por jugadora: rtmlib (RTMPose, 17 pts COCO) o none."
+        "--pose", choices=["none", "rtmlib", "yolo"], default="none",
+        help="Keypoints por jugadora: yolo (single-pass YOLO-pose COCO-17, recomendado en GPU), rtmlib (RTMPose 17 pts COCO, fallback A/B) o none."
     )
     p.add_argument(
         "--pose-mode", choices=["lightweight", "balanced", "performance"], default="balanced",
-        help="Calidad RTMPose: lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) o performance (rtmpose-x 384x288)."
+        help="Calidad RTMPose (solo --pose rtmlib): lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) o performance (rtmpose-x 384x288)."
     )
     p.add_argument(
         "--pose-stride", type=int, default=1,
-        help="Ejecuta RTMPose 1 de cada N muestras procesadas (default 1 = todas; YOLO y VballNet siguen a tasa completa)."
+        help="Extrae pose 1 de cada N muestras procesadas (default 1 = todas; YOLO tracking y VballNet siguen a tasa completa)."
     )
 
     # ── Apariencia / Identificación ───────────────────────────────────────

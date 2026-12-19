@@ -253,7 +253,9 @@ if [[ -n "${GEMINI_API_KEY}" ]]; then
 fi
 
 # Montar pesos de raiz (/app/yolo26*.pt, /app/sam3.pt, /app/court_best.pt) si existen en modelos/
-for w in yolo26m.pt yolo26l.pt yolo26x.pt sam3.pt court_best.pt; do
+# Nota: yolo26x-pose.pt ya viene pre-horneado en /app/yolo26x-pose.pt dentro de la imagen;
+# si tambien existe en gs://$BUCKET/modelos/, este montaje lo sobreescribe en :ro.
+for w in yolo26m.pt yolo26l.pt yolo26x.pt yolo26x-pose.pt yolo26m-pose.pt sam3.pt court_best.pt; do
   if [[ -f "${SCRATCH}/modelos/${w}" ]]; then
     DOCKER_BASE_ARGS+=(-v "${SCRATCH}/modelos/${w}:/app/${w}:ro")
   fi

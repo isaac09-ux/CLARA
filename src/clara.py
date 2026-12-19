@@ -32,7 +32,8 @@ Selectores de detector de balón:
 
 Selectores de pose:
   --pose none      (default — solo bounding boxes)
-  --pose rtmlib    (extrae keypoints por jugadora detectada)
+  --pose rtmlib    (RTMPose ONNX en segunda pasada, 17 pts COCO)
+  --pose yolo      (YOLO-pose single-pass en la misma pasada CUDA, 17 pts COCO)
 """
 import cv2
 import numpy as np
@@ -1102,7 +1103,7 @@ def regime_metrics(fragment_lens, sample_heights_px, person_confs_prefilter,
 def signature_params(ball_detector, vballnet_threshold, stride,
                      vballnet_stride, ball_conf, person_conf,
                      min_track_samples=15, yolo_half=False,
-                     pose_stride=1):
+                     pose_stride=1, pose_mode=None):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1117,6 +1118,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["yolo_half"] = True
     if pose_stride != 1:
         p["pose_stride"] = pose_stride
+    if pose_mode == "yolo":
+        p["pose_mode"] = "yolo"
     return p
 
 
@@ -1222,6 +1225,165 @@ def _apply_cuda_thread_caps(yolo_device, cv2_mod=None, torch_mod=None):
     return True
 
 
+DEFAULT_PERSON_MODEL = "yolo26m.pt"
+DEFAULT_POSE_MODEL = "yolo26x-pose.pt"
+_CLARA_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _is_pose_model_name(model_path):
+    """True si el nombre del archivo de pesos parece ser un modelo *-pose."""
+    if not model_path:
+        return False
+    return "-pose" in Path(str(model_path)).stem.lower()
+
+
+def _resolve_person_model(person_model_path, pose_mode, env=None, root_dir=None):
+    """Resuelve los pesos YOLO de personas según `--person-model` y `--pose`.
+
+    - Si `person_model_path` se pasó explícitamente, se respeta (la validación
+      posterior garantiza que sea pose cuando `pose_mode == 'yolo'`).
+    - Si no se pasó:
+        * `pose_mode == 'yolo'`: usa `$CLARA_YOLO_MODEL` si es un modelo
+          `*-pose*`; en caso contrario auto-defaultea a `yolo26x-pose.pt`.
+        * otros modos: `$CLARA_YOLO_MODEL` o `yolo26m.pt` (comportamiento histórico).
+    - Para nombres de archivo bare (sin directorio) que no existen en el CWD,
+      resuelve contra la raíz del proyecto (`/app` en Docker) si el peso está
+      pre-horneado allí.
+    """
+    env_map = os.environ if env is None else env
+    if person_model_path:
+        chosen = str(person_model_path)
+    else:
+        env_model = (env_map.get("CLARA_YOLO_MODEL") or "").strip()
+        if pose_mode == "yolo":
+            chosen = env_model if (env_model and _is_pose_model_name(env_model)) else DEFAULT_POSE_MODEL
+        else:
+            chosen = env_model or DEFAULT_PERSON_MODEL
+
+    p = Path(chosen)
+    if p.parent == Path(".") and not p.is_file():
+        base = _CLARA_ROOT if root_dir is None else Path(root_dir)
+        cand = base / chosen
+        if cand.is_file():
+            return str(cand)
+    return chosen
+
+
+def _validate_yolo_pose_model(person_model, weights_path):
+    """Falla rápido si `--pose yolo` recibe un modelo que no es de tarea pose."""
+    task = getattr(person_model, "task", None)
+    ckpt = getattr(person_model, "ckpt_path", None) or weights_path
+    if task is not None:
+        if str(task).lower() != "pose":
+            raise ValueError(
+                f"--pose yolo requiere un modelo YOLO-pose (task='pose'), pero "
+                f"'{weights_path}' tiene task={task!r}. Pasa un checkpoint "
+                f"*-pose.pt (ej. {DEFAULT_POSE_MODEL}) u omite --person-model."
+            )
+        return
+    if not _is_pose_model_name(ckpt) and not _is_pose_model_name(weights_path):
+        raise ValueError(
+            f"--pose yolo requiere un modelo YOLO-pose (task='pose' o nombre '*-pose.pt'), "
+            f"pero '{weights_path}' no parece ser un modelo de pose. Usa "
+            f"{DEFAULT_POSE_MODEL} u otro checkpoint *-pose.pt."
+        )
+
+
+def _to_numpy_array(x):
+    """Convierte un tensor torch o array-like a ndarray en CPU una sola vez."""
+    if x is None:
+        return None
+    if hasattr(x, "detach"):
+        x = x.detach()
+    if hasattr(x, "cpu"):
+        x = x.cpu()
+    if hasattr(x, "numpy"):
+        x = x.numpy()
+    arr = np.asarray(x)
+    if not np.issubdtype(arr.dtype, np.floating):
+        arr = arr.astype(np.float32)
+    return arr
+
+
+def _extract_frame_yolo_keypoints(result):
+    """Convierte `r.keypoints` UNA sola vez por frame a numpy `(N, K, 2)` y `(N, K)`.
+
+    Maneja de forma segura `r.keypoints is None`, `len(r.keypoints) == 0`,
+    tensores vacíos, formas 2D de una sola detección y `r.keypoints.conf is None`.
+    """
+    kpts = getattr(result, "keypoints", None)
+    if kpts is None:
+        return None, None
+    try:
+        if len(kpts) == 0:
+            return None, None
+    except TypeError:
+        pass
+    xy_raw = getattr(kpts, "xy", None)
+    if xy_raw is None:
+        return None, None
+    kp_xy = _to_numpy_array(xy_raw)
+    if kp_xy is None or kp_xy.size == 0:
+        return None, None
+    if kp_xy.ndim == 2 and kp_xy.shape[-1] == 2:
+        kp_xy = kp_xy[None, :, :]
+    if (kp_xy.ndim != 3 or kp_xy.shape[0] == 0
+            or kp_xy.shape[1] == 0 or kp_xy.shape[2] != 2):
+        return None, None
+
+    conf_raw = getattr(kpts, "conf", None)
+    kp_conf = None
+    if conf_raw is not None:
+        kp_conf = _to_numpy_array(conf_raw)
+        if kp_conf is None or kp_conf.size == 0:
+            kp_conf = None
+        else:
+            if kp_conf.ndim == 1:
+                kp_conf = kp_conf[None, :]
+            if kp_conf.ndim != 2 or kp_conf.shape[:2] != kp_xy.shape[:2]:
+                kp_conf = None
+    return kp_xy, kp_conf
+
+
+def _build_yolo_pose_entry(kp_xy, kp_conf, det_idx, min_avg_score=0.3):
+    """Construye `sample['pose']` COCO-17 usando el índice crudo `det_idx` de `r.boxes`.
+
+    Indexa directamente `kp_xy[det_idx]` y `kp_conf[det_idx]` (antes de cualquier
+    filtrado ROI/occluder/conf) para mantener alineación exacta 1:1. Si `kp_conf`
+    es None, usa confianza binaria por coordenadas `(x, y)` finitas no-cero.
+    """
+    if kp_xy is None or det_idx < 0 or det_idx >= kp_xy.shape[0]:
+        return None
+    kps = kp_xy[det_idx]
+    if len(kps) == 0:
+        return None
+    if kp_conf is not None and det_idx < kp_conf.shape[0]:
+        scs = kp_conf[det_idx]
+    else:
+        valid_xy = (
+            np.isfinite(kps).all(axis=-1)
+            & ((kps[:, 0] != 0.0) | (kps[:, 1] != 0.0))
+        )
+        scs = valid_xy.astype(np.float32)
+    avg_sc = float(scs.mean()) if len(scs) else 0.0
+    if avg_sc >= min_avg_score:
+        return {
+            "kp": kps.tolist(),
+            "sc": scs.tolist(),
+            "avg": avg_sc,
+        }
+    return None
+
+
+def _format_topdown_pose_label(metrics):
+    """Etiqueta de pose para el panel lateral de topdown.png."""
+    pmode = metrics.get("pose_mode", "none")
+    if pmode == "yolo":
+        pmodel = metrics.get("pose_model")
+        return f"yolo ({pmodel})" if pmodel else "yolo"
+    return pmode
+
+
 def _yolo_fp16_kwargs(enabled, cfg_mod=None):
     """Devuelve kwargs FP16 para Ultralytics .track() sin warning de deprecación.
 
@@ -1317,6 +1479,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     pose_stride = int(pose_stride)
     if pose_stride < 1:
         raise ValueError(f"pose_stride debe ser >= 1 (recibido: {pose_stride})")
+    if pose_mode not in ("none", "rtmlib", "yolo"):
+        raise ValueError(
+            f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')"
+        )
+    if pose_mode == "yolo" and ball_detector == "yolo" and not ball_model_path:
+        raise ValueError(
+            "--pose yolo usa un modelo YOLO-pose (solo clase 0 'person', sin clase 32 "
+            "'sports ball'). Usa --ball-detector vballnet (con --vballnet-model) o pasa "
+            "un detector de balón separado con --ball-model <ruta .pt>."
+        )
 
     # Auto-calibracion: si se pasa court_model (keypoints) y/o court_seg_model
     # (segmentacion pre-entrenada, sin entrenar), intentar calibrar solo.
@@ -1505,6 +1677,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
               "Las duraciones pueden quedar desfasadas.")
         fps = 30.0
 
+    _person_weights = _resolve_person_model(person_model_path, pose_mode)
+    _person_model_label = Path(str(_person_weights)).stem
+
     print(f"\n┌─ CLARA v0.8 ─────────────────────────────")
     print(f"│ Video: {Path(video_path).name}")
     print(f"│ {W}x{Hf} @ {fps:.1f}fps | {total_frames/fps/60:.2f} min")
@@ -1514,7 +1689,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print(f"│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
     print(f"│ Balón: {ball_detector}")
     _pose_banner = pose_mode
-    if pose_mode != "none":
+    if pose_mode == "yolo":
+        _pose_banner += (
+            f" ({_person_model_label}, pose_stride={pose_stride})"
+            if pose_stride > 1 else f" ({_person_model_label})"
+        )
+    elif pose_mode != "none":
         _pose_banner += (
             f" ({pose_quality}, pose_stride={pose_stride})"
             if pose_stride > 1 else f" ({pose_quality})"
@@ -1536,17 +1716,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # modelos PyTorch / sesiones ONNX Runtime para evitar contención %sy.
     device_utils.setup_runtime_env()
 
-    # Detector de personas: yolo26m (medium). CLARA es offline, no hay
-    # presion de tiempo real, asi que no se usa el modelo nano: detecta
-    # peor a jugadoras chicas/lejanas/borrosas (footage de celular) y cada
-    # deteccion perdida es un hueco por donde se fragmenta un track.
-    # 'm' es el punto medio para CPU; en GPU se puede subir a 'yolo26x'.
-    # YOLO26 es end-to-end (sin NMS) y hasta ~43% mas rapido en CPU que YOLO11,
-    # lo que favorece el procesado offline de CLARA.
-    _person_weights = (
-        person_model_path or os.environ.get("CLARA_YOLO_MODEL", "yolo26m.pt")
-    )
+    # Detector de personas: yolo26m (medium) por defecto; en GPU se puede subir
+    # a yolo26x, o con --pose yolo a yolo26x-pose (detección + tracking + pose
+    # COCO-17 en una sola pasada CUDA, sin sesión ORT extra).
+    if (pose_mode == "yolo"
+            and not _is_pose_model_name(_person_weights)
+            and not Path(str(_person_weights)).is_file()):
+        raise ValueError(
+            f"--pose yolo requiere un modelo YOLO-pose (ej. {DEFAULT_POSE_MODEL}), "
+            f"pero se recibió '{_person_weights}' (no existe localmente ni incluye '-pose')."
+        )
     person_model = YOLO(_person_weights)
+    if pose_mode == "yolo":
+        _validate_yolo_pose_model(person_model, _person_weights)
     # Mueve la red a la GPU integrada/discreta si la hay. .to() valida el device
     # ya (cuda/mps/xpu); si falla, caemos a CPU sin tumbar el pipeline.
     if yolo_device != "cpu":
@@ -1561,8 +1743,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if yolo_half and not _eff_yolo_half:
         print(f"⚠ --yolo-half ignorado: device activo es '{yolo_device}' (requiere CUDA).")
     elif _eff_yolo_half:
-        print(f"[YOLO] FP16 habilitado (--yolo-half) en {yolo_device} "
-              "(VballNet y RTMPose permanecen en FP32)")
+        _fp16_note = (
+            "(single-pass YOLO-pose FP16; VballNet permanece en FP32)"
+            if pose_mode == "yolo"
+            else "(VballNet y RTMPose permanecen en FP32)"
+        )
+        print(f"[YOLO] FP16 habilitado (--yolo-half) en {yolo_device} {_fp16_note}")
 
     pose_estimator = None
     if pose_mode == "rtmlib":
@@ -1574,6 +1760,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         except ImportError:
             print("⚠ rtmlib no disponible. pip install rtmlib")
             pose_mode = "none"
+    pose_enabled = (pose_mode == "yolo" or pose_estimator is not None)
 
     # Embeddings de apariencia (ViT) para re-ID/cosido y equipo. Pesado en CPU:
     # se acota a VIT_MAX_OBS muestras por track (suficiente para la mediana).
@@ -1753,6 +1940,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             registro.modelo("pose", nombre="RTMPose (rtmlib)",
                             version=_rtm_v, mode=pose_quality,
                             stride=(pose_stride if pose_stride > 1 else None))
+        elif pose_mode == "yolo":
+            registro.modelo("pose", nombre=f"YOLO-pose ({_yolo_name})",
+                            checkpoint=Path(str(_yolo_ckpt)).name,
+                            checkpoint_sha256=sha256_archivo(_yolo_ckpt),
+                            version=getattr(ultralytics, "__version__", None),
+                            precision=("fp16" if _eff_yolo_half else None),
+                            stride=(pose_stride if pose_stride > 1 else None))
         else:
             registro.modelo("pose", habilitado=False)
 
@@ -1774,7 +1968,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _half_tag = ", yolo_fp16" if _eff_yolo_half else ""
         _pstride_tag = (
             f", pose_stride={pose_stride}"
-            if (pose_estimator is not None and pose_stride > 1) else ""
+            if (pose_enabled and pose_stride > 1) else ""
         )
         print(f"[run] régimen completo — run_id={run_block['run_id']} "
               f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}{_half_tag}{_pstride_tag}, "
@@ -2009,6 +2203,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                 "conf": conf,
                             })
 
+                # Single-pass YOLO-pose: convertir tensores UNA sola vez por frame
+                # e indexar con el índice crudo `i` de `r.boxes` al pasar filtros.
+                yolo_kp_xy, yolo_kp_conf = (
+                    _extract_frame_yolo_keypoints(r)
+                    if (pose_mode == "yolo" and samples_processed % pose_stride == 0)
+                    else (None, None)
+                )
+
                 valid_persons = []
                 for i, (c, box, conf, tid) in enumerate(zip(cls, xyxy, confs, ids)):
                     x1, y1, x2, y2 = box
@@ -2045,6 +2247,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "conf": conf,
                             "bbox": [float(x1), float(y1), float(x2), float(y2)],
                         }
+                        if pose_mode == "yolo" and yolo_kp_xy is not None:
+                            _pose_entry = _build_yolo_pose_entry(
+                                yolo_kp_xy, yolo_kp_conf, i
+                            )
+                            if _pose_entry is not None:
+                                sample["pose"] = _pose_entry
                         raw_tracks[tid].append(sample)
                         # OJO: el identificador de jersey TAMBIÉN consume esta
                         # lista. Condicionarla solo a pose/ViT hacía que
@@ -2361,7 +2569,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Pose analytics ───
     pose_stats = {}
-    if pose_estimator:
+    if pose_enabled:
         try:
             from pose_rtmlib import torso_lean_angle, stance_width, knee_flexion
             for tid, samples in filtered.items():
@@ -2394,6 +2602,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         key=lambda b: b["frame"])
 
     import run_signature
+    _sig_models = {
+        "vballnet": vballnet_model,
+        "ball_yolo": ball_model_path,
+        "calibration": calibration_path,
+    }
+    if pose_mode == "yolo":
+        _sig_models["pose_yolo"] = str(_yolo_ckpt)
     metrics = {
         "clara_version": "0.8",
         # Bloque `run` (2026-07-12): el RÉGIMEN bajo el que se produjo esta
@@ -2407,14 +2622,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # train-serve skew (¿el ONNX servido es el que entrenaste?). build_run_signature
         # es DEFENSIVA — nunca lanza, así que no puede tumbar un run de horas.
         "run_signature": run_signature.build_run_signature(
-            models={"vballnet": vballnet_model, "ball_yolo": ball_model_path,
-                    "calibration": calibration_path},
+            models=_sig_models,
             params=signature_params(
                 ball_detector, vballnet_threshold, stride, vballnet_stride,
                 ball_conf, person_conf,
                 min_track_samples=min_track_samples,
                 yolo_half=_eff_yolo_half,
-                pose_stride=(pose_stride if pose_estimator is not None else 1))),
+                pose_stride=(pose_stride if pose_enabled else 1),
+                pose_mode=pose_mode)),
         "video": Path(video_path).name,
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
@@ -2499,7 +2714,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "track_samples": [],
         "pose_stats": pose_stats,
     }
-    if pose_estimator is not None and pose_stride > 1:
+    if pose_mode == "yolo":
+        metrics["pose_model"] = _yolo_name
+    if pose_enabled and pose_stride > 1:
         metrics["pose_stride"] = pose_stride
 
     for tid, samples in filtered.items():
@@ -2638,7 +2855,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             filtered_tracks=filtered, ball_detections=ball_clean,
             calibrated=calibrated,
         )
-        if pose_estimator:
+        if pose_enabled:
             save_pose_sample(video_path, filtered,
                               out / "pose_sample.png")
 
@@ -2747,8 +2964,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
               f"(~{play_summary['n_serves']} saques) · "
               f"promedio {play_summary['avg_rally_s']}s · "
               f"más largo {play_summary['longest_rally_s']}s")
-    if pose_estimator:
-        print(f"│ Pose: {len(pose_stats)} tracks con keypoints")
+    if pose_enabled:
+        _pose_res_suffix = f" ({_yolo_name})" if pose_mode == "yolo" else ""
+        print(f"│ Pose: {len(pose_stats)} tracks con keypoints{_pose_res_suffix}")
     else:
         print(f"│ Pose: deshabilitado")
     if identifier:
@@ -2998,7 +3216,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             f"Tracks: {metrics['filtered_tracks']}",
             f"Balones: {metrics['ball_detections_oncourt']}",
             f"Detector: {metrics.get('ball_detector', '?')}",
-            f"Pose: {metrics.get('pose_mode', 'none')}",
+            f"Pose: {_format_topdown_pose_label(metrics)}",
         ]
         if metrics.get("half_court"):
             lines.append("MODO: HALF-COURT")
@@ -3275,9 +3493,9 @@ if __name__ == "__main__":
     p.add_argument("--person-conf", type=float, default=0.4,
                    help="Confianza mínima de detección de jugadoras (default 0.4)")
     p.add_argument("--person-model",
-                   default=os.environ.get("CLARA_YOLO_MODEL", "yolo26m.pt"),
+                   default=None,
                    help="Pesos YOLO de detección de jugadoras "
-                        "(default: $CLARA_YOLO_MODEL o yolo26m.pt; ej. yolo26x.pt)")
+                        "(default: $CLARA_YOLO_MODEL o yolo26m.pt; con --pose yolo: yolo26x-pose.pt)")
     p.add_argument("--ball-conf", type=float, default=0.10,
                    help="Confianza mínima de detección de balón (default 0.10)")
     p.add_argument("--min-track-samples", type=int, default=15,
@@ -3308,24 +3526,25 @@ if __name__ == "__main__":
     p.add_argument("--no-vballnet-cache", action="store_true",
                    help="No cachear ni leer la pasada de VballNet "
                         "(siempre recomputa). Por defecto cachea junto al video.")
-    p.add_argument("--pose", choices=["none", "rtmlib"], default="none",
-                   help="Keypoints por jugadora: rtmlib (RTMPose, 17 pts COCO) "
+    p.add_argument("--pose", choices=["none", "rtmlib", "yolo"], default="none",
+                   help="Keypoints por jugadora: yolo (single-pass YOLO-pose COCO-17, "
+                        "recomendado en GPU), rtmlib (RTMPose 17 pts COCO, fallback A/B) "
                         "o none (default, solo bounding boxes)")
     p.add_argument("--pose-mode",
                    choices=["lightweight", "balanced", "performance"],
                    default="balanced",
-                   help="Calidad del modelo RTMPose: lightweight (rtmpose-s), "
-                        "balanced (rtmpose-m 256x192, default) o performance "
-                        "(rtmpose-x 384x288, máxima precisión en GPU)")
+                   help="Calidad del modelo RTMPose (solo --pose rtmlib): "
+                        "lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) "
+                        "o performance (rtmpose-x 384x288, máxima precisión en GPU)")
     p.add_argument("--pose-stride", type=int, default=1,
-                   help="Ejecuta RTMPose 1 de cada N muestras procesadas "
+                   help="Extrae pose 1 de cada N muestras procesadas "
                         "(default 1 = todas). Mantiene YOLO tracking y VballNet "
                         "a tasa completa.")
     p.add_argument("--identify", action="store_true",
                    help="Identifica a cada jugadora por su número de jersey: "
                         "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "
                         "votación por track contra el roster. Reusa los IDs de "
-                        "ByteTrack y, con --pose rtmlib, el recorte cropeado por "
+                        "ByteTrack y, con --pose yolo/rtmlib, el recorte cropeado por "
                         "pose. Pesado en CPU: sube --id-stride / --stride.")
     p.add_argument("--roster", default=None,
                    help="roster.json {num: nombre} para --identify (conjunto "
