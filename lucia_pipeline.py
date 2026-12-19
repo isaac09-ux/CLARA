@@ -353,6 +353,7 @@ def ingest_match(
     # ── Pose ──────────────────────────────────────────────────────────────
     pose_mode: str = "none",
     pose_quality: str = "balanced",
+    pose_stride: int = 1,
     # ── Apariencia / Identificación ───────────────────────────────────────
     vit: bool = False,
     vit_model: str = "google/siglip-base-patch16-224",
@@ -504,6 +505,7 @@ def ingest_match(
             vballnet_cache=vballnet_cache,
             pose_mode=pose_mode,
             pose_quality=pose_quality,
+            pose_stride=pose_stride,
             court_model=court_model,
             court_seg_model=court_seg_model,
             court_sam=court_sam,
@@ -685,6 +687,10 @@ Ejemplos:
         "--pose-mode", choices=["lightweight", "balanced", "performance"], default="balanced",
         help="Calidad RTMPose: lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) o performance (rtmpose-x 384x288)."
     )
+    p.add_argument(
+        "--pose-stride", type=int, default=1,
+        help="Ejecuta RTMPose 1 de cada N muestras procesadas (default 1 = todas; YOLO y VballNet siguen a tasa completa)."
+    )
 
     # ── Apariencia / Identificación ───────────────────────────────────────
     p.add_argument("--vit", action="store_true", help="Embeddings de apariencia (ViT).")
@@ -758,6 +764,7 @@ def main() -> None:
             vballnet_cache=not args.no_vballnet_cache,
             pose_mode=args.pose,
             pose_quality=args.pose_mode,
+            pose_stride=args.pose_stride,
             vit=args.vit,
             vit_model=args.vit_model,
             identify=args.identify,

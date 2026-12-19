@@ -97,6 +97,12 @@ class TestSignatureParams(unittest.TestCase):
         p = clara.signature_params(**self.BASE, min_track_samples=8)
         self.assertEqual(p["min_track_samples"], 8)
 
+    def test_pose_stride_default_omitido_y_no_default_incluido(self):
+        p_def = clara.signature_params(**self.BASE, pose_stride=1)
+        self.assertNotIn("pose_stride", p_def)
+        p_s2 = clara.signature_params(**self.BASE, pose_stride=2)
+        self.assertEqual(p_s2["pose_stride"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

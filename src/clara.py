@@ -1101,7 +1101,8 @@ def regime_metrics(fragment_lens, sample_heights_px, person_confs_prefilter,
 
 def signature_params(ball_detector, vballnet_threshold, stride,
                      vballnet_stride, ball_conf, person_conf,
-                     min_track_samples=15, yolo_half=False):
+                     min_track_samples=15, yolo_half=False,
+                     pose_stride=1):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1114,6 +1115,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["min_track_samples"] = min_track_samples
     if yolo_half:
         p["yolo_half"] = True
+    if pose_stride != 1:
+        p["pose_stride"] = pose_stride
     return p
 
 
@@ -1219,6 +1222,30 @@ def _apply_cuda_thread_caps(yolo_device, cv2_mod=None, torch_mod=None):
     return True
 
 
+def _yolo_fp16_kwargs(enabled, cfg_mod=None):
+    """Devuelve kwargs FP16 para Ultralytics .track() sin warning de deprecación.
+
+    Ultralytics >= 8.4 deprecó `half=True` en favor de `quantize=16` (emitiendo
+    un WARNING en cada `.track()`). Detecta una sola vez si `ultralytics.cfg`
+    declara `quantize` y cae a `half=True` en versiones anteriores.
+    """
+    if not enabled:
+        return {}
+    if cfg_mod is None:
+        try:
+            import ultralytics.cfg as cfg_mod
+        except Exception:
+            cfg_mod = None
+    if cfg_mod is not None:
+        default_cfg = getattr(cfg_mod, "DEFAULT_CFG_DICT", None)
+        cfg_keys = getattr(cfg_mod, "CFG_KEYS", None)
+        if (isinstance(default_cfg, dict) and "quantize" in default_cfg) or (
+            cfg_keys is not None and "quantize" in cfg_keys
+        ):
+            return {"quantize": 16}
+    return {"half": True}
+
+
 def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
                            t_rtmpose_s, t_post_s, yolo_calls=0,
                            vball_calls=0, rtmpose_calls=0):
@@ -1256,6 +1283,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_cache=True,
         pose_mode="none",
         pose_quality="balanced",
+        pose_stride=1,
         court_model=None,
         court_seg_model=None,
         court_sam=None,
@@ -1286,6 +1314,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    pose_stride = int(pose_stride)
+    if pose_stride < 1:
+        raise ValueError(f"pose_stride debe ser >= 1 (recibido: {pose_stride})")
 
     # Auto-calibracion: si se pasa court_model (keypoints) y/o court_seg_model
     # (segmentacion pre-entrenada, sin entrenar), intentar calibrar solo.
@@ -1482,7 +1513,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     else:
         print(f"│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
     print(f"│ Balón: {ball_detector}")
-    print(f"│ Pose:  {pose_mode}" + (f" ({pose_quality})" if pose_mode != "none" else ""))
+    _pose_banner = pose_mode
+    if pose_mode != "none":
+        _pose_banner += (
+            f" ({pose_quality}, pose_stride={pose_stride})"
+            if pose_stride > 1 else f" ({pose_quality})"
+        )
+    print(f"│ Pose:  {_pose_banner}")
     print(f"│ Stride: {stride}")
     print(f"└──────────────────────────────────────────\n")
 
@@ -1714,7 +1751,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     "[run] rtmlib sin versión (ni __version__ ni metadata) "
                     "— pose sin identidad estable, no se acepta")
             registro.modelo("pose", nombre="RTMPose (rtmlib)",
-                            version=_rtm_v, mode=pose_quality)
+                            version=_rtm_v, mode=pose_quality,
+                            stride=(pose_stride if pose_stride > 1 else None))
         else:
             registro.modelo("pose", habilitado=False)
 
@@ -1734,8 +1772,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             registro.calibracion(habilitado=False)
         run_block = registro.bloque()
         _half_tag = ", yolo_fp16" if _eff_yolo_half else ""
+        _pstride_tag = (
+            f", pose_stride={pose_stride}"
+            if (pose_estimator is not None and pose_stride > 1) else ""
+        )
         print(f"[run] régimen completo — run_id={run_block['run_id']} "
-              f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}{_half_tag}, "
+              f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}{_half_tag}{_pstride_tag}, "
               f"visual_qc={run_block['calibracion']['visual_qc']})")
     except RunProvenanceError as e:
         print(f"✗ {e}")
@@ -1755,7 +1797,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _yolo_calls = 0
     _vball_calls = 0
     _rtmpose_calls = 0
-    _yolo_extra_kw = {"half": True} if _eff_yolo_half else {}
+    _yolo_extra_kw = _yolo_fp16_kwargs(_eff_yolo_half)
 
     def _run_yolo_timed(img):
         _t0 = time.perf_counter()
@@ -2029,7 +2071,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "conf": conf,
                         })
 
-                if pose_estimator and valid_persons:
+                if (pose_estimator and valid_persons
+                        and samples_processed % pose_stride == 0):
                     bboxes = [vp[2] for vp in valid_persons]
                     _t0_pose = time.perf_counter()
                     try:
@@ -2370,7 +2413,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 ball_detector, vballnet_threshold, stride, vballnet_stride,
                 ball_conf, person_conf,
                 min_track_samples=min_track_samples,
-                yolo_half=_eff_yolo_half)),
+                yolo_half=_eff_yolo_half,
+                pose_stride=(pose_stride if pose_estimator is not None else 1))),
         "video": Path(video_path).name,
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
@@ -2455,6 +2499,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "track_samples": [],
         "pose_stats": pose_stats,
     }
+    if pose_estimator is not None and pose_stride > 1:
+        metrics["pose_stride"] = pose_stride
 
     for tid, samples in filtered.items():
         t_span = (samples[-1]["frame"] - samples[0]["frame"]) / fps
@@ -3114,7 +3160,7 @@ def save_pose_sample(video_path, filtered_tracks, path):
         s["frame"]
         for samples in filtered_tracks.values()
         for s in samples
-        if "pose" in s
+        if s.get("pose") and s["pose"].get("kp")
     )
     if not frame_counts:
         return
@@ -3129,7 +3175,8 @@ def save_pose_sample(video_path, filtered_tracks, path):
 
         for tid, samples in filtered_tracks.items():
             for s in samples:
-                if s["frame"] == best_frame_idx and "pose" in s:
+                if (s["frame"] == best_frame_idx
+                        and s.get("pose") and s["pose"].get("kp")):
                     bb = s.get("bbox")
                     bbox_h = (float(bb[3]) - float(bb[1])) if bb else None
                     try:
@@ -3270,6 +3317,10 @@ if __name__ == "__main__":
                    help="Calidad del modelo RTMPose: lightweight (rtmpose-s), "
                         "balanced (rtmpose-m 256x192, default) o performance "
                         "(rtmpose-x 384x288, máxima precisión en GPU)")
+    p.add_argument("--pose-stride", type=int, default=1,
+                   help="Ejecuta RTMPose 1 de cada N muestras procesadas "
+                        "(default 1 = todas). Mantiene YOLO tracking y VballNet "
+                        "a tasa completa.")
     p.add_argument("--identify", action="store_true",
                    help="Identifica a cada jugadora por su número de jersey: "
                         "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "
@@ -3443,6 +3494,7 @@ if __name__ == "__main__":
             vballnet_cache=not a.no_vballnet_cache,
             pose_mode=a.pose,
             pose_quality=a.pose_mode,
+            pose_stride=a.pose_stride,
             court_model=a.court_model,
             court_seg_model=a.court_seg_model,
             court_sam=a.court_sam,

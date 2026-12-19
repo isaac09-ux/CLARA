@@ -30,7 +30,17 @@ except ImportError as e:
         "rtmlib no instalado. Instala con: pip install rtmlib"
     ) from e
 
+try:
+    from rtmlib.tools.pose_estimation.pre_processings import (
+        bbox_xyxy2cs as _bbox_xyxy2cs,
+        top_down_affine as _top_down_affine,
+    )
+except ImportError:
+    _bbox_xyxy2cs = None
+    _top_down_affine = None
+
 _ROOT = Path(__file__).resolve().parent.parent
+_UNSET = object()
 
 # Modelos RTMPose disponibles (todos ONNX, vía rtmlib). Se busca primero el
 # archivo .onnx extraído en models/ (montado desde gs://<BUCKET>/modelos/ en
@@ -272,6 +282,18 @@ class PoseEstimator:
                 except Exception:
                     self._dynamic_batch = False
 
+        # Caché de preprocesado batch float32 (evita promoción float64 de rtmlib
+        # y reallocaciones por frame en _run_ort_batch).
+        self._norm_mean_ref = _UNSET
+        self._norm_std_ref = _UNSET
+        self._norm_cache_val = (None, None, None)
+        self._batch_buf = None
+        self._split_bufs = None
+        self._ort_io_sess = None
+        self._ort_in_name = None
+        self._ort_out_names = None
+        self._get_norm_params()
+
     def _validate_bbox(self, bbox, frame_h, frame_w):
         """Normaliza y recorta un bbox a los bordes del frame.
         Si el bbox es invalido (area <= 0 tras recorte), retorna None."""
@@ -323,22 +345,141 @@ class PoseEstimator:
             "avg_score": float(scs.mean()),
         }
 
+    def _get_norm_params(self):
+        """Precomputa `mean` e `inv_std = 1/std` en float32 (+ LUTs de 256 entradas
+        por canal para frames uint8 BGR) preservando la semántica exacta de
+        `self.pose_model.mean` / `std`. Retorna `(mean_f32, inv_std_f32, luts)`
+        o `False` si `mean`/`std` no son compatibles con la ruta rápida."""
+        mean_raw = getattr(self.pose_model, "mean", None)
+        std_raw = getattr(self.pose_model, "std", None)
+        if (mean_raw is getattr(self, "_norm_mean_ref", _UNSET)
+                and std_raw is getattr(self, "_norm_std_ref", _UNSET)):
+            return self._norm_cache_val
+
+        if mean_raw is None:
+            val = (None, None, None)
+        elif std_raw is None:
+            val = False
+        else:
+            mean_arr = np.asarray(mean_raw, dtype=np.float32).ravel()
+            std_arr = np.asarray(std_raw, dtype=np.float32).ravel()
+            if mean_arr.size == 0 or mean_arr.size != std_arr.size:
+                val = False
+            else:
+                inv_std_arr = (1.0 / std_arr).astype(np.float32)
+                c = mean_arr.size
+                mean_f32 = mean_arr.reshape(1, c, 1, 1)
+                inv_std_f32 = inv_std_arr.reshape(1, c, 1, 1)
+                luts = None
+                if c == 3:
+                    ramp = np.arange(256, dtype=np.float32)
+                    luts = [
+                        ((ramp - mean_arr[i]) * inv_std_arr[i]).reshape(256, 1)
+                        for i in range(3)
+                    ]
+                val = (mean_f32, inv_std_f32, luts)
+
+        self._norm_mean_ref = mean_raw
+        self._norm_std_ref = std_raw
+        self._norm_cache_val = val
+        return val
+
+    def _preprocess_ort_batch(self, frame, valid_bboxes):
+        """Preprocesa N bboxes a un batch contiguo `(N, 3, H, W)` float32 sin
+        promover cada recorte a float64 como hace `rtmlib.RTMPose.preprocess`.
+
+        Nota: se invoca `_top_down_affine` directo sobre `frame` (sin recorte ROI
+        previo) porque `cv2.warpAffine` hace muestreo inverso por píxel destino;
+        microbenchmarks en 1080p y 4K confirmaron igual o menor latencia sin
+        riesgo de deriva geométrica en bordes.
+        """
+        norm = (
+            self._get_norm_params()
+            if (_bbox_xyxy2cs is not None and _top_down_affine is not None)
+            else False
+        )
+        if norm is False:
+            prepped = [self.pose_model.preprocess(frame, bb) for bb in valid_bboxes]
+            batch = np.stack(
+                [np.ascontiguousarray(img.transpose(2, 0, 1), dtype=np.float32)
+                 for img, _, _ in prepped],
+                axis=0,
+            )
+            return batch, [c for _, c, _ in prepped], [s for _, _, s in prepped]
+
+        mean_f32, inv_std_f32, luts = norm
+        input_size = getattr(self.pose_model, "model_input_size", self.input_size)
+        w, h = int(input_size[0]), int(input_size[1])
+        n = len(valid_bboxes)
+        centers, scales_in = _bbox_xyxy2cs(
+            np.asarray(valid_bboxes, dtype=np.float64), padding=1.25
+        )
+        scales = []
+
+        if frame.ndim == 3 and frame.shape[2] == 3 and frame.dtype == np.uint8:
+            buf = getattr(self, "_batch_buf", None)
+            if buf is None or buf.shape[0] < n or buf.shape[1:] != (3, h, w):
+                buf = np.empty((max(n, 16), 3, h, w), dtype=np.float32)
+                self._batch_buf = buf
+            batch = buf[:n]
+
+            if luts is not None:
+                sbufs = getattr(self, "_split_bufs", None)
+                if sbufs is None or sbufs[0].shape != (h, w):
+                    sbufs = [np.empty((h, w), dtype=np.uint8) for _ in range(3)]
+                    self._split_bufs = sbufs
+                s0, s1, s2 = sbufs
+                lut0, lut1, lut2 = luts
+                for i in range(n):
+                    rimg, sc = _top_down_affine(
+                        input_size, scales_in[i], centers[i], frame
+                    )
+                    cv2.split(rimg, sbufs)
+                    cv2.LUT(s0, lut0, dst=batch[i, 0])
+                    cv2.LUT(s1, lut1, dst=batch[i, 1])
+                    cv2.LUT(s2, lut2, dst=batch[i, 2])
+                    scales.append(sc)
+                return batch, centers, scales
+
+            crops = np.empty((n, h, w, 3), dtype=np.uint8)
+            for i in range(n):
+                crops[i], sc = _top_down_affine(
+                    input_size, scales_in[i], centers[i], frame
+                )
+                scales.append(sc)
+            batch[:] = crops.transpose(0, 3, 1, 2)
+            if mean_f32 is not None:
+                batch -= mean_f32
+                batch *= inv_std_f32
+            return batch, centers, scales
+
+        crops_list = []
+        for i in range(n):
+            rimg, sc = _top_down_affine(
+                input_size, scales_in[i], centers[i], frame
+            )
+            crops_list.append(rimg)
+            scales.append(sc)
+        crops = np.stack(crops_list, axis=0)
+        batch = np.ascontiguousarray(crops.transpose(0, 3, 1, 2), dtype=np.float32)
+        if mean_f32 is not None:
+            batch -= mean_f32
+            batch *= inv_std_f32
+        return batch, centers, scales
+
     def _run_ort_batch(self, frame, valid_bboxes):
         """Ejecuta inferencia RTMPose en un solo batch ONNX (N, 3, H, W) cuando
         el modelo soporta eje batch dinámico (evita N kernel launches/frame)."""
         sess = self.pose_model.session
-        prepped = [self.pose_model.preprocess(frame, bb) for bb in valid_bboxes]
-        batch = np.stack(
-            [np.ascontiguousarray(img.transpose(2, 0, 1), dtype=np.float32)
-             for img, _, _ in prepped],
-            axis=0,
-        )
-        in_name = sess.get_inputs()[0].name
-        out_names = [o.name for o in sess.get_outputs()]
-        outputs = sess.run(out_names, {in_name: batch})
+        batch, centers, scales = self._preprocess_ort_batch(frame, valid_bboxes)
+        if getattr(self, "_ort_io_sess", None) is not sess:
+            self._ort_in_name = sess.get_inputs()[0].name
+            self._ort_out_names = [o.name for o in sess.get_outputs()]
+            self._ort_io_sess = sess
+        outputs = sess.run(self._ort_out_names, {self._ort_in_name: batch})
         simcc_x, simcc_y = outputs[0], outputs[1]
         kpts_list, scs_list = [], []
-        for i, (_, center, scale) in enumerate(prepped):
+        for i, (center, scale) in enumerate(zip(centers, scales)):
             kpts, scs = self.pose_model.postprocess(
                 [simcc_x[i:i + 1], simcc_y[i:i + 1]], center, scale
             )
