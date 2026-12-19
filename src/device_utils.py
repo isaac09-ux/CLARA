@@ -342,20 +342,37 @@ def setup_runtime_env():
     Configura variables de entorno para acotar los hilos de las librerías de
     álgebra lineal (BLAS/MKL/OMP) y que no colisionen con nuestro ThreadPool.
 
-    El tope histórico era 2 — MUY conservador cuando TODO el torch path corre
-    en CPU (deja núcleos ociosos: medido 2-3 de 12 hilos en un Ryzen 5625U).
-    Default nuevo: la mitad de los hilos lógicos (≈ núcleos físicos), con piso
-    de 2. Override explícito con CLARA_CPU_THREADS.
+    - Si CLARA_CPU_THREADS está definido explícitamente, pisa todos los topes.
+    - Si hay GPU CUDA activa, aplica higiene anti-oversubscription por defecto
+      (OMP_NUM_THREADS=4, OMP_WAIT_POLICY=PASSIVE, OPENBLAS/MKL=1) respetando
+      valores previos del entorno (p.ej. Dockerfile.gcp) vía setdefault.
+    - En equipos sin CUDA, usa la mitad de los hilos lógicos (piso 2) vía
+      setdefault para no pisar overrides explícitos del usuario.
     """
     import os
-    n = os.environ.get("CLARA_CPU_THREADS")
-    if not n:
-        import multiprocessing
-        n = str(max(2, multiprocessing.cpu_count() // 2))
-    os.environ["OMP_NUM_THREADS"] = n
-    os.environ["MKL_NUM_THREADS"] = n
-    os.environ["NUMEXPR_NUM_THREADS"] = n
-    os.environ["VECLIB_MAXIMUM_THREADS"] = n
+    explicit = os.environ.get("CLARA_CPU_THREADS")
+    if explicit:
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                    "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+            os.environ[var] = explicit
+        return
+
+    if "cuda" in torch_accelerators():
+        os.environ.setdefault("OMP_NUM_THREADS", "4")
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+        os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+        os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+        return
+
+    import multiprocessing
+    n = str(max(2, multiprocessing.cpu_count() // 2))
+    os.environ.setdefault("OMP_NUM_THREADS", n)
+    os.environ.setdefault("MKL_NUM_THREADS", n)
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", n)
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", n)
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", n)
 
 
 def pick_torch_device(prefer=None):
@@ -416,11 +433,38 @@ def onnx_providers(prefer=None):
     return (providers, options)
 
 
+def build_ort_session_options(ort_mod=None, cuda_active=False):
+    """Construye ort.SessionOptions sin busy-wait spinning para sesiones CUDA.
+
+    Con dos sesiones ORT concurrentes (VballNet + RTMPose) más PyTorch/OpenCV en
+    un ThreadPoolExecutor, el default de ORT (hilos = todos los vCPUs y
+    allow_spinning=1) provoca ~54% kernel CPU (%sy) por contención de futex/spin.
+    """
+    ort = ort_mod if ort_mod is not None else _ort()
+    if ort is None or not cuda_active:
+        return None
+    so_cls = getattr(ort, "SessionOptions", None)
+    if not callable(so_cls):
+        return None
+    so = so_cls()
+    so.intra_op_num_threads = 2
+    so.inter_op_num_threads = 1
+    exec_mode = getattr(ort, "ExecutionMode", None)
+    if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
+        so.execution_mode = exec_mode.ORT_SEQUENTIAL
+    add_cfg = getattr(so, "add_session_config_entry", None)
+    if callable(add_cfg):
+        add_cfg("session.intra_op.allow_spinning", "0")
+        add_cfg("session.inter_op.allow_spinning", "0")
+    return so
+
+
 def make_ort_session(model_path, prefer=None, sess_options=None):
     """Crea un InferenceSession repartido iGPU+CPU, con fallback a CPU.
 
     Si el EP de la iGPU está listado pero falla al inicializar (driver/dll que
     falta, modelo no soportado), reintenta en CPU en vez de reventar.
+    En CUDA configura SessionOptions sin busy-wait spinning si no se pasaron.
     """
     ort = _ort()
     if ort is None:
@@ -432,9 +476,13 @@ def make_ort_session(model_path, prefer=None, sess_options=None):
         except Exception:
             pass
     providers, options = onnx_providers(prefer)
+    eff_sess_options = (
+        sess_options if sess_options is not None
+        else build_ort_session_options(ort, cuda_active=("CUDAExecutionProvider" in providers))
+    )
     try:
         sess = ort.InferenceSession(
-            str(model_path), sess_options=sess_options,
+            str(model_path), sess_options=eff_sess_options,
             providers=providers, provider_options=options)
         # ORT puede descartar CUDAExecutionProvider en silencio (dlopen fallido)
         # sin lanzar excepción, quedando solo CPUExecutionProvider. Avisar fuerte.

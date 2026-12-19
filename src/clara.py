@@ -1040,7 +1040,7 @@ def regime_metrics(fragment_lens, sample_heights_px, person_confs_prefilter,
 
 def signature_params(ball_detector, vballnet_threshold, stride,
                      vballnet_stride, ball_conf, person_conf,
-                     min_track_samples=15):
+                     min_track_samples=15, yolo_half=False):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1051,6 +1051,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
          "ball_conf": ball_conf, "person_conf": person_conf}
     if min_track_samples != 15:
         p["min_track_samples"] = min_track_samples
+    if yolo_half:
+        p["yolo_half"] = True
     return p
 
 
@@ -1136,6 +1138,50 @@ def _track_reliability(n_samples, t_span, fps, stride):
     return "baja"
 
 
+def _apply_cuda_thread_caps(yolo_device, cv2_mod=None, torch_mod=None):
+    """Acota hilos de OpenCV (2) y PyTorch CPU (4) cuando CUDA está activo para
+    evitar contención de kernel (%sy) con ThreadPoolExecutor + sesiones ORT."""
+    if not str(yolo_device).startswith("cuda"):
+        return False
+    _cv2 = cv2 if cv2_mod is None else cv2_mod
+    if hasattr(_cv2, "setNumThreads"):
+        try:
+            _cv2.setNumThreads(2)
+        except Exception:
+            pass
+    _torch = device_utils._torch() if torch_mod is None else torch_mod
+    if _torch is not None and hasattr(_torch, "set_num_threads"):
+        try:
+            _torch.set_num_threads(4)
+        except Exception:
+            pass
+    return True
+
+
+def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
+                           t_rtmpose_s, t_post_s, yolo_calls=0,
+                           vball_calls=0, rtmpose_calls=0):
+    """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame)."""
+    denom = max(1, int(frames_read))
+    stages_ms = {
+        "decode": float(t_decode_s) * 1000.0,
+        "yolo_track": float(t_yolo_s) * 1000.0,
+        "vballnet": float(t_vball_s) * 1000.0,
+        "rtmpose": float(t_rtmpose_s) * 1000.0,
+        "post_loop": float(t_post_s) * 1000.0,
+    }
+    return {
+        "frames": int(frames_read),
+        "ms_per_frame": {k: round(v / denom, 2) for k, v in stages_ms.items()},
+        "total_ms": {k: round(v, 1) for k, v in stages_ms.items()},
+        "calls": {
+            "yolo_track": int(yolo_calls),
+            "vballnet": int(vball_calls),
+            "rtmpose": int(rtmpose_calls),
+        },
+    }
+
+
 # ============================================================
 #  PIPELINE PRINCIPAL
 # ============================================================
@@ -1174,7 +1220,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         visual_qc=None,
         allow_uncalibrated=False,
         annotate=True,
-        fg_filter=True):
+        fg_filter=True,
+        yolo_half=False):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1387,6 +1434,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Falla rápido, antes de cargar modelos o abrir el video.
     device_utils.require_acceleration()
     yolo_device = device_utils.pick_torch_device()
+    # Configura variables de entorno y topes de hilos ANTES de instanciar
+    # modelos PyTorch / sesiones ONNX Runtime para evitar contención %sy.
+    device_utils.setup_runtime_env()
 
     # Detector de personas: yolo26m (medium). CLARA es offline, no hay
     # presion de tiempo real, asi que no se usa el modelo nano: detecta
@@ -1407,6 +1457,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         except Exception as e:
             print(f"⚠ YOLO no pudo usar '{yolo_device}' ({e}); usando CPU.")
             yolo_device = "cpu"
+
+    _apply_cuda_thread_caps(yolo_device)
+    _eff_yolo_half = bool(yolo_half and str(yolo_device).startswith("cuda"))
+    if yolo_half and not _eff_yolo_half:
+        print(f"⚠ --yolo-half ignorado: device activo es '{yolo_device}' (requiere CUDA).")
+    elif _eff_yolo_half:
+        print(f"[YOLO] FP16 habilitado (--yolo-half) en {yolo_device} "
+              "(VballNet y RTMPose permanecen en FP32)")
 
     pose_estimator = None
     if pose_mode == "rtmlib":
@@ -1501,9 +1559,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # frame, el IoU cae por debajo de match_thresh y ByteTrack crea un
     # ID nuevo -> tracks fragmentados. El submuestreo para analitica se
     # hace DESPUES, en el loop, no aqui.
-    # Configura afinidad y variables de entorno para threading
-    device_utils.setup_runtime_env()
-
     # RESOLUCIÓN de detección. El default de YOLO (640) downscalea frames anchos
     # y PIERDE a las jugadoras chicas del fondo (vista frontal/lejana): a 640 se
     # detectan ~la mitad de las lejanas que a tamaño nativo. Auto = lado mayor
@@ -1559,7 +1614,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _yolo_name = Path(str(_yolo_ckpt)).stem
         registro.modelo("deteccion", nombre=_yolo_name,
                         checkpoint=Path(str(_yolo_ckpt)).name,
-                        checkpoint_sha256=sha256_archivo(_yolo_ckpt))
+                        checkpoint_sha256=sha256_archivo(_yolo_ckpt),
+                        precision=("fp16" if _eff_yolo_half else None))
         import ultralytics
         registro.modelo(
             "tracking", nombre="ByteTrack (ultralytics)",
@@ -1619,8 +1675,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             registro.calibracion(habilitado=False)
         run_block = registro.bloque()
+        _half_tag = ", yolo_fp16" if _eff_yolo_half else ""
         print(f"[run] régimen completo — run_id={run_block['run_id']} "
-              f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}, "
+              f"(commit {run_block['clara_commit']}, imgsz {eff_imgsz}{_half_tag}, "
               f"visual_qc={run_block['calibracion']['visual_qc']})")
     except RunProvenanceError as e:
         print(f"✗ {e}")
@@ -1630,6 +1687,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     reader = AsyncFrameReader(video_path).start()
     pool = InferencePool()
     executor = ThreadPoolExecutor(max_workers=2)
+
+    # Acumuladores ligeros de tiempo por etapa (perf_counter, <0.01 ms/frame)
+    _t_decode_s = 0.0
+    _t_yolo_s = 0.0
+    _t_vball_s = 0.0
+    _t_rtmpose_s = 0.0
+    _frames_read = 0
+    _yolo_calls = 0
+    _vball_calls = 0
+    _rtmpose_calls = 0
+    _yolo_extra_kw = {"half": True} if _eff_yolo_half else {}
+
+    def _run_yolo_timed(img):
+        _t0 = time.perf_counter()
+        _res = person_model.track(
+            img, persist=True, tracker=tracker_arg,
+            classes=classes_to_track,
+            conf=min(person_conf, ball_conf),
+            device=yolo_device, imgsz=eff_imgsz,
+            verbose=False, **_yolo_extra_kw,
+        )
+        return _res, (time.perf_counter() - _t0)
+
+    def _run_vball_timed(img, fidx):
+        _t0 = time.perf_counter()
+        _det = vballnet_predictor.update(img, fidx)
+        return _det, (time.perf_counter() - _t0)
 
     # ── Invariante de ByteTrack: frames CONSECUTIVOS ──────────────────────
     # El Kalman interno de ByteTrack asocia detecciones por IoU asumiendo que ve
@@ -1653,9 +1737,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     try:
         for frame_idx in range(total_frames):
+            _t0_dec = time.perf_counter()
             frame_img = reader.get()
+            _t_decode_s += time.perf_counter() - _t0_dec
             if frame_img is None:
                 break
+            _frames_read += 1
 
             _now = time.time()
             if (_now - _prog_last_json >= 2.0) or frame_idx + 1 == total_frames:
@@ -1663,13 +1750,18 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 _done = frame_idx + 1
                 _fps_ef = _done / max(_now - _prog_t0, 1e-6)
                 _eta_s = int((total_frames - _done) / max(_fps_ef, 1e-6))
+                _live_timing = _format_timing_summary(
+                    _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
+                    _t_rtmpose_s, 0.0, _yolo_calls, _vball_calls, _rtmpose_calls,
+                )
                 try:
                     (out / "progress.json").write_text(json.dumps({
                         "frame": _done, "total": total_frames,
                         "pct": round(100.0 * _done / total_frames, 1),
                         "fps_efectivo": round(_fps_ef, 2),
                         "eta_s": _eta_s,
-                        "elapsed_s": int(_now - _prog_t0)}))
+                        "elapsed_s": int(_now - _prog_t0),
+                        "timing_ms_per_frame": _live_timing["ms_per_frame"]}))
                 except OSError:
                     pass  # el progreso nunca debe tumbar el análisis
                 if _now - _prog_last_print >= 10.0 or _done == total_frames:
@@ -1695,21 +1787,18 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     f"para analítica va DESPUÉS, dentro del loop."
                 )
             _prev_tracked_idx = frame_idx
-            future_yolo = executor.submit(person_model.track, frame_img,
-                                          persist=True, tracker=tracker_arg,
-                                          classes=classes_to_track,
-                                          conf=min(person_conf, ball_conf),
-                                          device=yolo_device, imgsz=eff_imgsz,
-                                          verbose=False)
+            future_yolo = executor.submit(_run_yolo_timed, frame_img)
             
             # 2. VballNet (Independiente)
             future_vball = None
             if vballnet_predictor and frame_idx % vballnet_stride == 0:
-                future_vball = executor.submit(vballnet_predictor.update, 
-                                                frame_img, frame_idx)
+                future_vball = executor.submit(_run_vball_timed, frame_img, frame_idx)
 
             # Recolectar resultados de YOLO
-            r = future_yolo.result()[0]
+            _yolo_res, _dt_yolo = future_yolo.result()
+            _t_yolo_s += _dt_yolo
+            _yolo_calls += 1
+            r = _yolo_res[0]
 
             # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
             # se desplaza poco entre frames — trackear cada 2do frame (reusando
@@ -1727,7 +1816,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
             # 2. Fusión Fase 2: VballNet (si no hay cache)
             if future_vball:
-                det = future_vball.result()
+                det, _dt_vball = future_vball.result()
+                _t_vball_s += _dt_vball
+                _vball_calls += 1
                 if det:
                     vballnet_new_raw_dets.append(det)
                     if calibrated:
@@ -1882,6 +1973,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
                 if pose_estimator and valid_persons:
                     bboxes = [vp[2] for vp in valid_persons]
+                    _t0_pose = time.perf_counter()
                     try:
                         pose_results = pose_estimator.estimate_batch(
                             frame_img, bboxes)
@@ -1896,6 +1988,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     except Exception as e:
                         if samples_processed % 50 == 0:
                             print(f"⚠ Pose error frame {actual_frame}: {e}")
+                    finally:
+                        _t_rtmpose_s += time.perf_counter() - _t0_pose
+                        _rtmpose_calls += 1
 
                 # ─── Embeddings de apariencia (ViT) ───
                 if vit_embedder and valid_persons:
@@ -1940,6 +2035,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                  vballnet_threshold, vballnet_stride,
                                  vballnet_new_raw_dets)
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
+
+    _t0_post = time.perf_counter()
 
     # ─── Prior FÍSICO de píxeles (gate de outliers) ANTES del Kalman ───
     # ball_trajectory_physics.gate_outliers descarta detecciones físicamente
@@ -2215,7 +2312,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             params=signature_params(
                 ball_detector, vballnet_threshold, stride, vballnet_stride,
                 ball_conf, person_conf,
-                min_track_samples=min_track_samples)),
+                min_track_samples=min_track_samples,
+                yolo_half=_eff_yolo_half)),
         "video": Path(video_path).name,
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
@@ -2241,6 +2339,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "sides_in_frame": sides_in_frame,
         "expected_tracks": expected_tracks,
         "ball_detector": ball_detector,
+        "yolo_half": _eff_yolo_half,
         "pose_mode": pose_mode,
         "pose_quality": (pose_quality if pose_estimator else None),
         "identify": bool(identifier),
@@ -2441,11 +2540,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                               out / "pose_sample.png")
 
     _compact_scouting = sum(len(ss) for ss in filtered.values()) > 50_000
-    with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
-        if _compact_scouting:
-            json.dump(metrics, f, separators=(",", ":"))
-        else:
-            json.dump(metrics, f, indent=2)
+
+    def _write_scouting_json():
+        metrics["timing"] = _format_timing_summary(
+            _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
+            time.perf_counter() - _t0_post,
+            _yolo_calls, _vball_calls, _rtmpose_calls,
+        )
+        with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
+            if _compact_scouting:
+                json.dump(metrics, f, separators=(",", ":"))
+            else:
+                json.dump(metrics, f, indent=2)
+
+    _write_scouting_json()
 
     # ── Eventos por AUDIO (opt-in --audio): silbatos (rallies) + golpes al balón ──
     # Inmune a la resolución (jugadoras a 38px). Adjunta whistles/hits/rallies al
@@ -2457,11 +2565,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             ev = audio_events.analyze(video_path, fps=metrics.get("fps"))
             ev["rallies"] = audio_events.rallies_from_whistles(ev.get("whistles") or [])
             metrics["audio_events"] = ev
-            with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
-                if _compact_scouting:
-                    json.dump(metrics, f, separators=(",", ":"))
-                else:
-                    json.dump(metrics, f, indent=2)
+            _write_scouting_json()
             print(f"│ Audio: {len(ev.get('whistles') or [])} silbatos, "
                   f"{len(ev.get('hits') or [])} golpes, "
                   f"{len(ev.get('rallies') or [])} rallies")
@@ -2491,6 +2595,32 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             video_path, raw_tracks, ball_track, str(out / "annotated.mp4"))
     else:
         print("[supervision] video anotado omitido (--no-annotate)")
+
+    # Actualizar post_loop final (incluye birdseye/annotate si corrieron)
+    metrics["timing"] = _format_timing_summary(
+        _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
+        time.perf_counter() - _t0_post,
+        _yolo_calls, _vball_calls, _rtmpose_calls,
+    )
+    if (birdseye or annotate) and not _compact_scouting:
+        with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
+            json.dump(metrics, f, indent=2)
+    try:
+        _end_now = time.time()
+        _end_done = _frames_read or total_frames
+        _end_fps = _end_done / max(_end_now - _prog_t0, 1e-6)
+        (out / "progress.json").write_text(json.dumps({
+            "frame": _end_done,
+            "total": total_frames,
+            "pct": 100.0,
+            "fps_efectivo": round(_end_fps, 2),
+            "eta_s": 0,
+            "elapsed_s": int(_end_now - _prog_t0),
+            "timing_ms_per_frame": metrics["timing"]["ms_per_frame"],
+            "timing": metrics["timing"],
+        }))
+    except OSError:
+        pass
 
     quality_label = ("EXCELENTE" if score >= 80 else
                      "BUENO" if score >= 60 else
@@ -2531,6 +2661,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                + rejected_counts.get("fg_occluder_oversized", 0))
     _rej_extra = f" (fg_occluder: {_fg_occ})" if _fg_occ else ""
     print(f"│ Rechazos: {sum(rejected_counts.values())}{_rej_extra}")
+    _mpf = metrics["timing"]["ms_per_frame"]
+    print(f"│ Timing (ms/f): decode={_mpf['decode']:.2f} · "
+          f"yolo_track={_mpf['yolo_track']:.2f} · "
+          f"vballnet={_mpf['vballnet']:.2f} · "
+          f"rtmpose={_mpf['rtmpose']:.2f} · "
+          f"post_loop={_mpf['post_loop']:.2f}")
     print(f"│")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
     for k, v in score_breakdown.items():
@@ -3127,6 +3263,9 @@ if __name__ == "__main__":
     p.add_argument("--no-fg-filter", action="store_true",
                    help="Desactiva el filtro de oclusores en primer plano (espectadores "
                         "frente al tripié / borde inferior / cajas sobredimensionadas).")
+    p.add_argument("--yolo-half", action="store_true",
+                   help="Ejecuta YOLO en FP16 (Tensor Cores) solo cuando corre en CUDA. "
+                        "VballNet y RTMPose permanecen en FP32.")
     a = p.parse_args()
     # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
     # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
@@ -3238,7 +3377,8 @@ if __name__ == "__main__":
             audio=a.audio,
             visual_qc={"true": True, "false": False}.get(a.visual_qc),
             annotate=not a.no_annotate,
-            fg_filter=not a.no_fg_filter)
+            fg_filter=not a.no_fg_filter,
+            yolo_half=a.yolo_half)
     except device_utils.NoAcceleratorError as e:
         # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
         # (qué instalar) y salida no-cero, en vez de un traceback.

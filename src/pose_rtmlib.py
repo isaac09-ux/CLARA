@@ -240,6 +240,21 @@ class PoseEstimator:
             else:
                 raise
 
+        # rtmlib.BaseTool.__init__ crea su InferenceSession sin SessionOptions
+        # (todos los vCPUs + busy-wait spinning activo). En CUDA reemplazamos
+        # pose_model.session vía device_utils.make_ort_session para desactivar
+        # el spin-lock y limitar intra/inter threads igual que VballNet.
+        if self.backend == "onnxruntime" and self.device == "cuda":
+            _resolved_onnx = getattr(self.pose_model, "onnx_model", None)
+            if not _resolved_onnx and Path(str(model_path)).is_file():
+                _resolved_onnx = str(model_path)
+            if _resolved_onnx and Path(str(_resolved_onnx)).is_file():
+                import device_utils
+                self.pose_model.session = None
+                self.pose_model.session = device_utils.make_ort_session(
+                    _resolved_onnx, prefer="cuda"
+                )
+
         self._dynamic_batch = False
         sess = getattr(self.pose_model, "session", None)
         if backend == "onnxruntime" and sess is not None:

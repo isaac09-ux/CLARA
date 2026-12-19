@@ -367,6 +367,7 @@ def ingest_match(
     track_court: bool = False,
     annotate: bool = True,
     fg_filter: bool = True,
+    yolo_half: bool = False,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -519,6 +520,7 @@ def ingest_match(
             allow_uncalibrated=allow_uncalibrated,
             annotate=annotate,
             fg_filter=fg_filter,
+            yolo_half=yolo_half,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -700,6 +702,8 @@ Ejemplos:
                    help="Omite la generacion de annotated.mp4 (ahorra re-codificacion CPU en partidos largos 60fps).")
     p.add_argument("--no-fg-filter", action="store_true",
                    help="Desactiva el filtro de oclusores en primer plano (borde inferior / cajas gigantes).")
+    p.add_argument("--yolo-half", action="store_true",
+                   help="Ejecuta YOLO en FP16 (Tensor Cores) solo cuando corre en CUDA; VballNet y RTMPose quedan en FP32.")
 
     # ── Dispositivo ───────────────────────────────────────────────────────
     p.add_argument("--device", default=None,
@@ -766,6 +770,7 @@ def main() -> None:
             track_court=args.track_court,
             annotate=not args.no_annotate,
             fg_filter=not args.no_fg_filter,
+            yolo_half=args.yolo_half,
             force=args.force,
             mode=args.mode,
         )

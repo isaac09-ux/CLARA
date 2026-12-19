@@ -1,5 +1,6 @@
 """Tests del perfil GPU máxima precisión / stride=1 @ 60fps (GCP L4)."""
 import io
+import os
 import sys
 import time
 import types
@@ -325,3 +326,269 @@ def test_lucia_pipeline_forwards_max_precision_flags(tmp_path, monkeypatch):
     assert captured["kwargs"]["min_track_samples"] == 60
     assert captured["kwargs"]["annotate"] is False
     assert captured["kwargs"]["allow_uncalibrated"] is True
+
+
+# ── 6. ORT CUDA non-spinning SessionOptions, thread hygiene, --yolo-half & timing ─
+
+def test_make_ort_session_configures_non_spinning_cuda_session_options(monkeypatch):
+    created_sessions = []
+
+    class _FakeSessionOptions:
+        def __init__(self):
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.execution_mode = None
+            self.config_entries = {}
+
+        def add_session_config_entry(self, key, val):
+            self.config_entries[key] = val
+
+    class _FakeInferenceSession:
+        def __init__(self, path, sess_options=None, providers=None, provider_options=None):
+            self.path = path
+            self.sess_options = sess_options
+            self._providers = list(providers or [])
+            created_sessions.append(self)
+
+        def get_providers(self):
+            return self._providers
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    fake_ort.SessionOptions = _FakeSessionOptions
+    fake_ort.ExecutionMode = types.SimpleNamespace(ORT_SEQUENTIAL="ORT_SEQUENTIAL")
+    fake_ort.InferenceSession = _FakeInferenceSession
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    sess = device_utils.make_ort_session("vballnet.onnx")
+    so = sess.sess_options
+    assert so is not None
+    assert so.intra_op_num_threads == 2
+    assert so.inter_op_num_threads == 1
+    assert so.execution_mode == "ORT_SEQUENTIAL"
+    assert so.config_entries == {
+        "session.intra_op.allow_spinning": "0",
+        "session.inter_op.allow_spinning": "0",
+    }
+
+
+def test_pose_rtmlib_replaces_cuda_session_with_non_spinning_make_ort_session(tmp_path, monkeypatch):
+    fake_rtmlib = types.ModuleType("rtmlib")
+
+    class _DefaultSpinningSession:
+        def get_providers(self):
+            return ["CUDAExecutionProvider"]
+
+    onnx_file = tmp_path / "end2end.onnx"
+    onnx_file.write_bytes(b"fake-onnx")
+
+    class _FakeRTMPose:
+        def __init__(self, onnx_model, model_input_size, backend, device):
+            self.onnx_model = str(onnx_file)
+            self.model_input_size = model_input_size
+            self.session = _DefaultSpinningSession()
+
+    fake_rtmlib.RTMPose = _FakeRTMPose
+    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtmlib)
+    monkeypatch.delitem(sys.modules, "pose_rtmlib", raising=False)
+    import pose_rtmlib as pr
+
+    class _NonSpinSession:
+        def get_providers(self):
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="input", shape=["batch", 3, 384, 288])]
+
+    replaced_calls = []
+
+    def _fake_make_ort(path, prefer=None, sess_options=None):
+        replaced_calls.append((str(path), prefer))
+        return _NonSpinSession()
+
+    monkeypatch.setattr(device_utils, "make_ort_session", _fake_make_ort)
+
+    est = pr.PoseEstimator(mode="performance", device="cuda", backend="onnxruntime")
+    assert replaced_calls == [(str(onnx_file), "cuda")]
+    assert isinstance(est.pose_model.session, _NonSpinSession)
+    assert est._dynamic_batch is True
+
+
+def test_cuda_thread_hygiene_env_caps_and_dockerfile(monkeypatch):
+    clara = _import_clara_safe(monkeypatch)
+
+    dockerfile_text = (Path(__file__).resolve().parents[1] / "Dockerfile.gcp").read_text(encoding="utf-8")
+    for expected_env in (
+        "OMP_NUM_THREADS=4",
+        "OMP_WAIT_POLICY=PASSIVE",
+        "OPENBLAS_NUM_THREADS=1",
+        "MKL_NUM_THREADS=1",
+    ):
+        assert expected_env in dockerfile_text
+
+    for k in ("CLARA_CPU_THREADS", "OMP_NUM_THREADS", "OMP_WAIT_POLICY",
+              "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(device_utils, "torch_accelerators", lambda: ["cuda"])
+    device_utils.setup_runtime_env()
+    assert os.environ["OMP_NUM_THREADS"] == "4"
+    assert os.environ["OMP_WAIT_POLICY"] == "PASSIVE"
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
+    assert os.environ["MKL_NUM_THREADS"] == "1"
+
+    cv_threads, torch_threads = [], []
+    fake_cv2 = types.SimpleNamespace(setNumThreads=lambda n: cv_threads.append(n))
+    fake_torch = types.SimpleNamespace(set_num_threads=lambda n: torch_threads.append(n))
+
+    assert clara._apply_cuda_thread_caps("cpu", cv2_mod=fake_cv2, torch_mod=fake_torch) is False
+    assert cv_threads == [] and torch_threads == []
+
+    assert clara._apply_cuda_thread_caps("cuda", cv2_mod=fake_cv2, torch_mod=fake_torch) is True
+    assert cv_threads == [2]
+    assert torch_threads == [4]
+
+
+def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
+    import json
+    import cv2
+
+    clara = _import_clara_safe(monkeypatch)
+
+    # Verificar forwarding en lucia_pipeline
+    parser = lucia_pipeline._build_argparser()
+    parsed = parser.parse_args([str(tmp_path / "x.mp4"), "--mode", "scouting", "--yolo-half"])
+    assert parsed.yolo_half is True
+
+    # Crear clip sintético corto (4 frames) y checkpoints dummy
+    video = tmp_path / "mini.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (640, 360))
+    for _ in range(4):
+        writer.write(np.zeros((360, 640, 3), dtype=np.uint8))
+    writer.release()
+
+    yolo_pt = tmp_path / "yolo26x.pt"
+    yolo_pt.write_bytes(b"fake-yolo26x")
+    vball_onnx = tmp_path / "VballNet.onnx"
+    vball_onnx.write_bytes(b"fake-vball")
+
+    class _T:
+        def __init__(self, arr):
+            self._a = np.asarray(arr)
+        def int(self):
+            return _T(self._a.astype(int))
+        def cpu(self):
+            return self
+        def numpy(self):
+            return self._a
+        def tolist(self):
+            return self._a.tolist()
+
+    class _Boxes:
+        cls = _T([0])
+        xyxy = _T([[200.0, 100.0, 250.0, 260.0]])
+        conf = _T([0.92])
+        id = _T([7])
+
+    track_kwargs_seen = []
+
+    class _FakeYOLO:
+        def __init__(self, p):
+            self.ckpt_path = str(p)
+        def to(self, d):
+            return self
+        def track(self, frame, **kw):
+            track_kwargs_seen.append(dict(kw))
+            return [types.SimpleNamespace(boxes=_Boxes())]
+
+    class _FakeVballPredictor:
+        def __init__(self, model_path, threshold=0.5):
+            pass
+        def update(self, frame, idx):
+            return {"frame": idx, "x": 320.0, "y": 180.0, "confidence": 0.9}
+
+    class _FakePoseEstimator:
+        def __init__(self, **kw):
+            pass
+        def estimate_batch(self, frame, bboxes):
+            return [{"keypoints": [[220.0, 150.0]] * 17, "scores": [0.9] * 17, "avg_score": 0.9}
+                    for _ in bboxes]
+
+    fake_vball_mod = types.ModuleType("ball_vballnet")
+    fake_vball_mod.VballNetPredictor = _FakeVballPredictor
+    monkeypatch.setitem(sys.modules, "ball_vballnet", fake_vball_mod)
+
+    fake_pose_mod = types.ModuleType("pose_rtmlib")
+    fake_pose_mod.PoseEstimator = _FakePoseEstimator
+    fake_pose_mod.torso_lean_angle = lambda kp, sc, **kw: 15.0
+    fake_pose_mod.stance_width = lambda kp, sc, **kw: 40.0
+    fake_pose_mod.knee_flexion = lambda kp, sc, side="left", **kw: 155.0
+    fake_pose_mod.draw_pose = lambda frame, kp, sc, **kw: frame
+    monkeypatch.setitem(sys.modules, "pose_rtmlib", fake_pose_mod)
+
+    fake_rtmlib = types.ModuleType("rtmlib")
+    fake_rtmlib.__version__ = "0.0.13"
+    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtmlib)
+
+    monkeypatch.setenv("CLARA_GIT_SHA", "abcdef123456")
+    monkeypatch.setattr(clara, "YOLO", _FakeYOLO)
+    monkeypatch.setattr(clara.device_utils, "require_acceleration", lambda: None)
+    monkeypatch.setattr(clara.device_utils, "describe", lambda: "CUDA test")
+    monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda: "cuda")
+    monkeypatch.setattr(clara.device_utils, "rtmlib_device_backend", lambda *a, **kw: ("cuda", "onnxruntime"))
+
+    out_dir = tmp_path / "out_cuda_half"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        metrics = clara.run(
+            str(video), None, output_dir=str(out_dir),
+            stride=1, min_track_samples=2,
+            person_model_path=str(yolo_pt),
+            ball_detector="vballnet", vballnet_model=str(vball_onnx),
+            vballnet_cache=False,
+            pose_mode="rtmlib", pose_quality="performance",
+            allow_uncalibrated=True, annotate=False, save_diagnostic=False,
+            yolo_half=True,
+        )
+
+    assert all(kw.get("half") is True for kw in track_kwargs_seen)
+    assert metrics["yolo_half"] is True
+    assert metrics["run"]["modelos"]["deteccion"]["precision"] == "fp16"
+    assert metrics["run_signature"]["params"]["yolo_half"] is True
+
+    # Verificar timing breakdown en banner, scouting_data.json y progress.json
+    assert "Timing (ms/f): decode=" in buf.getvalue()
+    saved_scouting = json.loads((out_dir / "scouting_data.json").read_text(encoding="utf-8"))
+    saved_prog = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
+
+    for stage in ("decode", "yolo_track", "vballnet", "rtmpose", "post_loop"):
+        assert stage in saved_scouting["timing"]["ms_per_frame"]
+        assert stage in saved_scouting["timing"]["total_ms"]
+        assert stage in saved_prog["timing_ms_per_frame"]
+        assert saved_scouting["timing"]["total_ms"][stage] >= 0.0
+
+    assert saved_scouting["timing"]["frames"] == 4
+    assert saved_scouting["timing"]["calls"] == {
+        "yolo_track": 4,
+        "vballnet": 4,
+        "rtmpose": 4,
+    }
+
+    # En CPU, --yolo-half se ignora (permanece FP32 y sin precision="fp16" en run)
+    track_kwargs_seen.clear()
+    monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda: "cpu")
+    out_cpu = tmp_path / "out_cpu_no_half"
+    with redirect_stdout(io.StringIO()):
+        metrics_cpu = clara.run(
+            str(video), None, output_dir=str(out_cpu),
+            stride=1, min_track_samples=2,
+            person_model_path=str(yolo_pt),
+            ball_detector="vballnet", vballnet_model=str(vball_onnx),
+            vballnet_cache=False,
+            pose_mode="none",
+            allow_uncalibrated=True, annotate=False, save_diagnostic=False,
+            yolo_half=True,
+        )
+    assert all("half" not in kw for kw in track_kwargs_seen)
+    assert metrics_cpu["yolo_half"] is False
+    assert "precision" not in metrics_cpu["run"]["modelos"]["deteccion"]
+    assert "yolo_half" not in metrics_cpu["run_signature"]["params"]
