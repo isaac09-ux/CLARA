@@ -43,7 +43,9 @@ import sys
 import time
 import queue
 import threading
+import yaml
 from concurrent.futures import ThreadPoolExecutor
+from numbers import Real
 from pathlib import Path
 from collections import defaultdict, Counter
 from ultralytics import YOLO
@@ -689,6 +691,33 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
         print(f"⚠ VballNet: {n_malformed} detecciones malformadas ignoradas "
               "(cache viejo/corrupto — borra el .vballnet_cache.json si persiste).")
     return out
+
+
+# ============================================================
+#  CONFIGURACIÓN DE BYTETRACK
+# ============================================================
+def _valid_fps(fps):
+    return isinstance(fps, Real) and 0 < fps < np.inf
+
+
+def build_runtime_tracker_cfg(base_cfg_path: Path, out_dir: Path, fps: float,
+                              buffer_s: float = 1.5, min_buffer: int = 15,
+                              max_buffer: int = 180) -> str:
+    """Convierte la tolerancia a oclusiones en frames del video para ByteTrack."""
+    if not base_cfg_path.is_file():
+        return "bytetrack.yaml"
+
+    cfg = yaml.safe_load(base_cfg_path.read_text(encoding="utf-8"))
+    # Ultralytics cuenta frames consecutivos, sin ajustar al FPS real ni al stride.
+    eff_fps = fps if _valid_fps(fps) else 30.0
+    scaled_buffer = int(round(buffer_s * eff_fps))
+    cfg["track_buffer"] = max(min_buffer, min(scaled_buffer, max_buffer))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    runtime_path = out_dir / "bytetrack_runtime.yaml"
+    with runtime_path.open("w", encoding="utf-8", newline="\n") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False)
+    return str(runtime_path)
 
 
 # ============================================================
@@ -1405,7 +1434,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             f"Re-codifica: ffmpeg -i in.mp4 -c:v libx264 out.mp4")
     if W <= 0 or Hf <= 0:
         raise ValueError(f"Resolución de video inválida: {W}x{Hf}")
-    if not fps or fps <= 0:
+    if not _valid_fps(fps):
         # Algunos codecs/containers reportan FPS 0 — sin este guard, todo lo
         # que divide por fps (duración, stitching, rallies) muere con
         # ZeroDivisionError. 30 es el fallback menos malo para video de celular.
@@ -1545,18 +1574,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     classes_to_track = [0] if (ball_detector != "yolo" or ball_model_path) else [0, 32]
 
-    # Usar la config de ByteTrack tuneada de CLARA (track_buffer alto para
-    # aguantar oclusiones). Si el archivo no esta junto al script, cae al
-    # bytetrack.yaml default de Ultralytics.
     tracker_cfg = Path(__file__).parent / "bytetrack_clara.yaml"
-    tracker_arg = str(tracker_cfg) if tracker_cfg.exists() else "bytetrack.yaml"
+    tracker_arg = build_runtime_tracker_cfg(tracker_cfg, out, fps)
 
     # IMPORTANTE: el tracker procesa TODOS los frames del video.
     # ByteTrack predice la posicion de cada jugadora con un filtro de
     # Kalman y asocia por IoU asumiendo frames consecutivos. Si se le
     # alimentan frames salteados (el viejo vid_stride=stride), una
     # jugadora se desplaza ~stride veces mas en pixeles entre frame y
-    # frame, el IoU cae por debajo de match_thresh y ByteTrack crea un
+    # frame, el costo puede superar match_thresh y ByteTrack crea un
     # ID nuevo -> tracks fragmentados. El submuestreo para analitica se
     # hace DESPUES, en el loop, no aqui.
     # RESOLUCIÓN de detección. El default de YOLO (640) downscalea frames anchos
@@ -1720,7 +1746,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # TODOS los frames del video, en orden. Si alguien reintroduce un salto
     # (vid_stride, o un `continue` que decime frames ANTES de person_model.track),
     # la jugadora se desplaza ~stride veces más en píxeles entre dos frames vistos,
-    # el IoU cae por debajo de match_thresh y ByteTrack le inventa un ID nuevo →
+    # el costo puede superar match_thresh y ByteTrack le inventa un ID nuevo →
     # tracks fragmentados. Lo peor: ocurre EN SILENCIO. Este contador convierte
     # cualquier salto futuro en un fallo ruidoso (ver guardia antes del submit).
     _prev_tracked_idx = -1
@@ -1781,8 +1807,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 raise RuntimeError(
                     f"ByteTrack recibió frames NO consecutivos "
                     f"({_prev_tracked_idx} → {frame_idx}): saltar frames rompe en "
-                    f"silencio la asociación del Kalman interno de jugadoras (el IoU "
-                    f"cae < match_thresh → IDs nuevos). No introducir vid_stride ni "
+                    f"silencio la asociación del Kalman interno de jugadoras (costo "
+                    f"> match_thresh → IDs nuevos). No introducir vid_stride ni "
                     f"decimar frames antes de person_model.track; el submuestreo "
                     f"para analítica va DESPUÉS, dentro del loop."
                 )
@@ -2079,9 +2105,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Si un track termina donde/cuando otro empieza, y la posicion es
     # coherente, son la misma jugadora -> se unen.
     n_tracks_before_stitch = len(raw_tracks)
-    # Largos de fragmento PRE-cosido: la fragmentación es la firma del
-    # régimen chico (mediana 5-6 samples en Hormigas vs tracks sanos) y el
-    # cosido la enmascara — se mide aquí o no se mide.
+    # Medir antes del cosido. Las oclusiones también fragmentan los tracks,
+    # así que estos largos solo se reportan y no determinan el régimen.
     regime_fragment_lens = [len(s) for s in raw_tracks.values()]
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.

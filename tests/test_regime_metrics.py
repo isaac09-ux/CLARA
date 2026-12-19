@@ -41,6 +41,13 @@ class TestRegimeMetrics(unittest.TestCase):
         self.assertEqual(r["classification"], "small")
         self.assertEqual(r["dets_per_sample"], 2.0)
 
+    def test_fragmentar_ids_sin_perder_detecciones_no_cambia_regimen(self):
+        # Las mismas 100 detecciones en cinco tracks o en 100 fragmentos.
+        for lengths in ([20] * 5, [1] * 100):
+            r = _regime(fragment_lens=lengths)
+            self.assertEqual(r["n_fragments"], len(lengths))
+            self.assertEqual(r["classification"], "ok")
+
     def test_fisico_vs_deteccion_divergen_con_imgsz(self):
         # El MISMO video físico (110px) con imgsz 1920 entra a 110px = ok:
         # la clasificación mide dificultad de DETECCIÓN, no el video.

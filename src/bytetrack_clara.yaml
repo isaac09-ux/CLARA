@@ -1,27 +1,14 @@
-# bytetrack_clara.yaml — config de ByteTrack tuneada para CLARA
-#
-# Diferencia clave vs el default de Ultralytics: track_buffer mas alto.
-# track_buffer = cuantos frames espera ByteTrack antes de "matar" un
-# track que perdio. Con valor alto, aguanta oclusiones largas (otra
-# jugadora pasa enfrente) sin partir el track en un ID nuevo.
-#
-# Voleibol tiene mucha oclusion (jugadoras juntas en la red, bloqueos),
-# por eso subimos el buffer respecto al default (30).
-#
-# NOTA (v0.7): track_buffer se cuenta en frames que ve el tracker. Desde
-# que CLARA dejo de saltar frames (el tracker procesa el video completo),
-# 90 frames equivalen a solo ~3 s a 30 fps — corto para una rotacion con
-# oclusion larga. Subido a 300 (~10 s) para conservar la tolerancia real
-# que daba el modo viejo (90 pasos x stride 5 = 450 frames de video).
+# ByteTrack cubre oclusiones breves en la red. Conservar una predicción
+# durante 10 s permite que otra jugadora herede el ID al cruzarse.
+# Para oclusiones largas, stitch_tracks evalúa si puede unir los fragmentos.
 
 tracker_type: bytetrack
-track_high_thresh: 0.25    # umbral para detecciones de alta confianza
-track_low_thresh: 0.10     # umbral para segunda asociacion (recupera perdidos)
-new_track_thresh: 0.40     # confianza minima para crear un track nuevo
-track_buffer: 300          # frames que aguanta un track perdido (default 30)
-# match_thresh: en Ultralytics el costo es (1 - IoU) y se acepta si
-# costo <= match_thresh, o sea IoU >= 1 - match_thresh. Por eso SUBIRLO lo
-# hace mas permisivo: 0.90 acepta hasta IoU >= 0.10, tolerando jugadoras que
-# se mueven rapido o se ocluyen parcial sin partir el track en un ID nuevo.
-match_thresh: 0.90
-fuse_score: True           # combina score de deteccion con IoU al asociar
+track_high_thresh: 0.30    # Confianza mínima para la primera asociación.
+track_low_thresh: 0.15     # Descarta cajas muy débiles en la segunda asociación.
+new_track_thresh: 0.50     # Exige más evidencia para abrir un ID y evitar duplicados.
+track_buffer: 45           # 1.5 s a 30 fps. clara.py lo ajusta a los fps del video.
+
+# En la primera asociación, fuse_score da un costo de 1 - IoU * confianza.
+# El costo máximo de 0.80 exige IoU >= 0.20 (antes 0.10) incluso con confianza 1.
+match_thresh: 0.80
+fuse_score: True

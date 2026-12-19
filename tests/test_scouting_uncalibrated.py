@@ -1,11 +1,13 @@
 """Tests del flujo --mode scouting sin calibración en lucia_pipeline.py."""
 import argparse
+import hashlib
 import json
 import sys
 import types
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -166,10 +168,10 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
 
-    # Crear video MP4 sintético de 20 frames (640x360 @ 30fps)
+    # Crear video MP4 sintético de 20 frames (640x360 @ 60fps)
     video = tmp_path / "synth.mp4"
     writer = cv2.VideoWriter(
-        str(video), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (640, 360)
+        str(video), cv2.VideoWriter_fourcc(*"mp4v"), 60.0, (640, 360)
     )
     assert writer.isOpened()
     for i in range(20):
@@ -237,6 +239,8 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
         def __init__(self, frame_idx):
             self.boxes = _FakeBoxes(frame_idx)
 
+    tracker_paths = set()
+
     class _FakeYOLO:
         def __init__(self, weights):
             self.ckpt_path = str(weights)
@@ -246,6 +250,7 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
             return self
 
         def track(self, frame, **kwargs):
+            tracker_paths.add(kwargs["tracker"])
             idx = self._n
             self._n += 1
             return [_FakeRes(idx)]
@@ -329,6 +334,12 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
     assert metrics["frame_size_px"] == [640, 360]
     assert metrics["run"]["calibracion"] == {"habilitado": False, "visual_qc": None}
     assert metrics["run"]["modelos"]["deteccion"]["nombre"] == "yolo26x"
+    runtime_cfg = out_dir / "bytetrack_runtime.yaml"
+    assert tracker_paths == {str(runtime_cfg)}
+    assert yaml.safe_load(runtime_cfg.read_text(encoding="utf-8"))["track_buffer"] == 90
+    tracking = metrics["run"]["modelos"]["tracking"]
+    assert tracking["config"] == runtime_cfg.name
+    assert tracking["config_sha256"] == hashlib.sha256(runtime_cfg.read_bytes()).hexdigest()
     assert metrics["ball_filter"] == "uncalibrated_image_only"
     assert metrics["ball_detections_oncourt"] > 0
     assert len(metrics["ball_track"]) > 0
