@@ -98,6 +98,38 @@ BALL_MAX_JUMP_PX_PER_FRAME = 0.09  # salto máximo del balón entre frames,
                                    # temporal dentro de filter_ball_tracks.
 
 
+# ── Clasificación de rechazos y zonas válidas para compute_quality_score ──
+# `filtrado` (15 pts) mide la limpieza de las detecciones en cancha/candidatas,
+# no qué tan lleno está el gimnasio. Por eso separamos explícitamente:
+#   - SCENE_REJECTION_KEYS (exclusiones esperadas de escena/entorno):
+#       * fg_outside_roi        : personas fuera del polígono de cancha (gradas,
+#                                 banca, entrenadores, árbitros, otra cancha).
+#       * fg_occluder_edge      : oclusores recortados en el borde inferior
+#                                 frente al tripié (espectadores/niños).
+#       * fg_occluder_oversized : transeúntes sobredimensionados frente al lente.
+#       * fg_at_edge, fg_too_large, fg_below_horizon : alias históricos
+#                                 presentes en scouting_data.json previos.
+#   - Rechazos de calidad/artefacto (cualquier otra clave, p.ej.
+#     `ball_physics_outlier`, `ball_isolated`, o futuros rechazos de baja
+#     confianza / cajas inválidas / tracks cortos): SÍ penalizan `filtrado`.
+SCENE_REJECTION_KEYS = frozenset({
+    "fg_outside_roi",
+    "fg_occluder_edge",
+    "fg_occluder_oversized",
+    # Alias históricos de classify_detection (retrocompat con JSONs previos)
+    "fg_at_edge",
+    "fg_too_large",
+    "fg_below_horizon",
+})
+
+# Zonas FIVB válidas emitidas por zone_for_court_pos(). Evita que claves
+# desconocidas o fuera de cancha inflen la cobertura en la submetrica `zonas`.
+VALID_HALF_COURT_ZONES = frozenset(f"A{i}" for i in range(1, 7))
+VALID_FULL_COURT_ZONES = frozenset(
+    f"{side}{i}" for side in ("A", "B") for i in range(1, 7)
+)
+
+
 # ============================================================
 #  GEOMETRÍA
 # ============================================================
@@ -2718,9 +2750,26 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
     breakdown["tracks"] = f"{track_pts}/30 ({n_tr} de {expected_tracks})"
 
     expected_zones = 6 if half_court else 12
-    zones_with_data = len([v for v in zones.values() if v > 3])
-    zone_pts = min(25, int(zones_with_data / expected_zones * 25))
-    breakdown["zonas"] = f"{zone_pts}/25 ({zones_with_data} de {expected_zones})"
+    valid_zone_keys = (VALID_HALF_COURT_ZONES if half_court
+                       else VALID_FULL_COURT_ZONES)
+    valid_zone_counts = [
+        v for k, v in (zones or {}).items()
+        if k in valid_zone_keys and v > 0
+    ]
+    total_zone_samples = sum(valid_zone_counts)
+    # Umbral adaptativo al volumen del clip: anclado al 15% de la cuota uniforme
+    # esperada y acotado a [3, 40]. Evita que 4 detecciones de ruido en un partido
+    # largo otorguen crédito lleno y que clips muy cortos (~10s) sufran por un
+    # corte rígido. Crédito suave por zona para reflejar cobertura parcial.
+    uniform_share = total_zone_samples / max(expected_zones, 1)
+    min_zone_samples = max(3, min(40, int(round(0.15 * uniform_share))))
+    zone_credit = sum(min(1.0, c / min_zone_samples) for c in valid_zone_counts)
+    zone_pts = max(0, min(25, int(round((zone_credit / expected_zones) * 25))))
+    zones_with_data = sum(1 for v in valid_zone_counts if v >= min_zone_samples)
+    breakdown["zonas"] = (
+        f"{zone_pts}/25 ({zones_with_data} de {expected_zones}, "
+        f"min={min_zone_samples})"
+    )
 
     ball_denom = ball_frames_evaluated if ball_frames_evaluated else total_samples
     ball_rate = ball_frames / max(ball_denom, 1)
@@ -2732,13 +2781,28 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
         ball_pts = int(ball_rate / 0.10 * 4)
     breakdown["balon"] = f"{ball_pts}/20 ({ball_rate*100:.1f}%)"
 
-    total_dets = sum(len(s) for s in tracks.values()) + sum(rejected.values())
-    if total_dets > 0:
-        accept_ratio = sum(len(s) for s in tracks.values()) / total_dets
-        accept_pts = int(accept_ratio * 15)
-    else:
+    # Limpieza de detecciones en cancha/candidatas: excluye rechazos de escena
+    # (espectadores fuera del ROI, oclusores frente a cámara) para no penalizar
+    # gimnasios llenos cuando CLARA los filtra correctamente.
+    kept_dets = sum(len(s) for s in tracks.values())
+    rejected_map = rejected or {}
+    total_rej = sum(rejected_map.values())
+    scene_rejected = sum(
+        v for k, v in rejected_map.items() if k in SCENE_REJECTION_KEYS
+    )
+    noise_rejected = sum(
+        v for k, v in rejected_map.items() if k not in SCENE_REJECTION_KEYS
+    )
+    if kept_dets == 0:
         accept_pts = 0
-    breakdown["filtrado"] = f"{accept_pts}/15 (rechazos: {sum(rejected.values())})"
+    else:
+        denom = kept_dets + noise_rejected
+        accept_ratio = kept_dets / denom if denom > 0 else 0.0
+        accept_pts = max(0, min(15, int(round(accept_ratio * 15))))
+    breakdown["filtrado"] = (
+        f"{accept_pts}/15 (rechazos: {total_rej}, "
+        f"ruido: {noise_rejected}, escena: {scene_rejected})"
+    )
 
     # Termometro honesto de continuidad de identidad. Blend 50/50 de dos
     # señales que NO se contradicen entre si:

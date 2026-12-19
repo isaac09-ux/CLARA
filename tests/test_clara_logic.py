@@ -70,6 +70,181 @@ class TestQualityScore(unittest.TestCase):
             total_samples=100, expected_tracks=6, half_court=True)
         self.assertTrue(bd["balon"].startswith("20/20"))
 
+    def test_filtrado_gimnasio_lleno_da_15(self):
+        # Tracks limpios en cancha + 10,000 rechazos de escena (público/oclusores)
+        # NO deben penalizar `filtrado`.
+        tracks = {i: mk_track(100) for i in range(6)}  # kept_dets = 600
+        zones = {f"A{z}": 100 for z in range(1, 7)}
+        rejected = {
+            "fg_outside_roi": 8000,
+            "fg_occluder_edge": 1200,
+            "fg_occluder_oversized": 800,
+        }
+        _, bd = clara.compute_quality_score(
+            tracks, zones, ball_frames=0, rejected=rejected,
+            total_samples=200, expected_tracks=6, half_court=True)
+        self.assertTrue(bd["filtrado"].startswith("15/15"), bd["filtrado"])
+        self.assertIn("rechazos: 10000", bd["filtrado"])
+        self.assertIn("ruido: 0", bd["filtrado"])
+        self.assertIn("escena: 10000", bd["filtrado"])
+
+        # Alias históricos de classify_detection también cuentan como escena
+        legacy_rej = {"fg_at_edge": 3000, "fg_too_large": 1500, "fg_below_horizon": 500}
+        _, bd_leg = clara.compute_quality_score(
+            tracks, zones, ball_frames=0, rejected=legacy_rej,
+            total_samples=200, expected_tracks=6, half_court=True)
+        self.assertTrue(bd_leg["filtrado"].startswith("15/15"), bd_leg["filtrado"])
+        self.assertIn("ruido: 0", bd_leg["filtrado"])
+        self.assertIn("escena: 5000", bd_leg["filtrado"])
+
+    def test_filtrado_ruido_en_cancha_penaliza_proporcionalmente(self):
+        # kept_dets = 1000; ruido = 1000 -> ratio 0.5 -> round(7.5) = 8/15,
+        # invariante a 10,000 espectadores filtrados fuera de cancha.
+        tracks = {i: mk_track(100) for i in range(10)}
+        rej_half = {
+            "fg_outside_roi": 10000,
+            "ball_physics_outlier": 600,
+            "ball_isolated": 400,
+        }
+        _, bd_half = clara.compute_quality_score(
+            tracks, {}, ball_frames=0, rejected=rej_half,
+            total_samples=200, expected_tracks=12, half_court=False)
+        self.assertEqual(int(bd_half["filtrado"].split("/")[0]), 8)
+        self.assertIn("rechazos: 11000", bd_half["filtrado"])
+        self.assertIn("ruido: 1000", bd_half["filtrado"])
+        self.assertIn("escena: 10000", bd_half["filtrado"])
+
+        # Ruido severo (3x kept_dets, incluyendo claves genéricas de calidad) -> 4/15
+        rej_heavy = {"low_conf": 1500, "short_track": 1500}
+        _, bd_heavy = clara.compute_quality_score(
+            tracks, {}, ball_frames=0, rejected=rej_heavy,
+            total_samples=200, expected_tracks=12, half_court=False)
+        self.assertEqual(int(bd_heavy["filtrado"].split("/")[0]), 4)
+        self.assertLess(
+            int(bd_heavy["filtrado"].split("/")[0]),
+            int(bd_half["filtrado"].split("/")[0]),
+        )
+
+    def test_corrida_vacia_da_cero_en_filtrado_y_zonas(self):
+        _, bd = clara.compute_quality_score(
+            tracks={}, zones={}, ball_frames=0,
+            rejected={"fg_outside_roi": 5000, "ball_isolated": 20},
+            total_samples=500, expected_tracks=12, half_court=False)
+        self.assertTrue(bd["filtrado"].startswith("0/15"), bd["filtrado"])
+        self.assertIn("rechazos: 5020", bd["filtrado"])
+        self.assertIn("ruido: 20", bd["filtrado"])
+        self.assertIn("escena: 5000", bd["filtrado"])
+        self.assertTrue(bd["zonas"].startswith("0/25"), bd["zonas"])
+
+        # Sin tracks ni rechazos (half-court) también da 0/15 y 0/25
+        _, bd_zero = clara.compute_quality_score(
+            tracks={}, zones={}, ball_frames=0, rejected={},
+            total_samples=100, expected_tracks=6, half_court=True)
+        self.assertTrue(bd_zero["filtrado"].startswith("0/15"), bd_zero["filtrado"])
+        self.assertTrue(bd_zero["zonas"].startswith("0/25"), bd_zero["zonas"])
+
+    def test_zonas_partido_largo_no_satura_con_ruido_espurio(self):
+        # 10,000 samples en 2 zonas y solo 4 muestras sueltas en las otras 10:
+        # la fórmula vieja (`v > 3`) otorgaba 25/25; ahora debe quedar muy abajo.
+        tracks = {i: mk_track(100) for i in range(12)}
+        zones_full = {"A1": 5000, "A2": 5000}
+        for z in ("A3", "A4", "A5", "A6", "B1", "B2", "B3", "B4", "B5", "B6"):
+            zones_full[z] = 4
+        _, bd_full = clara.compute_quality_score(
+            tracks, zones_full, ball_frames=0, rejected={},
+            total_samples=10800, expected_tracks=12, half_court=False)
+        zone_pts_full = int(bd_full["zonas"].split("/")[0])
+        self.assertLess(zone_pts_full, 10, bd_full["zonas"])
+        self.assertEqual(zone_pts_full, 6)  # (2 + 10 * 4/40) / 12 * 25 = 6.25 -> 6
+        self.assertIn("2 de 12", bd_full["zonas"])
+        self.assertIn("min=40", bd_full["zonas"])
+
+        # Igual en media cancha (2 zonas reales + 4 con ruido espurio)
+        zones_half = {"A1": 5000, "A2": 5000, "A3": 4, "A4": 4, "A5": 4, "A6": 4}
+        _, bd_half = clara.compute_quality_score(
+            tracks, zones_half, ball_frames=0, rejected={},
+            total_samples=10800, expected_tracks=6, half_court=True)
+        zone_pts_half = int(bd_half["zonas"].split("/")[0])
+        self.assertLess(zone_pts_half, 15, bd_half["zonas"])
+        self.assertEqual(zone_pts_half, 10)  # (2 + 4 * 4/40) / 6 * 25 = 10.0
+        self.assertIn("2 de 6", bd_half["zonas"])
+        self.assertIn("min=40", bd_half["zonas"])
+
+    def test_zonas_clip_corto_balanceado_da_25(self):
+        tracks = {i: mk_track(10) for i in range(6)}
+        zones_full = {f"{side}{z}": 5 for side in ("A", "B") for z in range(1, 7)}
+        _, bd_full = clara.compute_quality_score(
+            tracks, zones_full, ball_frames=0, rejected={},
+            total_samples=60, expected_tracks=12, half_court=False)
+        self.assertTrue(bd_full["zonas"].startswith("25/25"), bd_full["zonas"])
+        self.assertIn("12 de 12", bd_full["zonas"])
+        self.assertIn("min=3", bd_full["zonas"])
+
+        zones_half = {f"A{z}": 5 for z in range(1, 7)}
+        _, bd_half = clara.compute_quality_score(
+            tracks, zones_half, ball_frames=0, rejected={},
+            total_samples=60, expected_tracks=6, half_court=True)
+        self.assertTrue(bd_half["zonas"].startswith("25/25"), bd_half["zonas"])
+        self.assertIn("6 de 6", bd_half["zonas"])
+        self.assertIn("min=3", bd_half["zonas"])
+
+        # Cobertura parcial suave: 2 samples/zona (min=3) da crédito parcial (17/25), no 0/25
+        zones_partial = {f"A{z}": 2 for z in range(1, 7)}
+        _, bd_part = clara.compute_quality_score(
+            tracks, zones_partial, ball_frames=0, rejected={},
+            total_samples=30, expected_tracks=6, half_court=True)
+        self.assertEqual(int(bd_part["zonas"].split("/")[0]), 17)
+        self.assertIn("0 de 6", bd_part["zonas"])
+
+    def test_zonas_half_vs_full_court_y_tope_25(self):
+        tracks = {i: mk_track(100) for i in range(6)}
+        side_a_only = {f"A{z}": 100 for z in range(1, 7)}
+
+        # Solo lado A: 25/25 en half-court, 12/25 (mitad) en full-court
+        _, bd_half = clara.compute_quality_score(
+            tracks, side_a_only, ball_frames=0, rejected={},
+            total_samples=200, expected_tracks=6, half_court=True)
+        self.assertTrue(bd_half["zonas"].startswith("25/25"), bd_half["zonas"])
+        self.assertIn("6 de 6", bd_half["zonas"])
+
+        _, bd_full = clara.compute_quality_score(
+            tracks, side_a_only, ball_frames=0, rejected={},
+            total_samples=200, expected_tracks=12, half_court=False)
+        self.assertEqual(int(bd_full["zonas"].split("/")[0]), 12)
+        self.assertIn("6 de 12", bd_full["zonas"])
+
+        # Claves desconocidas / fuera de cancha NO pueden inflar cobertura
+        polluted_full = dict(side_a_only)
+        polluted_full.update({"unknown": 500, "outside": 500, "C1": 500,
+                              "C2": 500, "C3": 500, "C4": 500})
+        _, bd_polluted = clara.compute_quality_score(
+            tracks, polluted_full, ball_frames=0, rejected={},
+            total_samples=200, expected_tracks=12, half_court=False)
+        self.assertEqual(int(bd_polluted["zonas"].split("/")[0]), 12)
+        self.assertIn("6 de 12", bd_polluted["zonas"])
+
+        # Half-court con claves B1..B6 + desconocidas sigue topado en 25/25 (6 de 6)
+        both_sides = {f"{side}{z}": 100 for side in ("A", "B") for z in range(1, 7)}
+        both_sides["unknown"] = 999
+        _, bd_capped = clara.compute_quality_score(
+            tracks, both_sides, ball_frames=0, rejected={},
+            total_samples=200, expected_tracks=6, half_court=True)
+        self.assertTrue(bd_capped["zonas"].startswith("25/25"), bd_capped["zonas"])
+        self.assertIn("6 de 6", bd_capped["zonas"])
+
+    def test_presupuesto_total_100_puntos(self):
+        tracks = {i: mk_track(100) for i in range(6)}
+        zones = {f"A{z}": 100 for z in range(1, 7)}
+        total, bd = clara.compute_quality_score(
+            tracks, zones, ball_frames=120,
+            rejected={"fg_outside_roi": 10000},
+            total_samples=200, expected_tracks=6, half_court=True)
+        self.assertEqual(total, 100)
+        self.assertEqual(
+            sum(int(v.split("/")[0]) for v in bd.values()),
+            100,
+        )
+
 
 class TestStitch(unittest.TestCase):
     def test_une_fragmentos_secuenciales_cercanos(self):
