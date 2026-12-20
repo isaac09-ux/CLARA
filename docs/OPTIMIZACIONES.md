@@ -1465,3 +1465,24 @@ tracks, +13 pts de balón) pero también deja entrar balón ajeno. No es
 gratis. Marcado en el manifiesto como `_zona_dudosa` (umbral y<380,
 tomado del p5 de los runs sanos): **733 ventanas limpias, 137 dudosas
 (16%)** — se conservan, no se borran, para poder revisarlas después.
+
+---
+
+## CLARA `v6.1` — Baseline validado en GCP L4 Spot (congelado)
+
+Corrida completa end-to-end en VM Spot `g2-standard-8` (NVIDIA L4 + Local SSD
+NVMe), con parámetros de inferencia y tracking congelados:
+
+- **Stack GPU**: `yolo26x-pose @ 1280` TensorRT FP16 (`Cache HIT` desde GCS
+  `modelos/engines/`) + `VballNet` en `CUDAExecutionProvider` (CUDA 13
+  unificado + `cuDNN 9` vía pip).
+- **Velocidad medida**: **`~24.9 fps` efectivos sostenidos** (`yolo_track
+  38.6 ms/f`, `vballnet 30.4 ms/f` solapados en paralelo).
+- **Calidad medida**: **`quality 71/100`** (`14 rallies`, `14 saques`,
+  `zonas 25/25`).
+- **Control de costos operativo** (detalle en `docs/gcp_runbook.md`): imagen
+  dividida en base congelada (`Dockerfile.base` → `:base-cu13`) + overlay
+  rápido solo código (`Dockerfile.gcp` → `:latest`, ~25 s dentro del free tier
+  de Cloud Build vía `./scripts/gcp/build_image.sh`), poda segura de digests
+  sin tag (`--prune`, protegiendo `:latest` y `:base-cu13`) y L4 Spot como
+  punto dulce de costo + `h264_nvenc`.

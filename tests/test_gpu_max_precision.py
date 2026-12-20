@@ -417,14 +417,18 @@ def test_pose_rtmlib_replaces_cuda_session_with_non_spinning_make_ort_session(tm
 def test_cuda_thread_hygiene_env_caps_and_dockerfile(monkeypatch):
     clara = _import_clara_safe(monkeypatch)
 
-    dockerfile_text = (Path(__file__).resolve().parents[1] / "Dockerfile.gcp").read_text(encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+    dockerfile_base = (root / "Dockerfile.base").read_text(encoding="utf-8")
+    dockerfile_gcp = (root / "Dockerfile.gcp").read_text(encoding="utf-8")
     for expected_env in (
         "OMP_NUM_THREADS=4",
         "OMP_WAIT_POLICY=PASSIVE",
         "OPENBLAS_NUM_THREADS=1",
         "MKL_NUM_THREADS=1",
     ):
-        assert expected_env in dockerfile_text
+        assert expected_env in dockerfile_base
+    assert "clara:base-cu13" in dockerfile_gcp
+    assert "FROM ${BASE_IMAGE}" in dockerfile_gcp
 
     for k in ("CLARA_CPU_THREADS", "OMP_NUM_THREADS", "OMP_WAIT_POLICY",
               "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):

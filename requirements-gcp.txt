@@ -7,7 +7,7 @@ lap>=0.5.12
 opencv-python-headless>=4.8.0
 numpy>=1.26,<2
 
-# CUDA 13 + cuDNN 9 para VballNet y RTMPose. Dockerfile.gcp quita el ORT de CPU de rtmlib.
+# CUDA 13 + cuDNN 9 para VballNet y RTMPose. Dockerfile.base quita el ORT de CPU de rtmlib.
 # ORT también enlaza libcurand.so.10, que torch 2.16 omite de sus extras.
 cuda-toolkit[curand]==13.2.2
 onnxruntime-gpu==1.27.0

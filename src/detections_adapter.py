@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import numpy as np
 import supervision as sv
 
@@ -85,11 +86,11 @@ class _NvencVideoWriter:
         self.fps = float(fps) if (fps and fps > 0) else 30.0
         self.ffmpeg_bin = ffmpeg_bin
         self._proc: subprocess.Popen | None = None
+        self._stderr_file = None
 
-    def __enter__(self):
-        Path(self.out_path).parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+    def _build_cmd(self) -> list[str]:
+        return [
+            self.ffmpeg_bin, "-y", "-hide_banner", "-nostats", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{self.width}x{self.height}",
             "-r", f"{self.fps:.6f}",
@@ -101,12 +102,22 @@ class _NvencVideoWriter:
             "-pix_fmt", "yuv420p",
             self.out_path,
         ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+
+    def __enter__(self):
+        Path(self.out_path).parent.mkdir(parents=True, exist_ok=True)
+        cmd = self._build_cmd()
+        stderr_file = tempfile.TemporaryFile(mode="w+b")
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
+        except Exception:
+            stderr_file.close()
+            raise
+        self._stderr_file = stderr_file
         return self
 
     def write_frame(self, frame: np.ndarray) -> None:
@@ -117,29 +128,82 @@ class _NvencVideoWriter:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         proc = self._proc
+        stderr_file = self._stderr_file
         self._proc = None
+        self._stderr_file = None
         if proc is None:
+            if stderr_file is not None:
+                try:
+                    stderr_file.close()
+                except Exception:
+                    pass
             return False
+
         stderr_txt = ""
+        timed_out = False
         try:
             if proc.stdin is not None:
                 try:
                     proc.stdin.close()
                 except Exception:
                     pass
+                proc.stdin = None
+
             if exc_type is not None:
-                proc.kill()
-            _, err_bytes = proc.communicate(timeout=30)
-            if err_bytes:
-                stderr_txt = err_bytes.decode("utf-8", errors="replace").strip()
-        except Exception:
-            proc.kill()
-            proc.wait()
-        if exc_type is None and proc.returncode != 0:
-            raise RuntimeError(
-                f"ffmpeg h264_nvenc salió con código {proc.returncode}"
-                + (f": {stderr_txt}" if stderr_txt else "")
-            )
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            else:
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    proc.kill()
+                    proc.wait()
+        finally:
+            if stderr_file is not None:
+                try:
+                    stderr_file.flush()
+                    stderr_file.seek(0)
+                    err_bytes = stderr_file.read(65536)
+                    if err_bytes:
+                        stderr_txt = err_bytes.decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
+            if not stderr_txt and getattr(proc, "stderr", None) is not None:
+                try:
+                    err_bytes = proc.stderr.read()
+                    if err_bytes:
+                        stderr_txt = err_bytes.decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        proc.stderr.close()
+                    except Exception:
+                        pass
+
+        if exc_type is None:
+            if timed_out:
+                raise RuntimeError(
+                    "ffmpeg h264_nvenc excedió el timeout al cerrar"
+                    + (f": {stderr_txt}" if stderr_txt else "")
+                )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"ffmpeg h264_nvenc salió con código {proc.returncode}"
+                    + (f": {stderr_txt}" if stderr_txt else "")
+                )
         return False
 
 

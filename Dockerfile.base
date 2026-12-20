@@ -1,0 +1,87 @@
+# Imagen base congelada de CLARA para GCP (NVIDIA L4, driver 580 / CUDA 13.0).
+# Contiene sistema, venv, PyTorch CUDA 13.2, cuDNN 9 unificado, TensorRT 10.16.1.11,
+# ONNX Runtime GPU 1.27.0 y yolo26x-pose.pt pre-horneado.
+# Solo reconstruir con `./scripts/gcp/build_image.sh --base` cuando cambien
+# requirements-gcp.txt o las versiones de CUDA/cuDNN/TensorRT.
+FROM nvidia/cuda:13.0.3-base-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    OMP_NUM_THREADS=4 \
+    OMP_WAIT_POLICY=PASSIVE \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    CUDNN_LIB=/opt/venv/lib/python3.12/site-packages/nvidia/cudnn/lib
+ENV LD_LIBRARY_PATH=${CUDNN_LIB}:/opt/venv/lib/python3.12/site-packages/nvidia/cu13/lib:${LD_LIBRARY_PATH}
+
+# Ubuntu 24.04 incluye Python 3.12; libsndfile1 (soundfile/librosa) y libgomp1 (OpenCV/ONNX)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-venv \
+        python3-pip \
+        ffmpeg \
+        libsndfile1 \
+        libgomp1 \
+        libglib2.0-0 \
+        libsm6 \
+        libxext6 \
+        libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /app
+
+COPY requirements-gcp.txt /app/requirements-gcp.txt
+# rtmlib declara `onnxruntime` (CPU) como dependencia y pisa a onnxruntime-gpu en
+# el mismo site-packages/onnxruntime/. Se desinstala el CPU y se reinstala GPU
+# sin deps, y luego verificamos en build-time (sin GPU de host en Cloud Build)
+# que CUDAExecutionProvider existe y las libs CUDA/cuDNN del contenedor resuelven.
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /app/requirements-gcp.txt \
+        "tensorrt==10.16.1.11" "onnx>=1.16.0,<2.0.0" "onnxslim>=0.1.82" \
+    && pip uninstall -y onnxruntime \
+    && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.27.0
+
+# Reproducir el orden de carga de la L4 en un solo proceso. ldd solo ve enlaces
+# directos y transitivos. /proc/self/maps incluye los componentes abiertos por dlopen.
+# En CPython para Linux RTLD_NOW se expone en os.
+RUN python -c "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes; \
+import os, subprocess; from pathlib import Path; \
+print('torch:', torch.__version__, 'CUDA:', torch.version.cuda, 'TensorRT:', trt.__version__, 'ORT:', ort.__version__); \
+assert torch.version.cuda == '13.2' and trt.__version__ == '10.16.1.11' and ort.__version__ == '1.27.0'; \
+eps = ort.get_available_providers(); \
+print('ORT providers:', eps); \
+assert 'CUDAExecutionProvider' in eps, f'CUDAExecutionProvider ausente: {eps}'; \
+cnn = ctypes.CDLL('libcudnn_cnn.so.9', mode=os.RTLD_NOW); \
+graph = ctypes.CDLL('libcudnn_graph.so.9', mode=os.RTLD_NOW); \
+cudnn = Path(os.environ['CUDNN_LIB']).resolve(strict=True); \
+loaded = {Path(ln.split()[-1]).resolve().parent for ln in Path('/proc/self/maps').read_text().splitlines() if '/libcudnn' in ln and '.so.9' in ln}; \
+assert loaded == {cudnn}, f'cuDNN cargado desde {loaded}, se esperaba {cudnn}'; \
+capi = Path(ort.__file__).resolve().parent / 'capi'; \
+so = capi / 'libonnxruntime_providers_cuda.so'; \
+assert so.is_file(), f'Falta {so}'; \
+env = dict(os.environ, LD_LIBRARY_PATH=str(capi) + ':' + os.environ.get('LD_LIBRARY_PATH', '')); \
+out = subprocess.check_output(['ldd', str(so)], text=True, env=env); \
+print(out); \
+missing = [ln.strip() for ln in out.splitlines() if 'not found' in ln and not any(h in ln for h in ('libcuda.so', 'libnvidia-'))]; \
+assert not missing, f'Libs CUDA/cuDNN faltantes en imagen: {missing}'; \
+linked = {Path(ln.split('=>')[-1].split()[0]).resolve().parent for ln in out.splitlines() if 'libcudnn' in ln and '.so.9' in ln}; \
+assert linked == {cudnn}, f'cuDNN de ORT en {linked}, se esperaba {cudnn}'; \
+import onnx, onnxslim; print('ONNX:', onnx.__version__)"
+
+# Pre-descargar yolo26x-pose.pt en /app (WORKDIR; /app/models y /app/modelos
+# se sobre-montan en runtime por startup_clara.sh) para que las VMs Spot nunca
+# se bloqueen ni fallen descargandolo en runtime con --pose yolo.
+RUN python -c "from pathlib import Path; from ultralytics import YOLO; \
+m = YOLO('/app/yolo26x-pose.pt'); \
+p = Path('/app/yolo26x-pose.pt'); \
+assert p.is_file() and p.stat().st_size > 1_000_000, f'yolo26x-pose.pt faltante o corrupto: {p}'; \
+task = getattr(m, 'task', None); \
+assert task == 'pose', f'Task inesperado para yolo26x-pose.pt: {task}'"
+
+RUN mkdir -p /app/models /app/modelos /root/panns_data

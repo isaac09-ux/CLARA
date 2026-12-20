@@ -762,18 +762,23 @@ def test_pose_yolo_allows_separate_ball_model_and_lucia_forwarding(tmp_path, mon
     assert clara.signature_params(**base, pose_mode="yolo")["pose_mode"] == "yolo"
 
 
-# ── 5. Dockerfile.gcp & startup_clara.sh pre-cache checks ────────────────────
+# ── 5. Dockerfile.base/gcp & startup_clara.sh pre-cache checks ───────────────
 
 def test_dockerfile_gcp_and_startup_script_prebake_yolo26x_pose():
-    dockerfile = (ROOT / "Dockerfile.gcp").read_text(encoding="utf-8")
+    dockerfile_base = (ROOT / "Dockerfile.base").read_text(encoding="utf-8")
+    dockerfile_gcp = (ROOT / "Dockerfile.gcp").read_text(encoding="utf-8")
     startup = (ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(encoding="utf-8")
 
-    # Dockerfile.gcp pre-descarga yolo26x-pose.pt en /app (no en /app/models ni
+    # Dockerfile.base pre-descarga yolo26x-pose.pt en /app (no en /app/models ni
     # /app/modelos que startup_clara.sh sobre-monta en runtime) y valida task=='pose'.
-    assert "/app/yolo26x-pose.pt" in dockerfile
-    assert "/app/models/yolo26x-pose.pt" not in dockerfile
-    assert "/app/modelos/yolo26x-pose.pt" not in dockerfile
-    assert "task == 'pose'" in dockerfile
+    assert "/app/yolo26x-pose.pt" in dockerfile_base
+    assert "/app/models/yolo26x-pose.pt" not in dockerfile_base
+    assert "/app/modelos/yolo26x-pose.pt" not in dockerfile_base
+    assert "task == 'pose'" in dockerfile_base
+
+    # Dockerfile.gcp es overlay liviano sobre la base congelada :base-cu13.
+    assert "clara:base-cu13" in dockerfile_gcp
+    assert "FROM ${BASE_IMAGE}" in dockerfile_gcp
 
     # startup_clara.sh soporta sobreescritura opcional desde gs://$BUCKET/modelos/
     assert "yolo26x-pose.pt" in startup

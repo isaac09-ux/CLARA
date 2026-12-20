@@ -2,6 +2,8 @@ substitutions:
   _REGION: us-central1
   _REPO: clara-repo
   _TAG: latest
+  _DOCKERFILE: Dockerfile.gcp
+  _BASE_TAG: base-cu13
   _GIT_SHA: unknown
 
 steps:
@@ -9,7 +11,9 @@ steps:
     args:
       - build
       - -f
-      - Dockerfile.gcp
+      - ${_DOCKERFILE}
+      - --build-arg
+      - BASE_IMAGE=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/clara:${_BASE_TAG}
       - --build-arg
       - CLARA_GIT_SHA=${_GIT_SHA}
       - -t
@@ -20,5 +24,4 @@ images:
   - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/clara:${_TAG}
 
 options:
-  machineType: E2_HIGHCPU_8
   logging: CLOUD_LOGGING_ONLY

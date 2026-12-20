@@ -52,14 +52,25 @@ EOF
 gcloud storage buckets update "gs://${BUCKET}" --lifecycle-file=/tmp/lifecycle.json
 ```
 
-### 1.3 Artifact Registry y build de imagen Docker
+### 1.3 Artifact Registry y build de imagen Docker (base congelada + overlay rápido)
+
+La imagen está dividida en dos capas para evitar reconstruir PyTorch/CUDA/TensorRT en cada cambio de código:
+
+- **`Dockerfile.base` → `:base-cu13`**: imagen congelada con CUDA 13, `cuDNN 9` vía pip unificado, TensorRT `10.16.1.11`, `onnxruntime-gpu==1.27.0` y `yolo26x-pose.pt` pre-horneado. Solo se reconstruye si cambian `requirements-gcp.txt` o versiones de CUDA/cuDNN/TensorRT.
+- **`Dockerfile.gcp` → `:latest`**: overlay liviano solo de código sobre `:base-cu13` (~25 s en la máquina default del free tier de Cloud Build).
 
 ```bash
 gcloud artifacts repositories create "${REPO}" \
   --repository-format=docker --location="${REGION}"
 
-gcloud builds submit --config cloudbuild.yaml \
-  --substitutions="_REGION=${REGION},_REPO=${REPO},_TAG=latest,_GIT_SHA=$(git rev-parse --short HEAD)"
+# 1) Una sola vez (o al cambiar requirements-gcp.txt / CUDA / TRT):
+./scripts/gcp/build_image.sh --base
+
+# 2) Iteración diaria solo código (~25 s, free tier de Cloud Build):
+./scripts/gcp/build_image.sh
+
+# 3) Limpieza segura de digests sin tag en Artifact Registry (conserva :latest y :base-cu13):
+./scripts/gcp/build_image.sh --prune
 ```
 
 ### 1.4 Service Account con permisos mínimos
@@ -161,8 +172,7 @@ bucket, repositorio y cuenta de servicio.
 ```bash
 export IMAGE_TAG="l4-ab-$(date -u +%Y%m%d-%H%M%S)"
 export SERVICE_ACCOUNT="${SA_EMAIL}"
-gcloud builds submit --config cloudbuild.yaml \
-  --substitutions="_REGION=${REGION},_REPO=${REPO},_TAG=${IMAGE_TAG},_GIT_SHA=$(git describe --always --dirty)"
+./scripts/gcp/build_image.sh --tag "${IMAGE_TAG}"
 
 # MATCH_ID y EXTRA_ARGS corresponden a la misma corrida de referencia.
 BENCHMARK_L4=1 ./scripts/gcp/launch_match.sh \
@@ -188,3 +198,25 @@ tracks crudos, poses, detecciones de balón y métricas. `passed` requiere adem�
 menos de 360 s. Si no se alcanza, se conserva el informe y la VM devuelve error.
 Si pasa y mejora la referencia, añade `--yolo-group-size 4` a los argumentos
 normales. Para volver a la ruta original, omítelo o usa `--yolo-group-size 1`.
+
+---
+
+## 4. Baseline validado en L4 Spot (CLARA `v6.1`, congelado)
+
+Corrida de producción validada punta a punta con parámetros de inferencia y tracking congelados:
+
+| Concepto | Valor medido (`v6.1`) |
+|---|---|
+| VM / GPU | `g2-standard-8` Spot (1× NVIDIA L4 + 375 GB Local SSD NVMe, driver 580 / CUDA 13.0) |
+| Detección + pose | `yolo26x-pose @ 1280` TensorRT FP16 (`Cache HIT` desde `gs://${BUCKET}/modelos/engines/`) |
+| Balón | `VballNet` en `CUDAExecutionProvider` (CUDA 13 unificado + `cuDNN 9` vía pip) |
+| Throughput sostenido | **`~24.9 fps` efectivos** (`yolo_track 38.6 ms/f`, `vballnet 30.4 ms/f` solapados) |
+| Calidad / scouting | **`quality 71/100`** (`14 rallies`, `14 saques`, `zonas 25/25`) |
+
+---
+
+## 5. Flujo de control de costos
+
+- **Builds rápidos solo código en `:base-cu13`**: usar `./scripts/gcp/build_image.sh` (~25 s en la máquina default dentro del free tier de Cloud Build). Reservar `./scripts/gcp/build_image.sh --base` únicamente para cambios de `requirements-gcp.txt` o stack CUDA/cuDNN/TensorRT.
+- **Podar digests sin tag en Artifact Registry**: ejecutar periódicamente `./scripts/gcp/build_image.sh --prune` (o `./scripts/gcp/build_image.sh --build --prune`). Elimina únicamente digests huérfanos sin tag y nunca borra `:latest`, `:base-cu13` ni tags activos.
+- **Mantener L4 Spot (`g2-standard-8`) como punto dulce costo/NVENC**: ofrece `h264_nvenc` por hardware (pre-proceso + video anotado), TensorRT FP16 con caché en GCS (`modelos/engines/`), checkpoint en `preproc/` para sobrevivir interrupciones Spot y autodestrucción garantizada en `EXIT`.

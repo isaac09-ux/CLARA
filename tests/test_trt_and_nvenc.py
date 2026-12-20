@@ -601,17 +601,19 @@ def test_detections_adapter_nvenc_writer_and_videosink_fallback(tmp_path, monkey
     class _FakePopen:
         def __init__(self, cmd, stdin=None, stdout=None, stderr=None):
             self.cmd = list(cmd)
-            self.stdin = _FakeStdin()
+            self._orig_stdin = _FakeStdin()
+            self.stdin = self._orig_stdin
+            self._stderr_target = stderr
             self.returncode = 0
             popen_calls.append(self)
 
         def communicate(self, timeout=None):
-            return (b"", b"")
+            raise AssertionError("communicate() must NOT be called after closing stdin")
 
         def kill(self):
             self.returncode = -9
 
-        def wait(self):
+        def wait(self, timeout=None):
             return self.returncode
 
     monkeypatch.setattr(
@@ -628,12 +630,15 @@ def test_detections_adapter_nvenc_writer_and_videosink_fallback(tmp_path, monkey
     assert len(popen_calls) == 1
     cmd = popen_calls[0].cmd
     assert cmd[0] == "/usr/bin/ffmpeg"
+    assert "-nostats" in cmd
+    assert "-loglevel" in cmd and cmd[cmd.index("-loglevel") + 1] == "error"
     assert "h264_nvenc" in cmd
     assert "-preset" in cmd and cmd[cmd.index("-preset") + 1] == "p2"
     assert "-cq" in cmd and cmd[cmd.index("-cq") + 1] == "23"
     assert "yuv420p" in cmd
-    assert popen_calls[0].stdin.total_bytes == 5 * 640 * 360 * 3
-    assert popen_calls[0].stdin.closed is True
+    assert popen_calls[0]._orig_stdin.total_bytes == 5 * 640 * 360 * 3
+    assert popen_calls[0]._orig_stdin.closed is True
+    assert popen_calls[0].stdin is None
     assert "[supervision] video anotado (h264_nvenc):" in buf_nv.getvalue()
     assert "(5 frames)" in buf_nv.getvalue()
 
@@ -657,9 +662,11 @@ def test_detections_adapter_nvenc_writer_and_videosink_fallback(tmp_path, monkey
 
     # C. Si el probe pasó pero ffmpeg/NVENC falla al escribir, cae a sv.VideoSink y completa el video
     class _FailingPopen(_FakePopen):
-        def communicate(self, timeout=None):
+        def wait(self, timeout=None):
             self.returncode = 1
-            return (b"", b"OpenEncodeSessionEx failed: out of memory")
+            if self._stderr_target is not None and hasattr(self._stderr_target, "write"):
+                self._stderr_target.write(b"OpenEncodeSessionEx failed: out of memory")
+            return self.returncode
 
     monkeypatch.setattr(
         detections_adapter, "_probe_nvenc_available", lambda ffmpeg_bin=None: (True, "/usr/bin/ffmpeg")
@@ -674,25 +681,130 @@ def test_detections_adapter_nvenc_writer_and_videosink_fallback(tmp_path, monkey
     assert ret_rec == str(out_recover)
     assert out_recover.is_file() and out_recover.stat().st_size > 0
     assert "[supervision] video anotado (sv.VideoSink):" in buf_rec.getvalue()
+    assert "código 1" in buf_rec.getvalue()
+    assert "OpenEncodeSessionEx failed: out of memory" in buf_rec.getvalue()
+
+
+def test_nvenc_video_writer_exit_real_subprocess_clean_and_error(tmp_path, monkeypatch):
+    """Real subprocess regression test: __exit__ must close stdin cleanly and wait
+    with returncode 0 (never ValueError: flush of closed file -> SIGKILL/-9), must not
+    deadlock on >64KB stderr, and must surface real non-zero exit codes + stderr."""
+    w, h, n_frames = 16, 16, 3
+    expected_bytes = w * h * 3 * n_frames
+    frame = np.full((h, w, 3), 42, dtype=np.uint8)
+
+    # Verify real ffmpeg command includes -nostats -loglevel error
+    cmd_check = detections_adapter._NvencVideoWriter(
+        tmp_path / "out.mp4", w, h, 30.0, "/usr/bin/ffmpeg"
+    )._build_cmd()
+    assert "-y" in cmd_check
+    assert "-nostats" in cmd_check
+    assert cmd_check[cmd_check.index("-loglevel") + 1] == "error"
+
+    # 1. Clean exit (returncode 0) consuming stdin + writing >100 KB stderr (no 64 KB pipe deadlock)
+    writer_ok = detections_adapter._NvencVideoWriter(
+        tmp_path / "ok.mp4", w, h, 30.0, "unused"
+    )
+    child_ok_code = (
+        "import sys; "
+        "sys.stderr.write('x' * 100000); sys.stderr.flush(); "
+        "data = sys.stdin.buffer.read(); "
+        f"sys.exit(0 if len(data) == {expected_bytes} else 2)"
+    )
+    monkeypatch.setattr(writer_ok, "_build_cmd", lambda: [sys.executable, "-c", child_ok_code])
+
+    with writer_ok as sink:
+        proc_ok = sink._proc
+        assert proc_ok is not None
+        for _ in range(n_frames):
+            sink.write_frame(frame)
+    assert proc_ok.returncode == 0
+    assert proc_ok.stdin is None
+    assert writer_ok._proc is None
+    assert writer_ok._stderr_file is None
+
+    # 2. Real non-zero exit surfaces exit code and stderr (not -9)
+    writer_err = detections_adapter._NvencVideoWriter(
+        tmp_path / "err.mp4", w, h, 30.0, "unused"
+    )
+    child_err_code = (
+        "import sys; "
+        "sys.stdin.buffer.read(); "
+        "sys.stderr.write('nvenc test failure\\n'); "
+        "sys.exit(1)"
+    )
+    monkeypatch.setattr(writer_err, "_build_cmd", lambda: [sys.executable, "-c", child_err_code])
+
+    with pytest.raises(RuntimeError, match=r"código 1.*nvenc test failure"):
+        with writer_err as sink:
+            proc_err = sink._proc
+            sink.write_frame(frame)
+    assert proc_err.returncode == 1
+
+    # 3. Unhandled body exception kills child and propagates original exception
+    writer_abort = detections_adapter._NvencVideoWriter(
+        tmp_path / "abort.mp4", w, h, 30.0, "unused"
+    )
+    child_wait_code = "import sys; sys.stdin.buffer.read()"
+    monkeypatch.setattr(writer_abort, "_build_cmd", lambda: [sys.executable, "-c", child_wait_code])
+
+    with pytest.raises(ValueError, match="boom"):
+        with writer_abort as sink:
+            proc_abort = sink._proc
+            raise ValueError("boom")
+    assert proc_abort.returncode is not None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  5. Dockerfile.gcp & startup_clara.sh TensorRT + GCS engine cache sync checks
+#  5. Dockerfile.base/gcp, build_image.sh & startup_clara.sh checks
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
-    dockerfile = (ROOT / "Dockerfile.gcp").read_text(encoding="utf-8")
+    dockerfile_base = (ROOT / "Dockerfile.base").read_text(encoding="utf-8")
+    dockerfile_gcp = (ROOT / "Dockerfile.gcp").read_text(encoding="utf-8")
+    cloudbuild = (ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
+    build_script = (ROOT / "scripts" / "gcp" / "build_image.sh").read_text(encoding="utf-8")
     requirements = (ROOT / "requirements-gcp.txt").read_text(encoding="utf-8")
     startup = (ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(encoding="utf-8")
 
-    assert "tensorrt==10.16.1.11" in dockerfile
+    # Frozen base image keeps CUDA 13 + cuDNN 9 + TensorRT 10.16.1.11 + ORT GPU 1.27.0 checks
+    assert "tensorrt==10.16.1.11" in dockerfile_base
     assert "torch==2.16.0" in requirements
-    assert "onnxruntime-gpu==1.27.0" in requirements and "onnxruntime-gpu==1.27.0" in dockerfile
-    assert "-cudnn-runtime" not in dockerfile and "LD_LIBRARY_PATH=${CUDNN_LIB}:" in dockerfile
-    assert "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes" in dockerfile
+    assert "onnxruntime-gpu==1.27.0" in requirements and "onnxruntime-gpu==1.27.0" in dockerfile_base
+    assert "-cudnn-runtime" not in dockerfile_base and "LD_LIBRARY_PATH=${CUDNN_LIB}:" in dockerfile_base
+    assert "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes" in dockerfile_base
     for lib in ("libcudnn_cnn.so.9", "libcudnn_graph.so.9"):
-        assert f"ctypes.CDLL('{lib}', mode=os.RTLD_NOW)" in dockerfile
-    assert "assert loaded == {cudnn}" in dockerfile and "assert linked == {cudnn}" in dockerfile
+        assert f"ctypes.CDLL('{lib}', mode=os.RTLD_NOW)" in dockerfile_base
+    assert "assert loaded == {cudnn}" in dockerfile_base and "assert linked == {cudnn}" in dockerfile_base
+
+    # Code-only overlay inherits frozen base-cu13 with zero apt/pip/weight layers
+    assert "ARG BASE_IMAGE=us-central1-docker.pkg.dev/gen-lang-client-0253000117/clara-repo/clara:base-cu13" in dockerfile_gcp
+    assert "FROM ${BASE_IMAGE}" in dockerfile_gcp
+    assert "ARG CLARA_GIT_SHA=unknown" in dockerfile_gcp
+    assert "ENV CLARA_GIT_SHA=${CLARA_GIT_SHA}" in dockerfile_gcp
+    assert "COPY src/ /app/src/" in dockerfile_gcp
+    assert "COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/" in dockerfile_gcp
+    assert "COPY scripts/ /app/scripts/" in dockerfile_gcp
+    assert 'ENTRYPOINT ["python", "src/clara.py"]' in dockerfile_gcp
+    gcp_instructions = "\n".join(
+        ln for ln in dockerfile_gcp.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+    )
+    for heavy_cmd in ("RUN ", "apt-get", "pip install", "yolo26x-pose.pt"):
+        assert heavy_cmd not in gcp_instructions
+
+    # Cloud Build default omits paid machineType (stays in free tier) and supports _DOCKERFILE
+    assert "_DOCKERFILE: Dockerfile.gcp" in cloudbuild
+    assert "_BASE_TAG: base-cu13" in cloudbuild
+    assert "E2_HIGHCPU_8" not in cloudbuild
+
+    # build_image.sh supports fast default, --base, and safe --prune (never --delete-tags)
+    assert "--base" in build_script
+    assert "--prune" in build_script
+    assert "Dockerfile.base" in build_script
+    assert "Dockerfile.gcp" in build_script
+    assert "rev-parse --short HEAD" in build_script
+    assert "base-cu13" in build_script
+    assert "--delete-tags" not in build_script
 
     assert 'CLARA_TRT_CACHE_DIR=/mnt/scratch/modelos/engines' in startup
     assert 'gs://${BUCKET}/modelos/engines/' in startup
