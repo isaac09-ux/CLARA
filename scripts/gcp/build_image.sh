@@ -99,52 +99,190 @@ IMAGE_PATH="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${IMAGE_NAME}"
 prune_untagged_digests() {
   echo "[prune] Inspeccionando ${IMAGE_PATH} (protegiendo :latest, :${BASE_TAG} y todo digest con tag)..."
 
-  local protected_digests=""
-  local tag d
-  for tag in "latest" "${BASE_TAG}"; do
-    d="$(gcloud artifacts docker images list "${IMAGE_PATH}" \
-      --project="${PROJECT_ID}" \
-      --include-tags \
-      --filter="tags:${tag}" \
-      --format="value(digest)" 2>/dev/null || true)"
-    if [[ -n "${d}" ]]; then
-      protected_digests+=$'\n'"${d}"
-    fi
-  done
+  local python_bin=""
+  if command -v python3 >/dev/null 2>&1; then
+    python_bin="python3"
+  elif command -v python >/dev/null 2>&1; then
+    python_bin="python"
+  else
+    echo "[prune] ERROR: se requiere python3 o python para parsear JSON de Artifact Registry." >&2
+    return 1
+  fi
 
-  local rows
-  rows="$(gcloud artifacts docker images list "${IMAGE_PATH}" \
+  local raw_json
+  if ! raw_json="$(gcloud artifacts docker images list "${IMAGE_PATH}" \
     --project="${PROJECT_ID}" \
     --include-tags \
-    --format="value(digest,tags)")"
+    --format="json")"; then
+    echo "[prune] ERROR: fallo al listar imagenes en Artifact Registry; abortando sin borrar." >&2
+    return 1
+  fi
+
+  local parse_py
+  parse_py='
+import json
+import re
+import sys
+
+expected_pkg = sys.argv[1]
+digest_re = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+
+raw = sys.stdin.read()
+if not raw.strip():
+    print("[prune] ERROR: respuesta vacia al listar imagenes; abortando sin borrar.", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    print(f"[prune] ERROR: JSON invalido desde gcloud ({exc}); abortando sin borrar.", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, list):
+    print("[prune] ERROR: se esperaba una lista JSON desde gcloud; abortando sin borrar.", file=sys.stderr)
+    sys.exit(1)
+
+states = {}
+order = []
+skipped_ambiguous = 0
+skipped_other_image = 0
+
+def classify_tags(rec):
+    if "tags" not in rec or rec["tags"] is None:
+        return "unknown"
+    tags_val = rec["tags"]
+    if isinstance(tags_val, list):
+        if len(tags_val) == 0:
+            return "empty"
+        for item in tags_val:
+            if not isinstance(item, str) or not item.strip():
+                return "unknown"
+        return "tagged"
+    if isinstance(tags_val, str):
+        if tags_val == "":
+            return "empty"
+        parts = [p.strip() for p in tags_val.split(",")]
+        if not parts or any(not p for p in parts):
+            return "unknown"
+        return "tagged"
+    return "unknown"
+
+for rec in data:
+    if not isinstance(rec, dict):
+        skipped_ambiguous += 1
+        continue
+
+    pkg = rec.get("package")
+    if not isinstance(pkg, str) or not pkg.strip():
+        skipped_ambiguous += 1
+        continue
+    if pkg != expected_pkg:
+        skipped_other_image += 1
+        continue
+
+    raw_version = rec.get("version")
+    raw_digest = rec.get("digest")
+    valid_refs = [
+        v for v in (raw_version, raw_digest)
+        if isinstance(v, str) and digest_re.match(v)
+    ]
+
+    present = [v for v in (raw_version, raw_digest) if v is not None]
+    if (
+        not present
+        or any(not isinstance(v, str) or not v for v in present)
+        or len(set(present)) != 1
+    ):
+        for ref in valid_refs:
+            if ref not in states:
+                states[ref] = set()
+                order.append(ref)
+            states[ref].add("ambiguous")
+        skipped_ambiguous += 1
+        continue
+
+    digest = next(iter(set(present)))
+    if not digest_re.match(digest):
+        skipped_ambiguous += 1
+        continue
+
+    tag_state = classify_tags(rec)
+    if digest not in states:
+        states[digest] = set()
+        order.append(digest)
+
+    if tag_state == "tagged":
+        states[digest].add("tagged")
+    elif tag_state == "empty":
+        states[digest].add("untagged")
+    else:
+        states[digest].add("ambiguous")
+        skipped_ambiguous += 1
+
+kept_tagged = 0
+deletable = []
+for digest in order:
+    st = states[digest]
+    if "tagged" in st:
+        kept_tagged += 1
+    elif st == {"untagged"}:
+        deletable.append(digest)
+
+print(f"STATS:{kept_tagged}:{skipped_ambiguous}:{skipped_other_image}")
+for digest in deletable:
+    print(f"DELETE:{digest}")
+'
+
+  local parsed_output
+  if ! parsed_output="$(printf '%s' "${raw_json}" | "${python_bin}" -c "${parse_py}" "${IMAGE_PATH}")"; then
+    echo "[prune] ERROR: fallo al parsear listado de imagenes; abortando sin borrar." >&2
+    return 1
+  fi
 
   local deleted=0
   local kept=0
-  local digest tags
-  while IFS=$'\t' read -r digest tags; do
-    digest="${digest%$'\r'}"
-    tags="${tags%$'\r'}"
-    [[ -z "${digest}" ]] && continue
+  local skipped_ambiguous=0
+  local skipped_other=0
+  local saw_stats=0
+  local line digest
+  local -a to_delete=()
 
-    # Nunca eliminar digests que tengan algun tag o que correspondan a :latest / :base-cu13
-    if [[ -n "${tags}" ]]; then
-      kept=$((kept + 1))
-      continue
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ -z "${line}" ]] && continue
+    if [[ "${line}" == STATS:* ]]; then
+      IFS=':' read -r _ kept skipped_ambiguous skipped_other <<< "${line}"
+      saw_stats=1
+    elif [[ "${line}" == DELETE:* ]]; then
+      digest="${line#DELETE:}"
+      if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        echo "[prune] ERROR: digest invalido tras parseo (${digest}); abortando sin borrar." >&2
+        return 1
+      fi
+      to_delete+=("${digest}")
+    else
+      echo "[prune] ERROR: salida inesperada del parser (${line}); abortando sin borrar." >&2
+      return 1
     fi
-    if [[ -n "${protected_digests}" ]] && printf '%s\n' "${protected_digests}" | grep -Fxq "${digest}"; then
-      kept=$((kept + 1))
-      continue
-    fi
+  done <<< "${parsed_output}"
 
-    echo "[prune] Eliminando digest sin tag: ${IMAGE_PATH}@${digest}"
-    # Artifact Registry rechaza en servidor borrar digests que aun tengan tags
-    gcloud artifacts docker images delete "${IMAGE_PATH}@${digest}" \
-      --project="${PROJECT_ID}" \
-      --quiet
-    deleted=$((deleted + 1))
-  done <<< "${rows}"
+  if [[ "${saw_stats}" -ne 1 ]]; then
+    echo "[prune] ERROR: salida incompleta del parser; abortando sin borrar." >&2
+    return 1
+  fi
 
-  echo "[prune] Completado: ${deleted} digests sin tag eliminados (${kept} etiquetados conservados)."
+  if [[ "${#to_delete[@]}" -gt 0 ]]; then
+    for digest in "${to_delete[@]}"; do
+      echo "[prune] Eliminando digest sin tag: ${IMAGE_PATH}@${digest}"
+      # Artifact Registry rechaza en servidor borrar digests que aun tengan tags
+      gcloud artifacts docker images delete "${IMAGE_PATH}@${digest}" \
+        --project="${PROJECT_ID}" \
+        --quiet
+      deleted=$((deleted + 1))
+    done
+  fi
+
+  echo "[prune] Completado: ${deleted} digests sin tag eliminados (${kept} etiquetados conservados, ${skipped_ambiguous} ambiguos omitidos, ${skipped_other} de otra imagen omitidos)."
 }
 
 run_cloud_build() {

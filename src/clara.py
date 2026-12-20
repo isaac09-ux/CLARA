@@ -787,7 +787,8 @@ def _valid_fps(fps):
 
 def build_runtime_tracker_cfg(base_cfg_path: Path, out_dir: Path, fps: float,
                               buffer_s: float = 1.5, min_buffer: int = 15,
-                              max_buffer: int = 180) -> str:
+                              max_buffer: int = 180,
+                              match_thresh=None) -> str:
     """Convierte la tolerancia a oclusiones en frames del video para ByteTrack."""
     if not base_cfg_path.is_file():
         return "bytetrack.yaml"
@@ -797,12 +798,23 @@ def build_runtime_tracker_cfg(base_cfg_path: Path, out_dir: Path, fps: float,
     eff_fps = fps if _valid_fps(fps) else 30.0
     scaled_buffer = int(round(buffer_s * eff_fps))
     cfg["track_buffer"] = max(min_buffer, min(scaled_buffer, max_buffer))
+    if match_thresh is not None:
+        cfg["match_thresh"] = float(match_thresh)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     runtime_path = out_dir / "bytetrack_runtime.yaml"
     with runtime_path.open("w", encoding="utf-8", newline="\n") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
     return str(runtime_path)
+
+
+def _effective_net_y(court_h, net_y, half_court):
+    """Devuelve la coordenada Y efectiva de la red para dividir Lado A vs Lado B."""
+    if half_court or not court_h or float(court_h) <= 0.0:
+        return None
+    if net_y is not None and np.isfinite(net_y) and 0.0 < float(net_y) < float(court_h):
+        return float(net_y)
+    return float(court_h) / 2.0
 
 
 # ============================================================
@@ -866,7 +878,9 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                   track_embeddings=None, min_sim=0.55, aliases=None,
                   max_jump_px=None,
                   half_court=False, net_y=9.0, net_margin_m=0.35,
-                  base_jump_m=1.2, max_speed_mps=4.5):
+                  base_jump_m=1.2, max_speed_mps=4.5,
+                  color_descriptor_fn=None, min_color_sim=0.68,
+                  stitch_stats=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos con ranking global
@@ -881,6 +895,10 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         `allowed_m = min(max_jump_m, base_jump_m + max_speed_mps * dt)`
         (o `dist_px <= max_jump_px` en modo sin calibración)
       - Si ambos tienen embedding ViT, `cosine(ea, eb) >= min_sim`
+      - Si `color_descriptor_fn` está activo, los descriptores CIE Lab de
+        extremos (incluyendo luminancia L*) son compatibles (`sim >= min_color_sim`);
+        si el color es faltante/no confiable (unknown) se conservan los demás gates.
+        La coincidencia de color por sí sola nunca autoriza una unión.
 
     Entre todos los pares válidos se fusiona iterativamente el de menor costo
     compuesto normalizado (espacio + tiempo + disimilitud de apariencia),
@@ -904,10 +922,18 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         net_margin_m: semiancho de banda neutra alrededor de la red (default 0.35m)
         base_jump_m: tolerancia espacial base para gaps cortos (default 1.2m)
         max_speed_mps: velocidad maxima fisica para el limite cinematico (4.5 m/s)
+        color_descriptor_fn: callable opcional `(raw_tid, end) -> (L*, a*, b*) | None`
+        min_color_sim: umbral provisional de similitud CIE Lab (default 0.68)
+        stitch_stats: dict opcional para registrar contadores del gate de color
 
     Returns:
         dict {tid: [samples]} con los tracks cosidos.
     """
+    if stitch_stats is not None:
+        stitch_stats.setdefault("color_accepted", 0)
+        stitch_stats.setdefault("color_rejected", 0)
+        stitch_stats.setdefault("color_unknown", 0)
+
     if len(raw_tracks) < 2:
         return raw_tracks
 
@@ -924,6 +950,9 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         tid: sorted(samples, key=lambda s: s["frame"])
         for tid, samples in raw_tracks.items()
     }
+    # Cadena ordenada de fragmentos crudos por track cosido para consultar el
+    # extremo real saliente (tail) y entrante (head) tras uniones encadenadas.
+    frag_chain = {tid: [tid] for tid in tracks}
     # Un mismo fragmento participa en muchos pares. Su mediana solo cambia
     # cuando se fusiona. Invalidar ambos extremos en cada unión.
     sides = {}
@@ -933,6 +962,27 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         if key not in sides:
             sides[key] = _track_net_side(tracks[tid], tail, net_y_f, net_margin_m)
         return sides[key]
+
+    # Gate de color CPU Lab opcional (perezoso + cacheado por (raw_frag_id, end)).
+    torso_lab_sim = None
+    color_cache = {}
+    if color_descriptor_fn is not None:
+        from jersey_id import torso_lab_similarity as torso_lab_sim
+
+    def _endpoint_color(tid, end):
+        chain = frag_chain.get(tid, (tid,))
+        iter_frags = reversed(chain) if end == "tail" else chain
+        for raw_fid in iter_frags:
+            ckey = (raw_fid, end)
+            if ckey not in color_cache:
+                try:
+                    color_cache[ckey] = color_descriptor_fn(raw_fid, end)
+                except Exception:
+                    color_cache[ckey] = None
+            desc = color_cache[ckey]
+            if desc is not None:
+                return desc
+        return None
 
     # Gate de apariencia opcional (ViT): copia superficial L2-normalizada para
     # refrescar embeddings en uniones encadenadas sin mutar el dict del caller.
@@ -1024,6 +1074,22 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         else:
             cost = 0.65 * spatial_norm + 0.35 * temporal_norm
 
+        # 4. Gate perezoso de color Lab en torso (solo tras pasar gates baratos)
+        if color_descriptor_fn is not None and torso_lab_sim is not None:
+            ca = _endpoint_color(tid_a, "tail")
+            cb = _endpoint_color(tid_b, "head")
+            if ca is None or cb is None:
+                if stitch_stats is not None:
+                    stitch_stats["color_unknown"] += 1
+            else:
+                csim = float(torso_lab_sim(ca, cb))
+                if csim < float(min_color_sim):
+                    if stitch_stats is not None:
+                        stitch_stats["color_rejected"] += 1
+                    return None
+                if stitch_stats is not None:
+                    stitch_stats["color_accepted"] += 1
+
         # Clave determinista e invariante al orden del dict de entrada
         return (
             round(cost, 9),
@@ -1049,53 +1115,57 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                 (skey, version[tid_a], version[tid_b], push_seq, tid_a, tid_b),
             )
 
-    init_tids = list(tracks.keys())
-    for tid_a in init_tids:
-        for tid_b in init_tids:
-            if tid_a != tid_b:
-                _push_if_valid(tid_a, tid_b)
+    try:
+        init_tids = list(tracks.keys())
+        for tid_a in init_tids:
+            for tid_b in init_tids:
+                if tid_a != tid_b:
+                    _push_if_valid(tid_a, tid_b)
 
-    while heap:
-        _, ver_a, ver_b, _, tid_a, tid_b = heapq.heappop(heap)
-        if tid_a not in tracks or tid_b not in tracks:
-            continue
-        if version[tid_a] != ver_a or version[tid_b] != ver_b:
-            continue
+        while heap:
+            _, ver_a, ver_b, _, tid_a, tid_b = heapq.heappop(heap)
+            if tid_a not in tracks or tid_b not in tracks:
+                continue
+            if version[tid_a] != ver_a or version[tid_b] != ver_b:
+                continue
 
-        # Coser B dentro de A
-        n_a = len(tracks[tid_a])
-        n_b = len(tracks[tid_b])
-        tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
-        del tracks[tid_b]
-        sides.pop((tid_a, True), None)
-        sides.pop((tid_a, False), None)
-        if aliases is not None:
-            aliases[tid_b] = tid_a
+            # Coser B dentro de A
+            n_a = len(tracks[tid_a])
+            n_b = len(tracks[tid_b])
+            tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
+            del tracks[tid_b]
+            frag_chain[tid_a].extend(frag_chain.pop(tid_b, [tid_b]))
+            sides.pop((tid_a, True), None)
+            sides.pop((tid_a, False), None)
+            if aliases is not None:
+                aliases[tid_b] = tid_a
 
-        # Refrescar embedding del superviviente (promedio ponderado por samples, L2-norm)
-        if embs is not None:
-            has_a = tid_a in embs
-            has_b = tid_b in embs
-            if has_a and has_b:
-                wa = emb_weights.get(tid_a, max(1, n_a))
-                wb = emb_weights.get(tid_b, max(1, n_b))
-                merged_v = embs[tid_a] * float(wa) + embs[tid_b] * float(wb)
-                norm = float(np.linalg.norm(merged_v))
-                if norm >= 1e-6:
-                    embs[tid_a] = (merged_v / norm).astype(np.float32)
-                    emb_weights[tid_a] = wa + wb
-                del embs[tid_b]
-                emb_weights.pop(tid_b, None)
-            elif has_b:
-                embs[tid_a] = embs.pop(tid_b)
-                emb_weights[tid_a] = emb_weights.pop(tid_b, max(1, n_b))
+            # Refrescar embedding del superviviente (promedio ponderado por samples, L2-norm)
+            if embs is not None:
+                has_a = tid_a in embs
+                has_b = tid_b in embs
+                if has_a and has_b:
+                    wa = emb_weights.get(tid_a, max(1, n_a))
+                    wb = emb_weights.get(tid_b, max(1, n_b))
+                    merged_v = embs[tid_a] * float(wa) + embs[tid_b] * float(wb)
+                    norm = float(np.linalg.norm(merged_v))
+                    if norm >= 1e-6:
+                        embs[tid_a] = (merged_v / norm).astype(np.float32)
+                        emb_weights[tid_a] = wa + wb
+                    del embs[tid_b]
+                    emb_weights.pop(tid_b, None)
+                elif has_b:
+                    embs[tid_a] = embs.pop(tid_b)
+                    emb_weights[tid_a] = emb_weights.pop(tid_b, max(1, n_b))
 
-        # Invalidar entradas obsoletas de tid_a y re-evaluar solo pares afectados
-        version[tid_a] += 1
-        for other in tracks:
-            if other != tid_a:
-                _push_if_valid(tid_a, other)
-                _push_if_valid(other, tid_a)
+            # Invalidar entradas obsoletas de tid_a y re-evaluar solo pares afectados
+            version[tid_a] += 1
+            for other in tracks:
+                if other != tid_a:
+                    _push_if_valid(tid_a, other)
+                    _push_if_valid(other, tid_a)
+    finally:
+        color_cache.clear()
 
     # Path-compression: una cadena B->A->C debe dejar B->C y A->C, para que el
     # consumidor mapee cualquier tid fusionado directo a su superviviente final.
@@ -1110,6 +1180,22 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
             aliases[k] = _final(k)
 
     return tracks
+
+
+def stitch_tracks_by_identity(filtered_tracks, identities, tracks_meta=None,
+                              *, min_confidence=0.85,
+                              min_confirmed_frames=2):
+    """Une de forma determinista tracks no solapados con la misma identidad OCR
+    confirmada dentro de un mismo alcance confiable, preservando segmentos
+    físicos y procedencia de evidencia sin inventar movimiento."""
+    from jersey_id import stitch_tracks_by_identity as _merge_by_id
+    return _merge_by_id(
+        filtered_tracks,
+        identities,
+        tracks_meta=tracks_meta,
+        min_confidence=min_confidence,
+        min_confirmed_frames=min_confirmed_frames,
+    )
 
 
 # ============================================================
@@ -1934,7 +2020,8 @@ def _load_person_model_with_optional_trt(
 
 def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
                            t_rtmpose_s, t_post_s, yolo_calls=0,
-                           vball_calls=0, rtmpose_calls=0):
+                           vball_calls=0, rtmpose_calls=0,
+                           t_id_harvest_s=0.0):
     """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame)."""
     denom = max(1, int(frames_read))
     stages_ms = {
@@ -1942,6 +2029,7 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
         "yolo_track": float(t_yolo_s) * 1000.0,
         "vballnet": float(t_vball_s) * 1000.0,
         "rtmpose": float(t_rtmpose_s) * 1000.0,
+        "id_harvest": float(t_id_harvest_s) * 1000.0,
         "post_loop": float(t_post_s) * 1000.0,
     }
     return {
@@ -1981,7 +2069,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         gcp_project=None,
         gcp_location="global",
         save_ocr_crops=False,
-        id_max_workers=8,
+        id_max_workers=12,
         id_stride=None,
         id_engine=None,
         roi_margin_m=2.0,
@@ -2353,6 +2441,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 gcp_project=gcp_project,
                 gcp_location=gcp_location,
                 max_workers=id_max_workers,
+                fps=float(fps),
             )
             print(f"[•] Identificación de jersey: Vertex AI {identifier.model} "
                   f"(location={identifier.gcp_location} · "
@@ -2393,7 +2482,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     classes_to_track = [0] if (ball_detector != "yolo" or ball_model_path) else [0, 32]
 
     tracker_cfg = Path(__file__).parent / "bytetrack_clara.yaml"
-    tracker_arg = build_runtime_tracker_cfg(tracker_cfg, out, fps)
+    if identifier is not None:
+        _tracker_buffer_s = 0.75
+        _tracker_match_thresh = 0.75
+    else:
+        _tracker_buffer_s = 1.5
+        _tracker_match_thresh = None
+    tracker_arg = build_runtime_tracker_cfg(
+        tracker_cfg, out, fps,
+        buffer_s=_tracker_buffer_s,
+        match_thresh=_tracker_match_thresh,
+    )
+    try:
+        _eff_bt = (
+            yaml.safe_load(Path(tracker_arg).read_text(encoding="utf-8"))
+            if Path(tracker_arg).is_file() else {}
+        )
+    except Exception:
+        _eff_bt = {}
+    print(f"[ByteTrack] track_buffer={_eff_bt.get('track_buffer')} "
+          f"(buffer_s={_tracker_buffer_s} @ {fps:.1f}fps) · "
+          f"match_thresh={_eff_bt.get('match_thresh')} · "
+          f"mode={'ocr' if identifier is not None else 'default'}")
 
     # Optimización Fase 2: Cargar modelo de balón antes del loop para procesar en una sola pasada.
     ball_model = None
@@ -2553,6 +2663,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t_yolo_s = 0.0
     _t_vball_s = 0.0
     _t_rtmpose_s = 0.0
+    _t_id_harvest_s = 0.0
     _frames_read = 0
     _yolo_calls = 0
     _vball_calls = 0
@@ -2618,6 +2729,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _live_timing = _format_timing_summary(
                 _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
                 _t_rtmpose_s, 0.0, _yolo_calls, _vball_calls, _rtmpose_calls,
+                t_id_harvest_s=_t_id_harvest_s,
             )
             try:
                 (out / "progress.json").write_text(json.dumps({
@@ -2883,16 +2995,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
                 # ─── Cosecha de recortes de torso (cero OCR / cero impacto GPU) ───
                 if identifier and valid_persons:
-                    for tid, sample, bb in valid_persons:
-                        try:
-                            identifier.observe(
-                                tid, frame_img, bb,
-                                pose=sample.get("pose"),
-                                frame_idx=actual_frame,
-                            )
-                        except Exception as e:
-                            if samples_processed % 50 == 0:
-                                print(f"⚠ ID harvest error frame {actual_frame}: {e}")
+                    _t0_id_harvest = time.perf_counter()
+                    try:
+                        for tid, sample, bb in valid_persons:
+                            try:
+                                identifier.observe(
+                                    tid, frame_img, bb,
+                                    pose=sample.get("pose"),
+                                    frame_idx=actual_frame,
+                                )
+                            except Exception as e:
+                                if samples_processed % 50 == 0:
+                                    print(f"⚠ ID harvest error frame {actual_frame}: {e}")
+                    finally:
+                        _t_id_harvest_s += time.perf_counter() - _t0_id_harvest
 
             samples_processed += 1
             _publish_progress(_frames_read)
@@ -2974,20 +3090,36 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit_embedder:
         from vit_processor import aggregate_track_embeddings
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
-    _stitch_net_y = None
-    if calibrated and not half_court and court_h:
-        _stitch_net_y = (
-            float(net_y)
-            if (net_y is not None and 0.0 < float(net_y) < float(court_h))
-            else float(court_h) / 2.0
+    _stitch_net_y = _effective_net_y(court_h, net_y, half_court) if calibrated else None
+    _pre_ocr_stitch_stats = None
+    if identifier is not None:
+        from jersey_id import DEFAULT_STITCH_MIN_COLOR_SIM
+        _pre_ocr_stitch_stats = {}
+        raw_tracks = stitch_tracks(
+            raw_tracks, fps,
+            max_gap_s=0.8, max_jump_m=6.0,
+            base_jump_m=0.6, max_speed_mps=4.0,
+            track_embeddings=track_emb_pre or None,
+            aliases=stitch_aliases,
+            max_jump_px=(0.25 * W if not calibrated else None),
+            half_court=half_court,
+            net_y=_stitch_net_y,
+            color_descriptor_fn=identifier.compute_fragment_endpoint_color,
+            min_color_sim=DEFAULT_STITCH_MIN_COLOR_SIM,
+            stitch_stats=_pre_ocr_stitch_stats,
         )
-    raw_tracks = stitch_tracks(raw_tracks, fps,
-                               max_gap_s=8.0, max_jump_m=6.0,
-                               track_embeddings=track_emb_pre or None,
-                               aliases=stitch_aliases,
-                               max_jump_px=(0.25 * W if not calibrated else None),
-                               half_court=half_court,
-                               net_y=_stitch_net_y)
+        print(f"[•] Stitch pre-OCR conservador: max_gap_s=0.8 · base_jump_m=0.6 · "
+              f"max_speed_mps=4.0 · color_gate(ok={_pre_ocr_stitch_stats.get('color_accepted', 0)}, "
+              f"rej={_pre_ocr_stitch_stats.get('color_rejected', 0)}, "
+              f"unk={_pre_ocr_stitch_stats.get('color_unknown', 0)})")
+    else:
+        raw_tracks = stitch_tracks(raw_tracks, fps,
+                                   max_gap_s=8.0, max_jump_m=6.0,
+                                   track_embeddings=track_emb_pre or None,
+                                   aliases=stitch_aliases,
+                                   max_jump_px=(0.25 * W if not calibrated else None),
+                                   half_court=half_court,
+                                   net_y=_stitch_net_y)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
 
     # Equipo por apariencia (rama "color" del gate): SigLIP → UMAP → KMeans
@@ -3050,8 +3182,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Identidades por jersey (post-stitch + filtrado, Vertex AI Helium) ───
     # Fusiona los candidatos cosechados de todos los fragmentos cosidos vía
-    # stitch_aliases, selecciona hasta 12 recortes diversos en el tiempo y
-    # resuelve conflictos de solapamiento por lado (A/B) y stitch candidates.
+    # stitch_aliases, intersecta con frames retenidos, resuelve conflictos por
+    # alcance confiable y une fragmentos no solapados con identidad confirmada
+    # sin inventar movimiento entre segmentos.
+    physical_filtered = dict(filtered)
+    segments_by_tid = {
+        tid: [sorted(ss, key=lambda s: s["frame"])]
+        for tid, ss in filtered.items()
+    }
+    segment_ranges_by_tid = {
+        tid: [[int(segs[0][0]["frame"]), int(segs[0][-1]["frame"])]]
+        for tid, segs in segments_by_tid.items()
+        if segs and segs[0]
+    }
+    source_tids_by_tid = {tid: [tid] for tid in filtered}
+    identity_merge_aliases = {}
     identities = {}
     ocr_stitch_candidates = []
     if identifier is not None:
@@ -3059,11 +3204,29 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         for tid, samples in filtered.items():
             if calibrated:
                 _ys = np.array([s["court_y"] for s in samples])
-                _side = "A" if half_court or np.median(_ys) <= court_h / 2 else "B"
+                _side = (
+                    "A"
+                    if (half_court or _stitch_net_y is None or float(np.median(_ys)) <= _stitch_net_y)
+                    else "B"
+                )
+                _scope = f"side:{_side}"
+                _scope_stable = True
+                _team_lbl = teams.get(tid) if team_sep >= 0.15 else None
             else:
                 _side = None
+                _team_lbl = teams.get(tid) if team_sep >= 0.15 else None
+                if _team_lbl is not None and str(_team_lbl).strip():
+                    _scope = f"team:{str(_team_lbl).strip()}"
+                    _scope_stable = True
+                else:
+                    _scope = None
+                    _scope_stable = False
             _tracks_meta[tid] = {
                 "side": _side,
+                "team": _team_lbl,
+                "team_sep": float(team_sep),
+                "identity_scope": _scope,
+                "scope_stable": _scope_stable,
                 "frames": {int(s["frame"]) for s in samples},
             }
         try:
@@ -3076,15 +3239,84 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
             _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
             _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
-            print(f"[•] OCR Vertex AI ({identifier.model}): {_n_named}/{len(identities)} "
-                  f"tracks identificados, {_n_mixed} mezclados, "
-                  f"{len(ocr_stitch_candidates)} stitch candidates")
+            print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
+                  f"{_n_named}/{len(identities)} tracks identificados, {_n_mixed} mezclados, "
+                  f"{len(ocr_stitch_candidates)} stitch candidates pre-merge")
         except Exception as e:
             print(f"⚠ OCR Vertex AI falló ({e}). Continúo sin identidades.")
             identities = {}
             ocr_stitch_candidates = []
         finally:
             identifier.close()
+
+        # Post-OCR identity merging (determinista, sin inventar movimiento).
+        if identities and filtered:
+            from jersey_id import find_stitch_candidates as _find_ocr_stitch_cands
+            id_merge = stitch_tracks_by_identity(
+                filtered, identities, tracks_meta=_tracks_meta
+            )
+            filtered = id_merge["tracks"]
+            segments_by_tid = id_merge["segments"]
+            segment_ranges_by_tid = id_merge["segment_ranges"]
+            identities = id_merge["identities"]
+            identity_merge_aliases = id_merge["aliases"]
+            source_tids_by_tid = id_merge["source_tids"]
+
+            # Recomputar embeddings y equipos para IDs canónicos tras fusión.
+            if identity_merge_aliases:
+                if track_emb:
+                    _new_track_emb = {}
+                    for canon_tid, src_ids in source_tids_by_tid.items():
+                        vecs = []
+                        ws = []
+                        for st in src_ids:
+                            v = track_emb.get(st)
+                            if v is not None:
+                                vecs.append(np.asarray(v, dtype=np.float32))
+                                ws.append(float(max(1, len(physical_filtered.get(st, ())))))
+                        if vecs:
+                            comb = sum(v * w for v, w in zip(vecs, ws))
+                            norm = float(np.linalg.norm(comb))
+                            if norm >= 1e-6:
+                                _new_track_emb[canon_tid] = (comb / norm).astype(np.float32)
+                    track_emb = _new_track_emb
+                if teams:
+                    _new_teams = {}
+                    for canon_tid, src_ids in source_tids_by_tid.items():
+                        for st in src_ids:
+                            if st in teams:
+                                _new_teams[canon_tid] = teams[st]
+                                break
+                    teams = _new_teams
+
+            # Recomputar sugerencias solo sobre pares no fusionados usando IDs finales.
+            _post_merge_meta = {}
+            for canon_tid, samples in filtered.items():
+                id_d = identities.get(canon_tid) or {}
+                if calibrated:
+                    _ys = np.array([s["court_y"] for s in samples])
+                    _side = (
+                        "A"
+                        if (half_court or _stitch_net_y is None or float(np.median(_ys)) <= _stitch_net_y)
+                        else "B"
+                    )
+                else:
+                    _side = None
+                _post_merge_meta[canon_tid] = {
+                    "side": _side,
+                    "team": (teams.get(canon_tid) if team_sep >= 0.15 else None),
+                    "team_sep": float(team_sep),
+                    "identity_scope": id_d.get("identity_scope"),
+                    "scope_stable": bool(id_d.get("scope_stable", False)),
+                    "frames": {int(s["frame"]) for s in samples},
+                }
+            ocr_stitch_candidates = _find_ocr_stitch_cands(
+                identities, _post_merge_meta, fps=float(fps)
+            )
+            if identity_merge_aliases:
+                print(f"[•] Stitch por identidad OCR: {len(physical_filtered)} → {len(filtered)} "
+                      f"tracks ({len(identity_merge_aliases)} fragmentos unidos, "
+                      f"{len(ocr_stitch_candidates)} sugerencias restantes)")
 
     # ─── Filtrado de balón: en PÍXELES contra el polígono de cancha ───
     # El balón vuela encima del piso; proyectarlo por la homografía del piso
@@ -3158,6 +3390,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # (RULESET, no geometría). NO sale de half_court: un 3v3 en media cancha con
     # ambas triadas en cuadro espera 6, no 3. Default (2 × 6) = 12 (retrocompat).
     expected_tracks = max(1, int(sides_in_frame) * int(players_per_side))
+    physical_score, physical_score_breakdown = compute_quality_score(
+        physical_filtered, zone_visits, ball_frames_oncourt, rejected_counts,
+        samples_processed, expected_tracks, half_court,
+        ball_frames_evaluated=ball_frames_evaluated,
+    )
     score, score_breakdown = compute_quality_score(
         filtered, zone_visits, ball_frames_oncourt, rejected_counts,
         samples_processed, expected_tracks, half_court,
@@ -3262,10 +3499,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "id_model": (identifier.model if identifier else None),
         "id_engine": (identifier.model if identifier else None),
         "id_engines_active": (identifier.engines if identifier else None),
+        "id_max_workers": (identifier.max_workers if identifier else None),
+        "ocr_resolve_stats": (dict(identifier.last_resolve_stats) if identifier else None),
         "ocr_stitch_candidates": ocr_stitch_candidates,
         "raw_tracks": n_tracks_before_stitch,
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
+        "tracks_before_identity_merge": len(physical_filtered),
+        "identity_merges": len(identity_merge_aliases),
+        "identity_merge_aliases": {str(k): int(v) for k, v in identity_merge_aliases.items()},
+        "pre_ocr_stitch_color_stats": _pre_ocr_stitch_stats,
         "filtered_tracks": len(filtered),
         "min_track_samples": min_track_samples,
         # Bloque `regime` (R1): escala efectiva del tracking en ESTA corrida.
@@ -3292,6 +3535,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "ball_filter": ball_filter_mode,
         "quality_score": score,
         "quality_breakdown": score_breakdown,
+        "physical_quality_score": physical_score,
+        "physical_quality_breakdown": physical_score_breakdown,
         "play_summary": play_summary,
         "rallies": rallies,
         # Legacy: trayectoria en coords de cancha de las detecciones reales.
@@ -3324,7 +3569,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         metrics["pose_stride"] = pose_stride
 
     for tid, samples in filtered.items():
-        t_span = (samples[-1]["frame"] - samples[0]["frame"]) / fps
+        segs = segments_by_tid.get(tid) or [samples]
+        observed_dur_s = sum(
+            (seg[-1]["frame"] - seg[0]["frame"]) / fps
+            for seg in segs if seg
+        )
+        overall_span_s = (samples[-1]["frame"] - samples[0]["frame"]) / fps
+        seg_ranges = segment_ranges_by_tid.get(
+            tid, [[int(samples[0]["frame"]), int(samples[-1]["frame"])]]
+        )
+        src_tids = source_tids_by_tid.get(tid, [tid])
         img_pts = [((s["bbox"][0] + s["bbox"][2]) / 2.0, s["bbox"][3])
                    for s in samples if s.get("bbox")]
         avg_img_pos = ([round(float(np.mean([p[0] for p in img_pts])), 1),
@@ -3333,9 +3587,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if calibrated:
             xs = np.array([s["court_x"] for s in samples])
             ys = np.array([s["court_y"] for s in samples])
-            _raw_dist = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+            # Sumar distancia estrictamente dentro de cada segmento físico
+            # (nunca añadir saltos rectos a través de huecos entre segmentos).
+            _raw_dist = 0.0
+            for seg in segs:
+                if len(seg) >= 2:
+                    _sxs = np.array([s["court_x"] for s in seg], dtype=np.float64)
+                    _sys = np.array([s["court_y"] for s in seg], dtype=np.float64)
+                    _raw_dist += float(np.sum(np.hypot(np.diff(_sxs), np.diff(_sys))))
             dist_m = round(_raw_dist, 1)
-            speed = round(_raw_dist / t_span, 2) if t_span > 0 else None
+            speed = round(_raw_dist / observed_dur_s, 2) if observed_dur_s > 0 else None
             zones = defaultdict(int)
             for s in samples:
                 z = zone_for_court_pos(s["court_x"], s["court_y"],
@@ -3350,7 +3611,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             zone_profile = ({z: round(c / ztot * 100) for z, c in
                              sorted(zones.items(), key=lambda x: -x[1])}
                             if ztot else {})
-            side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
+            side = (
+                "A"
+                if (half_court or _stitch_net_y is None or float(np.median(ys)) <= _stitch_net_y)
+                else "B"
+            )
             avg_court_pos = [round(float(xs.mean()), 2),
                              round(float(ys.mean()), 2)]
         else:
@@ -3370,12 +3635,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # del dict (falla parcial), cae a la geometría en vez de team=None.
         team = (teams.get(tid) or side) if team_sep >= 0.15 else side
         emb = track_emb.get(tid)
-        # Fiabilidad del track: distingue una jugadora bien seguida de un
-        # fragmento corto (normalizado por duración y tasa de muestreo).
-        reliability = _track_reliability(len(samples), t_span, fps, stride)
+        # Fiabilidad del track: usa duración observada (no overall_span_s con huecos).
+        reliability = _track_reliability(len(samples), observed_dur_s, fps, stride)
         metrics["tracks"].append({
             "id": tid, "samples": len(samples),
-            "seconds_tracked": round(t_span, 1),
+            "seconds_tracked": round(observed_dur_s, 1),
+            "overall_span_s": round(overall_span_s, 1),
+            "segments": seg_ranges,
+            "source_track_ids": src_tids,
             "reliability": reliability,
             "distance_m": dist_m,
             "avg_speed_m_per_s": speed,
@@ -3472,6 +3739,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
             time.perf_counter() - _t0_post,
             _yolo_calls, _vball_calls, _rtmpose_calls,
+            t_id_harvest_s=_t_id_harvest_s,
         )
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             if _compact_scouting:
@@ -3529,6 +3797,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
         time.perf_counter() - _t0_post,
         _yolo_calls, _vball_calls, _rtmpose_calls,
+        t_id_harvest_s=_t_id_harvest_s,
     )
     if (birdseye or annotate) and not _compact_scouting:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
@@ -3611,8 +3880,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
           f"yolo_track={_mpf['yolo_track']:.2f} · "
           f"vballnet={_mpf['vballnet']:.2f} · "
           f"rtmpose={_mpf['rtmpose']:.2f} · "
+          f"id_harvest={_mpf['id_harvest']:.2f} · "
           f"post_loop={_mpf['post_loop']:.2f}")
     print(f"│")
+    if identity_merge_aliases:
+        print(f"│ ★ CALIDAD FÍSICA (pre-fusión OCR): {physical_score}/100")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
     for k, v in score_breakdown.items():
         print(f"│   {k}: {v}")
@@ -5516,9 +5788,10 @@ if __name__ == "__main__":
     p.add_argument("--save-ocr-crops", action="store_true",
                    help="Guarda los PNG individuales seleccionados por track en "
                         "<out_dir>/ocr_crops/ para auditoría y src/ocr_review_ui.py.")
-    p.add_argument("--id-max-workers", type=int, default=8,
+    p.add_argument("--id-max-workers", type=int, default=12,
                    help="Workers concurrentes hacia Vertex AI para --identify "
-                        "(default: 8).")
+                        "(default: 12; en lucia_pipeline.py pasa --id-max-workers 12 "
+                        "explícitamente si quieres igualar este valor).")
     # Flags legados deprecados (ocultos en --help; emiten aviso si se invocan).
     p.add_argument("--id-engine", default=None, help=argparse.SUPPRESS)
     p.add_argument("--id-stride", type=int, default=None, help=argparse.SUPPRESS)
