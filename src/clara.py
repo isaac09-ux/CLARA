@@ -1977,8 +1977,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vit_model="google/siglip-base-patch16-224",
         identify=False,
         roster_path=None,
-        id_stride=1,
-        id_engine="cascade",
+        id_model="gemini-helium",
+        gcp_project=None,
+        gcp_location="global",
+        save_ocr_crops=False,
+        id_max_workers=8,
+        id_stride=None,
+        id_engine=None,
         roi_margin_m=2.0,
         use_roi=True,
         track_court=False,
@@ -2326,19 +2331,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     vit_obs = defaultdict(int)
     VIT_MAX_OBS = 20
 
-    # Identificación por número de jersey (cascade PARSeq-small → GLM-OCR).
-    # Reusa los IDs de track de ByteTrack y, si hay --pose, el recorte cropeado
-    # por pose. Vota por track contra el roster (conjunto cerrado). Pesado en
-    # CPU: las observaciones se espacian con id_stride y se topan por track.
+    # Identificación por número de jersey (Vertex AI Gemini Helium post-stitch).
+    # Durante el loop NO corre ningún OCR ni llamada de red: solo cosecha recortes
+    # de torso guiados por pose (cero impacto GPU). La inferencia multimodal y la
+    # resolución de conflictos por lado corren después de stitch_tracks + filtrado.
     identifier = None
     if identify:
+        if (id_engine is not None
+                and str(id_engine).strip().lower() not in (
+                    "", "vertex", "helium", "gemini-helium", str(id_model).strip().lower())):
+            print(f"⚠ --id-engine={id_engine!r} está deprecado (PARSeq/GLM retirados); "
+                  f"usando Vertex AI ({id_model}).")
+        if id_stride is not None and id_stride != 1:
+            print(f"⚠ --id-stride={id_stride} está deprecado: la cosecha en el loop "
+                  "es solo CPU y espaciada temporalmente.")
         try:
             from jersey_id import JerseyIdentifier
             identifier = JerseyIdentifier(
-                roster_path=roster_path, engine=id_engine, device=None)
-            print(f"[•] Identificación de jersey: motores "
-                  f"{'+'.join(identifier.engines)} · "
-                  f"{'roster' if roster_path else 'open-set'}")
+                roster_path=roster_path,
+                model=id_model,
+                gcp_project=gcp_project,
+                gcp_location=gcp_location,
+                max_workers=id_max_workers,
+            )
+            print(f"[•] Identificación de jersey: Vertex AI {identifier.model} "
+                  f"(location={identifier.gcp_location} · "
+                  f"{'roster contexto' if roster_path else 'open-set 1-99'} · "
+                  f"workers={identifier.max_workers})")
         except Exception as e:
             print(f"⚠ Identificación no disponible ({e}). Continúo sin nombres.")
             identifier = None
@@ -2501,7 +2520,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
         if identifier is not None:
             registro.modelo(
-                "ocr", nombre=f"cascade({'+'.join(identifier.engines)})",
+                "ocr", nombre=f"vertex_ai({identifier.model})",
                 **identifier.identidades())
         else:
             registro.modelo("ocr", habilitado=False)
@@ -2862,16 +2881,18 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             if samples_processed % 50 == 0:
                                 print(f"⚠ ViT error frame {actual_frame}: {e}")
 
-                # ─── Identificación por jersey ───
-                if (identifier and valid_persons
-                        and samples_processed % id_stride == 0):
+                # ─── Cosecha de recortes de torso (cero OCR / cero impacto GPU) ───
+                if identifier and valid_persons:
                     for tid, sample, bb in valid_persons:
                         try:
-                            identifier.observe(tid, frame_img, bb,
-                                               pose=sample.get("pose"))
+                            identifier.observe(
+                                tid, frame_img, bb,
+                                pose=sample.get("pose"),
+                                frame_idx=actual_frame,
+                            )
                         except Exception as e:
                             if samples_processed % 50 == 0:
-                                print(f"⚠ ID error frame {actual_frame}: {e}")
+                                print(f"⚠ ID harvest error frame {actual_frame}: {e}")
 
             samples_processed += 1
             _publish_progress(_frames_read)
@@ -2969,12 +2990,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                net_y=_stitch_net_y)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
 
-    # ─── Identidades por jersey ───
-    # Cierra la votación por track DESPUÉS del cosido: los votos de OCR de los
-    # tracks que ByteTrack partió (y stitch_tracks unió) se pliegan al
-    # superviviente vía stitch_aliases, así una jugadora no pierde evidencia.
-    identities = identifier.resolve(aliases=stitch_aliases) if identifier else {}
-
     # Equipo por apariencia (rama "color" del gate): SigLIP → UMAP → KMeans
     # (receta roboflow/sports) sobre los recortes ya cosidos, repartido iGPU+CPU
     # en team_classifier.py. Cae al 2-means esférico si faltan umap/sklearn. El
@@ -3032,6 +3047,44 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     zone_first[z] += 1
                 else:
                     zone_second[z] += 1
+
+    # ─── Identidades por jersey (post-stitch + filtrado, Vertex AI Helium) ───
+    # Fusiona los candidatos cosechados de todos los fragmentos cosidos vía
+    # stitch_aliases, selecciona hasta 12 recortes diversos en el tiempo y
+    # resuelve conflictos de solapamiento por lado (A/B) y stitch candidates.
+    identities = {}
+    ocr_stitch_candidates = []
+    if identifier is not None:
+        _tracks_meta = {}
+        for tid, samples in filtered.items():
+            if calibrated:
+                _ys = np.array([s["court_y"] for s in samples])
+                _side = "A" if half_court or np.median(_ys) <= court_h / 2 else "B"
+            else:
+                _side = None
+            _tracks_meta[tid] = {
+                "side": _side,
+                "frames": {int(s["frame"]) for s in samples},
+            }
+        try:
+            identities, ocr_stitch_candidates = identifier.resolve(
+                aliases=stitch_aliases,
+                tracks_meta=_tracks_meta,
+                crops_out_dir=(out / "ocr_crops" if save_ocr_crops else None),
+                out_root=out,
+                fps=float(fps),
+            )
+            _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
+            _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
+            print(f"[•] OCR Vertex AI ({identifier.model}): {_n_named}/{len(identities)} "
+                  f"tracks identificados, {_n_mixed} mezclados, "
+                  f"{len(ocr_stitch_candidates)} stitch candidates")
+        except Exception as e:
+            print(f"⚠ OCR Vertex AI falló ({e}). Continúo sin identidades.")
+            identities = {}
+            ocr_stitch_candidates = []
+        finally:
+            identifier.close()
 
     # ─── Filtrado de balón: en PÍXELES contra el polígono de cancha ───
     # El balón vuela encima del piso; proyectarlo por la homografía del piso
@@ -3206,8 +3259,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "pose_mode": pose_mode,
         "pose_quality": (pose_quality if pose_estimator else None),
         "identify": bool(identifier),
-        "id_engine": (id_engine if identifier else None),
+        "id_model": (identifier.model if identifier else None),
+        "id_engine": (identifier.model if identifier else None),
         "id_engines_active": (identifier.engines if identifier else None),
+        "ocr_stitch_candidates": ocr_stitch_candidates,
         "raw_tracks": n_tracks_before_stitch,
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
@@ -3346,7 +3401,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         from jersey_id import build_roster
         metrics["roster_detected"] = build_roster(
             {t["id"]: t["identity"] for t in metrics["tracks"]
-             if t.get("identity")})
+             if t.get("identity")},
+            sides_by_tid={t["id"]: t.get("side") for t in metrics["tracks"]},
+        )
 
     # Muestras frame a frame de cada track (court coords). touch_machine.py las
     # usa para atribuir cada toque del balón a la jugadora más cercana; sólo
@@ -5440,24 +5497,31 @@ if __name__ == "__main__":
                         "(default 1 = todas). Mantiene YOLO tracking y VballNet "
                         "a tasa completa.")
     p.add_argument("--identify", action="store_true",
-                   help="Identifica a cada jugadora por su número de jersey: "
-                        "cascade PARSeq-small (rápido) → GLM-OCR (adjudicador), "
-                        "votación por track contra el roster. Reusa los IDs de "
-                        "ByteTrack y, con --pose yolo/rtmlib, el recorte cropeado por "
-                        "pose. Pesado en CPU: sube --id-stride / --stride.")
+                   help="Identifica jugadoras post-stitch por número de jersey "
+                        "(1-99) con Vertex AI Gemini Helium (paid tier). Cero "
+                        "impacto GPU durante el tracking: cosecha recortes de "
+                        "torso guiados por pose y resuelve tras stitch_tracks.")
+    p.add_argument("--id-model", default="gemini-helium",
+                   help="Modelo multimodal Vertex AI para OCR de jersey "
+                        "(default: gemini-helium).")
+    p.add_argument("--gcp-project", default=None,
+                   help="Proyecto GCP para Vertex AI paid tier "
+                        "(default: $GOOGLE_CLOUD_PROJECT).")
+    p.add_argument("--gcp-location", default="global",
+                   help="Ubicación Vertex AI (default: global).")
     p.add_argument("--roster", default=None,
-                   help="roster.json {num: nombre} para --identify (conjunto "
-                        "cerrado: sólo se nombran y cuentan esos números; las "
-                        "rivales quedan anónimas). Sin esto: open-set (descubre "
-                        "todos los dorsales 1-99 y los nombra #N).")
-    p.add_argument("--id-engine", choices=["cascade", "parseq", "glm"],
-                   default="cascade",
-                   help="motor OCR de --identify: cascade (PARSeq-small + "
-                        "GLM-OCR, default), parseq (sólo PARSeq) o glm (sólo "
-                        "GLM-OCR). El cascade degrada con gracia si falta uno.")
-    p.add_argument("--id-stride", type=int, default=1,
-                   help="corre el OCR de jersey 1 de cada N muestras procesadas "
-                        "(además de --stride). Súbelo para abaratar en CPU.")
+                   help="roster.json opcional {num: nombre} como contexto de "
+                        "desambiguación (ej. 18 vs 19 / 10). Sin esto: "
+                        "open-set completo 1-99.")
+    p.add_argument("--save-ocr-crops", action="store_true",
+                   help="Guarda los PNG individuales seleccionados por track en "
+                        "<out_dir>/ocr_crops/ para auditoría y src/ocr_review_ui.py.")
+    p.add_argument("--id-max-workers", type=int, default=8,
+                   help="Workers concurrentes hacia Vertex AI para --identify "
+                        "(default: 8).")
+    # Flags legados deprecados (ocultos en --help; emiten aviso si se invocan).
+    p.add_argument("--id-engine", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--id-stride", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--roi-margin", type=float, default=2.0,
                    help="Margen en metros alrededor de la cancha para el ROI "
                         "de imagen (filtra público/banca/equipo lejano). "
@@ -5637,6 +5701,11 @@ if __name__ == "__main__":
             vit_model=a.vit_model,
             identify=a.identify,
             roster_path=a.roster,
+            id_model=a.id_model,
+            gcp_project=a.gcp_project,
+            gcp_location=a.gcp_location,
+            save_ocr_crops=a.save_ocr_crops,
+            id_max_workers=a.id_max_workers,
             id_stride=a.id_stride,
             id_engine=a.id_engine,
             roi_margin_m=a.roi_margin,

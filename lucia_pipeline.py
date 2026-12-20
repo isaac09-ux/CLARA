@@ -456,8 +456,13 @@ def ingest_match(
     vit_model: str = "google/siglip-base-patch16-224",
     identify: bool = False,
     roster_path: str | None = None,
-    id_stride: int = 1,
-    id_engine: str = "cascade",
+    id_model: str = "gemini-helium",
+    gcp_project: str | None = None,
+    gcp_location: str = "global",
+    save_ocr_crops: bool = False,
+    id_max_workers: int = 8,
+    id_stride: int | None = None,
+    id_engine: str | None = None,
     # ── Filtros ───────────────────────────────────────────────────────────
     min_track_samples: int = 15,
     roi_margin_m: float = 2.0,
@@ -654,6 +659,11 @@ def ingest_match(
             vit_model=vit_model,
             identify=identify,
             roster_path=roster_path,
+            id_model=id_model,
+            gcp_project=gcp_project,
+            gcp_location=gcp_location,
+            save_ocr_crops=save_ocr_crops,
+            id_max_workers=id_max_workers,
             id_stride=id_stride,
             id_engine=id_engine,
             roi_margin_m=roi_margin_m,
@@ -839,10 +849,22 @@ Ejemplos:
     # ── Apariencia / Identificación ───────────────────────────────────────
     p.add_argument("--vit", action="store_true", help="Embeddings de apariencia (ViT).")
     p.add_argument("--vit-model", default="google/siglip-base-patch16-224")
-    p.add_argument("--identify", action="store_true", help="Identificar numeros de jersey.")
-    p.add_argument("--roster", default=None, help="roster.json {num: nombre}.")
-    p.add_argument("--id-stride", type=int, default=1)
-    p.add_argument("--id-engine", choices=["cascade", "parseq", "glm"], default="cascade")
+    p.add_argument("--identify", action="store_true",
+                   help="Identificar números de jersey post-stitch con Vertex AI Gemini Helium.")
+    p.add_argument("--id-model", default="gemini-helium",
+                   help="Modelo Vertex AI para OCR de jersey (default: gemini-helium).")
+    p.add_argument("--gcp-project", default=None,
+                   help="Proyecto GCP para Vertex AI paid tier (default: $GOOGLE_CLOUD_PROJECT).")
+    p.add_argument("--gcp-location", default="global",
+                   help="Ubicación Vertex AI (default: global).")
+    p.add_argument("--roster", default=None,
+                   help="roster.json opcional {num: nombre} como contexto de desambiguación.")
+    p.add_argument("--save-ocr-crops", action="store_true",
+                   help="Guarda PNGs seleccionados por track en <out_dir>/ocr_crops/ para ocr_review_ui.py.")
+    p.add_argument("--id-max-workers", type=int, default=8,
+                   help="Workers concurrentes hacia Vertex AI (default: 8).")
+    p.add_argument("--id-stride", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--id-engine", default=None, help=argparse.SUPPRESS)
 
     # ── Filtros ───────────────────────────────────────────────────────────
     p.add_argument("--roi-margin", type=float, default=2.0)
@@ -938,6 +960,11 @@ def main() -> None:
             vit_model=args.vit_model,
             identify=args.identify,
             roster_path=args.roster,
+            id_model=args.id_model,
+            gcp_project=args.gcp_project,
+            gcp_location=args.gcp_location,
+            save_ocr_crops=args.save_ocr_crops,
+            id_max_workers=args.id_max_workers,
             id_stride=args.id_stride,
             id_engine=args.id_engine,
             min_track_samples=args.min_track_samples,

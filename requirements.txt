@@ -13,26 +13,12 @@ onnxruntime>=1.16.0
 # Optional: pose estimation
 rtmlib>=0.0.13
 
-# Optional: jersey number identification (--identify)
-# OCR en CASCADE: PARSeq-small (rápido) → GLM-OCR (adjudicador robusto). Ambos
-# 100% locales, sin API key, y degradan con gracia (si falta uno, corre el otro).
-#   - GLM-OCR (zai-org/GLM-OCR) vía transformers>=5.1.0 (ver más abajo) + pillow.
-#   - PARSeq-small (baudm/parseq vía torch.hub): torchvision + timm +
-#     pytorch-lightning (torch.hub baja el repo+pesos la 1a vez).
-# torch ya lo instala ultralytics para YOLO.
+# Optional: jersey number identification (--identify, Vertex AI Gemini Helium)
+# y CLARA-VLM (rama de percepción semántica con Gemini).
+# OCR post-stitch en Vertex AI paid tier (nunca Free Tier); sin PARSeq/GLM locales.
 pillow>=10.0.0
 torchvision>=0.15.0
-timm>=0.9.0
-pytorch-lightning>=2.0.0
-# nltk: dependencia transitiva del repo torch.hub de PARSeq (strhub importa
-# nltk.edit_distance). Sin él, PARSeq no carga y el cascade queda solo-GLM.
-nltk>=3.8
-
-# Optional: cuantización dinámica INT8 en CPU para GLM-OCR (--identify sin GPU).
-# Reemplaza el torch.quantization.quantize_dynamic deprecado de PyTorch por
-# torchao (quantize_ + Int8DynamicActivationInt8WeightConfig). Si no está
-# instalado, jersey_id cae a float32 sin romperse — solo pierdes el speedup INT8.
-torchao>=0.9.0
+google-genai>=1.0.0
 
 # Optional: post-procesadores que usan scipy.signal.find_peaks —
 # touch_machine.py (picos de aceleración del balón) y jump_index.py (despegues
@@ -42,10 +28,8 @@ scipy>=1.10.0
 # FIVB / suavizado / annotators. Lo usa detections_adapter.py.
 supervision>=0.29
 
-# ViT appearance embeddings (--vit) y GLM-OCR (--identify).
-# GLM-OCR se añadió en transformers 5.1.0, así que ese es el piso para usar
-# identificación por número de jersey. SigLIP (rama "color" de equipos, default
-# de --vit) también vive aquí (SiglipVisionModel).
+# ViT appearance embeddings (--vit).
+# SigLIP (rama "color" de equipos, default de --vit) vive aquí (SiglipVisionModel).
 transformers>=5.1.0
 # El tokenizer de SigLIP (rama "color" de equipos) requiere SentencePiece; sin
 # él, `SiglipTokenizer` lanza y el ViT/equipos no carga (cae a side-only).
@@ -60,8 +44,7 @@ sentencepiece>=0.1.99
 umap-learn>=0.5.4
 scikit-learn>=1.3.0
 
-# Optional: CLARA-VLM (rama de percepción semántica con Gemini) — scouting de clip rival
-google-genai>=1.0.0
+# (google-genai>=1.0.0 declarado arriba: compartido por --identify y CLARA-VLM)
 
 # ── Aceleración AMD-first (GPU + CPU) ────────────────────────────────────────
 # CLARA está orientada a AMD y reparte la inferencia entre la GPU y la CPU
