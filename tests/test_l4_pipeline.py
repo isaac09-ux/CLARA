@@ -68,10 +68,15 @@ def test_group_keeps_network_batch_one_and_uses_only_predictions(monkeypatch):
     predictor = object.__new__(SequentialPosePredictor)
     predictor.model = SimpleNamespace(end2end=True)
     predictor.dataset = SimpleNamespace(mode="image")
-    predictor.trackers = [object()]
     x = torch.arange(12).reshape(4, 3, 1, 1)
-    for frames in (x, x[:1]):
-        assert torch.equal(predictor.inference(frames), frames + 1)
+    predictor.args = SimpleNamespace(mode="predict")
+    assert torch.equal(predictor.inference(x[:1]), x[:1] + 1)
+    assert not hasattr(predictor, "trackers")
+    predictor.args.mode = "track"
+    with pytest.raises(RuntimeError, match="ByteTrack"):
+        predictor.inference(x)
+    predictor.trackers = [object()]
+    assert torch.equal(predictor.inference(x), x + 1)
     assert seen == [(1, 3, 1, 1)] * 5
     predictor.trackers.append(object())
     with pytest.raises(RuntimeError, match="ByteTrack"):
@@ -98,6 +103,7 @@ def test_graph_requires_exact_equality_on_two_different_images(monkeypatch, drif
     predictor = object.__new__(yp.SequentialPosePredictor)
     predictor.model = SimpleNamespace(end2end=True)
     predictor.dataset = SimpleNamespace(mode="image")
+    predictor.args = SimpleNamespace(mode="track")
     predictor.trackers = [object()]
     for _ in range(2):
         assert torch.equal(predictor.inference(group), frames + 1)
@@ -178,9 +184,14 @@ def test_benchmark_requires_exact_outputs_and_strict_final_fps():
         assert not benchmark_l4.compare(a, (fast, dict(data, **{key: None})))["passed"]
 
 
-def test_grouped_run_no_cache_and_benchmark_parity(tmp_path, monkeypatch):
+def test_grouped_run_no_cache_and_benchmark_parity(tmp_path, monkeypatch, capsys):
     import torch
     import ball_vballnet as vb
+    import yolo_pipeline as yp
+
+    synced = []
+    cuda = SimpleNamespace(is_available=lambda: True, synchronize=synced.append)
+    monkeypatch.setattr(yp, "torch", SimpleNamespace(cuda=cuda))
 
     video, pose, ball = (tmp_path / name for name in ("test.mp4", "yolo26x-pose.pt", "ball.onnx"))
     for p in (video, pose, ball):
@@ -205,16 +216,26 @@ def test_grouped_run_no_cache_and_benchmark_parity(tmp_path, monkeypatch):
 
     class Pose:
         task = "pose"
-        predictor = SimpleNamespace(device="cuda:0", model=SimpleNamespace(fp16=True))
 
         def __init__(self, path):
             self.ckpt_path = path
             self.i = 0
+            self.warmup_calls = []
 
         def to(self, _):
             return self
 
+        def predict(self, imgs, **kw):
+            self.predictor = SimpleNamespace(device="cuda:0", model=SimpleNamespace(fp16=True))
+            self.warmup_calls.append((imgs, kw))
+
         def track(self, imgs, **kw):
+            assert synced == ["cuda"] and len(self.warmup_calls) == 2
+            first, options = self.warmup_calls[0]
+            assert options == {k: v for k, v in kw.items() if k not in ("tracker", "persist")}
+            if isinstance(imgs, list):
+                assert options["predictor"] is yp.SequentialPosePredictor
+                assert len(first) == 2 and not np.array_equal(first[0], first[1])
             assert kw["persist"] and kw["imgsz"] == 1280 and kw["classes"] == [0]
             results = []
             for img in imgs if isinstance(imgs, list) else [imgs]:
@@ -251,12 +272,15 @@ def test_grouped_run_no_cache_and_benchmark_parity(tmp_path, monkeypatch):
     monkeypatch.setenv("CLARA_GIT_SHA", "0123456789ab")
     results = []
     for group in (1, 4):
+        synced.clear()
         dest = tmp_path / str(group)
         clara.run(str(video), None, output_dir=dest, stride=1, allow_uncalibrated=True,
                   person_model_path=str(pose), pose_mode="yolo", yolo_half=True,
                   yolo_group_size=group, ball_detector="vballnet", vballnet_model=str(ball),
                   vballnet_cache=False, person_imgsz=1280, min_track_samples=2,
                   annotate=False, save_diagnostic=False)
+        progress = [s for s in capsys.readouterr().out.splitlines() if s.startswith("[progreso]")]
+        assert progress[0].startswith(f"[progreso] {group}/11 ")
         results.append(benchmark_l4._measure(dest, group, 2.0, False))
     assert benchmark_l4.compare(*results)["exact_match"]
     assert results[1][0]["timing"]["calls"] == {"yolo_track": 3, "vballnet": 11, "rtmpose": 0}

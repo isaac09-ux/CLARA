@@ -5,6 +5,33 @@ import torch
 from ultralytics.models.yolo.pose.predict import PosePredictor
 
 
+def warmup_yolo(model, frame_shape, *, is_trt, **kwargs):
+    """Prepara el predictor que reutilizará track() en el mismo hilo CUDA."""
+    # Tras el primer track(), incluso predict() ejecuta los callbacks de ByteTrack.
+    if getattr(model, "predictor", None) is not None or not hasattr(model, "predict"):
+        return False
+
+    # Adelantar la importación costosa sin registrar callbacks ni crear un tracker.
+    from ultralytics import trackers  # noqa: F401
+
+    dummy = np.zeros(frame_shape, dtype=np.uint8)
+    first = dummy
+    if not is_trt and kwargs.get("predictor") is SequentialPosePredictor:
+        # Verificar la captura de CUDA Graph con dos entradas distintas. En TRT
+        # el warmup interno de Ultralytics exige el batch estático del engine (1).
+        first = [dummy, np.full_like(dummy, 127)]
+    try:
+        model.predict(first, **kwargs)
+        model.predict(dummy, **kwargs)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(kwargs["device"])
+    except Exception:
+        # setup_model puede haber dejado un predictor a medio inicializar.
+        model.predictor = None
+        raise
+    return True
+
+
 def _prediction(output):
     # En modo predict, Ultralytics descarta los mapas auxiliares de entrenamiento.
     return output[0] if isinstance(output, (tuple, list)) else output
@@ -75,7 +102,10 @@ class SequentialPosePredictor(PosePredictor):
     def inference(self, im, *args, **kwargs):
         if not getattr(self.model, "end2end", False):
             raise ValueError("--yolo-group-size requiere un modelo YOLO-pose end-to-end")
-        if self.dataset.mode == "stream" or len(self.trackers) != 1:
+        # El warmup en modo predict ocurre antes de registrar ByteTrack.
+        if self.dataset.mode == "stream" or (
+            self.args.mode != "predict" and len(getattr(self, "trackers", ())) != 1
+        ):
             raise RuntimeError("Se requiere un único ByteTrack para todo el video")
         forward = super().inference
         frames = im.split(1)

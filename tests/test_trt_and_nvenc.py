@@ -1,9 +1,11 @@
 """Unit tests for TensorRT FP16 engine caching/fallback and NVENC video annotation."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
 import sys
+import threading
 import types
 
 import cv2
@@ -155,16 +157,22 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
 
     cache_dir = tmp_path / "engines"
     cache_dir.mkdir()
-    expected_eng = cache_dir / "yolo26x-pose_nvidia-l4_imgsz640_fp16_trt10.9.engine"
+    expected_eng = cache_dir / "yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine"
     expected_eng.write_bytes(b"serialized-trt-engine")
 
     fake_trt = types.ModuleType("tensorrt")
-    fake_trt.__version__ = "10.9.0.34"
+    fake_trt.__version__ = "10.16.1.11"
     monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda idx=0: "NVIDIA L4")
 
+    # Reloj virtual: dos segundos de preparación, luego 25 ms por frame real.
+    now = 0.0
+    monkeypatch.setattr(clara, "time", types.SimpleNamespace(perf_counter=lambda: now))
     init_calls = []
+    predict_calls = []
     track_calls = []
+    ball_frames = []
+    workers = {}
 
     class _FakeYOLO:
         def __init__(self, model_path, task=None):
@@ -181,7 +189,17 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
         def export(self, **kw):
             raise AssertionError("export() must NOT run on a cache hit")
 
+        def predict(self, frame, **kw):
+            nonlocal now
+            workers["yolo"] = threading.get_ident()
+            predict_calls.append((frame, kw))
+            now += 0.75
+
         def track(self, frame, **kw):
+            nonlocal now
+            assert workers["yolo"] == threading.get_ident()
+            assert len(predict_calls) == 2 and frame.any()
+            now += 0.025
             track_calls.append(dict(kw))
             return [_dummy_pose_result()]
 
@@ -194,7 +212,15 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
         def __init__(self, *a, **kw):
             pass
 
+        def warmup(self):
+            nonlocal now
+            workers["ball"] = threading.get_ident()
+            now += 0.5
+            return True
+
         def update(self, frame, idx):
+            assert workers["ball"] == threading.get_ident()
+            ball_frames.append(idx)
             return {"frame": idx, "x": 320.0, "y": 180.0, "confidence": 0.9}
 
     fake_vb_mod = types.ModuleType("ball_vballnet")
@@ -208,11 +234,11 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
     monkeypatch.setenv("CLARA_GIT_SHA", "deadbeef1234")
 
     out_dir = tmp_path / "out_hit"
-    with redirect_stdout(io.StringIO()):
+    with redirect_stdout(io.StringIO()) as log:
         metrics = clara.run(
             str(video), None, output_dir=str(out_dir),
             stride=1, min_track_samples=2,
-            person_model_path=str(pose_pt),
+            person_model_path=str(pose_pt), person_imgsz=1280,
             pose_mode="yolo",
             ball_detector="vballnet", vballnet_model=str(vball_onnx),
             vballnet_cache=False,
@@ -222,13 +248,31 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
 
     # Cargó directamente el .engine con task="pose", sin cargar .pt ni exportar
     assert init_calls == [(str(expected_eng), "pose")]
+    assert len(predict_calls) == 2
+    for frame, kw in predict_calls:
+        assert frame.shape == (360, 640, 3) and frame.dtype == np.uint8 and not frame.any()
+        assert kw == {k: v for k, v in track_calls[0].items() if k not in ("persist", "tracker")}
+        assert kw["verbose"] is False
     assert len(track_calls) == 4
+    assert ball_frames == [0, 1, 2, 3]
     for kw in track_calls:
         assert kw["persist"] is True
         assert kw["classes"] == [0]
-        assert kw["imgsz"] == 640
+        assert kw["imgsz"] == 1280
         assert "half" not in kw
         assert "quantize" not in kw
+
+    lines = log.getvalue().splitlines()
+    assert [s for s in lines if "[warmup]" in s] == [
+        "[warmup] GPU listo en 2.0s (YOLO TRT + VballNet CUDA)"
+    ]
+    assert "[progreso] 1/4 (25.0%) · 40.0 fps efectivos" in next(
+        s for s in lines if s.startswith("[progreso]")
+    )
+    progress = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
+    assert progress["fps_bucle"] == progress["fps_efectivo"] == 40.0
+    assert progress["elapsed_ms"] == pytest.approx(100)
+    assert progress["timing"]["calls"] == {"yolo_track": 4, "vballnet": 4, "rtmpose": 0}
 
     assert metrics["yolo_trt"] is True
     assert metrics["yolo_half"] is True
@@ -237,6 +281,68 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
     assert metrics["run"]["modelos"]["deteccion"]["backend"] == "tensorrt"
     assert metrics["run"]["modelos"]["pose"]["backend"] == "tensorrt"
     assert metrics["run_signature"]["params"]["yolo_trt"] is True
+
+
+def test_warmup_skips_cpu_and_live_trackers_and_recovers_from_errors(monkeypatch, capsys):
+    clara = _import_clara_safe(monkeypatch)
+    tracker = types.SimpleNamespace(frame_id=7, ids=[11])
+    calls = []
+
+    class Model:
+        predictor = None
+
+        def predict(self, img, **kw):
+            calls.append("predict")
+            if self.predictor is not None:  # Un predict en un modelo con callbacks avanzaría el tracker
+                tracker.frame_id += 1
+                tracker.ids.append(12)
+            self.predictor = object()
+            raise RuntimeError("predict failed")
+
+        def track(self, *a, **kw):
+            pytest.fail("Warmup must never call track")
+
+    def fail_ball():
+        calls.append("ball")
+        raise RuntimeError("session failed")
+
+    model = Model()
+    with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
+        def warm(device, vb=None):
+            clara._warmup_gpu(yolo, ball, model, vb, (32, 32, 3), {"device": device}, False)
+
+        warm("cpu")
+        model.predictor = types.SimpleNamespace(trackers=[tracker])
+        warm("cuda")
+        assert calls == [] and model.predictor.trackers == [tracker]
+        assert (tracker.frame_id, tracker.ids) == (7, [11])
+        model.predictor = None
+        warm("cuda", types.SimpleNamespace(warmup=fail_ball))
+        assert calls == ["predict", "ball"] and model.predictor is None
+    log = capsys.readouterr().out
+    assert "predict failed" in log and "session failed" in log and "GPU listo" not in log
+
+
+def test_vballnet_warmup_only_runs_cuda_and_preserves_window(monkeypatch):
+    import ball_vballnet as vb
+
+    inputs = []
+    session = types.SimpleNamespace(
+        get_providers=lambda: ["CPUExecutionProvider"],
+        get_inputs=lambda: [types.SimpleNamespace(name="seq", shape=[1, 9, 288, 512])],
+        run=lambda _, feed: inputs.append(feed["seq"]),
+    )
+    monkeypatch.setattr(vb.device_utils, "make_ort_session", lambda *a, **kw: session)
+    predictor = vb.VballNetPredictor("ball.onnx")
+    predictor._planes.fill(1)
+    assert not predictor.warmup() and inputs == []
+    session.get_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert predictor.warmup()
+    assert len(inputs) == 2
+    for x in inputs:
+        assert x.shape == (1, 9, 288, 512) and x.dtype == np.float32 and not x.any()
+    assert predictor._next == 0 and predictor.buffer_indices == []
+    assert np.all(predictor._planes == 1)
 
 
 def test_trt_cache_miss_exports_once_atomically_and_falls_back_on_error(tmp_path, monkeypatch):
@@ -576,12 +682,17 @@ def test_detections_adapter_nvenc_writer_and_videosink_fallback(tmp_path, monkey
 
 def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
     dockerfile = (ROOT / "Dockerfile.gcp").read_text(encoding="utf-8")
+    requirements = (ROOT / "requirements-gcp.txt").read_text(encoding="utf-8")
     startup = (ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(encoding="utf-8")
 
-    assert "tensorrt" in dockerfile
-    assert "onnx" in dockerfile
-    assert "onnxruntime-gpu==1.20.2" in dockerfile
-    assert "import tensorrt" in dockerfile
+    assert "tensorrt==10.16.1.11" in dockerfile
+    assert "torch==2.16.0" in requirements
+    assert "onnxruntime-gpu==1.27.0" in requirements and "onnxruntime-gpu==1.27.0" in dockerfile
+    assert "-cudnn-runtime" not in dockerfile and "LD_LIBRARY_PATH=${CUDNN_LIB}:" in dockerfile
+    assert "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes" in dockerfile
+    for lib in ("libcudnn_cnn.so.9", "libcudnn_graph.so.9"):
+        assert f"ctypes.CDLL('{lib}', mode=os.RTLD_NOW)" in dockerfile
+    assert "assert loaded == {cudnn}" in dockerfile and "assert linked == {cudnn}" in dockerfile
 
     assert 'CLARA_TRT_CACHE_DIR=/mnt/scratch/modelos/engines' in startup
     assert 'gs://${BUCKET}/modelos/engines/' in startup

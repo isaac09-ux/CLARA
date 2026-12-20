@@ -304,6 +304,15 @@ class VballNetPredictor:
         self.buffer_indices = []
         self.center = SEQ_LEN // 2
 
+    def warmup(self):
+        """Calienta la sesión CUDA sin avanzar el anillo ni los índices del video."""
+        if "CUDAExecutionProvider" not in self.session.get_providers():
+            return False
+        dummy = np.zeros((1, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
+        for _ in range(2):
+            self.session.run(None, {self.input_name: dummy})
+        return True
+
     def update(self, frame, frame_idx):
         """
         Procesa un frame y devuelve la detección del frame central si el buffer está lleno.

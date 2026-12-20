@@ -317,7 +317,8 @@ class AsyncFrameReader:
         self.cap.release()
 
 
-def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride):
+def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride,
+                       *, prepare=None):
     """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
 
     El consumidor recibe cuadros en orden. El grupo siguiente se puede inferir
@@ -325,6 +326,8 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
     """
     pending = deque()
     with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
+        if prepare is not None:
+            prepare(yolo, ball)
         start = 0
         while start < total_frames or pending:
             while start < total_frames and len(pending) < (2 if group_size > 1 else 1):
@@ -1651,6 +1654,30 @@ def _yolo_track_extra_kwargs(enabled, is_trt_engine=False, cfg_mod=None):
     return _yolo_fp16_kwargs(enabled, cfg_mod=cfg_mod)
 
 
+def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
+                yolo_kwargs, is_trt):
+    """Prepara ambos modelos en sus hilos de inferencia, sin solapar la captura CUDA."""
+    start = time.perf_counter()
+    ready = []
+    if str(yolo_kwargs["device"]).startswith("cuda") and hasattr(person_model, "predict"):
+        try:
+            from yolo_pipeline import warmup_yolo
+            if yolo_worker.submit(warmup_yolo, person_model, frame_shape,
+                                  is_trt=is_trt, **yolo_kwargs).result():
+                ready.append("YOLO TRT" if is_trt else "YOLO CUDA")
+        except Exception as exc:
+            print(f"⚠ [warmup] YOLO: {exc}")
+    if hasattr(vballnet, "warmup"):
+        try:
+            if ball_worker.submit(vballnet.warmup).result():
+                ready.append("VballNet CUDA")
+        except Exception as exc:
+            print(f"⚠ [warmup] VballNet: {exc}")
+    if ready:
+        print(f"[warmup] GPU listo en {time.perf_counter() - start:.1f}s "
+              f"({' + '.join(ready)})", flush=True)
+
+
 def _tensorrt_importable() -> bool:
     """True si `tensorrt` es importable en este proceso Python."""
     try:
@@ -2511,21 +2538,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _yolo_calls = 0
     _vball_calls = 0
     _rtmpose_calls = 0
-    _yolo_extra_kw = _yolo_track_extra_kwargs(_eff_yolo_half, is_trt_engine=_eff_yolo_trt)
+    _yolo_kw = dict(
+        classes=classes_to_track, conf=min(person_conf, ball_conf),
+        device=yolo_device, imgsz=eff_imgsz, verbose=False,
+        **_yolo_track_extra_kwargs(_eff_yolo_half, is_trt_engine=_eff_yolo_trt),
+    )
     if yolo_group_size > 1:
         from yolo_pipeline import SequentialPosePredictor
-        _yolo_extra_kw["predictor"] = SequentialPosePredictor
+        _yolo_kw["predictor"] = SequentialPosePredictor
         print(f"[YOLO] Grupos de {yolo_group_size} frames consecutivos, batch de red = 1")
 
     def _run_yolo_timed(images):
         _t0 = time.perf_counter()
         _res = person_model.track(
             images if yolo_group_size > 1 else images[0],
-            persist=True, tracker=tracker_arg,
-            classes=classes_to_track,
-            conf=min(person_conf, ball_conf),
-            device=yolo_device, imgsz=eff_imgsz,
-            verbose=False, **_yolo_extra_kw,
+            persist=True, tracker=tracker_arg, **_yolo_kw,
         )
         return _res, (time.perf_counter() - _t0)
 
@@ -2550,12 +2577,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # 1h de run sin poder saber si iba a la mitad o al 90%). Dos canales:
     #   - línea flusheada cada ~10 s (legible en el log en vivo), y
     #   - out/progress.json cada ~2 s (parseable por UI/agente/monitor).
-    _prog_t0 = time.perf_counter()
-    _prog_last_json = 0.0
-    _prog_last_print = 0.0
+    _prog_t0 = None
+    _prog_last_json = _prog_last_print = float("-inf")
+
+    def _prepare_inference(yolo_worker, ball_worker):
+        nonlocal _prog_t0
+        _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet_predictor,
+                    (Hf, W, 3), _yolo_kw, _eff_yolo_trt)
+        _prog_t0 = time.perf_counter()
 
     def _publish_progress(_done):
         nonlocal _prog_last_json, _prog_last_print
+        # El coste del primer grupo ya se pagó entero al recibir su primer cuadro.
+        if _done < min(yolo_group_size, total_frames):
+            return
         _now = time.perf_counter()
         if (_now - _prog_last_json >= 2.0) or _done == total_frames:
             _prog_last_json = _now
@@ -2588,6 +2623,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     inference = _ordered_inference(
         reader, total_frames, yolo_group_size, _run_yolo_timed,
         _run_vball_timed if vballnet_predictor is not None else None, vballnet_stride,
+        prepare=_prepare_inference,
     )
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:

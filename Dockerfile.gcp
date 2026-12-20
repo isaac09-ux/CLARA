@@ -1,4 +1,6 @@
-FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+# La VM de launch_match.sh usa el driver 580 (CUDA 13.0). La imagen base
+# admite ese driver y deja las bibliotecas de cálculo y cuDNN a los wheels.
+FROM nvidia/cuda:13.0.3-base-ubuntu24.04
 
 ARG CLARA_GIT_SHA=unknown
 ENV CLARA_GIT_SHA=${CLARA_GIT_SHA} \
@@ -11,7 +13,8 @@ ENV CLARA_GIT_SHA=${CLARA_GIT_SHA} \
     OMP_WAIT_POLICY=PASSIVE \
     OPENBLAS_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
-    LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
+    CUDNN_LIB=/opt/venv/lib/python3.12/site-packages/nvidia/cudnn/lib
+ENV LD_LIBRARY_PATH=${CUDNN_LIB}:/opt/venv/lib/python3.12/site-packages/nvidia/cu13/lib:${LD_LIBRARY_PATH}
 
 # Ubuntu 24.04 incluye Python 3.12; libsndfile1 (soundfile/librosa) y libgomp1 (OpenCV/ONNX)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -39,24 +42,36 @@ COPY requirements-gcp.txt /app/requirements-gcp.txt
 # que CUDAExecutionProvider existe y las libs CUDA/cuDNN del contenedor resuelven.
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r /app/requirements-gcp.txt \
-    && pip install --no-cache-dir "tensorrt>=10.3.0,<11.0.0" "onnx>=1.16.0,<2.0.0" "onnxslim>=0.1.82" \
+        "tensorrt==10.16.1.11" "onnx>=1.16.0,<2.0.0" "onnxslim>=0.1.82" \
     && pip uninstall -y onnxruntime \
-    && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.20.2 \
-    && python -c "import tensorrt as trt, onnx, onnxslim; \
-print('TensorRT:', trt.__version__, 'ONNX:', onnx.__version__); \
-assert int(trt.__version__.split('.')[0]) >= 10" \
-    && python -c "import os, pathlib, subprocess, onnxruntime as ort; \
+    && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.27.0
+
+# Reproducir el orden de carga de la L4 en un solo proceso. ldd solo ve enlaces
+# directos y transitivos. /proc/self/maps incluye los componentes abiertos por dlopen.
+# En CPython para Linux RTLD_NOW se expone en os.
+RUN python -c "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes; \
+import os, subprocess; from pathlib import Path; \
+print('torch:', torch.__version__, 'CUDA:', torch.version.cuda, 'TensorRT:', trt.__version__, 'ORT:', ort.__version__); \
+assert torch.version.cuda == '13.2' and trt.__version__ == '10.16.1.11' and ort.__version__ == '1.27.0'; \
 eps = ort.get_available_providers(); \
 print('ORT providers:', eps); \
 assert 'CUDAExecutionProvider' in eps, f'CUDAExecutionProvider ausente: {eps}'; \
-capi = pathlib.Path(ort.__file__).resolve().parent / 'capi'; \
+cnn = ctypes.CDLL('libcudnn_cnn.so.9', mode=os.RTLD_NOW); \
+graph = ctypes.CDLL('libcudnn_graph.so.9', mode=os.RTLD_NOW); \
+cudnn = Path(os.environ['CUDNN_LIB']).resolve(strict=True); \
+loaded = {Path(ln.split()[-1]).resolve().parent for ln in Path('/proc/self/maps').read_text().splitlines() if '/libcudnn' in ln and '.so.9' in ln}; \
+assert loaded == {cudnn}, f'cuDNN cargado desde {loaded}, se esperaba {cudnn}'; \
+capi = Path(ort.__file__).resolve().parent / 'capi'; \
 so = capi / 'libonnxruntime_providers_cuda.so'; \
 assert so.is_file(), f'Falta {so}'; \
 env = dict(os.environ, LD_LIBRARY_PATH=str(capi) + ':' + os.environ.get('LD_LIBRARY_PATH', '')); \
 out = subprocess.check_output(['ldd', str(so)], text=True, env=env); \
 print(out); \
 missing = [ln.strip() for ln in out.splitlines() if 'not found' in ln and not any(h in ln for h in ('libcuda.so', 'libnvidia-'))]; \
-assert not missing, f'Libs CUDA/cuDNN faltantes en imagen: {missing}'"
+assert not missing, f'Libs CUDA/cuDNN faltantes en imagen: {missing}'; \
+linked = {Path(ln.split('=>')[-1].split()[0]).resolve().parent for ln in out.splitlines() if 'libcudnn' in ln and '.so.9' in ln}; \
+assert linked == {cudnn}, f'cuDNN de ORT en {linked}, se esperaba {cudnn}'; \
+import onnx, onnxslim; print('ONNX:', onnx.__version__)"
 
 # Pre-descargar yolo26x-pose.pt en /app (WORKDIR; /app/models y /app/modelos
 # se sobre-montan en runtime por startup_clara.sh) para que las VMs Spot nunca
