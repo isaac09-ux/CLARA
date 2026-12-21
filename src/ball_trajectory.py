@@ -144,7 +144,7 @@ def _pt(frame, ix, iy, cxm, cym, interp, flight):
 
 def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
                            max_gap_s=1.0, min_pts_fit=4, residual_frac=0.02,
-                           max_split_depth=6):
+                           max_split_depth=6, *, H_for_frame=None):
     """Densifica la trayectoria del balón rellenando los huecos por vuelo.
 
     ball_pts: detecciones REALES ya filtradas; cada una con frame, img_x,
@@ -205,8 +205,9 @@ def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
                 if f in real_frames:
                     continue
                 ix, iy = float(fx(f - f0)), float(fy(f - f0))
-                if H is not None and ppm:
-                    cxm, cym = _project_to_court(H, ix, iy, ppm)
+                H_eff = H_for_frame(f) if H_for_frame is not None else H
+                if H_eff is not None and ppm:
+                    cxm, cym = _project_to_court(H_eff, ix, iy, ppm)
                 else:
                     cxm, cym = None, None
                 dense.append(_pt(f, ix, iy, cxm, cym, True, flight_id))

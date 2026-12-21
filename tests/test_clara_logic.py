@@ -457,20 +457,22 @@ class TestBallTrajectory(unittest.TestCase):
 
 
 class TestVballNetCache(unittest.TestCase):
-    """Cache en disco de la pasada de VballNet (la parte lenta).
+    """Cache versionado en disco de la pasada de VballNet (la parte lenta).
 
     Se stubea detect_balls para CONTAR cuantas veces corre la pasada: el cache
-    debe saltarla en re-corridas y reinvalidarse al cambiar video/modelo/stride.
+    debe saltarla en re-corridas y reinvalidarse al cambiar video/modelo/stride/
+    pred_step/umbral/contenido, usando archivos reales con SHA-256.
     """
 
     def setUp(self):
         self.calls = {"n": 0}
         fake = types.ModuleType("ball_vballnet")
+        fake.PREPROC_DECODER_VERSION = "vballnet_gray_area_fp32_subpix_v2"
 
         def detect_balls(video_path, model_path, threshold=0.5, stride=1,
-                         verbose=True, device=None):
+                         verbose=True, device=None, pred_step=1):
             self.calls["n"] += 1
-            return [{"frame": 0, "x": 1.0, "y": 2.0, "radius": 3.0,
+            return [{"frame": 4, "x": 1.0, "y": 2.0, "radius": 3.0,
                      "confidence": 0.9}]
 
         fake.detect_balls = detect_balls
@@ -480,6 +482,9 @@ class TestVballNetCache(unittest.TestCase):
         self.video = os.path.join(self._tmp.name, "match.mp4")
         with open(self.video, "wb") as f:
             f.write(b"x" * 128)
+        self.model = os.path.join(self._tmp.name, "VballNetV1.onnx")
+        with open(self.model, "wb") as f:
+            f.write(b"model-v1-bytes-01")
         self.cache = os.path.join(self._tmp.name, "c.json")
 
     def tearDown(self):
@@ -487,8 +492,9 @@ class TestVballNetCache(unittest.TestCase):
         self._tmp.cleanup()
 
     def _detect(self, **over):
-        kw = dict(video_path=self.video, model_path="VballNetV1.onnx",
-                  threshold=0.5, stride=1, verbose=False, cache_path=self.cache)
+        kw = dict(video_path=self.video, model_path=self.model,
+                  threshold=0.5, stride=1, verbose=False, cache_path=self.cache,
+                  pred_step=1)
         kw.update(over)
         return clara._vballnet_detect_cached(**kw)
 
@@ -505,24 +511,63 @@ class TestVballNetCache(unittest.TestCase):
         self._detect(stride=3)
         self.assertEqual(self.calls["n"], 2, "cambiar stride invalida el cache")
 
+    def test_pred_step_and_model_bytes_change_invalidate(self):
+        self._detect(pred_step=1)
+        self._detect(pred_step=3)
+        self.assertEqual(self.calls["n"], 2, "cambiar pred_step invalida el cache")
+        # Mismo nombre y mismo tamaño de bytes, pero contenido/SHA-256 distinto
+        with open(self.model, "wb") as f:
+            f.write(b"model-v1-bytes-02")
+        self._detect(pred_step=3)
+        self.assertEqual(self.calls["n"], 3, "cambiar SHA-256 del modelo invalida el cache")
+
     def test_use_cache_false_always_recomputes(self):
         self._detect(use_cache=False)
         self._detect(use_cache=False)
         self.assertEqual(self.calls["n"], 2)
 
-    def test_corrupt_cache_falls_back(self):
+    def test_corrupt_and_legacy_cache_fall_back(self):
         self._detect()
-        with open(self.cache, "w") as f:
+        with open(self.cache, "w", encoding="utf-8") as f:
             f.write("{ broken json")
         self._detect()  # no debe reventar, recomputa
         self.assertEqual(self.calls["n"], 2)
 
-    def test_key_is_calibration_independent(self):
+        # Entrada legada v1 (sin cache_version ni sha256) debe invalidarse
+        with open(self.cache, "w", encoding="utf-8") as f:
+            import json
+            json.dump({
+                "key": {"video": "match.mp4", "size": 128, "mtime": 0,
+                        "model": "VballNetV1.onnx", "threshold": 0.5, "stride": 1},
+                "detections": [{"frame": 4, "x": 9.0, "y": 9.0, "confidence": 0.9}],
+            }, f)
+        self._detect()
+        self.assertEqual(self.calls["n"], 3)
+
+    def test_key_is_versioned_and_calibration_independent(self):
         # El cache guarda coords CRUDAS en pixeles; la proyeccion a cancha se
         # rehace al cargar, asi que recalibrar no debe invalidarlo.
-        k = clara._vballnet_cache_key(self.video, "m.onnx", 0.5, 1)
+        k = clara._vballnet_cache_key(self.video, self.model, 0.5, 1, pred_step=1)
+        self.assertIsNotNone(k)
         self.assertEqual(
-            set(k), {"video", "size", "mtime", "model", "threshold", "stride"})
+            set(k),
+            {
+                "cache_version",
+                "video", "video_bytes", "video_sha256",
+                "model", "model_bytes", "model_sha256",
+                "threshold", "stride", "pred_step",
+                "preproc_decoder_version",
+            },
+        )
+        self.assertEqual(k["cache_version"], clara.VBALLNET_CACHE_VERSION)
+        self.assertEqual(len(k["video_sha256"]), 64)
+        self.assertEqual(len(k["model_sha256"]), 64)
+        # Modelo inexistente no produce clave ambigua
+        self.assertIsNone(
+            clara._vballnet_cache_key(
+                self.video, os.path.join(self._tmp.name, "missing.onnx"), 0.5, 1
+            )
+        )
 
 
 if __name__ == "__main__":

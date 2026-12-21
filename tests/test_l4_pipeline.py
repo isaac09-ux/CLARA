@@ -124,9 +124,16 @@ def test_vball_window_matches_stack_over_multiple_wraps(monkeypatch):
         np.testing.assert_array_equal(x, np.stack(planes[-9:])[None])
         return [np.ones_like(x)]
 
-    session = SimpleNamespace(run=infer, get_inputs=lambda: [
-        SimpleNamespace(name="img", shape=[1, 9, 3, 5])
-    ])
+    session = SimpleNamespace(
+        run=infer,
+        get_providers=lambda: ["CPUExecutionProvider"],
+        get_inputs=lambda: [
+            SimpleNamespace(name="img", shape=[1, 9, 3, 5], type="tensor(float)")
+        ],
+        get_outputs=lambda: [
+            SimpleNamespace(name="activation_6", shape=[1, 9, 3, 5], type="tensor(float)")
+        ],
+    )
     monkeypatch.setattr(vb.device_utils, "make_ort_session", lambda *a, **kw: session)
     predictor = vb.VballNetPredictor("test.onnx")
     for i in range(32):

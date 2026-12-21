@@ -447,6 +447,7 @@ def ingest_match(
     vballnet_stride: int = 1,
     vballnet_threshold: float = 0.5,
     vballnet_cache: bool = True,
+    vballnet_pred_step: int = 1,
     # ── Pose ──────────────────────────────────────────────────────────────
     pose_mode: str | None = None,
     pose_quality: str = "balanced",
@@ -649,6 +650,7 @@ def ingest_match(
             vballnet_stride=vballnet_stride,
             vballnet_threshold=vballnet_threshold,
             vballnet_cache=vballnet_cache,
+            vballnet_pred_step=vballnet_pred_step,
             pose_mode=eff_pose_mode,
             pose_quality=pose_quality,
             pose_stride=pose_stride,
@@ -829,6 +831,8 @@ Ejemplos:
     p.add_argument("--ball-model", default=None, help="Modelo YOLO custom de balon (.pt).")
     p.add_argument("--vballnet-model", default=None, help="Modelo VballNet (.onnx).")
     p.add_argument("--vballnet-stride", type=int, default=1)
+    p.add_argument("--vballnet-pred-step", type=int, choices=[1, 3], default=1,
+                   help="Paso de prediccion temporal de VballNet (1 o 3; default 1).")
     p.add_argument("--vballnet-threshold", type=float, default=0.5)
     p.add_argument("--no-vballnet-cache", action="store_true")
 
@@ -953,6 +957,7 @@ def main() -> None:
             vballnet_stride=args.vballnet_stride,
             vballnet_threshold=args.vballnet_threshold,
             vballnet_cache=not args.no_vballnet_cache,
+            vballnet_pred_step=args.vballnet_pred_step,
             pose_mode=args.pose,
             pose_quality=args.pose_mode,
             pose_stride=args.pose_stride,

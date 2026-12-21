@@ -1,33 +1,37 @@
 """
 VballNet ball detector wrapper for CLARA.
 
-Adapter around asigatchov/fast-volleyball-tracking-inference's VballNet ONNX model.
-Reads video, returns list of (frame_idx, x, y, radius) ball detections.
+Adapter around asigatchov/fast-volleyball-tracking-inference's VballNet ONNX models.
+Supports pinned temporal grayscale contracts:
+  - V1 (`v1_seq9_prob9`): input FP32 [B,9,288,512] -> output FP32 [B,9,288,512]
+    (9 Sigmoid probability planes; central ball probability at out[0, 4]).
+  - V4c (`v4c_seq9_prob9_radius9`): input FP32 [B,9,288,512] -> output FP32 [B,18,288,512]
+    (channels 0..8 are Sigmoid probability maps, channels 9..17 are Exp radius maps;
+    central ball probability at out[0, 4], central radius at out[0, 13]).
 
-Architecture: TrackNetV4-based, takes 9 consecutive grayscale frames as input,
-outputs heatmaps for ball positions. Motion-aware, ignores static objects
-(ceiling lights, banners) that confuse single-frame detectors.
-
-Pretrained model file: VballNetV1_seq9_grayscale_148_h288_w512.onnx
-  (checkpoint _148 = mejor Acc@5px: 87.25%, vs _2048 85.95%, vs _330 82.35%;
-  misma arquitectura seq9 grayscale, solo cambia el epoch del checkpoint)
-Download from: https://github.com/asigatchov/fast-volleyball-tracking-inference
+Reads video or streams frames, returns list of (frame_idx, x, y, radius, ...) ball detections.
 
 Usage:
     from ball_vballnet import detect_balls
     detections = detect_balls("game.mp4", "VballNet.onnx")
-    # detections: list of {"frame": int, "x": float, "y": float, "radius": float}
+    # detections: list of {"frame": int, "x": float, "y": float, "radius": float, ...}
 """
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import dataclass
+import hashlib
+import os as _os
+from pathlib import Path
+
 import cv2
 import numpy as np
-import csv
-import argparse
-from pathlib import Path
 
 import device_utils
 
 try:
-    import onnxruntime as ort
+    import onnxruntime as ort  # noqa: F401
 except ImportError as e:
     raise ImportError(
         "onnxruntime no instalado. Instala con: pip install onnxruntime"
@@ -35,10 +39,35 @@ except ImportError as e:
 
 
 # Constantes del modelo VballNet preentrenado
-SEQ_LEN = 9          # frames consecutivos en input
-MODEL_H = 288        # altura del input al modelo
-MODEL_W = 512        # ancho del input
+SEQ_LEN = 9              # frames consecutivos en input
+MODEL_H = 288            # altura del input al modelo
+MODEL_W = 512            # ancho del input
 HEATMAP_THRESHOLD = 0.5  # umbral de heatmap para detectar balón
+
+# Versión del preprocesamiento + decodificador (entra a la clave del caché crudo)
+PREPROC_DECODER_VERSION = "vballnet_gray_area_fp32_subpix_v2"
+
+# Contratos explícitos soportados (la forma del tensor por sí sola no prueba la semántica)
+CONTRACT_V1_PROB9 = "v1_seq9_prob9"
+CONTRACT_V4C_PROB9_RADIUS9 = "v4c_seq9_prob9_radius9"
+SUPPORTED_CONTRACTS = (CONTRACT_V1_PROB9, CONTRACT_V4C_PROB9_RADIUS9)
+SUPPORTED_PRED_STEPS = (1, 3)
+
+# Artefactos upstream verificados (referencia para validación de contrato/identidad)
+PINNED_VBALLNET_V1_FILENAME = "VballNetV1_seq9_grayscale_148_h288_w512.onnx"
+PINNED_VBALLNET_V1_BYTES = 196799
+PINNED_VBALLNET_V1_SHA256 = (
+    "81ee27fe68d3e9b1e991e3d17ef529af85708609c482d3b6397bfbd9becda884"
+)
+
+PINNED_VBALLNET_V4C_FILENAME = "VballNetV4c_seq9_grayscale_20260908_213829.onnx"
+PINNED_VBALLNET_V4C_BYTES = 987155
+PINNED_VBALLNET_V4C_SHA256 = (
+    "8eea11cc5c881fa008ec55b0f5732ab79f2e0e1833d7f586e680f3aaa98e4b8c"
+)
+
+_FP32_ORT_TYPE = "tensor(float)"
+
 # Deshake: por debajo de este desplazamiento (px del frame original) no
 # se toca el frame. Ver _alinear_ventana. Env para barrerlo sin editar.
 # Deshake — parámetros calibrados por barrido (ab_deshake, 2026-08-03).
@@ -53,13 +82,350 @@ HEATMAP_THRESHOLD = 0.5  # umbral de heatmap para detectar balón
 # Todo el valor vive en correcciones de ±1 px. Ninguna zona muerta las
 # separa de las espurias, porque son la misma magnitud: la diferencia es
 # que en material movido son señal y en fijo son ruido.
-import os as _os
 ZONA_MUERTA_PX = float(_os.environ.get("VBALL_ZONA_MUERTA", "0.0"))
 # Ajustar una parábola a los 9 desplazamientos suena bien (el ruido no
 # es suave, el movimiento sí) y MIDIÓ -1.1 puntos contra +22.2 en crudo:
 # el temblor de una mano es de alta frecuencia, así que suavizar borra
 # la señal junto con el ruido. Queda apagado, y queda escrito por qué.
 SUAVIZAR = _os.environ.get("VBALL_SUAVIZAR", "0") == "1"
+
+
+@dataclass(frozen=True)
+class VballNetModelSpec:
+    """Descripción validada e inmutable del contrato ONNX de un modelo VballNet."""
+    model_name: str
+    contract: str
+    verified_by: str
+    input_name: str
+    input_shape: tuple
+    input_dtype: str
+    output_name: str
+    output_shape: tuple
+    output_dtype: str
+    output_channels: int
+    has_radius_maps: bool
+    file_sha256: str | None = None
+    file_bytes: int | None = None
+
+    def to_metadata_dict(self) -> dict:
+        return {
+            "model_name": self.model_name,
+            "contract": self.contract,
+            "verified_by": self.verified_by,
+            "input_name": self.input_name,
+            "input_shape": [
+                int(d) if isinstance(d, (int, np.integer)) and not isinstance(d, bool)
+                else (str(d) if d is not None else None)
+                for d in self.input_shape
+            ],
+            "input_dtype": self.input_dtype,
+            "output_name": self.output_name,
+            "output_shape": [
+                int(d) if isinstance(d, (int, np.integer)) and not isinstance(d, bool)
+                else (str(d) if d is not None else None)
+                for d in self.output_shape
+            ],
+            "output_dtype": self.output_dtype,
+            "output_channels": int(self.output_channels),
+            "has_radius_maps": bool(self.has_radius_maps),
+            "sha256": self.file_sha256,
+            "bytes": self.file_bytes,
+            "preproc_decoder_version": PREPROC_DECODER_VERSION,
+        }
+
+
+def compute_file_sha256_and_size(path) -> tuple[str | None, int | None]:
+    """Devuelve `(sha256_hex, size_bytes)` si `path` es un archivo existente, si no `(None, None)`."""
+    if not path:
+        return None, None
+    p = Path(path)
+    if not p.is_file():
+        return None, None
+    h = hashlib.sha256()
+    size = 0
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            size += len(chunk)
+            h.update(chunk)
+    return h.hexdigest(), size
+
+
+def validate_pred_step(pred_step) -> int:
+    """Valida el paso de predicción temporal soportado (`1` o `3`)."""
+    if isinstance(pred_step, bool):
+        raise ValueError(
+            f"vballnet_pred_step inválido: {pred_step!r} (valores soportados: 1 o 3)."
+        )
+    try:
+        step = int(pred_step)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"vballnet_pred_step inválido: {pred_step!r} (valores soportados: 1 o 3)."
+        ) from exc
+    if step not in SUPPORTED_PRED_STEPS:
+        raise ValueError(
+            f"vballnet_pred_step inválido: {step!r} (valores soportados: 1 o 3)."
+        )
+    return step
+
+
+def _is_concrete_int(val) -> bool:
+    return isinstance(val, (int, np.integer)) and not isinstance(val, bool)
+
+
+def _is_valid_batch_dim(dim) -> bool:
+    """Acepta dimensión batch simbólica (`None`, `str`, `-1`) o fija igual a `1`."""
+    if dim is None or isinstance(dim, str):
+        return True
+    if _is_concrete_int(dim):
+        return int(dim) in (1, -1)
+    return False
+
+
+def _format_shape(shape) -> str:
+    return "[" + ",".join("?" if d is None else str(d) for d in shape) + "]"
+
+
+def inspect_vballnet_model(
+    session,
+    model_path,
+    *,
+    model_contract: str | None = None,
+    file_sha256: str | None = None,
+    file_bytes: int | None = None,
+) -> VballNetModelSpec:
+    """Inspecciona y valida UNA sola vez el contrato ONNX de una sesión VballNet.
+
+    Verifica estrictamente:
+      - Exactamente 1 input y 1 output (rechaza recurrentes como V1c con 'h0').
+      - Ambos dtypes son FP32 (`tensor(float)`).
+      - Input 4D `[B, 9, MODEL_H, MODEL_W]` con B simbólico o 1 (rechaza RGB, 5D, Grid).
+      - Output 4D `[B, C, H_out, W_out]` con B simbólico o 1 y `C in {9, 18}`.
+      - Rechaza nombres de salida de logits (CLARA no adivina activaciones ni aplica doble sigmoid).
+      - Para 18 planos exige semántica verificada por el SHA-256 pinneado de V4c o por
+        `model_contract="v4c_seq9_prob9_radius9"` explícito.
+    """
+    name = Path(str(model_path)).name
+    if model_contract is not None and model_contract not in SUPPORTED_CONTRACTS:
+        raise ValueError(
+            f"Contrato VballNet desconocido para {name}: {model_contract!r}. "
+            f"Contratos soportados: {', '.join(SUPPORTED_CONTRACTS)}."
+        )
+
+    if file_sha256 is None or file_bytes is None:
+        disk_sha, disk_bytes = compute_file_sha256_and_size(model_path)
+        if file_sha256 is None:
+            file_sha256 = disk_sha
+        if file_bytes is None:
+            file_bytes = disk_bytes
+
+    get_inputs = getattr(session, "get_inputs", None)
+    if not callable(get_inputs):
+        raise ValueError(
+            f"Sesión ONNX inválida para {name}: falta get_inputs()."
+        )
+    inputs = list(get_inputs())
+    if len(inputs) == 0:
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): no declara ningún input."
+        )
+    if len(inputs) > 1:
+        extra = [getattr(i, "name", "?") for i in inputs[1:]]
+        raise ValueError(
+            f"Modelo VballNet incompatible: {name} pide inputs extra {extra} "
+            f"(recurrente tipo V1c con estado 'h0'). El adapter de CLARA solo "
+            f"soporta modelos de UN input temporal grayscale [B,{SEQ_LEN},{MODEL_H},{MODEL_W}]."
+        )
+
+    get_outputs = getattr(session, "get_outputs", None)
+    if not callable(get_outputs):
+        raise ValueError(
+            f"Sesión ONNX inválida para {name}: falta get_outputs() para verificar "
+            f"el contrato de salida (canales y dtype FP32)."
+        )
+    outputs = list(get_outputs())
+    if len(outputs) != 1:
+        out_names = [getattr(o, "name", "?") for o in outputs]
+        raise ValueError(
+            f"Modelo VballNet incompatible: {name} declara {len(outputs)} outputs "
+            f"{out_names}. El adapter de CLARA exige exactamente UN output."
+        )
+
+    inp = inputs[0]
+    out = outputs[0]
+    in_name = getattr(inp, "name", None)
+    out_name = getattr(out, "name", None)
+    in_shape = tuple(getattr(inp, "shape", ()) or ())
+    out_shape = tuple(getattr(out, "shape", ()) or ())
+    in_dtype = getattr(inp, "type", None)
+    out_dtype = getattr(out, "type", None)
+
+    if not in_name or not out_name:
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): nombres de input/output "
+            f"incompletos (in={in_name!r}, out={out_name!r})."
+        )
+
+    if in_dtype != _FP32_ORT_TYPE or out_dtype != _FP32_ORT_TYPE:
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): CLARA requiere FP32 "
+            f"({_FP32_ORT_TYPE}) en input y output; recibido input={in_dtype!r}, "
+            f"output={out_dtype!r}."
+        )
+
+    if len(in_shape) != 4:
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): input '{in_name}' tiene rango "
+            f"{len(in_shape)}D ({_format_shape(in_shape)}); se requiere tensor 4D "
+            f"[B,{SEQ_LEN},{MODEL_H},{MODEL_W}] (no se admiten entradas 3D/5D)."
+        )
+    if not _is_valid_batch_dim(in_shape[0]):
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): input '{in_name}' exige "
+            f"batch={in_shape[0]!r}; CLARA ejecuta batch=1 (o batch simbólico)."
+        )
+    if not _is_concrete_int(in_shape[1]) or int(in_shape[1]) != SEQ_LEN:
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): input '{in_name}' espera "
+            f"canales={in_shape[1]!r} en {_format_shape(in_shape)}; CLARA solo "
+            f"soporta {SEQ_LEN} frames grayscale consecutivos (no RGB ni 3x{SEQ_LEN})."
+        )
+    if (not _is_concrete_int(in_shape[2]) or not _is_concrete_int(in_shape[3])
+            or (int(in_shape[2]), int(in_shape[3])) != (MODEL_H, MODEL_W)):
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): input '{in_name}' espera "
+            f"resolución {in_shape[2]}x{in_shape[3]}, pero el adapter preprocesa "
+            f"a {MODEL_H}x{MODEL_W} (los modelos Grid usan otra resolución)."
+        )
+
+    if len(out_shape) != 4:
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): output '{out_name}' tiene rango "
+            f"{len(out_shape)}D ({_format_shape(out_shape)}); se requiere tensor 4D "
+            f"[B,C,H,W] con C={SEQ_LEN} (V1) o C={2 * SEQ_LEN} (V4c)."
+        )
+    if not _is_valid_batch_dim(out_shape[0]):
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): output '{out_name}' tiene "
+            f"batch={out_shape[0]!r}; CLARA requiere batch=1 o simbólico."
+        )
+    for axis_name, dim in (("H", out_shape[2]), ("W", out_shape[3])):
+        if _is_concrete_int(dim) and int(dim) <= 0:
+            raise ValueError(
+                f"Modelo VballNet incompatible ({name}): dimensión espacial inválida "
+                f"{axis_name}={dim} en output '{out_name}' {_format_shape(out_shape)}."
+            )
+
+    if "logit" in str(out_name).lower():
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): el output '{out_name}' sugiere "
+            f"logits sin activación; CLARA requiere mapas de probabilidad Sigmoid "
+            f"directos y nunca aplica una segunda sigmoid ni infiere activaciones."
+        )
+
+    out_c = out_shape[1]
+    if not _is_concrete_int(out_c) or int(out_c) not in (SEQ_LEN, 2 * SEQ_LEN):
+        raise ValueError(
+            f"Modelo VballNet incompatible ({name}): output '{out_name}' tiene "
+            f"canales={out_c!r} en {_format_shape(out_shape)}; solo se soportan "
+            f"{SEQ_LEN} planos de probabilidad (V1) o {2 * SEQ_LEN} planos "
+            f"verificados (V4c: 9 prob + 9 radio)."
+        )
+    out_channels = int(out_c)
+
+    if out_channels == SEQ_LEN:
+        if model_contract == CONTRACT_V4C_PROB9_RADIUS9:
+            raise ValueError(
+                f"Contrato VballNet inconsistente ({name}): se pidió "
+                f"'{CONTRACT_V4C_PROB9_RADIUS9}' (18 canales), pero el output "
+                f"'{out_name}' solo tiene {out_channels} canales."
+            )
+        if file_sha256 == PINNED_VBALLNET_V4C_SHA256:
+            raise ValueError(
+                f"Modelo VballNet inconsistente ({name}): el SHA-256 corresponde a "
+                f"V4c (18 canales), pero la sesión reporta {out_channels} canales."
+            )
+        verified_by = (
+            "pinned_v1_sha256" if file_sha256 == PINNED_VBALLNET_V1_SHA256
+            else ("explicit_contract" if model_contract == CONTRACT_V1_PROB9
+                  else "v1_compatible_9ch")
+        )
+        return VballNetModelSpec(
+            model_name=name,
+            contract=CONTRACT_V1_PROB9,
+            verified_by=verified_by,
+            input_name=str(in_name),
+            input_shape=in_shape,
+            input_dtype=str(in_dtype),
+            output_name=str(out_name),
+            output_shape=out_shape,
+            output_dtype=str(out_dtype),
+            output_channels=out_channels,
+            has_radius_maps=False,
+            file_sha256=file_sha256,
+            file_bytes=file_bytes,
+        )
+
+    # out_channels == 2 * SEQ_LEN (18 planos): la forma sola NO prueba semántica.
+    if model_contract == CONTRACT_V1_PROB9:
+        raise ValueError(
+            f"Contrato VballNet inconsistente ({name}): se pidió "
+            f"'{CONTRACT_V1_PROB9}' (9 canales), pero el output '{out_name}' "
+            f"tiene {out_channels} canales."
+        )
+    if file_sha256 == PINNED_VBALLNET_V1_SHA256:
+        raise ValueError(
+            f"Modelo VballNet inconsistente ({name}): el SHA-256 corresponde a "
+            f"V1 (9 canales), pero la sesión reporta {out_channels} canales."
+        )
+    if file_sha256 == PINNED_VBALLNET_V4C_SHA256:
+        verified_by = "pinned_v4c_sha256"
+    elif model_contract == CONTRACT_V4C_PROB9_RADIUS9:
+        verified_by = "explicit_contract"
+    else:
+        raise ValueError(
+            f"Modelo VballNet de 18 canales ambiguo/no verificado ({name}): "
+            f"output '{out_name}' {_format_shape(out_shape)}. La forma [B,18,H,W] "
+            f"por sí sola no demuestra que los canales 0..8 sean probabilidades "
+            f"Sigmoid y 9..17 sean mapas de radio Exp. Usa el checkpoint V4c "
+            f"pinneado (sha256={PINNED_VBALLNET_V4C_SHA256[:16]}...) o declara "
+            f"explícitamente model_contract='{CONTRACT_V4C_PROB9_RADIUS9}'."
+        )
+
+    return VballNetModelSpec(
+        model_name=name,
+        contract=CONTRACT_V4C_PROB9_RADIUS9,
+        verified_by=verified_by,
+        input_name=str(in_name),
+        input_shape=in_shape,
+        input_dtype=str(in_dtype),
+        output_name=str(out_name),
+        output_shape=out_shape,
+        output_dtype=str(out_dtype),
+        output_channels=out_channels,
+        has_radius_maps=True,
+        file_sha256=file_sha256,
+        file_bytes=file_bytes,
+    )
+
+
+def _check_compatible_model(session, model_path, *, model_contract=None):
+    """Wrapper compatible hacia atrás que delega en inspect_vballnet_model()."""
+    return inspect_vballnet_model(session, model_path, model_contract=model_contract)
+
+
+def _log_vballnet_model_once(spec: VballNetModelSpec, providers, *,
+                             threshold: float, input_stride: int,
+                             pred_step: int) -> None:
+    """Imprime una sola línea estructurada con el contrato y configuración activos."""
+    print(
+        f"[VballNet] model={spec.model_name} contract={spec.contract} "
+        f"({spec.verified_by}) "
+        f"in={spec.input_name}{_format_shape(spec.input_shape)}:{spec.input_dtype} "
+        f"out={spec.output_name}{_format_shape(spec.output_shape)}:{spec.output_dtype} "
+        f"providers={list(providers)} threshold={float(threshold)} "
+        f"stride={int(input_stride)} pred_step={int(pred_step)}"
+    )
 
 
 def _a_entrada(gray):
@@ -100,7 +466,6 @@ def _trasladar(img, dx, dy):
     h, w = img.shape
     if abs(dx) >= w or abs(dy) >= h:
         return img
-    sal = np.empty_like(img)
     # np.roll + reparación de los bordes que dieron la vuelta: replicar
     # el borde en vez de dejar contenido del lado opuesto, que sería
     # movimiento falso justo donde el modelo lo busca.
@@ -117,59 +482,22 @@ def _trasladar(img, dx, dy):
 
 
 def _alinear_ventana(grises, procesados, centro, escala_x, escala_y):
-    """Alinea los SEQ_LEN frames de la ventana al frame CENTRAL.
-
-    Por qué al central y no al primero: el heatmap que se lee es el del
-    central, así que las coordenadas de salida ya quedan en el sistema
-    del frame que se reporta — no hace falta transformada inversa, que
-    es donde estas cosas se rompen.
-
-    Por qué la ventana y no el video entero: VballNet detecta por
-    movimiento entre 9 frames. Lo único que estorba es el movimiento de
-    cámara DENTRO de esos 9. Estabilizar el video completo cuesta una
-    pasada extra, acumula deriva y recorta encuadre; alinear la ventana
-    no hace ninguna de las tres.
-
-    Por qué se traslada en resolución ORIGINAL y no en la del modelo:
-    medido (ab_deshake, 2026-08-03), alinear a 288x512 con desplazamiento
-    entero daba efecto CERO. El modelo es 3.75x más chico que 1080p, así
-    que una ráfaga real de 5 px son 1.3 px de modelo y el redondeo se
-    come la corrección. En resolución original 1 px entero = 0.27 px de
-    modelo: fino de sobra, y sigue sin interpolar nada.
-
-    Cada frame se ancla DIRECTO contra el central, no encadenando
-    estimaciones. Encadenar sale más barato (una correlación por frame en
-    vez de ocho por ventana) pero el error camina al azar y se compone:
-    medido, hundía el control de estable a 77% y empeoraba el movido en
-    4.7 puntos. Anclado no acumula nada.
-
-    Camino rápido: si el desplazamiento redondea a 0 (cámara fija), se
-    reusa el preprocesado que ya existe y la ventana no cuesta nada.
-    """
+    """Alinea los SEQ_LEN frames de la ventana al frame CENTRAL."""
     ancla = procesados[centro]
     n = len(procesados)
     crudo = np.zeros((n, 2))
     for i, proc in enumerate(procesados):
         if i == centro:
             continue
-        # phaseCorrelate(a, b) = traslación de b respecto de a; para
-        # devolver b al sistema de a hay que aplicarle la contraria
         dx, dy = _desplazamiento(ancla, proc)
         crudo[i] = (-dx * escala_x, -dy * escala_y)
 
     if SUAVIZAR:
-        # Una cámara real, en los 0.3 s de la ventana, se mueve suave:
-        # su desplazamiento contra el central es casi una parábola en el
-        # índice de frame. El ruido de estimación no lo es. Ajustar grado
-        # 2 a los 9 puntos conserva el movimiento y aplana el ruido —
-        # que es justo lo que la magnitud sola no logra separar (medido:
-        # en estable solo 5% de las correcciones se disparan, pero esas
-        # espurias cuestan 6 puntos de recall).
         t = np.arange(n, dtype=np.float64) - centro
         for eje in (0, 1):
             crudo[:, eje] = np.polyval(
                 np.polyfit(t, crudo[:, eje], 2), t)
-        crudo[centro] = 0.0        # el ancla no se mueve, por definición
+        crudo[centro] = 0.0
 
     salida = []
     for i, (gris, proc) in enumerate(zip(grises, procesados)):
@@ -180,34 +508,6 @@ def _alinear_ventana(grises, procesados, centro, escala_x, escala_y):
             salida.append(_a_entrada(_trasladar(gris, int(round(dx)),
                                                 int(round(dy)))))
     return salida
-
-
-def _check_compatible_model(session, model_path):
-    """Valida que el modelo encaje con el adapter ANTES de procesar.
-
-    El adapter alimenta UN solo input: la secuencia de 9 frames grayscale
-    288x512. Falla temprano y claro (en vez de reventar a mitad del run) si el
-    modelo no encaja: los VballNet RECURRENTES (V1c piden un input extra 'h0') o
-    los GRID (input 'clip' de 432x768) no son compatibles.
-    """
-    name = Path(model_path).name
-    inputs = session.get_inputs()
-    if len(inputs) > 1:
-        extra = [i.name for i in inputs[1:]]
-        raise ValueError(
-            f"Modelo VballNet incompatible: {name} pide inputs extra {extra} "
-            f"(recurrente tipo V1c con estado 'h0'). El adapter de CLARA solo "
-            f"soporta modelos de UN input. Usa uno single-input, p.ej. "
-            f"VballNetV1b_seq9_grayscale_best.onnx.")
-    shape = inputs[0].shape  # p.ej. ['batch', 9, 288, 512]
-    if (len(shape) >= 4 and isinstance(shape[-1], int)
-            and isinstance(shape[-2], int)
-            and (shape[-2], shape[-1]) != (MODEL_H, MODEL_W)):
-        raise ValueError(
-            f"Modelo VballNet incompatible: {name} espera input "
-            f"{shape[-2]}x{shape[-1]}, pero el adapter preprocesa a "
-            f"{MODEL_H}x{MODEL_W} (los modelos Grid usan otra resolución). Usa "
-            f"un VballNet seq9 288x512, p.ej. VballNetV1b_seq9_grayscale_best.onnx.")
 
 
 def _subpixel_offset(left, center, right):
@@ -231,20 +531,29 @@ def _subpixel_offset(left, center, right):
 
 
 def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
-                          orig_w=None, orig_h=None):
-    """
-    Convierte un heatmap del modelo en (x, y, radius) en coords originales.
+                          orig_w=None, orig_h=None, radius_map=None):
+    """Convierte un mapa de probabilidad del modelo en (x, y, radius) en coords originales.
+
     Returns None si no hay detección sobre el umbral.
 
-    El dict incluye `area` (nº de píxeles del blob) y `peak` (valor máximo del
-    heatmap, = confidence): señales de tamaño/deformación del balón que viajan por
-    ball_track para que touch_gate/detect_touches las puedan usar aguas abajo.
+    Invariante de V4c:
+      - `radius_map` (si se provee) JAMÁS participa en el umbral, argmax,
+        refinamiento sub-píxel, `radius`, `area` ni `peak`.
+      - Solo tras aprobar el umbral sobre `heatmap`, se muestrea opcionalmente
+        `radius_map[y_idx, x_idx]` en el pico entero y se escala por `orig_w`
+        (o `hw` si `orig_w` es None) bajo el campo separado `v4c_radius_px`.
+      - Nunca aplica una segunda sigmoid ni infiere activaciones del rango.
     """
-    if heatmap.max() < threshold:
+    if heatmap.ndim != 2 or heatmap.size == 0:
+        raise ValueError(
+            f"Heatmap de probabilidad inválido: shape={getattr(heatmap, 'shape', None)}"
+        )
+
+    peak = float(heatmap.max())
+    if not np.isfinite(peak) or peak < threshold:
         return None
 
     # Pico del cluster más fuerte: argmax entero + refinamiento sub-píxel.
-    peak = float(heatmap.max())
     y_idx, x_idx = np.unravel_index(np.argmax(heatmap), heatmap.shape)
     hh, hw = heatmap.shape[:2]
 
@@ -266,135 +575,352 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
     mask = heatmap > (threshold * 0.5)
     area = int(mask.sum())
     if area > 0:
-        # Aproximamos el radio asumiendo un blob ~circular
         radius_model = max(2.0, np.sqrt(area / np.pi))
     else:
         radius_model = 3.0
 
-    # Reescalar a coords originales si se proveen
+    # Reescalar usando las dimensiones REALES del mapa de probabilidad (hh, hw).
+    # En 288x512 esto es idéntico a MODEL_H/MODEL_W; en salidas reescaladas
+    # sintéticas mantiene la escala exacta sin desfase.
     if orig_w is not None and orig_h is not None:
-        x = x_sub * orig_w / MODEL_W
-        y = y_sub * orig_h / MODEL_H
-        # El radio escala proporcionalmente al ancho (asumiendo aspect ratio similar)
-        radius = float(radius_model) * orig_w / MODEL_W
+        x = x_sub * orig_w / hw
+        y = y_sub * orig_h / hh
+        radius = float(radius_model) * orig_w / hw
     else:
         x = x_sub
         y = y_sub
         radius = float(radius_model)
 
-    return {"x": x, "y": y, "radius": radius, "confidence": peak,
-            "area": area, "peak": peak}
+    det = {
+        "x": x,
+        "y": y,
+        "radius": radius,
+        "confidence": peak,
+        "area": area,
+        "peak": peak,
+    }
+    if radius_map is not None:
+        if radius_map.shape != heatmap.shape:
+            raise ValueError(
+                f"Mapa de radio V4c incompatible: shape={radius_map.shape} != "
+                f"prob shape={heatmap.shape}"
+            )
+        r_raw = float(radius_map[y_idx, x_idx])
+        if np.isfinite(r_raw) and r_raw >= 0.0:
+            scale_w = float(orig_w) if orig_w is not None else float(hw)
+            det["v4c_radius_px"] = r_raw * scale_w
+    return det
+
+
+def _validate_runtime_output(output, spec: VballNetModelSpec) -> np.ndarray:
+    """Valida el tensor devuelto por session.run() contra el contrato inspeccionado."""
+    arr = np.asarray(output)
+    if arr.dtype != np.float32:
+        raise ValueError(
+            f"Salida ONNX inválida en {spec.model_name}: se esperaba float32, "
+            f"recibido {arr.dtype}."
+        )
+    if arr.ndim != 4 or arr.shape[0] != 1 or arr.shape[1] != spec.output_channels:
+        raise ValueError(
+            f"Forma de salida ONNX inválida en {spec.model_name}: recibido "
+            f"{tuple(arr.shape)}, esperado (1, {spec.output_channels}, H, W)."
+        )
+    return arr
+
+
+def decode_vballnet_slot(output: np.ndarray, slot: int, spec: VballNetModelSpec,
+                         threshold: float, orig_w=None, orig_h=None):
+    """Decodifica un plano temporal `slot` (0..SEQ_LEN-1) según el contrato validado."""
+    if not 0 <= slot < SEQ_LEN:
+        raise ValueError(f"Slot temporal fuera de rango: {slot} (esperado 0..{SEQ_LEN - 1})")
+    heatmap = output[0, slot]
+    radius_map = output[0, SEQ_LEN + slot] if spec.has_radius_maps else None
+    return _postprocess_heatmap(
+        heatmap, threshold=threshold, orig_w=orig_w, orig_h=orig_h,
+        radius_map=radius_map,
+    )
 
 
 class VballNetPredictor:
-    def __init__(self, model_path, threshold=HEATMAP_THRESHOLD, device=None):
+    def __init__(
+        self,
+        model_path,
+        threshold=HEATMAP_THRESHOLD,
+        device=None,
+        pred_step=1,
+        *,
+        input_stride=1,
+        model_contract=None,
+        file_sha256=None,
+        file_bytes=None,
+        verbose=True,
+    ):
+        """Predictor de VballNet para procesamiento frame a frame (V1 y V4c).
+
+        Mantiene un buffer circular contiguo de 9 frames cronológicos grayscale.
+        - `pred_step=1`: una predicción central (slot 4) por ventana completa.
+          `update()` devuelve `dict | None` (compatibilidad exacta con V1).
+        - `pred_step=3`: ventanas completas en 0, 3, 6, ... decodificando slots
+          3, 4, 5 restringidos exactamente al rango elegible [4, N-5]. Retiene
+          predicciones de frontera hasta que sean elegibles y ejecuta la última
+          ventana completa en `flush()` solo cuando falta cubrir el extremo EOF.
+          `update()` devuelve `list[dict]`.
         """
-        Predictor de VballNet para procesamiento frame a frame.
-        Mantiene un buffer interno de 9 frames para capturar el contexto de movimiento.
-        """
-        import device_utils
+        self.pred_step = validate_pred_step(pred_step)
+        self.input_stride = max(1, int(input_stride))
+        self.model_path = Path(str(model_path))
         self.session = device_utils.make_ort_session(model_path, prefer=device)
-        _check_compatible_model(self.session, model_path)
-        self.input_name = self.session.get_inputs()[0].name
-        self.threshold = threshold
+        self.model_spec = inspect_vballnet_model(
+            self.session,
+            model_path,
+            model_contract=model_contract,
+            file_sha256=file_sha256,
+            file_bytes=file_bytes,
+        )
+        self.input_name = self.model_spec.input_name
+        self.output_name = self.model_spec.output_name
+        self.threshold = float(threshold)
+        self.providers = (
+            list(self.session.get_providers())
+            if hasattr(self.session, "get_providers") else []
+        )
+
         # Anillo con copia contigua: cada ventana de nueve planos es una vista
         # C-contigua. Solo se escribe el plano nuevo en vez de apilar los nueve.
         self._planes = np.empty((2 * SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
         self._next = 0
         self.buffer_indices = []
+        self._buffer_shapes = []
         self.center = SEQ_LEN // 2
 
+        # Contadores exactos (excluyen warmup; incluyen EOF flush)
+        self.admitted_frames = 0
+        self.forward_calls = 0
+        self.eligible_frames = 0
+        self.distinct_detections = 0
+
+        # Estado para paso 3 (frontera pendiente, solapes deterministas y flush único)
+        self._last_evaluated_admitted = -1
+        self._pending_boundary = None  # tuple(admitted_idx, det_or_None) | None
+        self._flushed = False
+
+        if verbose:
+            _log_vballnet_model_once(
+                self.model_spec,
+                self.providers,
+                threshold=self.threshold,
+                input_stride=self.input_stride,
+                pred_step=self.pred_step,
+            )
+
+    def model_metadata(self) -> dict:
+        """Metadatos serializables del modelo/contrato validado."""
+        meta = self.model_spec.to_metadata_dict()
+        meta["providers"] = list(self.providers)
+        meta["threshold"] = float(self.threshold)
+        meta["input_stride"] = int(self.input_stride)
+        meta["pred_step"] = int(self.pred_step)
+        return meta
+
     def warmup(self):
-        """Calienta la sesión CUDA sin avanzar el anillo ni los índices del video."""
-        if "CUDAExecutionProvider" not in self.session.get_providers():
+        """Calienta la sesión CUDA sin avanzar el anillo ni los contadores del video."""
+        active_providers = (
+            list(self.session.get_providers())
+            if hasattr(self.session, "get_providers") else self.providers
+        )
+        if "CUDAExecutionProvider" not in active_providers:
             return False
         dummy = np.zeros((1, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
         for _ in range(2):
             self.session.run(None, {self.input_name: dummy})
         return True
 
-    def update(self, frame, frame_idx):
-        """
-        Procesa un frame y devuelve la detección del frame central si el buffer está lleno.
-        frame: BGR numpy array.
-        frame_idx: índice del frame actual en el video original.
-        """
+    def _run_current_window(self) -> np.ndarray:
+        input_tensor = self._planes[None, self._next:self._next + SEQ_LEN]
+        raw_out = self.session.run(None, {self.input_name: input_tensor})[0]
+        self.forward_calls += 1
+        return _validate_runtime_output(raw_out, self.model_spec)
+
+    def _push_frame(self, frame, frame_idx):
+        if self._flushed:
+            raise RuntimeError(
+                "VballNetPredictor.update() llamado después de flush()."
+            )
         proc = _preprocess_frame(frame)
         self._planes[self._next] = proc
         self._planes[self._next + SEQ_LEN] = proc
         self._next = (self._next + 1) % SEQ_LEN
-        self.buffer_indices.append(frame_idx)
-
-        # Mantener solo los últimos SEQ_LEN frames
+        self.buffer_indices.append(int(frame_idx))
+        self._buffer_shapes.append((int(frame.shape[0]), int(frame.shape[1])))
         if len(self.buffer_indices) > SEQ_LEN:
             self.buffer_indices.pop(0)
+            self._buffer_shapes.pop(0)
+        self.admitted_frames += 1
 
-        if len(self.buffer_indices) == SEQ_LEN:
-            input_tensor = self._planes[None, self._next:self._next + SEQ_LEN]
-            output = self.session.run(None, {self.input_name: input_tensor})[0]
+    def _release_pending_if_eligible(self, max_eligible_admitted: int, emitted: list):
+        if self._pending_boundary is None:
+            return
+        pend_adm, pend_det = self._pending_boundary
+        if pend_adm <= max_eligible_admitted:
+            self._pending_boundary = None
+            self.eligible_frames += 1
+            if pend_det is not None:
+                self.distinct_detections += 1
+                emitted.append(pend_det)
 
-            # El frame central tiene contexto pasado y futuro balanceado
-            heatmap = output[0, self.center]
-            det = _postprocess_heatmap(heatmap, self.threshold, frame.shape[1], frame.shape[0])
+    def _decode_window_step3(self, output: np.ndarray, window_start_admitted: int,
+                             max_eligible_admitted: int, emitted: list,
+                             *, allow_pending: bool):
+        """Decodifica slots 3, 4, 5 de una ventana completa respetando elegibilidad y solapes.
+
+        Nunca reemplaza una posición ya evaluada (incluso si fue miss).
+        """
+        for slot in (3, 4, 5):
+            adm_idx = window_start_admitted + slot
+            if adm_idx < self.center:
+                # Índice < 4: nunca elegible (no hay 4 frames de contexto pasado)
+                continue
+            if adm_idx <= self._last_evaluated_admitted:
+                # Solape determinista: ya evaluado en una ventana previa (hit o miss)
+                continue
+            if adm_idx > max_eligible_admitted and not allow_pending:
+                # Fuera del rango elegible final [4, N-5] en EOF
+                continue
+
+            orig_h, orig_w = self._buffer_shapes[slot]
+            det = decode_vballnet_slot(
+                output, slot, self.model_spec, self.threshold, orig_w, orig_h
+            )
+            if det is not None:
+                det["frame"] = self.buffer_indices[slot]
+
+            self._last_evaluated_admitted = adm_idx
+            if adm_idx <= max_eligible_admitted:
+                self.eligible_frames += 1
+                if det is not None:
+                    self.distinct_detections += 1
+                    emitted.append(det)
+            else:
+                # Slot 5 (adm_idx == m - 4): retener hasta que llegue 1 frame más
+                self._pending_boundary = (adm_idx, det)
+
+    def update_many(self, frame, frame_idx) -> list[dict]:
+        """Procesa un frame admitido y devuelve una lista ordenada de 0, 1 o más detecciones."""
+        self._push_frame(frame, frame_idx)
+        m = self.admitted_frames
+        max_eligible = m - 1 - self.center  # == m - 5
+
+        if self.pred_step == 1:
+            if len(self.buffer_indices) < SEQ_LEN:
+                return []
+            output = self._run_current_window()
+            orig_h, orig_w = self._buffer_shapes[self.center]
+            det = decode_vballnet_slot(
+                output, self.center, self.model_spec, self.threshold, orig_w, orig_h
+            )
+            self.eligible_frames += 1
+            self._last_evaluated_admitted = max_eligible
             if det is not None:
                 det["frame"] = self.buffer_indices[self.center]
-                return det
-        return None
+                self.distinct_detections += 1
+                return [det]
+            return []
+
+        # pred_step == 3
+        emitted: list[dict] = []
+        # 1. Liberar cualquier predicción de frontera que acaba de entrar al rango elegible
+        self._release_pending_if_eligible(max_eligible, emitted)
+
+        # 2. Correr ventanas regulares iniciadas en 0, 3, 6, ... (completadas en m=9, 12, 15, ...)
+        if len(self.buffer_indices) == SEQ_LEN and (m - SEQ_LEN) % 3 == 0:
+            window_start = m - SEQ_LEN
+            output = self._run_current_window()
+            self._decode_window_step3(
+                output, window_start, max_eligible, emitted, allow_pending=True
+            )
+        return emitted
+
+    def update(self, frame, frame_idx):
+        """Procesa un frame admitido.
+
+        - Con `pred_step=1`: preserva exactamente la firma pública histórica
+          (`dict | None`, devolviendo `None` durante inicialización y misses).
+        - Con `pred_step=3`: devuelve `list[dict]` (0, 1 o 2 detecciones ordenadas).
+        """
+        dets = self.update_many(frame, frame_idx)
+        if self.pred_step == 1:
+            return dets[0] if dets else None
+        return dets
+
+    def flush(self) -> list[dict]:
+        """Drena predicciones pendientes en EOF de forma idempotente.
+
+        Para `pred_step=3`, si quedaron índices elegibles en [4, N-5] sin cubrir
+        por las ventanas regulares (ocurre exactamente cuando N >= 9 y N % 3 == 2),
+        procesa UNA vez la última ventana completa [N-9 .. N-1] y descarta
+        cualquier predicción de frontera fuera de [4, N-5].
+        Llamadas repetidas devuelven siempre `[]`.
+        """
+        if self._flushed:
+            return []
+        self._flushed = True
+
+        if self.pred_step == 1 or self.admitted_frames < SEQ_LEN:
+            self._pending_boundary = None
+            return []
+
+        m = self.admitted_frames
+        max_eligible = m - 1 - self.center  # == N - 5
+        emitted: list[dict] = []
+
+        # Si hubiera una predicción pendiente dentro de [4, N-5], liberarla;
+        # si cayó en N-4 (> N-5), descartarla sin contarla como elegible.
+        self._release_pending_if_eligible(max_eligible, emitted)
+        self._pending_boundary = None
+
+        # Solo ejecutar la última ventana completa si falta algún índice elegible
+        if self._last_evaluated_admitted < max_eligible:
+            window_start = m - SEQ_LEN
+            output = self._run_current_window()
+            self._decode_window_step3(
+                output, window_start, max_eligible, emitted, allow_pending=False
+            )
+        return emitted
 
 
-def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
-                 stride=1, verbose=True, device=None, deshake=False):
+def detect_balls_with_metadata(
+    video_path,
+    model_path,
+    threshold=HEATMAP_THRESHOLD,
+    stride=1,
+    verbose=True,
+    device=None,
+    deshake=False,
+    pred_step=1,
+    *,
+    model_contract=None,
+    file_sha256=None,
+    file_bytes=None,
+) -> tuple[list[dict], dict]:
+    """Corre VballNet offline sobre un video y devuelve `(detections, metadata)`.
+
+    Usa exactamente la misma descripción validada del modelo y el mismo decodificador
+    que `VballNetPredictor`.
     """
-    Corre VballNet en un video y devuelve detecciones de balón frame por frame.
+    eff_step = validate_pred_step(pred_step)
+    eff_stride = max(1, int(stride))
+    if deshake and eff_step != 1:
+        raise ValueError(
+            "deshake=True solo está soportado con pred_step=1 porque "
+            "_alinear_ventana alinea los planos no centrales al frame central."
+        )
 
-    Args:
-        video_path: ruta al video .mp4
-        model_path: ruta al modelo VballNet .onnx
-        device: prefer de dispositivo (auto|cpu|gpu|cuda|openvino|dml|...).
-            None/'auto' reparte el grafo entre la GPU integrada y la CPU.
-        threshold: umbral del heatmap (0-1). Default 0.5.
-        stride: 1 evalúa todos los frames; >1 alimenta el buffer de 9 frames
-            sólo cada N frames del video. Reduce inferencias y RAM ~stride×
-            a costa de recall (el balón salta más entre frames del buffer).
-        deshake: alinea los 9 frames de cada ventana al central antes de
-            inferir. OPT-IN: default False = byte-idéntico al de siempre.
-
-            Medido (ab_deshake, 200 frames, movimiento sintético calibrado
-            contra el perfil real de nac_183WwxRkPW):
-
-              material MOVIDO  : recall 26% -> 49%  (+22 puntos)
-              material ESTABLE : recall 100% -> 94% ( -6 puntos)
-              costo de tiempo  : 1.33x
-
-            O sea: ENCIÉNDELO en material a pulso, APÁGALO en trípode. No
-            es un default razonable, es una palanca que depende de cómo
-            se grabó. El protocolo S24U del Estatal pide trípode
-            justamente para no necesitarla.
-        verbose: imprimir progreso.
-
-    Returns:
-        List of {"frame": int, "x": float, "y": float, "radius": float,
-                 "confidence": float}
-    """
     model_path = Path(model_path)
     if not model_path.exists():
         raise FileNotFoundError(
             f"Modelo VballNet no encontrado en {model_path}. "
             f"Descárgalo de https://github.com/asigatchov/fast-volleyball-tracking-inference"
         )
-
-    # Cargar modelo repartiendo el grafo entre la GPU integrada (la que haya)
-    # y la CPU. device_utils antepone el EP de la iGPU y deja CPU al final,
-    # así ORT manda a CPU los ops que la iGPU no soporta. (Antes había un
-    # fallback con CUDA+CPU hardcodeado "por si device_utils no estaba": es un
-    # módulo hermano que siempre existe, y ese fallback ignoraba DirectML/
-    # OpenVINO — violaba el reparto iGPU+CPU justo en las máquinas objetivo.)
-    import device_utils
-    session = device_utils.make_ort_session(model_path, prefer=device)
-    _check_compatible_model(session, model_path)
-    if verbose:
-        print(f"[VballNet] Providers: {session.get_providers()}")
-    input_name = session.get_inputs()[0].name
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -405,84 +931,200 @@ def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
+        if not deshake:
+            predictor = VballNetPredictor(
+                model_path,
+                threshold=threshold,
+                device=device,
+                pred_step=eff_step,
+                input_stride=eff_stride,
+                model_contract=model_contract,
+                file_sha256=file_sha256,
+                file_bytes=file_bytes,
+                verbose=verbose,
+            )
+            if verbose:
+                print(
+                    f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
+                    f"(stride={eff_stride}, pred_step={eff_step})"
+                )
+
+            detections = []
+            frame_idx = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if eff_stride > 1 and frame_idx % eff_stride != 0:
+                    frame_idx += 1
+                    continue
+                emitted = predictor.update_many(frame, frame_idx)
+                if emitted:
+                    detections.extend(emitted)
+                frame_idx += 1
+                if verbose and frame_idx % 500 == 0:
+                    print(
+                        f"[VballNet] frame {frame_idx}/{total} | "
+                        f"detecciones: {len(detections)}"
+                    )
+            flushed = predictor.flush()
+            if flushed:
+                detections.extend(flushed)
+
+            meta = {
+                "model_meta": predictor.model_metadata(),
+                "admitted_frames": int(predictor.admitted_frames),
+                "eligible_frames": int(predictor.eligible_frames),
+                "forward_calls": int(predictor.forward_calls),
+                "distinct_detections": int(predictor.distinct_detections),
+            }
+            if verbose:
+                rate = len(detections) / max(predictor.eligible_frames, 1) * 100
+                print(
+                    f"[VballNet] ✓ {len(detections)} balones / "
+                    f"{predictor.eligible_frames} frames elegibles "
+                    f"({rate:.1f}%, {predictor.forward_calls} forwards) "
+                    f"— video={frame_idx} frames"
+                )
+            return detections, meta
+
+        # Ruta deshake=True (solo pred_step=1): usa el mismo contrato/decodificador
+        session = device_utils.make_ort_session(model_path, prefer=device)
+        spec = inspect_vballnet_model(
+            session,
+            model_path,
+            model_contract=model_contract,
+            file_sha256=file_sha256,
+            file_bytes=file_bytes,
+        )
+        providers = (
+            list(session.get_providers())
+            if hasattr(session, "get_providers") else []
+        )
         if verbose:
-            print(f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
-                  f"(stride={stride})")
-            print(f"[VballNet] Modelo: {model_path.name}")
+            _log_vballnet_model_once(
+                spec,
+                providers,
+                threshold=float(threshold),
+                input_stride=eff_stride,
+                pred_step=eff_step,
+            )
+            print(
+                f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
+                f"(stride={eff_stride}, pred_step={eff_step}, deshake=True)"
+            )
 
         detections = []
-        # Buffer circular de SEQ_LEN frames preprocesados + sus índices originales
-        # del video. Cuando stride > 1, los slots del buffer ya no son frames
-        # contiguos, así que necesitamos rastrear el frame_idx real de cada uno
-        # para reportar la detección en coords de tiempo correctas.
         buffer = []
         buffer_indices = []
-        grises = []            # mismos frames en resolución original
+        grises = []
         escala_x = orig_w / MODEL_W
         escala_y = orig_h / MODEL_H
         frame_idx = 0
-        evaluated = 0  # nº de frames donde corrimos inferencia (denominador correcto del rate)
+        admitted = 0
+        evaluated = 0
         center = SEQ_LEN // 2
 
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
-
-            # Submuestreo opcional: leer todos los frames pero alimentar el buffer
-            # sólo cada `stride`. Bajar el costo de inferencia y el footprint del
-            # session de ONNX, que es lo que revienta la RAM en clips largos.
-            if stride > 1 and frame_idx % stride != 0:
+            if eff_stride > 1 and frame_idx % eff_stride != 0:
                 frame_idx += 1
                 continue
 
-            if deshake:
-                gris = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                proc = _a_entrada(gris)
-                grises.append(gris)
-                if len(grises) > SEQ_LEN:
-                    grises.pop(0)
-            else:
-                proc = _preprocess_frame(frame)
+            gris = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            proc = _a_entrada(gris)
+            grises.append(gris)
+            if len(grises) > SEQ_LEN:
+                grises.pop(0)
             buffer.append(proc)
             buffer_indices.append(frame_idx)
-
-            # Mantener solo los últimos SEQ_LEN frames muestreados
             if len(buffer) > SEQ_LEN:
                 buffer.pop(0)
                 buffer_indices.pop(0)
+            admitted += 1
 
             if len(buffer) == SEQ_LEN:
-                ventana = (_alinear_ventana(grises, buffer, center,
-                                            escala_x, escala_y)
-                           if deshake else buffer)
-                # Stack en formato (1, SEQ_LEN, H, W) - channels-first
+                ventana = _alinear_ventana(grises, buffer, center,
+                                           escala_x, escala_y)
                 input_tensor = np.stack(ventana, axis=0)[np.newaxis, ...]
-                output = session.run(None, {input_name: input_tensor})[0]
+                raw_out = session.run(None, {spec.input_name: input_tensor})[0]
+                output = _validate_runtime_output(raw_out, spec)
                 evaluated += 1
 
-                # output shape: (1, SEQ_LEN, H, W) — un heatmap por cada frame de la
-                # secuencia. El frame central tiene contexto pasado y futuro
-                # balanceado; los extremos sólo ven medio contexto y dan peor recall.
-                heatmap = output[0, center]
-
-                det = _postprocess_heatmap(heatmap, threshold, orig_w, orig_h)
+                det = decode_vballnet_slot(
+                    output, center, spec, float(threshold), orig_w, orig_h
+                )
                 if det is not None:
                     det["frame"] = buffer_indices[center]
                     detections.append(det)
 
             frame_idx += 1
             if verbose and frame_idx % 500 == 0:
-                print(f"[VballNet] frame {frame_idx}/{total} | "
-                      f"detecciones: {len(detections)}")
+                print(
+                    f"[VballNet] frame {frame_idx}/{total} | "
+                    f"detecciones: {len(detections)}"
+                )
+
+        model_meta = spec.to_metadata_dict()
+        model_meta["providers"] = providers
+        model_meta["threshold"] = float(threshold)
+        model_meta["input_stride"] = eff_stride
+        model_meta["pred_step"] = eff_step
+        meta = {
+            "model_meta": model_meta,
+            "admitted_frames": int(admitted),
+            "eligible_frames": int(evaluated),
+            "forward_calls": int(evaluated),
+            "distinct_detections": int(len(detections)),
+        }
+        if verbose:
+            rate = len(detections) / max(evaluated, 1) * 100
+            print(
+                f"[VballNet] ✓ {len(detections)} balones / {evaluated} frames "
+                f"evaluados ({rate:.1f}%) — video={frame_idx} frames"
+            )
+        return detections, meta
     finally:
         cap.release()
 
-    if verbose:
-        rate = len(detections) / max(evaluated, 1) * 100
-        print(f"[VballNet] ✓ {len(detections)} balones / {evaluated} frames "
-              f"evaluados ({rate:.1f}%) — video={frame_idx} frames")
 
+def detect_balls(video_path, model_path, threshold=HEATMAP_THRESHOLD,
+                 stride=1, verbose=True, device=None, deshake=False,
+                 pred_step=1, *, model_contract=None):
+    """
+    Corre VballNet en un video y devuelve detecciones de balón frame por frame.
+
+    Args:
+        video_path: ruta al video .mp4
+        model_path: ruta al modelo VballNet .onnx
+        device: prefer de dispositivo (auto|cpu|gpu|cuda|openvino|dml|...).
+        threshold: umbral del heatmap (0-1). Default 0.5.
+        stride: 1 evalúa todos los frames; >1 alimenta el buffer de 9 frames
+            sólo cada N frames del video.
+        deshake: alinea los 9 frames de cada ventana al central antes de
+            inferir (solo soportado con pred_step=1). OPT-IN: default False.
+        pred_step: paso de predicción temporal (1=central por ventana,
+            3=ventanas cada 3 frames decodificando slots 3,4,5). Default 1.
+        model_contract: contrato explícito opcional para modelos no pinneados.
+        verbose: imprimir progreso.
+
+    Returns:
+        List of {"frame": int, "x": float, "y": float, "radius": float,
+                 "confidence": float, "area": int, "peak": float, ...}
+    """
+    detections, _ = detect_balls_with_metadata(
+        video_path,
+        model_path,
+        threshold=threshold,
+        stride=stride,
+        verbose=verbose,
+        device=device,
+        deshake=deshake,
+        pred_step=pred_step,
+        model_contract=model_contract,
+    )
     return detections
 
 
@@ -493,7 +1135,6 @@ def load_balls_from_csv(csv_path):
 
     Formato esperado: Frame,Visibility,X,Y,Radius
     """
-    import csv
     detections = []
     with open(csv_path) as f:
         reader = csv.DictReader(f)
@@ -510,9 +1151,7 @@ def load_balls_from_csv(csv_path):
 
 
 if __name__ == "__main__":
-    import device_utils
     device_utils.enable_utf8_stdout()  # banners con simbolos en consolas cp1252
-    import argparse
     p = argparse.ArgumentParser(description="VballNet ball detector standalone")
     p.add_argument("video")
     p.add_argument("--model", required=True, help="Ruta al .onnx de VballNet")
@@ -522,16 +1161,19 @@ if __name__ == "__main__":
     p.add_argument("--stride", type=int, default=1,
                    help="Submuestreo del buffer (1=todos los frames). "
                         "Subir reduce inferencias y RAM a costa de recall.")
+    p.add_argument("--pred-step", type=int, choices=[1, 3], default=1,
+                   help="Paso de predicción temporal (1=ventana por frame, "
+                        "3=avance de 3 frames decodificando slots 3,4,5).")
+    p.add_argument("--deshake", action="store_true",
+                   help="Alinea cada ventana al frame central (solo pred-step=1).")
     a = p.parse_args()
 
     # Reparto iGPU+CPU FIJO (device_utils): no se elige el dispositivo.
     dets = detect_balls(a.video, a.model, threshold=a.threshold,
-                        stride=a.stride, device=None)
+                        stride=a.stride, device=None, deshake=a.deshake,
+                        pred_step=a.pred_step)
 
-    import csv
     with open(a.out, "w", newline="") as f:
-        # fieldnames desde los datos: detect_balls creció (area, peak) y la
-        # lista fija tiraba ValueError con todo el CSV vacío (2026-08-16)
         campos = list(dets[0].keys()) if dets else [
             "frame", "x", "y", "radius", "confidence"]
         w = csv.DictWriter(f, fieldnames=campos)
