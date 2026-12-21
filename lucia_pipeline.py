@@ -19,7 +19,6 @@ Uso:
 import argparse
 import json
 import logging
-import os
 import sys
 import time
 from pathlib import Path
@@ -293,7 +292,6 @@ def _build_scouting_report(
     touches = data.get("touches", [])
     rallies = data.get("rallies", [])
     court_size = data.get("court_size_m") or [9, 18]
-    court_w = court_size[0] if court_size else 9.0
     frame_size = data.get("frame_size_px") or []
     frame_w = float(frame_size[0]) if len(frame_size) >= 1 and frame_size[0] else None
 
@@ -447,6 +445,7 @@ def ingest_match(
     vballnet_stride: int = 1,
     vballnet_threshold: float = 0.5,
     vballnet_cache: bool = True,
+    vballnet_pred_step: int = 1,
     # ── Pose ──────────────────────────────────────────────────────────────
     pose_mode: str | None = None,
     pose_quality: str = "balanced",
@@ -553,10 +552,10 @@ def ingest_match(
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 0: Pre-procesamiento de video
     # ═══════════════════════════════════════════════════════════════════════
-    print(f"\n┌─ LUCIA Pipeline ─────────────────────────────")
+    print("\n┌─ LUCIA Pipeline ─────────────────────────────")
     print(f"│ {time.ctime()}")
     print(f"│ Video: {video_path.name}")
-    print(f"├──────────────────────────────────────────────")
+    print("├──────────────────────────────────────────────")
 
     preprocess_result = prepare_for_clara(video_path, skip_preprocess=skip_preprocess)
     processed_path = preprocess_result["processed_path"]
@@ -585,11 +584,11 @@ def ingest_match(
     print(f"│ Force (sin cal): {force}")
     print(f"│ Mode: {mode}")
     if mode == "scouting":
-        print(f"│ === MODO SCOUTING ACTIVO === team_a: left | team_b: right")
+        print("│ === MODO SCOUTING ACTIVO === team_a: left | team_b: right")
     if scouting_gpu_auto:
         print(f"│ GPU Scouting default: pose={eff_pose_mode} "
               f"({eff_person_model}, yolo_half={eff_yolo_half})")
-    print(f"└──────────────────────────────────────────────\n")
+    print("└──────────────────────────────────────────────\n")
 
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 1-5: Delegar a clara.run() el pipeline de inferencia
@@ -649,6 +648,7 @@ def ingest_match(
             vballnet_stride=vballnet_stride,
             vballnet_threshold=vballnet_threshold,
             vballnet_cache=vballnet_cache,
+            vballnet_pred_step=vballnet_pred_step,
             pose_mode=eff_pose_mode,
             pose_quality=pose_quality,
             pose_stride=pose_stride,
@@ -829,6 +829,8 @@ Ejemplos:
     p.add_argument("--ball-model", default=None, help="Modelo YOLO custom de balon (.pt).")
     p.add_argument("--vballnet-model", default=None, help="Modelo VballNet (.onnx).")
     p.add_argument("--vballnet-stride", type=int, default=1)
+    p.add_argument("--vballnet-pred-step", type=int, choices=[1, 3], default=1,
+                   help="Paso de prediccion temporal de VballNet (1 o 3; default 1).")
     p.add_argument("--vballnet-threshold", type=float, default=0.5)
     p.add_argument("--no-vballnet-cache", action="store_true")
 
@@ -934,7 +936,7 @@ def main() -> None:
 
     # ── Ejecutar pipeline ─────────────────────────────────────────────────
     try:
-        result = ingest_match(
+        ingest_match(
             video_path=video_path,
             calibration_path=args.calibration,
             output_dir=args.out,
@@ -953,6 +955,7 @@ def main() -> None:
             vballnet_stride=args.vballnet_stride,
             vballnet_threshold=args.vballnet_threshold,
             vballnet_cache=not args.no_vballnet_cache,
+            vballnet_pred_step=args.vballnet_pred_step,
             pose_mode=args.pose,
             pose_quality=args.pose_mode,
             pose_stride=args.pose_stride,

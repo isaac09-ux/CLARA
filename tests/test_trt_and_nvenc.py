@@ -329,7 +329,12 @@ def test_vballnet_warmup_only_runs_cuda_and_preserves_window(monkeypatch):
     inputs = []
     session = types.SimpleNamespace(
         get_providers=lambda: ["CPUExecutionProvider"],
-        get_inputs=lambda: [types.SimpleNamespace(name="seq", shape=[1, 9, 288, 512])],
+        get_inputs=lambda: [
+            types.SimpleNamespace(name="seq", shape=[1, 9, 288, 512], type="tensor(float)")
+        ],
+        get_outputs=lambda: [
+            types.SimpleNamespace(name="activation_6", shape=[1, 9, 288, 512], type="tensor(float)")
+        ],
         run=lambda _, feed: inputs.append(feed["seq"]),
     )
     monkeypatch.setattr(vb.device_utils, "make_ort_session", lambda *a, **kw: session)

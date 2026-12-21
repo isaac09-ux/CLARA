@@ -114,14 +114,29 @@ class RegistroRun:
         self._resolucion = None
         self._calibracion = None
 
-    def fuente(self, video_leido, video_original=None):
+    def fuente(self, video_leido, video_original=None, *,
+               source_sha256=None, original_sha256=None):
         """El archivo que CLARA realmente LEYÓ (proxy SDR incluido). Si hubo
         original aparte (HDR), se registran ambos."""
+        if source_sha256 is not None:
+            if not Path(video_leido).is_file():
+                raise RunProvenanceError(
+                    f"[run] no puedo hashear {video_leido!s}: no existe o no es archivo")
+            sha_leido = str(source_sha256)
+        else:
+            sha_leido = sha256_archivo(video_leido)
         f = {"source_video_path": str(video_leido),
-             "source_video_sha256": sha256_archivo(video_leido)}
+             "source_video_sha256": sha_leido}
         if video_original is not None:
+            if original_sha256 is not None:
+                if not Path(video_original).is_file():
+                    raise RunProvenanceError(
+                        f"[run] no puedo hashear {video_original!s}: no existe o no es archivo")
+                sha_orig = str(original_sha256)
+            else:
+                sha_orig = sha256_archivo(video_original)
             f["original_video_path"] = str(video_original)
-            f["original_video_sha256"] = sha256_archivo(video_original)
+            f["original_video_sha256"] = sha_orig
         self._fuente = f
 
     def modelo(self, etapa, nombre=None, habilitado=True, **identidad):

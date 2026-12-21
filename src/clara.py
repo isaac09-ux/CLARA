@@ -37,7 +37,9 @@ Selectores de pose:
 """
 import cv2
 import numpy as np
+import bisect
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -270,6 +272,51 @@ def project_batch(H, pts):
     return cv2.perspectiveTransform(pts_arr, H).reshape(-1, 2)
 
 
+class HomographyHistory:
+    """Historial compacto e inmutable de la homografía efectiva por frame.
+
+    Solo almacena instantáneas 3x3 float64 de solo lectura cuando H cambia
+    (jamás retiene frames de video). Permite proyectar detecciones tardías de
+    VballNet, replay de caché y puntos post-Kalman/interpolados con la H real
+    del frame fuente correspondiente cuando `--track-court` está activo.
+    """
+    def __init__(self, base_H):
+        base = np.array(base_H, dtype=np.float64, copy=True)
+        base.flags.writeable = False
+        self._base = base
+        self._frames = []
+        self._matrices = []
+
+    def record(self, frame_idx, H_mat):
+        fidx = int(frame_idx)
+        arr = np.asarray(H_mat, dtype=np.float64)
+        if self._matrices and np.array_equal(self._matrices[-1], arr):
+            return
+        if self._frames and fidx < self._frames[-1]:
+            raise ValueError(
+                f"HomographyHistory requiere frames no decrecientes ({fidx} < {self._frames[-1]})"
+            )
+        snap = arr.copy()
+        snap.flags.writeable = False
+        if self._frames and fidx == self._frames[-1]:
+            self._matrices[-1] = snap
+        else:
+            self._frames.append(fidx)
+            self._matrices.append(snap)
+
+    def get(self, frame_idx):
+        if not self._frames:
+            return self._base
+        idx = bisect.bisect_right(self._frames, int(frame_idx)) - 1
+        if idx < 0:
+            return self._matrices[0]
+        return self._matrices[idx]
+
+    @property
+    def snapshot_count(self):
+        return len(self._matrices) if self._matrices else 1
+
+
 class AsyncFrameReader:
     def __init__(self, video_path, queue_size=64):
         """Hilo productor industrial con Backpressure para evitar desborde de RAM."""
@@ -318,11 +365,13 @@ class AsyncFrameReader:
 
 
 def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride,
-                       *, prepare=None):
+                       *, prepare=None, flush_ball=None):
     """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
 
     El consumidor recibe cuadros en orden. El grupo siguiente se puede inferir
     mientras CPU hace flujo óptico, proyección, pose y analítica del anterior.
+    Si `flush_ball` se provee, se ejecuta en el MISMO worker de balón solo tras
+    completar todos los cuadros sin error (nunca en corridas parciales/fallidas).
     """
     pending = deque()
     with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
@@ -360,6 +409,8 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
                     raise RuntimeError("YOLO alteró el orden de los frames")
                 yield (first + offset, img, result, future, decode_s / len(images),
                        track_s / len(images), offset == 0)
+        if flush_ball is not None:
+            ball.submit(flush_ball).result()
 
 
 class InferenceWorker:
@@ -635,82 +686,325 @@ def classify_detection(bbox, frame_h, frame_w, court_horizon_y=None,
 # ============================================================
 #  DETECCIÓN DE BALÓN VIA VBALLNET
 # ============================================================
-# ── Cache de la pasada de VballNet ──────────────────────────────
-# La pasada de VballNet (stride 1 sobre todo el video) es la parte lenta.
-# Se cachea su salida CRUDA (coords en píxeles) a disco junto al video. En
-# re-corridas con el mismo video/modelo/stride se carga del cache y se salta
-# la pasada. El cache NO depende de la calibración: la proyección a cancha y
-# el filtro de polígono se rehacen al cargar, así que recalibrar o mover
-# BALL_HEADROOM_FRAC no lo invalida. Cualquier fallo de cache cae a recomputar.
+# ── Cache versionado de la pasada de VballNet ──────────────────
+# Se cachea su salida CRUDA (coords en píxeles) a disco junto al video.
+# Clave v2: incluye identidad estable del video (nombre, tamaño y SHA-256
+# completo), identidad estable del modelo (nombre, tamaño y SHA-256 completo),
+# umbral exacto, stride de entrada, paso de predicción (1 o 3) y versión de
+# preprocesamiento/decodificador. La calibración queda FUERA de la clave: la
+# proyección a cancha y el filtro de polígono se rehacen al cargar. Cualquier
+# entrada vieja, corrupta o ambigua se invalida limpiamente.
 
-def _vballnet_cache_key(video_path, model_path, threshold, stride):
-    p = Path(video_path)
+VBALLNET_CACHE_VERSION = 2
+_DEFAULT_VBALLNET_PREPROC_VER = "vballnet_gray_area_fp32_subpix_v2"
+
+
+def _get_vballnet_preproc_version():
+    vb_mod = sys.modules.get("ball_vballnet")
+    if vb_mod is not None:
+        ver = getattr(vb_mod, "PREPROC_DECODER_VERSION", None)
+        if ver:
+            return str(ver)
     try:
-        st = p.stat()
-        sig = {"video": p.name, "size": st.st_size, "mtime": int(st.st_mtime)}
+        import ball_vballnet as _vb
+        ver = getattr(_vb, "PREPROC_DECODER_VERSION", None)
+        if ver:
+            return str(ver)
+    except Exception:
+        pass
+    return _DEFAULT_VBALLNET_PREPROC_VER
+
+
+def _hash_file_sha256_and_size(path):
+    """Devuelve `(sha256_hex, size_bytes)` si `path` es archivo regular, o `(None, None)`."""
+    if not path:
+        return None, None
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return None, None
+        h = hashlib.sha256()
+        size = 0
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                size += len(chunk)
+                h.update(chunk)
+        return h.hexdigest(), int(size)
     except OSError:
-        sig = {"video": p.name, "size": -1, "mtime": -1}
-    sig["model"] = Path(model_path).name
-    sig["threshold"] = round(float(threshold), 4)
-    sig["stride"] = int(stride)
-    return sig
+        return None, None
 
 
-def _load_vballnet_cache(video_path, model_path, threshold, stride, cache_path=None):
+def _is_valid_sha256_hex(val):
+    return (isinstance(val, str) and len(val) == 64
+            and all(c in "0123456789abcdef" for c in val.lower()))
+
+
+def _vballnet_cache_key(video_path, model_path, threshold, stride, pred_step=1,
+                        *, video_sha256=None, video_bytes=None,
+                        model_sha256=None, model_bytes=None,
+                        preproc_decoder_version=None):
+    if isinstance(pred_step, bool) or int(pred_step) not in (1, 3):
+        raise ValueError(
+            f"vballnet_pred_step inválido: {pred_step!r} (valores soportados: 1 o 3)."
+        )
+    eff_stride = int(stride)
+    if eff_stride < 1:
+        raise ValueError(f"vballnet_stride inválido: {stride!r}")
+    eff_thr = float(threshold)
+    if not np.isfinite(eff_thr):
+        raise ValueError(f"vballnet_threshold inválido: {threshold!r}")
+
+    vp = Path(video_path)
+    mp = Path(model_path)
+    if video_sha256 is None or video_bytes is None:
+        d_sha, d_sz = _hash_file_sha256_and_size(vp)
+        if video_sha256 is None:
+            video_sha256 = d_sha
+        if video_bytes is None:
+            video_bytes = d_sz
+    if model_sha256 is None or model_bytes is None:
+        m_sha, m_sz = _hash_file_sha256_and_size(mp)
+        if model_sha256 is None:
+            model_sha256 = m_sha
+        if model_bytes is None:
+            model_bytes = m_sz
+
+    if (not _is_valid_sha256_hex(video_sha256) or video_bytes is None
+            or int(video_bytes) < 0
+            or not _is_valid_sha256_hex(model_sha256) or model_bytes is None
+            or int(model_bytes) < 0):
+        return None
+
+    pp_ver = (
+        str(preproc_decoder_version)
+        if preproc_decoder_version is not None
+        else _get_vballnet_preproc_version()
+    )
+    return {
+        "cache_version": VBALLNET_CACHE_VERSION,
+        "video": vp.name,
+        "video_bytes": int(video_bytes),
+        "video_sha256": str(video_sha256).lower(),
+        "model": mp.name,
+        "model_bytes": int(model_bytes),
+        "model_sha256": str(model_sha256).lower(),
+        "threshold": eff_thr,
+        "stride": eff_stride,
+        "pred_step": int(pred_step),
+        "preproc_decoder_version": pp_ver,
+    }
+
+
+def _validate_cached_vballnet_detections(dets):
+    """Valida que la lista de detecciones crudas del caché no esté corrupta ni malformada."""
+    if not isinstance(dets, list):
+        return False
+    for d in dets:
+        if not isinstance(d, dict):
+            return False
+        fr = d.get("frame")
+        if not isinstance(fr, int) or isinstance(fr, bool) or fr < 0:
+            return False
+        for k in ("x", "y", "confidence"):
+            v = d.get(k)
+            if isinstance(v, bool) or not isinstance(v, Real) or not np.isfinite(float(v)):
+                return False
+        for opt_k in ("radius", "peak", "v4c_radius_px"):
+            if opt_k in d and d[opt_k] is not None:
+                v = d[opt_k]
+                if isinstance(v, bool) or not isinstance(v, Real) or not np.isfinite(float(v)):
+                    return False
+        if "area" in d and d["area"] is not None:
+            a = d["area"]
+            if isinstance(a, bool) or not isinstance(a, int) or a < 0:
+                return False
+    return True
+
+
+def _load_vballnet_cache_entry(video_path, model_path, threshold, stride,
+                               cache_path=None, *, pred_step=1,
+                               video_sha256=None, video_bytes=None,
+                               model_sha256=None, model_bytes=None,
+                               preproc_decoder_version=None):
     if cache_path is None:
         cache_path = Path(video_path).with_suffix(".vballnet_cache.json")
     cache_path = Path(cache_path)
     if not cache_path.exists():
         return None
-    key = _vballnet_cache_key(video_path, model_path, threshold, stride)
+    key = _vballnet_cache_key(
+        video_path, model_path, threshold, stride, pred_step=pred_step,
+        video_sha256=video_sha256, video_bytes=video_bytes,
+        model_sha256=model_sha256, model_bytes=model_bytes,
+        preproc_decoder_version=preproc_decoder_version,
+    )
+    if key is None:
+        return None
     try:
-        with open(cache_path) as f:
+        with open(cache_path, encoding="utf-8") as f:
             cached = json.load(f)
-        if cached.get("key") == key:
-            return cached["detections"]
+        if not isinstance(cached, dict):
+            return None
+        if cached.get("cache_version") != VBALLNET_CACHE_VERSION:
+            return None
+        cached_key = cached.get("key")
+        if not isinstance(cached_key, dict) or cached_key != key:
+            return None
+        # Rechazar equivalencias ambiguas de tipo (p.ej. bool vs int en Python)
+        for k_name, expected_val in key.items():
+            actual_val = cached_key.get(k_name)
+            if isinstance(actual_val, bool):
+                return None
+            if k_name == "threshold":
+                if not isinstance(actual_val, Real) or float(actual_val) != float(expected_val):
+                    return None
+        dets = cached.get("detections")
+        if not _validate_cached_vballnet_detections(dets):
+            return None
+        elig = cached.get("eligible_frames")
+        if elig is not None and (isinstance(elig, bool) or not isinstance(elig, int) or elig < 0):
+            return None
+        adm = cached.get("admitted_frames")
+        if adm is not None and (isinstance(adm, bool) or not isinstance(adm, int) or adm < 0):
+            return None
+        meta = cached.get("model_meta")
+        if meta is not None:
+            if not isinstance(meta, dict):
+                return None
+            if meta.get("sha256") is not None and str(meta.get("sha256")).lower() != key["model_sha256"]:
+                return None
+            if meta.get("pred_step") is not None and int(meta.get("pred_step")) != key["pred_step"]:
+                return None
+            if meta.get("input_stride") is not None and int(meta.get("input_stride")) != key["stride"]:
+                return None
+        return {
+            "key": key,
+            "detections": sorted(dets, key=lambda d: int(d["frame"])),
+            "model_meta": meta,
+            "eligible_frames": elig,
+            "admitted_frames": adm,
+        }
     except Exception as e:
         print(f"⚠ [vballnet-cache] Error leyendo cache ({cache_path}): {e}")
     return None
 
 
+def _load_vballnet_cache(video_path, model_path, threshold, stride,
+                         cache_path=None, *, pred_step=1, return_meta=False,
+                         video_sha256=None, video_bytes=None,
+                         model_sha256=None, model_bytes=None,
+                         preproc_decoder_version=None):
+    entry = _load_vballnet_cache_entry(
+        video_path, model_path, threshold, stride, cache_path=cache_path,
+        pred_step=pred_step,
+        video_sha256=video_sha256, video_bytes=video_bytes,
+        model_sha256=model_sha256, model_bytes=model_bytes,
+        preproc_decoder_version=preproc_decoder_version,
+    )
+    if entry is None:
+        return None
+    return entry if return_meta else entry["detections"]
+
+
 def _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
-                         cache_path=None):
+                         cache_path=None, *, pred_step=1,
+                         model_meta=None, eligible_frames=None,
+                         admitted_frames=None,
+                         video_sha256=None, video_bytes=None,
+                         model_sha256=None, model_bytes=None,
+                         preproc_decoder_version=None):
     if cache_path is None:
         cache_path = Path(video_path).with_suffix(".vballnet_cache.json")
     cache_path = Path(cache_path)
-    key = _vballnet_cache_key(video_path, model_path, threshold, stride)
+    key = _vballnet_cache_key(
+        video_path, model_path, threshold, stride, pred_step=pred_step,
+        video_sha256=video_sha256, video_bytes=video_bytes,
+        model_sha256=model_sha256, model_bytes=model_bytes,
+        preproc_decoder_version=preproc_decoder_version,
+    )
+    if key is None or not _validate_cached_vballnet_detections(raw):
+        return False
+    payload = {
+        "cache_version": VBALLNET_CACHE_VERSION,
+        "key": key,
+        "model_meta": dict(model_meta) if isinstance(model_meta, dict) else None,
+        "eligible_frames": (int(eligible_frames) if eligible_frames is not None else None),
+        "admitted_frames": (int(admitted_frames) if admitted_frames is not None else None),
+        "detections": raw,
+    }
+    tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
     try:
-        tmp = cache_path.with_name(cache_path.name + ".tmp")
-        with open(tmp, "w") as f:
-            json.dump({"key": key, "detections": raw}, f)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, allow_nan=False)
+            f.flush()
         tmp.replace(cache_path)
         return True
     except Exception as e:
         print(f"⚠ [vballnet-cache] Error guardando cache ({cache_path}): {e}")
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
 
 
 def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
-                            use_cache=True, cache_path=None, device=None):
-    """detect_balls envuelto en cache de disco. Devuelve la lista cruda de
-    detecciones (frame, x, y, radius, confidence)."""
-    from ball_vballnet import detect_balls
+                            use_cache=True, cache_path=None, device=None,
+                            pred_step=1):
+    """detect_balls envuelto en cache versionado en disco. Devuelve la lista cruda
+    de detecciones (frame, x, y, radius, confidence, ...). Nunca abre sesión ONNX en HIT."""
+    v_sha, v_bytes = _hash_file_sha256_and_size(video_path)
+    m_sha, m_bytes = _hash_file_sha256_and_size(model_path)
 
     if use_cache:
-        dets = _load_vballnet_cache(video_path, model_path, threshold, stride,
-                                    cache_path=cache_path)
-        if dets is not None:
-            print(f"[VballNet] cache HIT: {len(dets)} detecciones — "
-                  "saltando la pasada")
+        entry = _load_vballnet_cache(
+            video_path, model_path, threshold, stride,
+            cache_path=cache_path, pred_step=pred_step, return_meta=True,
+            video_sha256=v_sha, video_bytes=v_bytes,
+            model_sha256=m_sha, model_bytes=m_bytes,
+        )
+        if entry is not None:
+            dets = entry["detections"] if isinstance(entry, dict) else entry
+            elig = entry.get("eligible_frames") if isinstance(entry, dict) else None
+            print(
+                f"[VballNet] cache HIT: {len(dets)} detecciones "
+                f"(stride={stride}, pred_step={pred_step}, eligible={elig}) — "
+                f"saltando la pasada (0 forwards)"
+            )
             return dets
 
-    raw = detect_balls(video_path, model_path,
-                       threshold=threshold, stride=stride, verbose=verbose,
-                       device=device)
+    import ball_vballnet as _vb
+    model_meta = None
+    eligible_frames = None
+    admitted_frames = None
+    if hasattr(_vb, "detect_balls_with_metadata"):
+        raw, meta = _vb.detect_balls_with_metadata(
+            video_path, model_path,
+            threshold=threshold, stride=stride, verbose=verbose,
+            device=device, pred_step=pred_step,
+            file_sha256=m_sha, file_bytes=m_bytes,
+        )
+        model_meta = meta.get("model_meta")
+        eligible_frames = meta.get("eligible_frames")
+        admitted_frames = meta.get("admitted_frames")
+    else:
+        sig = inspect.signature(_vb.detect_balls)
+        extra_kw = {"pred_step": pred_step} if "pred_step" in sig.parameters else {}
+        raw = _vb.detect_balls(
+            video_path, model_path,
+            threshold=threshold, stride=stride, verbose=verbose,
+            device=device, **extra_kw,
+        )
 
     if use_cache:
-        if _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
-                                cache_path=cache_path):
+        if _save_vballnet_cache(
+            video_path, model_path, threshold, stride, raw,
+            cache_path=cache_path, pred_step=pred_step,
+            model_meta=model_meta, eligible_frames=eligible_frames,
+            admitted_frames=admitted_frames,
+            video_sha256=v_sha, video_bytes=v_bytes,
+            model_sha256=m_sha, model_bytes=m_bytes,
+        ):
             print(f"[VballNet] cache guardado ({len(raw)} detecciones)")
 
     return raw
@@ -722,19 +1016,20 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
                           max_h_ratio=0.55, max_w_ratio=0.40,
                           rejected_counts=None,
                           threshold=0.5, stride=1, verbose=True,
-                          use_cache=True, cache_path=None, device=None):
+                          use_cache=True, cache_path=None, device=None,
+                          pred_step=1):
     """VballNet adapter. Returns CLARA-compatible ball detection list.
 
     Applies the same foreground filter (bottom-edge guard) used for YOLO
     ball detections so detecciones de tribuna/banca se descartan.
 
     stride > 1 alimenta el buffer de 9 frames sólo cada N frames del video.
-    Reduce inferencias y RAM ~stride×; el balón salta más entre frames de
-    la secuencia, así que el recall baja proporcionalmente.
+    pred_step (1 o 3) controla el avance entre ventanas completas.
     """
     raw = _vballnet_detect_cached(video_path, model_path, threshold, stride,
                                   verbose, use_cache=use_cache,
-                                  cache_path=cache_path, device=device)
+                                  cache_path=cache_path, device=device,
+                                  pred_step=pred_step)
     out = []
     n_malformed = 0
     for d in raw:
@@ -787,7 +1082,8 @@ def _valid_fps(fps):
 
 def build_runtime_tracker_cfg(base_cfg_path: Path, out_dir: Path, fps: float,
                               buffer_s: float = 1.5, min_buffer: int = 15,
-                              max_buffer: int = 180) -> str:
+                              max_buffer: int = 180,
+                              match_thresh=None) -> str:
     """Convierte la tolerancia a oclusiones en frames del video para ByteTrack."""
     if not base_cfg_path.is_file():
         return "bytetrack.yaml"
@@ -797,12 +1093,23 @@ def build_runtime_tracker_cfg(base_cfg_path: Path, out_dir: Path, fps: float,
     eff_fps = fps if _valid_fps(fps) else 30.0
     scaled_buffer = int(round(buffer_s * eff_fps))
     cfg["track_buffer"] = max(min_buffer, min(scaled_buffer, max_buffer))
+    if match_thresh is not None:
+        cfg["match_thresh"] = float(match_thresh)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     runtime_path = out_dir / "bytetrack_runtime.yaml"
     with runtime_path.open("w", encoding="utf-8", newline="\n") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
     return str(runtime_path)
+
+
+def _effective_net_y(court_h, net_y, half_court):
+    """Devuelve la coordenada Y efectiva de la red para dividir Lado A vs Lado B."""
+    if half_court or not court_h or float(court_h) <= 0.0:
+        return None
+    if net_y is not None and np.isfinite(net_y) and 0.0 < float(net_y) < float(court_h):
+        return float(net_y)
+    return float(court_h) / 2.0
 
 
 # ============================================================
@@ -866,7 +1173,9 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                   track_embeddings=None, min_sim=0.55, aliases=None,
                   max_jump_px=None,
                   half_court=False, net_y=9.0, net_margin_m=0.35,
-                  base_jump_m=1.2, max_speed_mps=4.5):
+                  base_jump_m=1.2, max_speed_mps=4.5,
+                  color_descriptor_fn=None, min_color_sim=0.68,
+                  stitch_stats=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos con ranking global
@@ -881,6 +1190,10 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         `allowed_m = min(max_jump_m, base_jump_m + max_speed_mps * dt)`
         (o `dist_px <= max_jump_px` en modo sin calibración)
       - Si ambos tienen embedding ViT, `cosine(ea, eb) >= min_sim`
+      - Si `color_descriptor_fn` está activo, los descriptores CIE Lab de
+        extremos (incluyendo luminancia L*) son compatibles (`sim >= min_color_sim`);
+        si el color es faltante/no confiable (unknown) se conservan los demás gates.
+        La coincidencia de color por sí sola nunca autoriza una unión.
 
     Entre todos los pares válidos se fusiona iterativamente el de menor costo
     compuesto normalizado (espacio + tiempo + disimilitud de apariencia),
@@ -904,10 +1217,18 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         net_margin_m: semiancho de banda neutra alrededor de la red (default 0.35m)
         base_jump_m: tolerancia espacial base para gaps cortos (default 1.2m)
         max_speed_mps: velocidad maxima fisica para el limite cinematico (4.5 m/s)
+        color_descriptor_fn: callable opcional `(raw_tid, end) -> (L*, a*, b*) | None`
+        min_color_sim: umbral provisional de similitud CIE Lab (default 0.68)
+        stitch_stats: dict opcional para registrar contadores del gate de color
 
     Returns:
         dict {tid: [samples]} con los tracks cosidos.
     """
+    if stitch_stats is not None:
+        stitch_stats.setdefault("color_accepted", 0)
+        stitch_stats.setdefault("color_rejected", 0)
+        stitch_stats.setdefault("color_unknown", 0)
+
     if len(raw_tracks) < 2:
         return raw_tracks
 
@@ -924,6 +1245,9 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         tid: sorted(samples, key=lambda s: s["frame"])
         for tid, samples in raw_tracks.items()
     }
+    # Cadena ordenada de fragmentos crudos por track cosido para consultar el
+    # extremo real saliente (tail) y entrante (head) tras uniones encadenadas.
+    frag_chain = {tid: [tid] for tid in tracks}
     # Un mismo fragmento participa en muchos pares. Su mediana solo cambia
     # cuando se fusiona. Invalidar ambos extremos en cada unión.
     sides = {}
@@ -933,6 +1257,27 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         if key not in sides:
             sides[key] = _track_net_side(tracks[tid], tail, net_y_f, net_margin_m)
         return sides[key]
+
+    # Gate de color CPU Lab opcional (perezoso + cacheado por (raw_frag_id, end)).
+    torso_lab_sim = None
+    color_cache = {}
+    if color_descriptor_fn is not None:
+        from jersey_id import torso_lab_similarity as torso_lab_sim
+
+    def _endpoint_color(tid, end):
+        chain = frag_chain.get(tid, (tid,))
+        iter_frags = reversed(chain) if end == "tail" else chain
+        for raw_fid in iter_frags:
+            ckey = (raw_fid, end)
+            if ckey not in color_cache:
+                try:
+                    color_cache[ckey] = color_descriptor_fn(raw_fid, end)
+                except Exception:
+                    color_cache[ckey] = None
+            desc = color_cache[ckey]
+            if desc is not None:
+                return desc
+        return None
 
     # Gate de apariencia opcional (ViT): copia superficial L2-normalizada para
     # refrescar embeddings en uniones encadenadas sin mutar el dict del caller.
@@ -1024,6 +1369,22 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         else:
             cost = 0.65 * spatial_norm + 0.35 * temporal_norm
 
+        # 4. Gate perezoso de color Lab en torso (solo tras pasar gates baratos)
+        if color_descriptor_fn is not None and torso_lab_sim is not None:
+            ca = _endpoint_color(tid_a, "tail")
+            cb = _endpoint_color(tid_b, "head")
+            if ca is None or cb is None:
+                if stitch_stats is not None:
+                    stitch_stats["color_unknown"] += 1
+            else:
+                csim = float(torso_lab_sim(ca, cb))
+                if csim < float(min_color_sim):
+                    if stitch_stats is not None:
+                        stitch_stats["color_rejected"] += 1
+                    return None
+                if stitch_stats is not None:
+                    stitch_stats["color_accepted"] += 1
+
         # Clave determinista e invariante al orden del dict de entrada
         return (
             round(cost, 9),
@@ -1049,53 +1410,57 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                 (skey, version[tid_a], version[tid_b], push_seq, tid_a, tid_b),
             )
 
-    init_tids = list(tracks.keys())
-    for tid_a in init_tids:
-        for tid_b in init_tids:
-            if tid_a != tid_b:
-                _push_if_valid(tid_a, tid_b)
+    try:
+        init_tids = list(tracks.keys())
+        for tid_a in init_tids:
+            for tid_b in init_tids:
+                if tid_a != tid_b:
+                    _push_if_valid(tid_a, tid_b)
 
-    while heap:
-        _, ver_a, ver_b, _, tid_a, tid_b = heapq.heappop(heap)
-        if tid_a not in tracks or tid_b not in tracks:
-            continue
-        if version[tid_a] != ver_a or version[tid_b] != ver_b:
-            continue
+        while heap:
+            _, ver_a, ver_b, _, tid_a, tid_b = heapq.heappop(heap)
+            if tid_a not in tracks or tid_b not in tracks:
+                continue
+            if version[tid_a] != ver_a or version[tid_b] != ver_b:
+                continue
 
-        # Coser B dentro de A
-        n_a = len(tracks[tid_a])
-        n_b = len(tracks[tid_b])
-        tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
-        del tracks[tid_b]
-        sides.pop((tid_a, True), None)
-        sides.pop((tid_a, False), None)
-        if aliases is not None:
-            aliases[tid_b] = tid_a
+            # Coser B dentro de A
+            n_a = len(tracks[tid_a])
+            n_b = len(tracks[tid_b])
+            tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
+            del tracks[tid_b]
+            frag_chain[tid_a].extend(frag_chain.pop(tid_b, [tid_b]))
+            sides.pop((tid_a, True), None)
+            sides.pop((tid_a, False), None)
+            if aliases is not None:
+                aliases[tid_b] = tid_a
 
-        # Refrescar embedding del superviviente (promedio ponderado por samples, L2-norm)
-        if embs is not None:
-            has_a = tid_a in embs
-            has_b = tid_b in embs
-            if has_a and has_b:
-                wa = emb_weights.get(tid_a, max(1, n_a))
-                wb = emb_weights.get(tid_b, max(1, n_b))
-                merged_v = embs[tid_a] * float(wa) + embs[tid_b] * float(wb)
-                norm = float(np.linalg.norm(merged_v))
-                if norm >= 1e-6:
-                    embs[tid_a] = (merged_v / norm).astype(np.float32)
-                    emb_weights[tid_a] = wa + wb
-                del embs[tid_b]
-                emb_weights.pop(tid_b, None)
-            elif has_b:
-                embs[tid_a] = embs.pop(tid_b)
-                emb_weights[tid_a] = emb_weights.pop(tid_b, max(1, n_b))
+            # Refrescar embedding del superviviente (promedio ponderado por samples, L2-norm)
+            if embs is not None:
+                has_a = tid_a in embs
+                has_b = tid_b in embs
+                if has_a and has_b:
+                    wa = emb_weights.get(tid_a, max(1, n_a))
+                    wb = emb_weights.get(tid_b, max(1, n_b))
+                    merged_v = embs[tid_a] * float(wa) + embs[tid_b] * float(wb)
+                    norm = float(np.linalg.norm(merged_v))
+                    if norm >= 1e-6:
+                        embs[tid_a] = (merged_v / norm).astype(np.float32)
+                        emb_weights[tid_a] = wa + wb
+                    del embs[tid_b]
+                    emb_weights.pop(tid_b, None)
+                elif has_b:
+                    embs[tid_a] = embs.pop(tid_b)
+                    emb_weights[tid_a] = emb_weights.pop(tid_b, max(1, n_b))
 
-        # Invalidar entradas obsoletas de tid_a y re-evaluar solo pares afectados
-        version[tid_a] += 1
-        for other in tracks:
-            if other != tid_a:
-                _push_if_valid(tid_a, other)
-                _push_if_valid(other, tid_a)
+            # Invalidar entradas obsoletas de tid_a y re-evaluar solo pares afectados
+            version[tid_a] += 1
+            for other in tracks:
+                if other != tid_a:
+                    _push_if_valid(tid_a, other)
+                    _push_if_valid(other, tid_a)
+    finally:
+        color_cache.clear()
 
     # Path-compression: una cadena B->A->C debe dejar B->C y A->C, para que el
     # consumidor mapee cualquier tid fusionado directo a su superviviente final.
@@ -1110,6 +1475,22 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
             aliases[k] = _final(k)
 
     return tracks
+
+
+def stitch_tracks_by_identity(filtered_tracks, identities, tracks_meta=None,
+                              *, min_confidence=0.85,
+                              min_confirmed_frames=2):
+    """Une de forma determinista tracks no solapados con la misma identidad OCR
+    confirmada dentro de un mismo alcance confiable, preservando segmentos
+    físicos y procedencia de evidencia sin inventar movimiento."""
+    from jersey_id import stitch_tracks_by_identity as _merge_by_id
+    return _merge_by_id(
+        filtered_tracks,
+        identities,
+        tracks_meta=tracks_meta,
+        min_confidence=min_confidence,
+        min_confirmed_frames=min_confirmed_frames,
+    )
 
 
 # ============================================================
@@ -1335,7 +1716,7 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      vballnet_stride, ball_conf, person_conf,
                      min_track_samples=15, yolo_half=False,
                      pose_stride=1, pose_mode=None, yolo_group_size=1,
-                     yolo_trt=False):
+                     yolo_trt=False, vballnet_pred_step=1):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1356,6 +1737,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["pose_stride"] = pose_stride
     if pose_mode == "yolo":
         p["pose_mode"] = "yolo"
+    if int(vballnet_pred_step) != 1:
+        p["vballnet_pred_step"] = int(vballnet_pred_step)
     return p
 
 
@@ -1934,7 +2317,10 @@ def _load_person_model_with_optional_trt(
 
 def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
                            t_rtmpose_s, t_post_s, yolo_calls=0,
-                           vball_calls=0, rtmpose_calls=0):
+                           vball_calls=0, rtmpose_calls=0,
+                           t_id_harvest_s=0.0,
+                           loop_wall_s=None,
+                           vballnet_counters=None):
     """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame)."""
     denom = max(1, int(frames_read))
     stages_ms = {
@@ -1942,9 +2328,10 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
         "yolo_track": float(t_yolo_s) * 1000.0,
         "vballnet": float(t_vball_s) * 1000.0,
         "rtmpose": float(t_rtmpose_s) * 1000.0,
+        "id_harvest": float(t_id_harvest_s) * 1000.0,
         "post_loop": float(t_post_s) * 1000.0,
     }
-    return {
+    summary = {
         "frames": int(frames_read),
         "ms_per_frame": {k: round(v / denom, 2) for k, v in stages_ms.items()},
         "total_ms": {k: round(v, 1) for k, v in stages_ms.items()},
@@ -1954,6 +2341,12 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
             "rtmpose": int(rtmpose_calls),
         },
     }
+    if loop_wall_s is not None:
+        summary["loop_wall_s"] = round(float(loop_wall_s), 3)
+        summary["loop_fps"] = round(int(frames_read) / max(float(loop_wall_s), 1e-6), 2)
+    if vballnet_counters is not None:
+        summary["vballnet_counters"] = dict(vballnet_counters)
+    return summary
 
 
 # ============================================================
@@ -1981,7 +2374,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         gcp_project=None,
         gcp_location="global",
         save_ocr_crops=False,
-        id_max_workers=8,
+        id_max_workers=12,
         id_stride=None,
         id_engine=None,
         roi_margin_m=2.0,
@@ -2002,10 +2395,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         annotate=True,
         fg_filter=True,
         yolo_half=False, yolo_group_size=1,
-        yolo_trt=False, trt_cache_dir=None):
+        yolo_trt=False, trt_cache_dir=None,
+        vballnet_pred_step=1):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if isinstance(vballnet_pred_step, bool) or int(vballnet_pred_step) not in (1, 3):
+        raise ValueError(
+            f"vballnet_pred_step inválido: {vballnet_pred_step!r} (válidos: 1 o 3)"
+        )
+    vballnet_pred_step = int(vballnet_pred_step)
     pose_stride = int(pose_stride)
     if pose_stride < 1:
         raise ValueError(f"pose_stride debe ser >= 1 (recibido: {pose_stride})")
@@ -2218,13 +2617,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _person_weights = _resolve_person_model(person_model_path, pose_mode)
     _person_model_label = Path(str(_person_weights)).stem
 
-    print(f"\n┌─ CLARA v0.8 ─────────────────────────────")
+    print("\n┌─ CLARA v0.8 ─────────────────────────────")
     print(f"│ Video: {Path(video_path).name}")
     print(f"│ {W}x{Hf} @ {fps:.1f}fps | {total_frames/fps/60:.2f} min")
     if calibrated:
         print(f"│ Cancha: {court_w}x{court_h}m {'[HALF]' if half_court else '[FULL]'}")
     else:
-        print(f"│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
+        print("│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
     print(f"│ Balón: {ball_detector}")
     _pose_banner = pose_mode
     if pose_mode == "yolo":
@@ -2239,7 +2638,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         )
     print(f"│ Pose:  {_pose_banner}")
     print(f"│ Stride: {stride}")
-    print(f"└──────────────────────────────────────────\n")
+    print("└──────────────────────────────────────────\n")
 
     # Reparto GPU integrada + CPU: detecta el acelerador (el que sea) y lo
     # usa para la inferencia; la CPU corre el resto del pipeline y los ops
@@ -2353,6 +2752,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 gcp_project=gcp_project,
                 gcp_location=gcp_location,
                 max_workers=id_max_workers,
+                fps=float(fps),
             )
             print(f"[•] Identificación de jersey: Vertex AI {identifier.model} "
                   f"(location={identifier.gcp_location} · "
@@ -2393,7 +2793,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     classes_to_track = [0] if (ball_detector != "yolo" or ball_model_path) else [0, 32]
 
     tracker_cfg = Path(__file__).parent / "bytetrack_clara.yaml"
-    tracker_arg = build_runtime_tracker_cfg(tracker_cfg, out, fps)
+    if identifier is not None:
+        _tracker_buffer_s = 0.75
+        _tracker_match_thresh = 0.75
+    else:
+        _tracker_buffer_s = 1.5
+        _tracker_match_thresh = None
+    tracker_arg = build_runtime_tracker_cfg(
+        tracker_cfg, out, fps,
+        buffer_s=_tracker_buffer_s,
+        match_thresh=_tracker_match_thresh,
+    )
+    try:
+        _eff_bt = (
+            yaml.safe_load(Path(tracker_arg).read_text(encoding="utf-8"))
+            if Path(tracker_arg).is_file() else {}
+        )
+    except Exception:
+        _eff_bt = {}
+    print(f"[ByteTrack] track_buffer={_eff_bt.get('track_buffer')} "
+          f"(buffer_s={_tracker_buffer_s} @ {fps:.1f}fps) · "
+          f"match_thresh={_eff_bt.get('match_thresh')} · "
+          f"mode={'ocr' if identifier is not None else 'default'}")
 
     # Optimización Fase 2: Cargar modelo de balón antes del loop para procesar en una sola pasada.
     ball_model = None
@@ -2405,24 +2826,80 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             except Exception as e:
                 print(f"⚠ Ball model no pudo usar '{yolo_device}' ({e}); usando CPU.")
 
-    # Fusión Fase 2: VballNet en tiempo real si no hay cache
+    # Fusión Fase 2: VballNet en tiempo real si no hay cache.
+    # Reusar SHA-256 de video y modelo dentro de la corrida (cache + proveniencia + predictor).
+    _video_sha256, _video_bytes = _hash_file_sha256_and_size(video_path)
+    _vball_model_sha256, _vball_model_bytes = (
+        _hash_file_sha256_and_size(vballnet_model)
+        if ball_detector == "vballnet" and vballnet_model is not None
+        else (None, None)
+    )
     vballnet_predictor = None
     vballnet_new_raw_dets = []
+    _vball_replayed_raw_dets = []
     vballnet_cached_dets = None
+    _vball_cache_hit = False
+    _vball_cache_model_meta = None
+    _vball_cache_eligible = None
+    _vball_cache_admitted = None
     if ball_detector == "vballnet":
+        _cached_entry = None
         if vballnet_cache:
-            vballnet_cached_dets = _load_vballnet_cache(video_path, vballnet_model,
-                                                        vballnet_threshold,
-                                                        vballnet_stride)
-        if vballnet_cached_dets is not None:
-            vballnet_cached_dets = deque(vballnet_cached_dets)
-            print(f"[VballNet] cache HIT: {len(vballnet_cached_dets)} detecciones "
-                  "— proyectando en el loop")
+            _cached_entry = _load_vballnet_cache(
+                video_path, vballnet_model,
+                vballnet_threshold, vballnet_stride,
+                pred_step=vballnet_pred_step,
+                return_meta=True,
+                video_sha256=_video_sha256, video_bytes=_video_bytes,
+                model_sha256=_vball_model_sha256, model_bytes=_vball_model_bytes,
+            )
+        if _cached_entry is not None:
+            _vball_cache_hit = True
+            if isinstance(_cached_entry, dict):
+                _raw_cached_list = _cached_entry.get("detections") or []
+                _vball_cache_model_meta = _cached_entry.get("model_meta")
+                _vball_cache_eligible = _cached_entry.get("eligible_frames")
+                _vball_cache_admitted = _cached_entry.get("admitted_frames")
+            else:
+                _raw_cached_list = list(_cached_entry)
+            vballnet_cached_dets = deque(sorted(_raw_cached_list, key=lambda d: int(d["frame"])))
+            print(
+                f"[VballNet] cache HIT: {len(vballnet_cached_dets)} detecciones "
+                f"(stride={vballnet_stride}, pred_step={vballnet_pred_step}, "
+                f"eligible={_vball_cache_eligible}) — proyectando en el loop (0 forwards)"
+            )
         else:
             from ball_vballnet import VballNetPredictor
-            vballnet_predictor = VballNetPredictor(vballnet_model,
-                                                   threshold=vballnet_threshold)
-            print(f"[VballNet] Iniciando predictor para fusión en tiempo real...")
+            if vballnet_pred_step != 1:
+                vballnet_predictor = VballNetPredictor(
+                    vballnet_model,
+                    threshold=vballnet_threshold,
+                    pred_step=vballnet_pred_step,
+                    input_stride=vballnet_stride,
+                    file_sha256=_vball_model_sha256,
+                    file_bytes=_vball_model_bytes,
+                )
+            else:
+                # Compatible con stubs de test antiguos cuyo __init__(self, model_path, threshold=0.5)
+                # no acepta parámetros nuevos; el VballNetPredictor real recibe todos los metadatos.
+                _vb_params = inspect.signature(VballNetPredictor.__init__).parameters
+                _vb_has_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _vb_params.values()
+                )
+                _vb_kw = {"threshold": vballnet_threshold}
+                if _vb_has_kw or "pred_step" in _vb_params:
+                    _vb_kw["pred_step"] = vballnet_pred_step
+                if _vb_has_kw or "input_stride" in _vb_params:
+                    _vb_kw["input_stride"] = vballnet_stride
+                if _vb_has_kw or "file_sha256" in _vb_params:
+                    _vb_kw["file_sha256"] = _vball_model_sha256
+                if _vb_has_kw or "file_bytes" in _vb_params:
+                    _vb_kw["file_bytes"] = _vball_model_bytes
+                vballnet_predictor = VballNetPredictor(vballnet_model, **_vb_kw)
+            print(
+                f"[VballNet] Iniciando predictor para fusión en tiempo real "
+                f"(stride={vballnet_stride}, pred_step={vballnet_pred_step})..."
+            )
 
     # ── Bloque `run`: RÉGIMEN DE PERCEPCIÓN (Isaac, 2026-07-12) ─────────────
     # Se construye AQUÍ, con todos los modelos ya cargados y ANTES del loop:
@@ -2438,8 +2915,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # original convive en disco, se registran ambos.
         _orig = (_vp.with_name(_vp.name.replace("_sdr", ""))
                  if "_sdr" in _vp.stem else None)
-        registro.fuente(_vp, video_original=(
-            _orig if (_orig is not None and _orig.exists()) else None))
+        registro.fuente(
+            _vp,
+            video_original=(_orig if (_orig is not None and _orig.exists()) else None),
+            source_sha256=_video_sha256,
+        )
         registro.resolucion(eff_imgsz)
 
         if _eff_yolo_trt:
@@ -2473,9 +2953,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                            if Path(tracker_arg).is_file() else None))
 
         if ball_detector == "vballnet":
-            registro.modelo("ball", nombre="VballNet",
-                            checkpoint=Path(str(vballnet_model)).name,
-                            checkpoint_sha256=sha256_archivo(vballnet_model))
+            registro.modelo(
+                "ball", nombre="VballNet",
+                checkpoint=Path(str(vballnet_model)).name,
+                checkpoint_sha256=(
+                    _vball_model_sha256
+                    if _vball_model_sha256 is not None
+                    else sha256_archivo(vballnet_model)
+                ),
+                pred_step=int(vballnet_pred_step),
+            )
         elif ball_detector == "yolo" and ball_model_path:
             registro.modelo("ball", nombre="YOLO (ball)",
                             checkpoint=Path(str(ball_model_path)).name,
@@ -2553,6 +3040,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t_yolo_s = 0.0
     _t_vball_s = 0.0
     _t_rtmpose_s = 0.0
+    _t_id_harvest_s = 0.0
     _frames_read = 0
     _yolo_calls = 0
     _vball_calls = 0
@@ -2578,7 +3066,46 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     def _run_vball_timed(img, fidx):
         _t0 = time.perf_counter()
         _det = vballnet_predictor.update(img, fidx)
-        return _det, (time.perf_counter() - _t0)
+        _dt = time.perf_counter() - _t0
+        if _det is None:
+            _dets = []
+        elif isinstance(_det, list):
+            _dets = _det
+        else:
+            _dets = [_det]
+        return _dets, _dt
+
+    _vball_flushed_holder = []
+
+    def _run_vball_flush_timed():
+        _t0 = time.perf_counter()
+        _flushed = vballnet_predictor.flush()
+        _vball_flushed_holder.append((list(_flushed or ()), time.perf_counter() - _t0))
+
+    homography_history = HomographyHistory(H_base) if (calibrated and track_court) else None
+
+    def _append_vball_detection(det, *, record_raw=True):
+        if record_raw:
+            vballnet_new_raw_dets.append(det)
+        else:
+            _vball_replayed_raw_dets.append(det)
+        if calibrated:
+            _h_det = (
+                homography_history.get(det["frame"])
+                if homography_history is not None else H
+            )
+            cx_m, cy_m = project(_h_det, det["x"], det["y"])
+            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+        else:
+            bx_m, by_m = None, None
+        ball_detections.append({
+            "frame": int(det["frame"]),
+            "img_x": float(det["x"]), "img_y": float(det["y"]),
+            "court_x": bx_m,
+            "court_y": by_m,
+            "conf": det["confidence"],
+            "area": det.get("area"), "peak": det.get("peak"),
+        })
 
     # ── Invariante de ByteTrack: frames CONSECUTIVOS ──────────────────────
     # El Kalman interno de ByteTrack asocia detecciones por IoU asumiendo que ve
@@ -2618,6 +3145,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _live_timing = _format_timing_summary(
                 _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
                 _t_rtmpose_s, 0.0, _yolo_calls, _vball_calls, _rtmpose_calls,
+                t_id_harvest_s=_t_id_harvest_s,
             )
             try:
                 (out / "progress.json").write_text(json.dumps({
@@ -2639,10 +3167,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                       flush=True)
 
     reader = AsyncFrameReader(video_path).start()
+    _flush_cb = (
+        _run_vball_flush_timed
+        if (vballnet_predictor is not None and hasattr(vballnet_predictor, "flush"))
+        else None
+    )
     inference = _ordered_inference(
         reader, total_frames, yolo_group_size, _run_yolo_timed,
         _run_vball_timed if vballnet_predictor is not None else None, vballnet_stride,
         prepare=_prepare_inference,
+        flush_ball=_flush_cb,
     )
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
@@ -2669,46 +3203,23 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                                   court_h, ppm)
                 if frame_idx % 2 == 0:
                     H = _court_tracker.update(frame_img)
+                if homography_history is not None:
+                    homography_history.record(frame_idx, H)
 
-            # 2. Fusión Fase 2: VballNet (si no hay cache)
+            # 2. Fusión Fase 2: VballNet (si no hay cache) — soporta 0, 1 o múltiples resultados
             if future_vball:
-                det, _dt_vball = future_vball.result()
+                dets_out, _dt_vball = future_vball.result()
                 _t_vball_s += _dt_vball
                 _vball_calls += 1
-                if det:
-                    vballnet_new_raw_dets.append(det)
-                    if calibrated:
-                        cx_m, cy_m = project(H, det["x"], det["y"])
-                        bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
-                    else:
-                        bx_m, by_m = None, None
-                    ball_detections.append({
-                        "frame": det["frame"],
-                        "img_x": float(det["x"]), "img_y": float(det["y"]),
-                        "court_x": bx_m,
-                        "court_y": by_m,
-                        "conf": det["confidence"],
-                        "area": det.get("area"), "peak": det.get("peak"),
-                    })
+                for det in dets_out:
+                    _append_vball_detection(det, record_raw=True)
 
-            # 3. Inyectar VballNet desde cache si existe (para proyectar con H actual)
+            # 3. Inyectar VballNet desde cache si existe (proyectando con la H de ese frame)
             if vballnet_cached_dets:
                 while vballnet_cached_dets and vballnet_cached_dets[0]["frame"] <= frame_idx:
                     d = vballnet_cached_dets.popleft()
                     if d["frame"] == frame_idx:
-                        if calibrated:
-                            cx_m, cy_m = project(H, d["x"], d["y"])
-                            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
-                        else:
-                            bx_m, by_m = None, None
-                        ball_detections.append({
-                            "frame": d["frame"],
-                            "img_x": float(d["x"]), "img_y": float(d["y"]),
-                            "court_x": bx_m,
-                            "court_y": by_m,
-                            "conf": d["confidence"],
-                            "area": d.get("area"), "peak": d.get("peak"),
-                        })
+                        _append_vball_detection(d, record_raw=False)
 
             # Solo recolectamos un sample para analitica cada `stride` frames
             if frame_idx % stride != 0:
@@ -2883,39 +3394,160 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
                 # ─── Cosecha de recortes de torso (cero OCR / cero impacto GPU) ───
                 if identifier and valid_persons:
-                    for tid, sample, bb in valid_persons:
-                        try:
-                            identifier.observe(
-                                tid, frame_img, bb,
-                                pose=sample.get("pose"),
-                                frame_idx=actual_frame,
-                            )
-                        except Exception as e:
-                            if samples_processed % 50 == 0:
-                                print(f"⚠ ID harvest error frame {actual_frame}: {e}")
+                    _t0_id_harvest = time.perf_counter()
+                    try:
+                        for tid, sample, bb in valid_persons:
+                            try:
+                                identifier.observe(
+                                    tid, frame_img, bb,
+                                    pose=sample.get("pose"),
+                                    frame_idx=actual_frame,
+                                )
+                            except Exception as e:
+                                if samples_processed % 50 == 0:
+                                    print(f"⚠ ID harvest error frame {actual_frame}: {e}")
+                    finally:
+                        _t_id_harvest_s += time.perf_counter() - _t0_id_harvest
 
             samples_processed += 1
             _publish_progress(_frames_read)
             if samples_processed % 200 == 0:
                 pct = actual_frame / total_frames * 100
                 print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
+        # Drenar cualquier resultado emitido por flush() en el mismo worker de balón
+        # ANTES de cerrar el timer del bucle, calcular el raw hash o persistir caché.
+        for _flushed_dets, _dt_flush in _vball_flushed_holder:
+            _t_vball_s += _dt_flush
+            for det in _flushed_dets:
+                _append_vball_detection(det, record_raw=True)
     finally:
         inference.close()
         reader.stop()
 
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
-    _vball_hash = None
-    if vballnet_predictor is not None and not vballnet_cache:
-        # Verificar también la señal original, antes del filtro físico y del Kalman.
+
+    # Contadores exactos de VballNet (separados de timing["calls"] por compatibilidad)
+    if ball_detector == "vballnet":
+        _vball_admitted_frames = (
+            int(getattr(vballnet_predictor, "admitted_frames", _vball_calls))
+            if vballnet_predictor is not None
+            else (
+                int(_vball_cache_admitted)
+                if _vball_cache_admitted is not None
+                else len(range(0, _frames_read, max(1, int(vballnet_stride))))
+            )
+        )
+        _vball_executed_forwards = (
+            0
+            if _vball_cache_hit
+            else int(getattr(vballnet_predictor, "forward_calls", _vball_calls))
+        )
+        _vball_eligible_frames = (
+            int(getattr(vballnet_predictor, "eligible_frames", max(0, _vball_admitted_frames - 8)))
+            if vballnet_predictor is not None
+            else (
+                int(_vball_cache_eligible)
+                if _vball_cache_eligible is not None
+                else max(0, _vball_admitted_frames - 8)
+            )
+        )
+        _vball_raw_for_hash = (
+            _vball_replayed_raw_dets if _vball_cache_hit else vballnet_new_raw_dets
+        )
+        _vball_distinct_real_dets = (
+            int(getattr(
+                vballnet_predictor,
+                "distinct_detections",
+                len({int(d["frame"]) for d in vballnet_new_raw_dets}),
+            ))
+            if vballnet_predictor is not None
+            else len({int(d["frame"]) for d in _vball_replayed_raw_dets})
+        )
         _vball_hash = hashlib.sha256(json.dumps(
-            vballnet_new_raw_dets, sort_keys=True, separators=(",", ":")
+            _vball_raw_for_hash, sort_keys=True, separators=(",", ":")
         ).encode()).hexdigest()
+    else:
+        _vball_admitted_frames = 0
+        _vball_executed_forwards = 0
+        _vball_eligible_frames = None
+        _vball_distinct_real_dets = 0
+        _vball_hash = None
+
+    # Metadatos estructurados del modelo VballNet (sin abrir sesión extra en cache HIT)
+    _vball_meta_block = None
+    if ball_detector == "vballnet":
+        _vb_raw_meta = {}
+        _vb_providers = []
+        if vballnet_predictor is not None:
+            if hasattr(vballnet_predictor, "model_metadata"):
+                _vb_raw_meta = dict(vballnet_predictor.model_metadata())
+                _vb_providers = list(_vb_raw_meta.get("providers") or [])
+            else:
+                _vb_sess = getattr(vballnet_predictor, "session", None)
+                if _vb_sess is not None:
+                    if hasattr(_vb_sess, "get_providers"):
+                        _vb_providers = list(_vb_sess.get_providers())
+                    if hasattr(_vb_sess, "get_inputs"):
+                        _ins = list(_vb_sess.get_inputs() or ())
+                        if _ins:
+                            _vb_raw_meta["input_name"] = getattr(_ins[0], "name", None)
+                            _vb_raw_meta["input_shape"] = list(getattr(_ins[0], "shape", ()) or ()) or None
+                            _vb_raw_meta["input_dtype"] = getattr(_ins[0], "type", None)
+                    if hasattr(_vb_sess, "get_outputs"):
+                        _outs = list(_vb_sess.get_outputs() or ())
+                        if _outs:
+                            _vb_raw_meta["output_name"] = getattr(_outs[0], "name", None)
+                            _vb_raw_meta["output_shape"] = list(getattr(_outs[0], "shape", ()) or ()) or None
+                            _vb_raw_meta["output_dtype"] = getattr(_outs[0], "type", None)
+        elif _vball_cache_hit and isinstance(_vball_cache_model_meta, dict):
+            _vb_raw_meta = dict(_vball_cache_model_meta)
+            _vb_providers = []  # En cache HIT no se abrió sesión de inferencia
+        _vball_meta_block = {
+            "model_name": Path(str(vballnet_model)).name,
+            "model_sha256": _vball_model_sha256,
+            "model_bytes": _vball_model_bytes,
+            "contract": _vb_raw_meta.get("contract"),
+            "contract_verified_by": _vb_raw_meta.get("verified_by"),
+            "input_name": _vb_raw_meta.get("input_name"),
+            "input_shape": _vb_raw_meta.get("input_shape"),
+            "input_dtype": _vb_raw_meta.get("input_dtype"),
+            "output_name": _vb_raw_meta.get("output_name"),
+            "output_shape": _vb_raw_meta.get("output_shape"),
+            "output_dtype": _vb_raw_meta.get("output_dtype"),
+            "has_radius_maps": _vb_raw_meta.get("has_radius_maps"),
+            "pred_step": int(vballnet_pred_step),
+            "input_stride": int(vballnet_stride),
+            "threshold": float(vballnet_threshold),
+            "preproc_decoder_version": (
+                _vb_raw_meta.get("preproc_decoder_version")
+                or _get_vballnet_preproc_version()
+            ),
+            "cache_enabled": bool(vballnet_cache),
+            "cache_hit": bool(_vball_cache_hit),
+            "providers": _vb_providers,
+            "raw_sha256": _vball_hash,
+        }
+
     # Una corrida interrumpida nunca debe dejar un caché parcial para la siguiente.
-    if vballnet_new_raw_dets and vballnet_cache:
-        if _save_vballnet_cache(video_path, vballnet_model,
-                                vballnet_threshold, vballnet_stride,
-                                vballnet_new_raw_dets):
+    if (vballnet_predictor is not None and vballnet_cache
+            and _frames_read == total_frames):
+        _cache_meta_to_save = (
+            vballnet_predictor.model_metadata()
+            if hasattr(vballnet_predictor, "model_metadata")
+            else _vball_meta_block
+        )
+        if _save_vballnet_cache(
+            video_path, vballnet_model,
+            vballnet_threshold, vballnet_stride,
+            vballnet_new_raw_dets,
+            pred_step=vballnet_pred_step,
+            model_meta=_cache_meta_to_save,
+            eligible_frames=_vball_eligible_frames,
+            admitted_frames=_vball_admitted_frames,
+            video_sha256=_video_sha256, video_bytes=_video_bytes,
+            model_sha256=_vball_model_sha256, model_bytes=_vball_model_bytes,
+        ):
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
     # ─── Prior FÍSICO de píxeles (gate de outliers) ANTES del Kalman ───
@@ -2924,35 +3556,54 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # SUAVIZAR, integraría como ruido. interpolate_gaps NO se usa aquí: el relleno
     # de huecos cortos ya lo hace el Kalman (filter_ball_detections) — no duplicar.
     # Activo por defecto (prompt de física, "prior activo hoy"); --no-ball-gate apaga.
+    _ball_raw_count = len(ball_detections)
+    _ball_raw_unique_frames = len({int(d["frame"]) for d in ball_detections})
+    _ball_gate_enabled = bool(ball_physics_gate)
+    _ball_gate_discarded = 0
     if ball_detections and ball_physics_gate:
         from ball_trajectory_physics import gate_outliers
         ball_detections.sort(key=lambda d: d["frame"])
         _pts = np.array([[d["img_x"], d["img_y"]] for d in ball_detections], float)
         _keep = gate_outliers(_pts)
         _ndrop = int((~_keep).sum())
+        _ball_gate_discarded = _ndrop
         if _ndrop:
             rejected_counts["ball_physics_outlier"] = _ndrop
             ball_detections = [d for d, k in zip(ball_detections, _keep) if k]
             print(f"[•] Prior físico de balón: {_ndrop} outliers descartados "
                   f"(gate cinemático drag+Magnus).")
+    _ball_after_gate_count = len(ball_detections)
 
     # ─── Filtrado de tracks del balón (Kalman) ───
     if ball_detections:
         from ball_tracker import filter_ball_detections
         print(f"[•] Optimizando trayectoria del balón ({len(ball_detections)} pts crudos)...")
         ball_detections = filter_ball_detections(ball_detections, fps=fps)
-        
-        # Proyectar las posiciones interpoladas/suavizadas a coordenadas de cancha
+
+        # Proyectar las posiciones interpoladas/suavizadas usando la H de CADA frame
+        # cuando --track-court está activo (nunca proyectar toda la corrida con la H final).
         for d in ball_detections:
             # Reproyectar TODOS a coords de cancha para suavidad (incluye interpolados;
             # el flag is_interpolated se conserva aguas abajo — ver F7).
             if calibrated:
-                cx_m, cy_m = project(H, d["img_x"], d["img_y"])
+                _h_f = (
+                    homography_history.get(d["frame"])
+                    if homography_history is not None else H
+                )
+                cx_m, cy_m = project(_h_f, d["img_x"], d["img_y"])
                 d["court_x"] = float(cx_m) / ppm
                 d["court_y"] = float(cy_m) / ppm
             else:
                 d["court_x"] = None
                 d["court_y"] = None
+    _ball_post_kalman_real_frames = len({
+        int(d["frame"]) for d in ball_detections
+        if not d.get("is_interpolated", False)
+    })
+    _ball_post_kalman_interp_frames = len({
+        int(d["frame"]) for d in ball_detections
+        if d.get("is_interpolated", False)
+    })
 
     # ─── Track stitching: cose tracks fragmentados ───
     # ByteTrack parte una jugadora en varios IDs cuando hay oclusion.
@@ -2974,20 +3625,36 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit_embedder:
         from vit_processor import aggregate_track_embeddings
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
-    _stitch_net_y = None
-    if calibrated and not half_court and court_h:
-        _stitch_net_y = (
-            float(net_y)
-            if (net_y is not None and 0.0 < float(net_y) < float(court_h))
-            else float(court_h) / 2.0
+    _stitch_net_y = _effective_net_y(court_h, net_y, half_court) if calibrated else None
+    _pre_ocr_stitch_stats = None
+    if identifier is not None:
+        from jersey_id import DEFAULT_STITCH_MIN_COLOR_SIM
+        _pre_ocr_stitch_stats = {}
+        raw_tracks = stitch_tracks(
+            raw_tracks, fps,
+            max_gap_s=0.8, max_jump_m=6.0,
+            base_jump_m=0.6, max_speed_mps=4.0,
+            track_embeddings=track_emb_pre or None,
+            aliases=stitch_aliases,
+            max_jump_px=(0.25 * W if not calibrated else None),
+            half_court=half_court,
+            net_y=_stitch_net_y,
+            color_descriptor_fn=identifier.compute_fragment_endpoint_color,
+            min_color_sim=DEFAULT_STITCH_MIN_COLOR_SIM,
+            stitch_stats=_pre_ocr_stitch_stats,
         )
-    raw_tracks = stitch_tracks(raw_tracks, fps,
-                               max_gap_s=8.0, max_jump_m=6.0,
-                               track_embeddings=track_emb_pre or None,
-                               aliases=stitch_aliases,
-                               max_jump_px=(0.25 * W if not calibrated else None),
-                               half_court=half_court,
-                               net_y=_stitch_net_y)
+        print(f"[•] Stitch pre-OCR conservador: max_gap_s=0.8 · base_jump_m=0.6 · "
+              f"max_speed_mps=4.0 · color_gate(ok={_pre_ocr_stitch_stats.get('color_accepted', 0)}, "
+              f"rej={_pre_ocr_stitch_stats.get('color_rejected', 0)}, "
+              f"unk={_pre_ocr_stitch_stats.get('color_unknown', 0)})")
+    else:
+        raw_tracks = stitch_tracks(raw_tracks, fps,
+                                   max_gap_s=8.0, max_jump_m=6.0,
+                                   track_embeddings=track_emb_pre or None,
+                                   aliases=stitch_aliases,
+                                   max_jump_px=(0.25 * W if not calibrated else None),
+                                   half_court=half_court,
+                                   net_y=_stitch_net_y)
     n_stitched = n_tracks_before_stitch - len(raw_tracks)
 
     # Equipo por apariencia (rama "color" del gate): SigLIP → UMAP → KMeans
@@ -3050,8 +3717,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Identidades por jersey (post-stitch + filtrado, Vertex AI Helium) ───
     # Fusiona los candidatos cosechados de todos los fragmentos cosidos vía
-    # stitch_aliases, selecciona hasta 12 recortes diversos en el tiempo y
-    # resuelve conflictos de solapamiento por lado (A/B) y stitch candidates.
+    # stitch_aliases, intersecta con frames retenidos, resuelve conflictos por
+    # alcance confiable y une fragmentos no solapados con identidad confirmada
+    # sin inventar movimiento entre segmentos.
+    physical_filtered = dict(filtered)
+    segments_by_tid = {
+        tid: [sorted(ss, key=lambda s: s["frame"])]
+        for tid, ss in filtered.items()
+    }
+    segment_ranges_by_tid = {
+        tid: [[int(segs[0][0]["frame"]), int(segs[0][-1]["frame"])]]
+        for tid, segs in segments_by_tid.items()
+        if segs and segs[0]
+    }
+    source_tids_by_tid = {tid: [tid] for tid in filtered}
+    identity_merge_aliases = {}
     identities = {}
     ocr_stitch_candidates = []
     if identifier is not None:
@@ -3059,11 +3739,29 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         for tid, samples in filtered.items():
             if calibrated:
                 _ys = np.array([s["court_y"] for s in samples])
-                _side = "A" if half_court or np.median(_ys) <= court_h / 2 else "B"
+                _side = (
+                    "A"
+                    if (half_court or _stitch_net_y is None or float(np.median(_ys)) <= _stitch_net_y)
+                    else "B"
+                )
+                _scope = f"side:{_side}"
+                _scope_stable = True
+                _team_lbl = teams.get(tid) if team_sep >= 0.15 else None
             else:
                 _side = None
+                _team_lbl = teams.get(tid) if team_sep >= 0.15 else None
+                if _team_lbl is not None and str(_team_lbl).strip():
+                    _scope = f"team:{str(_team_lbl).strip()}"
+                    _scope_stable = True
+                else:
+                    _scope = None
+                    _scope_stable = False
             _tracks_meta[tid] = {
                 "side": _side,
+                "team": _team_lbl,
+                "team_sep": float(team_sep),
+                "identity_scope": _scope,
+                "scope_stable": _scope_stable,
                 "frames": {int(s["frame"]) for s in samples},
             }
         try:
@@ -3076,15 +3774,84 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
             _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
             _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
-            print(f"[•] OCR Vertex AI ({identifier.model}): {_n_named}/{len(identities)} "
-                  f"tracks identificados, {_n_mixed} mezclados, "
-                  f"{len(ocr_stitch_candidates)} stitch candidates")
+            print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
+                  f"{_n_named}/{len(identities)} tracks identificados, {_n_mixed} mezclados, "
+                  f"{len(ocr_stitch_candidates)} stitch candidates pre-merge")
         except Exception as e:
             print(f"⚠ OCR Vertex AI falló ({e}). Continúo sin identidades.")
             identities = {}
             ocr_stitch_candidates = []
         finally:
             identifier.close()
+
+        # Post-OCR identity merging (determinista, sin inventar movimiento).
+        if identities and filtered:
+            from jersey_id import find_stitch_candidates as _find_ocr_stitch_cands
+            id_merge = stitch_tracks_by_identity(
+                filtered, identities, tracks_meta=_tracks_meta
+            )
+            filtered = id_merge["tracks"]
+            segments_by_tid = id_merge["segments"]
+            segment_ranges_by_tid = id_merge["segment_ranges"]
+            identities = id_merge["identities"]
+            identity_merge_aliases = id_merge["aliases"]
+            source_tids_by_tid = id_merge["source_tids"]
+
+            # Recomputar embeddings y equipos para IDs canónicos tras fusión.
+            if identity_merge_aliases:
+                if track_emb:
+                    _new_track_emb = {}
+                    for canon_tid, src_ids in source_tids_by_tid.items():
+                        vecs = []
+                        ws = []
+                        for st in src_ids:
+                            v = track_emb.get(st)
+                            if v is not None:
+                                vecs.append(np.asarray(v, dtype=np.float32))
+                                ws.append(float(max(1, len(physical_filtered.get(st, ())))))
+                        if vecs:
+                            comb = sum(v * w for v, w in zip(vecs, ws))
+                            norm = float(np.linalg.norm(comb))
+                            if norm >= 1e-6:
+                                _new_track_emb[canon_tid] = (comb / norm).astype(np.float32)
+                    track_emb = _new_track_emb
+                if teams:
+                    _new_teams = {}
+                    for canon_tid, src_ids in source_tids_by_tid.items():
+                        for st in src_ids:
+                            if st in teams:
+                                _new_teams[canon_tid] = teams[st]
+                                break
+                    teams = _new_teams
+
+            # Recomputar sugerencias solo sobre pares no fusionados usando IDs finales.
+            _post_merge_meta = {}
+            for canon_tid, samples in filtered.items():
+                id_d = identities.get(canon_tid) or {}
+                if calibrated:
+                    _ys = np.array([s["court_y"] for s in samples])
+                    _side = (
+                        "A"
+                        if (half_court or _stitch_net_y is None or float(np.median(_ys)) <= _stitch_net_y)
+                        else "B"
+                    )
+                else:
+                    _side = None
+                _post_merge_meta[canon_tid] = {
+                    "side": _side,
+                    "team": (teams.get(canon_tid) if team_sep >= 0.15 else None),
+                    "team_sep": float(team_sep),
+                    "identity_scope": id_d.get("identity_scope"),
+                    "scope_stable": bool(id_d.get("scope_stable", False)),
+                    "frames": {int(s["frame"]) for s in samples},
+                }
+            ocr_stitch_candidates = _find_ocr_stitch_cands(
+                identities, _post_merge_meta, fps=float(fps)
+            )
+            if identity_merge_aliases:
+                print(f"[•] Stitch por identidad OCR: {len(physical_filtered)} → {len(filtered)} "
+                      f"tracks ({len(identity_merge_aliases)} fragmentos unidos, "
+                      f"{len(ocr_stitch_candidates)} sugerencias restantes)")
 
     # ─── Filtrado de balón: en PÍXELES contra el polígono de cancha ───
     # El balón vuela encima del piso; proyectarlo por la homografía del piso
@@ -3146,7 +3913,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # interpolados van marcados (interp=True) y NO cuentan para el recall ni el
     # score — esto sólo densifica la trayectoria para zonas/tempo/visualización.
     ball_trajectory_dense, recon_summary = reconstruct_trajectory(
-        ball_clean, fps, H, ppm, frame_w=W)
+        ball_clean, fps, H, ppm, frame_w=W,
+        H_for_frame=(homography_history.get if homography_history is not None else None),
+    )
 
     # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
     rallies, play_summary = segment_rallies(
@@ -3158,6 +3927,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # (RULESET, no geometría). NO sale de half_court: un 3v3 en media cancha con
     # ambas triadas en cuadro espera 6, no 3. Default (2 × 6) = 12 (retrocompat).
     expected_tracks = max(1, int(sides_in_frame) * int(players_per_side))
+    physical_score, physical_score_breakdown = compute_quality_score(
+        physical_filtered, zone_visits, ball_frames_oncourt, rejected_counts,
+        samples_processed, expected_tracks, half_court,
+        ball_frames_evaluated=ball_frames_evaluated,
+    )
     score, score_breakdown = compute_quality_score(
         filtered, zone_visits, ball_frames_oncourt, rejected_counts,
         samples_processed, expected_tracks, half_court,
@@ -3228,8 +4002,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 yolo_group_size=yolo_group_size,
                 pose_stride=(pose_stride if pose_enabled else 1),
                 pose_mode=pose_mode,
-                yolo_trt=_eff_yolo_trt)),
+                yolo_trt=_eff_yolo_trt,
+                vballnet_pred_step=vballnet_pred_step)),
         "video": Path(video_path).name,
+        "total_frames": int(total_frames),
         "duration_s": round(total_frames / fps, 1),
         "duration_min": round(total_frames / fps / 60, 2),
         # fps y ppm explícitos: los post-procesadores (touch_machine) los
@@ -3238,6 +4014,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "fps": round(float(fps), 3),
         "frame_size_px": [int(W), int(Hf)],
         "calibrated": calibrated,
+        "track_court": bool(track_court),
+        "annotate": bool(annotate),
         "pixels_per_meter": ppm,
         "stride": stride,
         "samples_processed": samples_processed,
@@ -3254,6 +4032,29 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "sides_in_frame": sides_in_frame,
         "expected_tracks": expected_tracks,
         "ball_detector": ball_detector,
+        "vballnet": _vball_meta_block,
+        "ball_metrics": {
+            "raw_detections": int(_ball_raw_count),
+            "raw_unique_frames": int(_ball_raw_unique_frames),
+            "physics_gate_enabled": bool(_ball_gate_enabled),
+            "after_physics_gate": int(_ball_after_gate_count),
+            "physics_gate_discarded": int(_ball_gate_discarded),
+            "post_kalman_real_frames": int(_ball_post_kalman_real_frames),
+            "post_kalman_interpolated_frames": int(_ball_post_kalman_interp_frames),
+            "final_real_unique_frames": int(ball_frames_oncourt),
+            "final_interpolated_unique_frames": int(ball_interpolated_frames),
+            "vballnet_input_updates": (int(_vball_calls) if ball_detector == "vballnet" else 0),
+            "vballnet_executed_forwards": int(_vball_executed_forwards),
+            "vballnet_eligible_frames": _vball_eligible_frames,
+            "vballnet_distinct_real_detections": int(_vball_distinct_real_dets),
+            "vballnet_cache_hit": bool(_vball_cache_hit),
+            "moving_camera_homography_corrected": bool(calibrated and track_court),
+            "homography_snapshots": (
+                homography_history.snapshot_count
+                if homography_history is not None
+                else (1 if calibrated else 0)
+            ),
+        },
         "yolo_half": _eff_yolo_half,
         "yolo_trt": _eff_yolo_trt,
         "pose_mode": pose_mode,
@@ -3262,10 +4063,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "id_model": (identifier.model if identifier else None),
         "id_engine": (identifier.model if identifier else None),
         "id_engines_active": (identifier.engines if identifier else None),
+        "id_max_workers": (identifier.max_workers if identifier else None),
+        "ocr_resolve_stats": (dict(identifier.last_resolve_stats) if identifier else None),
         "ocr_stitch_candidates": ocr_stitch_candidates,
         "raw_tracks": n_tracks_before_stitch,
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
+        "tracks_before_identity_merge": len(physical_filtered),
+        "identity_merges": len(identity_merge_aliases),
+        "identity_merge_aliases": {str(k): int(v) for k, v in identity_merge_aliases.items()},
+        "pre_ocr_stitch_color_stats": _pre_ocr_stitch_stats,
         "filtered_tracks": len(filtered),
         "min_track_samples": min_track_samples,
         # Bloque `regime` (R1): escala efectiva del tracking en ESTA corrida.
@@ -3292,6 +4099,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "ball_filter": ball_filter_mode,
         "quality_score": score,
         "quality_breakdown": score_breakdown,
+        "physical_quality_score": physical_score,
+        "physical_quality_breakdown": physical_score_breakdown,
         "play_summary": play_summary,
         "rallies": rallies,
         # Legacy: trayectoria en coords de cancha de las detecciones reales.
@@ -3324,7 +4133,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         metrics["pose_stride"] = pose_stride
 
     for tid, samples in filtered.items():
-        t_span = (samples[-1]["frame"] - samples[0]["frame"]) / fps
+        segs = segments_by_tid.get(tid) or [samples]
+        observed_dur_s = sum(
+            (seg[-1]["frame"] - seg[0]["frame"]) / fps
+            for seg in segs if seg
+        )
+        overall_span_s = (samples[-1]["frame"] - samples[0]["frame"]) / fps
+        seg_ranges = segment_ranges_by_tid.get(
+            tid, [[int(samples[0]["frame"]), int(samples[-1]["frame"])]]
+        )
+        src_tids = source_tids_by_tid.get(tid, [tid])
         img_pts = [((s["bbox"][0] + s["bbox"][2]) / 2.0, s["bbox"][3])
                    for s in samples if s.get("bbox")]
         avg_img_pos = ([round(float(np.mean([p[0] for p in img_pts])), 1),
@@ -3333,9 +4151,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if calibrated:
             xs = np.array([s["court_x"] for s in samples])
             ys = np.array([s["court_y"] for s in samples])
-            _raw_dist = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+            # Sumar distancia estrictamente dentro de cada segmento físico
+            # (nunca añadir saltos rectos a través de huecos entre segmentos).
+            _raw_dist = 0.0
+            for seg in segs:
+                if len(seg) >= 2:
+                    _sxs = np.array([s["court_x"] for s in seg], dtype=np.float64)
+                    _sys = np.array([s["court_y"] for s in seg], dtype=np.float64)
+                    _raw_dist += float(np.sum(np.hypot(np.diff(_sxs), np.diff(_sys))))
             dist_m = round(_raw_dist, 1)
-            speed = round(_raw_dist / t_span, 2) if t_span > 0 else None
+            speed = round(_raw_dist / observed_dur_s, 2) if observed_dur_s > 0 else None
             zones = defaultdict(int)
             for s in samples:
                 z = zone_for_court_pos(s["court_x"], s["court_y"],
@@ -3350,7 +4175,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             zone_profile = ({z: round(c / ztot * 100) for z, c in
                              sorted(zones.items(), key=lambda x: -x[1])}
                             if ztot else {})
-            side = "A" if half_court or np.median(ys) <= court_h / 2 else "B"
+            side = (
+                "A"
+                if (half_court or _stitch_net_y is None or float(np.median(ys)) <= _stitch_net_y)
+                else "B"
+            )
             avg_court_pos = [round(float(xs.mean()), 2),
                              round(float(ys.mean()), 2)]
         else:
@@ -3370,12 +4199,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # del dict (falla parcial), cae a la geometría en vez de team=None.
         team = (teams.get(tid) or side) if team_sep >= 0.15 else side
         emb = track_emb.get(tid)
-        # Fiabilidad del track: distingue una jugadora bien seguida de un
-        # fragmento corto (normalizado por duración y tasa de muestreo).
-        reliability = _track_reliability(len(samples), t_span, fps, stride)
+        # Fiabilidad del track: usa duración observada (no overall_span_s con huecos).
+        reliability = _track_reliability(len(samples), observed_dur_s, fps, stride)
         metrics["tracks"].append({
             "id": tid, "samples": len(samples),
-            "seconds_tracked": round(t_span, 1),
+            "seconds_tracked": round(observed_dur_s, 1),
+            "overall_span_s": round(overall_span_s, 1),
+            "segments": seg_ranges,
+            "source_track_ids": src_tids,
             "reliability": reliability,
             "distance_m": dist_m,
             "avg_speed_m_per_s": speed,
@@ -3466,12 +4297,26 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                               out / "pose_sample.png")
 
     _compact_scouting = sum(len(ss) for ss in filtered.values()) > 50_000
+    _vball_timing_counters = (
+        {
+            "input_updates": int(_vball_calls),
+            "executed_forwards": int(_vball_executed_forwards),
+            "eligible_frames": _vball_eligible_frames,
+            "distinct_real_detections": int(_vball_distinct_real_dets),
+            "cache_hit": bool(_vball_cache_hit),
+        }
+        if ball_detector == "vballnet"
+        else None
+    )
 
     def _write_scouting_json():
         metrics["timing"] = _format_timing_summary(
             _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
             time.perf_counter() - _t0_post,
             _yolo_calls, _vball_calls, _rtmpose_calls,
+            t_id_harvest_s=_t_id_harvest_s,
+            loop_wall_s=_loop_s,
+            vballnet_counters=_vball_timing_counters,
         )
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             if _compact_scouting:
@@ -3529,6 +4374,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
         time.perf_counter() - _t0_post,
         _yolo_calls, _vball_calls, _rtmpose_calls,
+        t_id_harvest_s=_t_id_harvest_s,
+        loop_wall_s=_loop_s,
+        vballnet_counters=_vball_timing_counters,
     )
     if (birdseye or annotate) and not _compact_scouting:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
@@ -3560,6 +4408,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "vballnet_providers": vball_session.get_providers() if vball_session else [],
             "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
             "vballnet_raw_sha256": _vball_hash,
+            "vballnet_pred_step": (int(vballnet_pred_step) if ball_detector == "vballnet" else None),
+            "vballnet_cache_hit": (bool(_vball_cache_hit) if ball_detector == "vballnet" else False),
+            "vballnet_executed_forwards": (int(_vball_executed_forwards) if ball_detector == "vballnet" else 0),
             "timing_ms_per_frame": metrics["timing"]["ms_per_frame"],
             "timing": metrics["timing"],
         }))
@@ -3571,7 +4422,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                      "REGULAR" if score >= 40 else
                      "BAJO — interpreta con cuidado")
 
-    print(f"\n┌─ Resultado ────────────────────────────")
+    print("\n┌─ Resultado ────────────────────────────")
     print(f"│ Tracks limpios: {len(filtered)} "
           f"(de {n_tracks_before_stitch} crudos → {len(raw_tracks)} tras cosido)")
     if n_stitched > 0:
@@ -3592,7 +4443,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _pose_res_suffix = f" ({_yolo_name})" if pose_mode == "yolo" else ""
         print(f"│ Pose: {len(pose_stats)} tracks con keypoints{_pose_res_suffix}")
     else:
-        print(f"│ Pose: deshabilitado")
+        print("│ Pose: deshabilitado")
     if identifier:
         named = [t for t in metrics["tracks"] if (t.get("identity") or {}).get("number")]
         print(f"│ Jersey: {len(named)}/{len(metrics['tracks'])} tracks "
@@ -3611,12 +4462,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
           f"yolo_track={_mpf['yolo_track']:.2f} · "
           f"vballnet={_mpf['vballnet']:.2f} · "
           f"rtmpose={_mpf['rtmpose']:.2f} · "
+          f"id_harvest={_mpf['id_harvest']:.2f} · "
           f"post_loop={_mpf['post_loop']:.2f}")
-    print(f"│")
+    print("│")
+    if identity_merge_aliases:
+        print(f"│ ★ CALIDAD FÍSICA (pre-fusión OCR): {physical_score}/100")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
     for k, v in score_breakdown.items():
         print(f"│   {k}: {v}")
-    print(f"└────────────────────────────────────────")
+    print("└────────────────────────────────────────")
     return metrics
 
 
@@ -5011,7 +5865,6 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                              (sx1 - card_pad, by_cur - int(round(8 * ui))),
                              DIVIDER, 1, cv2.LINE_AA)
                 front_cnt = sum(zone_counts.get(f"{prefix}{z}", 0) for z in (4, 3, 2))
-                back_cnt = sum(zone_counts.get(f"{prefix}{z}", 0) for z in (5, 6, 1))
                 if s_tot > 0:
                     fp = int(round(100.0 * front_cnt / s_tot))
                     bp = 100 - fp
@@ -5472,6 +6325,10 @@ if __name__ == "__main__":
                    help="Submuestreo del buffer de VballNet (1=todos los frames). "
                         "Subir a 2-3 reduce RAM e inferencias en clips largos a "
                         "costa de recall.")
+    p.add_argument("--vballnet-pred-step", type=int, choices=[1, 3], default=1,
+                   help="Paso de predicción temporal de VballNet (1=ventana por "
+                        "frame, 3=avance de 3 frames decodificando slots 3,4,5; "
+                        "default 1).")
     p.add_argument("--vballnet-threshold", type=float, default=0.5,
                    help="Umbral del heatmap de VballNet (0-1, default 0.5). "
                         "BAJARLO (p.ej. 0.3) sube recall a costa de precisión — "
@@ -5516,9 +6373,10 @@ if __name__ == "__main__":
     p.add_argument("--save-ocr-crops", action="store_true",
                    help="Guarda los PNG individuales seleccionados por track en "
                         "<out_dir>/ocr_crops/ para auditoría y src/ocr_review_ui.py.")
-    p.add_argument("--id-max-workers", type=int, default=8,
+    p.add_argument("--id-max-workers", type=int, default=12,
                    help="Workers concurrentes hacia Vertex AI para --identify "
-                        "(default: 8).")
+                        "(default: 12; en lucia_pipeline.py pasa --id-max-workers 12 "
+                        "explícitamente si quieres igualar este valor).")
     # Flags legados deprecados (ocultos en --help; emiten aviso si se invocan).
     p.add_argument("--id-engine", default=None, help=argparse.SUPPRESS)
     p.add_argument("--id-stride", type=int, default=None, help=argparse.SUPPRESS)
@@ -5691,6 +6549,7 @@ if __name__ == "__main__":
             vballnet_stride=a.vballnet_stride,
             vballnet_threshold=a.vballnet_threshold,
             vballnet_cache=not a.no_vballnet_cache,
+            vballnet_pred_step=a.vballnet_pred_step,
             pose_mode=a.pose,
             pose_quality=a.pose_mode,
             pose_stride=a.pose_stride,

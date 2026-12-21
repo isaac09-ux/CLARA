@@ -1,6 +1,10 @@
 # ByteTrack cubre oclusiones breves en la red. Conservar una predicción
 # durante 10 s permite que otra jugadora herede el ID al cruzarse.
 # Para oclusiones largas, stitch_tracks evalúa si puede unir los fragmentos.
+# Nota runtime (--identify activo): clara.py aplica override en tiempo de
+# ejecución vía build_runtime_tracker_cfg() con buffer_s=0.75 y match_thresh=0.75
+# (45 frames y 0.75 a 60 fps) para reducir swaps antes del OCR; sin OCR se
+# conservan estos defaults (buffer_s=1.5 -> 90 frames a 60 fps, match_thresh=0.80).
 
 tracker_type: bytetrack
 track_high_thresh: 0.30    # Confianza mínima para la primera asociación.

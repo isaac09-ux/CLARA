@@ -3,19 +3,26 @@
 Architecture (clean rewrite, zero legacy local OCR):
   1. Zero-GPU-impact harvesting during tracking (`observe`):
      - No OCR or network calls run inside the YOLO26x-pose + VballNet loop.
+     - Per-raw-ID frame-interval gating (`fps`, `min_harvest_interval_s`) skips
+       ineligible frames before reading pixels, pose, quality, or disk I/O.
      - Uses COCO-17 pose keypoints (shoulders 5/6, hips 11/12, elbows 7/8,
        wrists 9/10, nose 0) to extract tight and wide-margin torso crops.
      - Privacy rule: when nose (index 0) is visible, top crop boundary is
        strictly below the nose for BOTH tight and wide variants (no faces).
      - Quality filters: rejects collapsed side profiles, arm occlusions
        crossing the inner chest/back box, and heavy motion blur (Laplacian).
-     - Encodes individual lossless PNGs (clean Lanczos upscale min_side>=224,
-       max 4x; no mosaics, no GAN super-resolution).
+     - Spills only privacy-filtered tight & wide native BGR crops as
+       uncompressed numeric `.npy` files (`allow_pickle=False`); PNG
+       preparation and Lanczos resizing are deferred until `resolve()`.
      - Keeps up to ~24 temporally spread candidates per raw track fragment.
-  2. Post-stitch crop merging (`resolve`):
+  2. Post-stitch crop merging & lazy PNG preparation (`resolve`):
      - Merges harvested candidates across stitched fragments via `aliases`,
        then selects up to 12 temporally diverse crops spanning the FULL
        stitched track duration.
+     - Prepares lossless PNGs lazily inside `_resolve_single_track()` via
+       `prepare_crop_png()` (clean Lanczos upscale min_side>=224, max 4x; no
+       mosaics, no GAN super-resolution), caching bytes per stitched track
+       across Pass 1, Pass 2, and optional `ocr_crops/` output.
   3. Vertex AI `gemini-helium` Paid-Tier Adaptive 2-Pass Cascade:
      - Paid Tier ONLY (`genai.Client(vertexai=True, project=..., location="global")`).
      - Concurrent per-track resolution (`ThreadPoolExecutor`, default 8 workers)
@@ -23,7 +30,11 @@ Architecture (clean rewrite, zero legacy local OCR):
      - Pass 1: 4 sharpest temporally spread PNGs (3 tight + 1 wide).
      - Pass 2 (escalation): up to 12 individual PNGs (at least 2 wide) only if
        Pass 1 returns `number is None`, `confidence < 0.85`, `agree_tiles < 2`,
-       or `mixed_identities is True`.
+       or `mixed_identities is True`. Distinct PNG encodes per stitched track
+       are capped at 12 across both passes: whenever Pass 1 U Pass 2 fits
+       within 12, the default Pass 2 plan is preserved; on overflow only,
+       Pass 1 variants are reused on shared frames and missing wide views are
+       placed on other selected frames without dropping any frame.
      - Valid jersey numbers are 1-99 intact (never drops/penalizes >= 30).
      - Anti-ID-switch schema: independent `per_image` readings before final
        decision; flags `mixed_identities: true` + `distinct_numbers` rather
@@ -37,7 +48,7 @@ Architecture (clean rewrite, zero legacy local OCR):
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
@@ -47,6 +58,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 import weakref
 
@@ -56,10 +68,19 @@ import numpy as np
 # Default Vertex AI configuration (Paid Tier ONLY — never Free Tier).
 DEFAULT_ID_MODEL = "gemini-helium"
 DEFAULT_GCP_LOCATION = "global"
-DEFAULT_MAX_WORKERS = 8
+DEFAULT_MAX_WORKERS = 12
 DEFAULT_MAX_RAW_FRAGMENTS = 4000
 DEFAULT_PASS1_THINKING_BUDGET = 256
 DEFAULT_PASS2_THINKING_BUDGET = 1024
+MAX_PNG_ENCODES_PER_TRACK = 12
+
+# Pre-OCR CPU Lab torso color gate constants (includes luminance L*).
+# Weighted distance: d = sqrt((COLOR_LAB_L_WEIGHT * dL)^2 + da^2 + db^2),
+# similarity = max(0.0, 1.0 - d / 100.0). Provisional threshold 0.68 (d <= 32.0)
+# rejects white vs black (~0.40) and distinct jersey colors while tolerating
+# moderate illumination shifts on the same jersey (>= 0.78).
+COLOR_LAB_L_WEIGHT = 0.70
+DEFAULT_STITCH_MIN_COLOR_SIM = 0.68
 
 # COCO-17 pose keypoint indices.
 NOSE = 0
@@ -398,12 +419,92 @@ def torso_crop(
 # Harvest Candidate Storage & Post-Stitch Temporal Selection
 # ────────────────────────────────────────────────────────────────────────────
 
+def _write_native_crop(path: Path, bgr: np.ndarray) -> None:
+    """Write a native-resolution BGR crop as uncompressed numeric .npy (pickle disabled)."""
+    arr = np.ascontiguousarray(bgr)
+    with open(path, "wb") as fh:
+        np.save(fh, arr, allow_pickle=False)
+
+
+def _read_native_crop(path: Path) -> np.ndarray:
+    """Read a native-resolution BGR crop from .npy (pickle disabled) or .bmp."""
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
+        arr = np.load(path, allow_pickle=False)
+    elif suffix == ".bmp":
+        raw = path.read_bytes()
+        arr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    else:
+        raise ValueError(f"Formato de recorte nativo no soportado: {path.name}")
+    if not isinstance(arr, np.ndarray) or arr.ndim < 2 or arr.size == 0:
+        raise ValueError(f"Recorte nativo inválido en {path}")
+    return arr
+
+
+def compute_torso_lab_descriptor(bgr: np.ndarray) -> tuple[float, float, float] | None:
+    """Compute a CPU-only CIE Lab median descriptor (L*, a*, b*) on the inner torso core.
+
+    Uses L* in [0, 100] alongside chroma (a*, b*) in [-128, 127] so luminance-only
+    contrasts such as white vs black jerseys are separated cleanly, unlike Hue-only
+    descriptors. Returns None (unknown) when the crop is missing, tiny, or
+    chromatically unreliable.
+    """
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3 or bgr.shape[2] != 3:
+        return None
+    h, w = bgr.shape[:2]
+    if h < 8 or w < 8:
+        return None
+    y1 = int(round(0.18 * h))
+    y2 = max(y1 + 1, int(round(0.82 * h)))
+    x1 = int(round(0.18 * w))
+    x2 = max(x1 + 1, int(round(0.82 * w)))
+    core = bgr[y1:y2, x1:x2]
+    if core.size == 0 or min(core.shape[:2]) < 4:
+        return None
+    lab = cv2.cvtColor(np.ascontiguousarray(core), cv2.COLOR_BGR2Lab)
+    flat = lab.reshape(-1, 3).astype(np.float32)
+    l_star = flat[:, 0] * (100.0 / 255.0)
+    a_star = flat[:, 1] - 128.0
+    b_star = flat[:, 2] - 128.0
+    a_iqr = float(np.percentile(a_star, 75) - np.percentile(a_star, 25))
+    b_iqr = float(np.percentile(b_star, 75) - np.percentile(b_star, 25))
+    if (a_iqr + b_iqr) > 65.0:
+        return None
+    med_l = float(np.median(l_star))
+    med_a = float(np.median(a_star))
+    med_b = float(np.median(b_star))
+    if not (math.isfinite(med_l) and math.isfinite(med_a) and math.isfinite(med_b)):
+        return None
+    return (round(med_l, 3), round(med_a, 3), round(med_b, 3))
+
+
+def torso_lab_similarity(
+    desc_a: tuple[float, float, float],
+    desc_b: tuple[float, float, float],
+    *,
+    l_weight: float = COLOR_LAB_L_WEIGHT,
+) -> float:
+    """Perceptual CIE Lab similarity in [0.0, 1.0] including luminance L*.
+
+    Computes weighted distance d = sqrt((l_weight * dL)^2 + da^2 + db^2) and
+    maps to similarity = max(0.0, 1.0 - d / 100.0).
+    """
+    dl = (float(desc_a[0]) - float(desc_b[0])) * float(l_weight)
+    da = float(desc_a[1]) - float(desc_b[1])
+    db = float(desc_a[2]) - float(desc_b[2])
+    dist = math.sqrt(dl * dl + da * da + db * db)
+    return max(0.0, 1.0 - dist / 100.0)
+
+
 @dataclass(slots=True)
 class CropCandidate:
     """Single harvested frame candidate for a raw track fragment.
 
-    PNG bytes are spilled to disk under the temporary harvest directory so
-    long 55-minute matches (3,000+ raw fragments) stay under ~55 MB peak RAM.
+    Native privacy-filtered BGR crops are spilled to disk as uncompressed
+    numeric `.npy` files (`allow_pickle=False`) under the temporary harvest
+    directory so long 55-minute matches stay bounded in RAM without paying PNG
+    encoding or resizing costs during tracking. Optional in-memory PNG bytes
+    (`tight_png`, `wide_png`) remain supported for direct callers and tests.
     """
     frame: int
     quality_score: float
@@ -416,19 +517,59 @@ class CropCandidate:
     tight_png: bytes | None = None
     wide_png: bytes | None = None
 
+    def load_native_bgr(self, variant: str, harvest_dir: Path | None = None) -> np.ndarray:
+        """Load the spilled native-resolution BGR crop for `variant` ('tight' or 'wide')."""
+        if variant == "tight":
+            rel = self.tight_file
+        elif variant == "wide":
+            rel = self.wide_file
+        else:
+            raise ValueError(f"Variante de recorte inválida: {variant!r}")
+        if rel and harvest_dir is not None:
+            path = harvest_dir / rel
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"Recorte {variant} faltante para frame {self.frame}: {path}"
+                )
+            return _read_native_crop(path)
+        raise FileNotFoundError(f"Recorte nativo {variant} faltante para frame {self.frame}")
+
+    def load_tight_bgr(self, harvest_dir: Path | None = None) -> np.ndarray:
+        return self.load_native_bgr("tight", harvest_dir=harvest_dir)
+
+    def load_wide_bgr(self, harvest_dir: Path | None = None) -> np.ndarray:
+        return self.load_native_bgr("wide", harvest_dir=harvest_dir)
+
+    def prepare_variant_png(self, variant: str, harvest_dir: Path | None = None) -> bytes:
+        """Return PNG bytes for `variant`, reusing in-memory PNG or encoding lazily."""
+        if variant == "tight":
+            if self.tight_png is not None:
+                return self.tight_png
+            rel = self.tight_file
+        elif variant == "wide":
+            if self.wide_png is not None:
+                return self.wide_png
+            rel = self.wide_file
+        else:
+            raise ValueError(f"Variante de recorte inválida: {variant!r}")
+        if rel and harvest_dir is not None:
+            path = harvest_dir / rel
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"Recorte {variant} faltante para frame {self.frame}: {path}"
+                )
+            if path.suffix.lower() == ".png":
+                return path.read_bytes()
+            return prepare_crop_png(_read_native_crop(path))
+        raise FileNotFoundError(f"Recorte {variant} faltante para frame {self.frame}")
+
     def load_tight_png(self, harvest_dir: Path | None = None) -> bytes:
-        if self.tight_png is not None:
-            return self.tight_png
-        if self.tight_file and harvest_dir is not None:
-            return (harvest_dir / self.tight_file).read_bytes()
-        raise FileNotFoundError(f"Recorte tight faltante para frame {self.frame}")
+        """Return tight PNG bytes (in-memory if supplied, else prepared lazily from native crop)."""
+        return self.prepare_variant_png("tight", harvest_dir=harvest_dir)
 
     def load_wide_png(self, harvest_dir: Path | None = None) -> bytes:
-        if self.wide_png is not None:
-            return self.wide_png
-        if self.wide_file and harvest_dir is not None:
-            return (harvest_dir / self.wide_file).read_bytes()
-        raise FileNotFoundError(f"Recorte wide faltante para frame {self.frame}")
+        """Return wide PNG bytes (in-memory if supplied, else prepared lazily from native crop)."""
+        return self.prepare_variant_png("wide", harvest_dir=harvest_dir)
 
 
 def _unlink_candidate_files(cand: CropCandidate, harvest_dir: Path | None) -> None:
@@ -468,7 +609,7 @@ def _thin_candidates_temporal(
 ) -> list[CropCandidate]:
     """Maintain up to `max_keep` temporally spread candidates, preserving endpoints,
     keeping the sharper frame inside the tightest temporal pair, and unlinking
-    evicted PNGs from disk immediately."""
+    evicted native crop files from disk immediately."""
     if len(cands) <= max_keep:
         return cands
     items = sorted(cands, key=lambda c: c.frame)
@@ -557,9 +698,29 @@ def select_diverse_candidates(
     return selected
 
 
+def _get_or_prepare_png(
+    cand: CropCandidate,
+    variant: str,
+    harvest_dir: Path | None = None,
+    png_cache: dict[tuple[int, str], bytes] | None = None,
+) -> bytes:
+    """Return cached PNG bytes for `(cand.frame, variant)` or encode lazily once."""
+    key = (cand.frame, variant)
+    if png_cache is not None and key in png_cache:
+        return png_cache[key]
+    png = cand.prepare_variant_png(variant, harvest_dir=harvest_dir)
+    if png_cache is not None:
+        png_cache[key] = png
+    return png
+
+
 def build_pass1_crops(
     selected: list[CropCandidate],
     harvest_dir: Path | None = None,
+    *,
+    png_cache: dict[tuple[int, str], bytes] | None = None,
+    skip_corrupt: bool = False,
+    errors: list[str] | None = None,
 ) -> list[PreparedCrop]:
     """Build Pass 1 payload: up to 4 sharpest temporally spread PNGs (3 tight + 1 wide)."""
     if not selected:
@@ -569,50 +730,175 @@ def build_pass1_crops(
     # margin always protects against clipped leading digits like 14 -> 4).
     wide_pos = max(range(len(chosen)), key=lambda i: (chosen[i].quality_score, i))
     out: list[PreparedCrop] = []
+    tried_frames: set[int] = set()
     for idx, cand in enumerate(chosen):
         variant = "wide" if idx == wide_pos else "tight"
-        png = cand.load_wide_png(harvest_dir) if variant == "wide" else cand.load_tight_png(harvest_dir)
+        tried_frames.add(cand.frame)
+        try:
+            png = _get_or_prepare_png(cand, variant, harvest_dir=harvest_dir, png_cache=png_cache)
+        except (OSError, ValueError, RuntimeError, EOFError) as exc:
+            if not skip_corrupt:
+                raise
+            if errors is not None:
+                errors.append(f"f{cand.frame}/{variant}: {exc}")
+            continue
         out.append(PreparedCrop(
-            idx=idx,
+            idx=len(out) if skip_corrupt else idx,
             frame=cand.frame,
             variant=variant,
             png_bytes=png,
             quality_score=cand.quality_score,
         ))
+
+    # If every primary Pass 1 pick was corrupt/unreadable, try remaining selected
+    # candidates so healthy evidence on the same track is not lost.
+    if skip_corrupt and not out and len(selected) > len(chosen):
+        fallback_pool = sorted(
+            (c for c in selected if c.frame not in tried_frames),
+            key=lambda c: (-c.quality_score, c.frame),
+        )
+        for cand in fallback_pool:
+            if len(out) >= 4:
+                break
+            variant = "wide" if not out else "tight"
+            try:
+                png = _get_or_prepare_png(cand, variant, harvest_dir=harvest_dir, png_cache=png_cache)
+            except (OSError, ValueError, RuntimeError, EOFError) as exc:
+                if errors is not None:
+                    errors.append(f"f{cand.frame}/{variant}: {exc}")
+                continue
+            out.append(PreparedCrop(
+                idx=len(out),
+                frame=cand.frame,
+                variant=variant,
+                png_bytes=png,
+                quality_score=cand.quality_score,
+            ))
     return out
+
+
+def _select_pass2_plan(
+    chosen: list[CropCandidate],
+    pass1_crops: list[PreparedCrop] | None = None,
+    max_png_encodes: int = MAX_PNG_ENCODES_PER_TRACK,
+) -> list[tuple[CropCandidate, str]]:
+    """Plan ordered `(candidate, variant)` pairs for Pass 2 within the PNG encode cap.
+
+    Preserves the default Pass 2 plan (single-frame tight+wide for n=1, both wide
+    for n=2, wide at `{n // 3, (2 * n) // 3}` for n>=3) whenever the union of
+    distinct `(frame, variant)` pairs across Pass 1 and Pass 2 is <= `max_png_encodes`.
+
+    On overflow only (`len(pass1_pairs | default_pass2_pairs) > max_png_encodes`),
+    keeps every selected frame (never drops frames), reuses Pass 1's variant on
+    shared frames, and places any missing wide views on other selected frames
+    (preferring unlocked default wide slots, then maximizing temporal spacing
+    from existing wide views) so temporal coverage and the >= 2 wide-view minimum
+    stay intact without exceeding `max_png_encodes` distinct PNG encodes.
+    """
+    n = len(chosen)
+    if n == 0:
+        return []
+    if n == 1:
+        # With only 1 available frame, include both tight and wide so Pass 2
+        # checks the wide margin too.
+        c = chosen[0]
+        return [(c, "tight"), (c, "wide")]
+
+    default_wide_indices: set[int]
+    if n == 2:
+        default_wide_indices = {0, 1}
+    else:
+        default_wide_indices = {n // 3, (2 * n) // 3}
+        if len(default_wide_indices) < 2:
+            default_wide_indices = {0, n - 1}
+
+    default_plan = [
+        (cand, "wide" if idx in default_wide_indices else "tight")
+        for idx, cand in enumerate(chosen)
+    ]
+
+    if not pass1_crops:
+        return default_plan
+
+    pass1_pairs = {(c.frame, c.variant) for c in pass1_crops}
+    default_pairs = {(cand.frame, var) for cand, var in default_plan}
+    if len(pass1_pairs | default_pairs) <= max_png_encodes:
+        return default_plan
+
+    pass1_variant_by_frame = {c.frame: c.variant for c in pass1_crops}
+    variants: list[str] = []
+    locked_indices: set[int] = set()
+    for idx, cand in enumerate(chosen):
+        p1_var = pass1_variant_by_frame.get(cand.frame)
+        if p1_var is not None:
+            variants.append(p1_var)
+            locked_indices.add(idx)
+        else:
+            variants.append("tight")
+
+    min_wide = 2
+    wide_indices = {idx for idx, var in enumerate(variants) if var == "wide"}
+    unlocked_indices = [idx for idx in range(n) if idx not in locked_indices]
+
+    def _pick_next_wide(pool: list[int]) -> int:
+        if wide_indices:
+            return max(
+                pool,
+                key=lambda i: (
+                    min(abs(chosen[i].frame - chosen[w].frame) for w in wide_indices),
+                    chosen[i].quality_score,
+                    -i,
+                ),
+            )
+        return max(pool, key=lambda i: (chosen[i].quality_score, -i))
+
+    while len(wide_indices) < min_wide:
+        default_pool = [
+            i for i in unlocked_indices
+            if i in default_wide_indices and i not in wide_indices
+        ]
+        pool = default_pool or [i for i in unlocked_indices if i not in wide_indices]
+        if not pool:
+            break
+        pick = _pick_next_wide(pool)
+        variants[pick] = "wide"
+        wide_indices.add(pick)
+
+    return [(chosen[idx], variants[idx]) for idx in range(n)]
 
 
 def build_pass2_crops(
     selected: list[CropCandidate],
     harvest_dir: Path | None = None,
+    *,
+    pass1_crops: list[PreparedCrop] | None = None,
+    png_cache: dict[tuple[int, str], bytes] | None = None,
+    max_png_encodes: int = MAX_PNG_ENCODES_PER_TRACK,
+    skip_corrupt: bool = False,
+    errors: list[str] | None = None,
 ) -> list[PreparedCrop]:
-    """Build Pass 2 payload: up to 12 individual PNGs with at least 2 wide variants."""
+    """Build Pass 2 payload: up to 12 individual PNGs with at least 2 wide variants,
+    reusing cached Pass 1 PNGs and bounding distinct encodes across both passes."""
     if not selected:
         return []
-    chosen = selected[:12]
-    n = len(chosen)
-    if n == 1:
-        # With only 1 available frame, include both tight and wide so Pass 2
-        # checks the wide margin too.
-        c = chosen[0]
-        return [
-            PreparedCrop(0, c.frame, "tight", c.load_tight_png(harvest_dir), c.quality_score),
-            PreparedCrop(1, c.frame, "wide", c.load_wide_png(harvest_dir), c.quality_score),
-        ]
-    wide_indices: set[int]
-    if n == 2:
-        wide_indices = {0, 1}
-    else:
-        wide_indices = {n // 3, (2 * n) // 3}
-        if len(wide_indices) < 2:
-            wide_indices = {0, n - 1}
-
+    chosen = selected[:MAX_PNG_ENCODES_PER_TRACK]
+    plan = _select_pass2_plan(
+        chosen,
+        pass1_crops=pass1_crops,
+        max_png_encodes=max_png_encodes,
+    )
     out: list[PreparedCrop] = []
-    for idx, cand in enumerate(chosen):
-        variant = "wide" if idx in wide_indices else "tight"
-        png = cand.load_wide_png(harvest_dir) if variant == "wide" else cand.load_tight_png(harvest_dir)
+    for idx, (cand, variant) in enumerate(plan):
+        try:
+            png = _get_or_prepare_png(cand, variant, harvest_dir=harvest_dir, png_cache=png_cache)
+        except (OSError, ValueError, RuntimeError, EOFError) as exc:
+            if not skip_corrupt:
+                raise
+            if errors is not None:
+                errors.append(f"f{cand.frame}/{variant}: {exc}")
+            continue
         out.append(PreparedCrop(
-            idx=idx,
+            idx=len(out) if skip_corrupt else idx,
             frame=cand.frame,
             variant=variant,
             png_bytes=png,
@@ -762,11 +1048,54 @@ def _extract_response_json(resp: Any) -> dict[str, Any]:
     return data
 
 
+def _is_partial_digit_of(other: int, full_two_digit: int) -> bool:
+    """True iff `other` is a single digit (1..9) contained in two-digit `full_two_digit`."""
+    return (
+        10 <= full_two_digit <= 99
+        and 1 <= other <= 9
+        and str(other) in str(full_two_digit)
+    )
+
+
+def _distinct_confirmed_frames(ident: dict[str, Any], num: int) -> int:
+    """Count distinct source frames independently confirming exact jersey `num`."""
+    per_img = ident.get("per_image")
+    if isinstance(per_img, list) and per_img:
+        frames = {
+            int(e["frame"])
+            for e in per_img
+            if isinstance(e, dict)
+            and e.get("legible")
+            and _parse_jersey_int(e.get("reading")) == num
+            and e.get("frame") is not None
+            and int(e["frame"]) >= 0
+        }
+        return len(frames)
+    val = ident.get("confirmed_frames", ident.get("votes", 0))
+    return int(val or 0)
+
+
 def _normalize_helium_payload(
     raw: dict[str, Any],
     crops: list[PreparedCrop],
 ) -> dict[str, Any]:
-    """Validate and normalize a Helium JSON response with anti-ID-switch safeguards."""
+    """Validate and normalize a Helium JSON response with anti-ID-switch safeguards.
+
+    - Validates `per_image` indices strictly against sent `crops`, rejecting
+      unknown and duplicate indices.
+    - Counts independent confirmation by distinct source frame (two variants of
+      one frame cannot confirm an identity twice).
+    - Never overrides an explicit `mixed_identities=True`; requires exact
+      `raw.get("mixed_identities") is False` for the partial-digit exception.
+    - Allows a two-digit consensus at confidence >= 0.80 when every other valid
+      reading across `per_image` and `distinct_numbers` is a single digit
+      contained in that two-digit number, preserving original readings without
+      converting partial digits into votes, flagging repeated partial readings
+      in a separate temporal block, and requiring >= 2 distinct source frames of
+      the full number for automatic confirmation.
+    - Keeps non-substring and two-digit conflicts fail-closed while preserving
+      an isolated dissent explicitly marked as `second_choice`.
+    """
     by_idx = {c.idx: c for c in crops}
     raw_per_img = raw.get("per_image")
     if not isinstance(raw_per_img, list):
@@ -777,22 +1106,26 @@ def _normalize_helium_payload(
     for item in raw_per_img:
         if not isinstance(item, dict):
             continue
+        raw_idx = item.get("idx")
+        if isinstance(raw_idx, bool) or raw_idx is None:
+            continue
         try:
-            idx = int(item.get("idx", len(per_image)))
+            idx = int(raw_idx)
         except (TypeError, ValueError):
-            idx = len(per_image)
-        crop = by_idx.get(idx)
-        frame = int(crop.frame) if crop is not None else int(item.get("frame", -1))
+            continue
+        if idx not in by_idx or idx in seen_idxs:
+            continue
+        crop = by_idx[idx]
         reading = _parse_jersey_int(item.get("reading"))
         legible = bool(item.get("legible", False)) and (reading is not None)
         view = str(item.get("view") or "unknown").strip().lower()[:32]
         entry = {
             "idx": idx,
-            "frame": frame,
+            "frame": int(crop.frame),
             "reading": reading if legible else None,
             "legible": legible,
             "view": view,
-            "variant": crop.variant if crop is not None else "tight",
+            "variant": crop.variant,
         }
         per_image.append(entry)
         seen_idxs.add(idx)
@@ -802,7 +1135,7 @@ def _normalize_helium_payload(
         if c.idx not in seen_idxs:
             per_image.append({
                 "idx": c.idx,
-                "frame": c.frame,
+                "frame": int(c.frame),
                 "reading": None,
                 "legible": False,
                 "view": "unknown",
@@ -823,7 +1156,10 @@ def _normalize_helium_payload(
         confidence = 0.0
     confidence = max(0.0, min(1.0, confidence))
 
-    mixed = bool(raw.get("mixed_identities", False))
+    raw_mixed_val = raw.get("mixed_identities")
+    explicit_mixed_false = raw_mixed_val is False
+    mixed = bool(raw_mixed_val)
+
     distinct_raw = raw.get("distinct_numbers")
     distinct_set: set[int] = set()
     if isinstance(distinct_raw, list):
@@ -832,37 +1168,106 @@ def _normalize_helium_payload(
             if n is not None:
                 distinct_set.add(n)
 
-    legible_counts = Counter(
-        e["reading"] for e in per_image
-        if e["legible"] and e["reading"] is not None
+    # Count independent confirmation strictly by distinct source frame.
+    frames_by_reading: dict[int, set[int]] = defaultdict(set)
+    for e in per_image:
+        if e["legible"] and e["reading"] is not None and int(e["frame"]) >= 0:
+            frames_by_reading[int(e["reading"])].add(int(e["frame"]))
+    frame_counts = Counter({num: len(fset) for num, fset in frames_by_reading.items()})
+
+    all_observed = set(frame_counts.keys()) | set(distinct_set)
+    other_numbers = {n for n in all_observed if number is None or n != number}
+
+    needs_review = False
+    ambiguity_note: str | None = None
+
+    all_partial_digits = (
+        not mixed
+        and explicit_mixed_false
+        and number is not None
+        and 10 <= number <= 99
+        and confidence >= 0.80
+        and bool(other_numbers)
+        and all(_is_partial_digit_of(o, number) for o in other_numbers)
     )
 
-    # Deterministic anti-ID-switch corroboration: if two distinct numbers each
-    # have >= 2 independent legible readings and the runner-up is at least half
-    # as frequent as the leader, refuse to force a single identity.
-    if not mixed and len(legible_counts) >= 2:
-        top_two = legible_counts.most_common(2)
-        (_, c1), (_, c2) = top_two[0], top_two[1]
-        if c2 >= 2 and c2 >= 0.5 * c1:
-            mixed = True
+    if all_partial_digits:
+        full_frames = sorted(frames_by_reading.get(number, set()))
+        separate_block_partials: list[int] = []
+        for p_num in sorted(other_numbers):
+            p_frames = sorted(frames_by_reading.get(p_num, set()))
+            if len(p_frames) >= 2 and full_frames:
+                if p_frames[-1] < full_frames[0] or p_frames[0] > full_frames[-1]:
+                    separate_block_partials.append(p_num)
+
+        if separate_block_partials:
+            lead_c = len(full_frames)
+            max_sep_c = max(len(frames_by_reading.get(p, set())) for p in separate_block_partials)
+            if lead_c > 0 and max_sep_c >= 0.5 * lead_c:
+                mixed = True
+            else:
+                needs_review = True
+                ambiguity_note = (
+                    f"Repeated partial reading(s) {separate_block_partials} in a separate "
+                    f"temporal block from #{number}; flagged for review."
+                )
+                confidence = min(confidence, 0.84)
+        elif len(full_frames) < 2:
+            needs_review = True
+            ambiguity_note = (
+                f"Full two-digit #{number} confirmed on {len(full_frames)} distinct frame(s) "
+                f"(< 2 required for automatic confirmation); retained for review."
+            )
+    elif not mixed:
+        # Deterministic anti-ID-switch corroboration across distinct source frames.
+        if len(frame_counts) >= 2:
+            top_two = frame_counts.most_common(2)
+            (_, c1), (_, c2) = top_two[0], top_two[1]
+            if c2 >= 2 and c2 >= 0.5 * c1:
+                mixed = True
+
+        if not mixed and number is not None and other_numbers:
+            for other in sorted(other_numbers):
+                other_frames = frame_counts.get(other, 0)
+                if other_frames >= 2:
+                    mixed = True
+                    break
+                if other != second_choice:
+                    mixed = True
+                    break
 
     if mixed:
-        distinct_set.update(legible_counts.keys())
+        distinct_set.update(frame_counts.keys())
         if number is not None:
             distinct_set.add(number)
         number = None
         second_choice = None
         confidence = min(confidence, 0.49)
+        needs_review = True
 
-    agree_tiles = int(legible_counts.get(number, 0)) if number is not None else 0
+    agree_tiles = int(frame_counts.get(number, 0)) if number is not None else 0
     reason = str(raw.get("reason") or "").strip()
+    if ambiguity_note and not mixed:
+        reason = (f"{reason} | {ambiguity_note}").strip(" |")
+
+    auto_merge_eligible = (
+        number is not None
+        and not mixed
+        and not needs_review
+        and confidence >= 0.85
+        and agree_tiles >= 2
+    )
 
     return {
         "number": number,
         "second_choice": second_choice,
         "confidence": round(confidence, 3),
         "agree_tiles": agree_tiles,
+        "confirmed_frames": agree_tiles,
         "mixed_identities": mixed,
+        "needs_review": needs_review,
+        "ambiguity_note": ambiguity_note,
+        "auto_merge_eligible": auto_merge_eligible,
         "distinct_numbers": sorted(distinct_set),
         "per_image": per_image,
         "reason": reason,
@@ -876,32 +1281,135 @@ def _needs_pass2(pass1: dict[str, Any]) -> bool:
         or pass1["confidence"] < 0.85
         or pass1["agree_tiles"] < 2
         or pass1["mixed_identities"] is True
+        or bool(pass1.get("needs_review", False))
     )
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# Global Per-Side Exclusivity & Post-Conflict Stitch Suggestions
+# Reliable Identity Scope, Global Exclusivity, Post-OCR Merging & Suggestions
 # ────────────────────────────────────────────────────────────────────────────
+
+def resolve_identity_scope(
+    meta: dict[str, Any] | None = None,
+    ident: dict[str, Any] | None = None,
+    *,
+    side_fallback: str | None = None,
+) -> tuple[str | None, bool, str | None]:
+    """Return `(scope_key, scope_stable, display_side)` using one unified rule across
+    conflict resolution, post-OCR identity merging, stitch suggestions, and roster.
+
+    - Calibrated footage: requires a known side (`'A'` or `'B'`) in a stable court
+      orientation (respecting optional orientation/set epochs and never bridging
+      known side changes, set boundaries, or camera cuts).
+    - Uncalibrated footage: requires a known team label that passed CLARA's
+      appearance separation gate (`team_sep >= 0.15` or `team_verified=True`).
+    - Unknown or unstable labels yield `(None, False, display_side)` and NEVER
+      establish equality across tracks.
+    - When `meta` omits explicit scope keys (e.g. `ocr_review_ui.py` rebuilding
+      roster/suggestions after human review), falls back to scope metadata stored
+      in `ident`.
+    """
+    m = meta if isinstance(meta, dict) else {}
+    id_d = ident if isinstance(ident, dict) else {}
+
+    def _clean_side(val: Any) -> str | None:
+        if val is None:
+            return None
+        s = str(val).strip()
+        if not s or s.lower() == "unknown":
+            return None
+        return s
+
+    display_side = _clean_side(m.get("side"))
+    if display_side is None:
+        display_side = _clean_side(side_fallback)
+    if display_side is None:
+        stored_scope = id_d.get("identity_scope")
+        if isinstance(stored_scope, str) and stored_scope.startswith("side:"):
+            parts = stored_scope.split(":")
+            if len(parts) >= 2 and parts[1]:
+                display_side = parts[1]
+
+    # Explicit instability markers on meta always mark the scope uncertain.
+    if (
+        m.get("scope_stable") is False
+        or m.get("side_change_detected") is True
+        or m.get("set_boundary") is True
+        or m.get("camera_cut") is True
+    ):
+        return None, False, display_side
+
+    # 1. Explicit identity_scope provided in meta.
+    if "identity_scope" in m:
+        raw_sc = m.get("identity_scope")
+        if raw_sc is None or not str(raw_sc).strip() or str(raw_sc).strip().lower() == "unknown":
+            return None, False, display_side
+        stable = bool(m.get("scope_stable", True))
+        return (str(raw_sc).strip() if stable else None), stable, display_side
+
+    # 2. Scope persisted on identity dict (preserves uncalibrated team scopes,
+    #    orientation epochs, and unstable markers across ocr_review_ui.py saves).
+    if "identity_scope" in id_d or "scope_stable" in id_d:
+        if id_d.get("scope_stable") is False:
+            return None, False, display_side
+        raw_sc = id_d.get("identity_scope")
+        if raw_sc is None or not str(raw_sc).strip() or str(raw_sc).strip().lower() == "unknown":
+            return None, False, display_side
+        return str(raw_sc).strip(), True, display_side
+
+    # 3. Calibrated side from meta (with optional orientation/set epoch).
+    meta_side = _clean_side(m.get("side"))
+    if meta_side is not None:
+        epoch = (
+            m.get("orientation_epoch")
+            if m.get("orientation_epoch") is not None
+            else (m.get("set_index") if m.get("set_index") is not None else m.get("court_epoch"))
+        )
+        scope_str = f"side:{meta_side}:epoch:{epoch}" if epoch is not None else f"side:{meta_side}"
+        return scope_str, True, meta_side
+
+    # 4. Uncalibrated separated team label from meta (requires separation gate).
+    team_lbl = m.get("team")
+    if team_lbl is not None and str(team_lbl).strip() and str(team_lbl).strip().lower() != "unknown":
+        team_sep = float(m.get("team_sep", 0.0) or 0.0)
+        if m.get("team_verified") is True or team_sep >= 0.15:
+            return f"team:{str(team_lbl).strip()}", True, None
+
+    # 5. Legacy side fallback (e.g., direct build_roster(identities, sides_by_tid=...)).
+    fb_side = _clean_side(side_fallback)
+    if fb_side is not None:
+        return f"side:{fb_side}", True, fb_side
+
+    return None, False, None
+
 
 def resolve_side_conflicts(
     identities: dict[int, dict[str, Any]],
     tracks_meta: dict[int, dict[str, Any]],
     roster: dict[int, str] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Resolve simultaneous frame-overlap conflicts independently per court side.
+    """Resolve simultaneous frame-overlap conflicts independently per reliable identity scope.
 
     Higher `(confidence, agree_tiles)` wins. A losing conflicting track falls
-    back to `second_choice` if conflict-free on that side, else `None`.
+    back to `second_choice` if conflict-free in that scope (marked
+    `conflict_fallback=True`, ineligible for automatic post-OCR merging), else `None`.
+    Tracks with unknown/unstable scope are never grouped together.
     """
     roster = roster or {}
-    by_side: dict[str, list[int]] = defaultdict(list)
+    by_scope: dict[str, list[int]] = defaultdict(list)
     frame_sets: dict[int, set[int]] = {}
+    scope_labels: dict[int, str | None] = {}
 
     for tid, ident in identities.items():
         meta = tracks_meta.get(tid, {})
-        side = meta.get("side")
-        side_key = str(side) if side is not None else "unknown"
-        by_side[side_key].append(tid)
+        scope_key, scope_stable, display_side = resolve_identity_scope(meta, ident)
+        # Persist resolved scope metadata on each identity for shared review helpers.
+        ident["identity_scope"] = scope_key if scope_stable else None
+        ident["scope_stable"] = bool(scope_stable and scope_key is not None)
+        if display_side is not None:
+            scope_labels[tid] = display_side
+        else:
+            scope_labels[tid] = scope_key
         frames = meta.get("frames")
         if frames:
             frame_sets[tid] = {int(f) for f in frames}
@@ -910,8 +1418,10 @@ def resolve_side_conflicts(
                 int(e["frame"]) for e in ident.get("per_image", [])
                 if e.get("frame") is not None and int(e["frame"]) >= 0
             }
+        if scope_key is not None and scope_stable:
+            by_scope[scope_key].append(tid)
 
-    for side_key, tids in by_side.items():
+    for scope_key, tids in by_scope.items():
         numbered = [
             tid for tid in tids
             if identities[tid].get("number") is not None
@@ -947,31 +1457,34 @@ def resolve_side_conflicts(
                 accepted.append((tid, cand_num))
                 continue
 
-            # Simultaneous overlap conflict on the same side!
+            scope_disp = scope_labels.get(tid) or scope_key
             alt = _parse_jersey_int(ident.get("second_choice"))
             if alt is not None and alt != cand_num and _find_conflict(tid, alt) is None:
-                legible_alt = sum(
-                    1 for e in ident.get("per_image", [])
-                    if e.get("legible") and e.get("reading") == alt
-                )
+                legible_alt_frames = _distinct_confirmed_frames(ident, alt)
                 ident["number"] = alt
                 ident["name"] = roster.get(alt, f"#{alt}")
                 ident["second_choice"] = cand_num
-                ident["votes"] = legible_alt
-                ident["weight"] = round(float(ident.get("confidence", 0.0)) * legible_alt, 3)
+                ident["votes"] = legible_alt_frames
+                ident["confirmed_frames"] = legible_alt_frames
+                ident["weight"] = round(float(ident.get("confidence", 0.0)) * legible_alt_frames, 3)
+                ident["conflict_fallback"] = True
+                ident["auto_merge_eligible"] = False
                 ident["conflict_note"] = (
                     f"Simultaneous overlap conflict on #{cand_num} with track #{winner} "
-                    f"(side {side_key}); fell back to second_choice #{alt}."
+                    f"(side {scope_disp}); fell back to second_choice #{alt}."
                 )
                 accepted.append((tid, alt))
             else:
                 ident["number"] = None
                 ident["name"] = "desconocida"
                 ident["votes"] = 0
+                ident["confirmed_frames"] = 0
                 ident["weight"] = 0.0
+                ident["conflict_fallback"] = False
+                ident["auto_merge_eligible"] = False
                 ident["conflict_note"] = (
                     f"Simultaneous overlap conflict on #{cand_num} with track #{winner} "
-                    f"(side {side_key}); nulled (no conflict-free second_choice)."
+                    f"(side {scope_disp}); nulled (no conflict-free second_choice)."
                 )
 
     return identities
@@ -982,19 +1495,22 @@ def find_stitch_candidates(
     tracks_meta: dict[int, dict[str, Any]],
     fps: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Compute non-overlapping same-jersey stitch candidates strictly AFTER
-    conflict resolution, using final resolved numbers only."""
-    groups: dict[tuple[str | None, int], list[int]] = defaultdict(list)
+    """Compute non-overlapping same-jersey stitch suggestions strictly AFTER
+    conflict resolution, using final resolved numbers and reliable identity scope."""
+    groups: dict[tuple[str, int], list[int]] = defaultdict(list)
     frame_sets: dict[int, set[int]] = {}
+    side_by_scope: dict[str, str | None] = {}
 
     for tid, ident in identities.items():
-        if ident.get("mixed_identities", False):
+        if not isinstance(ident, dict) or ident.get("mixed_identities", False):
             continue
         final_num = _parse_jersey_int(ident.get("number"))
         if final_num is None:
             continue
         meta = tracks_meta.get(tid, {})
-        side = meta.get("side")
+        scope_key, scope_stable, display_side = resolve_identity_scope(meta, ident)
+        if scope_key is None or not scope_stable:
+            continue
         frames = meta.get("frames")
         if frames:
             fset = {int(f) for f in frames}
@@ -1006,10 +1522,11 @@ def find_stitch_candidates(
         if not fset:
             continue
         frame_sets[tid] = fset
-        groups[(side, final_num)].append(tid)
+        side_by_scope.setdefault(scope_key, display_side)
+        groups[(scope_key, final_num)].append(tid)
 
     candidates: list[dict[str, Any]] = []
-    for (side, num), tids in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+    for (scope_key, num), tids in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1])):
         if len(tids) < 2:
             continue
         tids_sorted = sorted(tids, key=lambda t: (min(frame_sets[t]), max(frame_sets[t]), t))
@@ -1023,7 +1540,8 @@ def find_stitch_candidates(
                 continue
             gap_frames = int(min_b - max_a)
             candidates.append({
-                "side": side,
+                "side": side_by_scope.get(scope_key),
+                "scope": scope_key,
                 "number": num,
                 "track_ids": [int(t_a), int(t_b)],
                 "frame_ranges": [[int(min(fa)), int(max_a)], [int(min_b), int(max(fb))]],
@@ -1037,12 +1555,282 @@ def find_stitch_candidates(
     return candidates
 
 
+def _is_fragment_eligible_for_identity_merge(
+    ident: dict[str, Any] | None,
+    meta: dict[str, Any] | None,
+    *,
+    min_confidence: float = 0.85,
+    min_confirmed_frames: int = 2,
+) -> tuple[bool, str | None, int | None]:
+    """Check whether a single pre-merge fragment qualifies for automatic post-OCR merge."""
+    if not isinstance(ident, dict):
+        return False, None, None
+    num = _parse_jersey_int(ident.get("number"))
+    if num is None:
+        return False, None, None
+    if ident.get("mixed_identities", False):
+        return False, None, None
+    if ident.get("needs_review", False) or ident.get("ambiguity_note"):
+        return False, None, None
+    if ident.get("conflict_fallback", False) or ident.get("conflict_note"):
+        return False, None, None
+    conf = float(ident.get("confidence", 0.0) or 0.0)
+    if conf < float(min_confidence):
+        return False, None, None
+    if _distinct_confirmed_frames(ident, num) < int(min_confirmed_frames):
+        return False, None, None
+    scope_key, scope_stable, _ = resolve_identity_scope(meta, ident)
+    if scope_key is None or not scope_stable:
+        return False, None, None
+    return True, scope_key, num
+
+
+def _merge_identity_records(
+    group_tids: list[int],
+    identities: dict[int, dict[str, Any]],
+    segment_ranges: list[list[int]],
+    scope_key: str,
+) -> dict[str, Any]:
+    """Merge identity dicts across `group_tids` without duplicating crop evidence."""
+    members = [(int(tid), identities[tid]) for tid in group_tids]
+    first_ident = members[0][1]
+    num = int(first_ident["number"])
+
+    merged_per_image: list[dict[str, Any]] = []
+    seen_crop_keys: set[tuple[Any, ...]] = set()
+    total_weight = 0.0
+    fallback_votes = 0
+    fallback_crops = 0
+    distinct_nums: set[int] = {num}
+
+    for src_tid, id_d in members:
+        src_conf = float(id_d.get("confidence", 0.0) or 0.0)
+        for v in (id_d.get("distinct_numbers") or []):
+            pv = _parse_jersey_int(v)
+            if pv is not None:
+                distinct_nums.add(pv)
+        raw_per = id_d.get("per_image")
+        if isinstance(raw_per, list) and raw_per:
+            added_confirmed_frames: set[int] = set()
+            for entry in raw_per:
+                if not isinstance(entry, dict):
+                    continue
+                orig_tid = int(entry.get("source_track_id", src_tid))
+                orig_idx = int(entry.get("source_idx", entry.get("idx", 0)))
+                frame = int(entry.get("frame", -1))
+                variant = str(entry.get("variant") or "tight")
+                crop_file = entry.get("crop_file")
+                dedup_key = (orig_tid, frame, variant, crop_file)
+                if dedup_key in seen_crop_keys:
+                    continue
+                seen_crop_keys.add(dedup_key)
+                merged_entry = {
+                    "idx": len(merged_per_image),
+                    "source_track_id": orig_tid,
+                    "source_idx": orig_idx,
+                    "frame": frame,
+                    "reading": entry.get("reading"),
+                    "legible": bool(entry.get("legible", False)),
+                    "view": entry.get("view", "unknown"),
+                    "variant": variant,
+                }
+                if crop_file is not None:
+                    merged_entry["crop_file"] = crop_file
+                merged_per_image.append(merged_entry)
+                if (
+                    merged_entry["legible"]
+                    and _parse_jersey_int(merged_entry["reading"]) == num
+                    and frame >= 0
+                ):
+                    added_confirmed_frames.add(frame)
+            total_weight += src_conf * len(added_confirmed_frames)
+        else:
+            v_cnt = int(id_d.get("confirmed_frames", id_d.get("votes", 0)) or 0)
+            fallback_votes += v_cnt
+            fallback_crops += int(id_d.get("total_crops", 0) or 0)
+            total_weight += float(id_d.get("weight", src_conf * v_cnt) or 0.0)
+
+    confs = [float(id_d.get("confidence", 0.0) or 0.0) for _, id_d in members]
+    max_conf = round(max(confs), 3)
+    min_conf = round(min(confs), 3)
+
+    if merged_per_image:
+        merged_votes = len({
+            int(e["frame"])
+            for e in merged_per_image
+            if e["legible"] and _parse_jersey_int(e["reading"]) == num and int(e["frame"]) >= 0
+        })
+        total_crops = len(merged_per_image)
+    else:
+        merged_votes = fallback_votes
+        total_crops = fallback_crops
+
+    reasons = [
+        f"T{src_tid}: {str(id_d.get('reason') or '').strip()}"
+        for src_tid, id_d in members
+        if str(id_d.get("reason") or "").strip()
+    ]
+    merged = dict(first_ident)
+    merged.update({
+        "number": num,
+        "name": first_ident.get("name") or f"#{num}",
+        "confidence": max_conf,
+        "min_member_confidence": min_conf,
+        "votes": int(merged_votes),
+        "confirmed_frames": int(merged_votes),
+        "weight": round(total_weight, 3),
+        "total_crops": int(total_crops),
+        "second_choice": None,
+        "mixed_identities": False,
+        "needs_review": False,
+        "ambiguity_note": None,
+        "conflict_note": None,
+        "conflict_fallback": False,
+        "auto_merge_eligible": True,
+        "identity_scope": scope_key,
+        "scope_stable": True,
+        "distinct_numbers": sorted(distinct_nums),
+        "per_image": merged_per_image,
+        "reason": " | ".join(reasons) if reasons else str(first_ident.get("reason") or ""),
+        "pass_used": max(int(id_d.get("pass_used", 0) or 0) for _, id_d in members),
+        "source_track_ids": [int(t) for t in group_tids],
+        "segment_frame_ranges": [list(r) for r in segment_ranges],
+        "merged_from_tracks": len(group_tids),
+    })
+    return merged
+
+
+def stitch_tracks_by_identity(
+    filtered_tracks: dict[int, list[dict[str, Any]]],
+    identities: dict[int, dict[str, Any]],
+    tracks_meta: dict[int, dict[str, Any]] | None = None,
+    *,
+    min_confidence: float = 0.85,
+    min_confirmed_frames: int = 2,
+) -> dict[str, Any]:
+    """Deterministically merge non-overlapping post-OCR tracks sharing the same
+    confirmed jersey identity within one verified stable scope.
+
+    - Checks every fragment's eligibility BEFORE merging (confidence >= 0.85,
+      >= 2 distinct confirmed full-number frames, no mixed/review/conflict
+      fallback, reliable stable scope). Post-merge max confidence never upgrades
+      a weak fragment.
+    - Enforces strict chronological separation of COMPLETE intervals across all
+      members of a proposed group, preventing direct, interleaved, touching, and
+      transitive overlaps.
+    - Allows arbitrarily long gaps (10s, 37s, 90s, ...) within a verified stable
+      scope without interpolating samples or inventing motion across breaks.
+    - Preserves physical segments, source track IDs, aliases, and deduplicated
+      evidence provenance (`source_track_id`, `source_idx`, `crop_file`).
+    """
+    tracks_meta = tracks_meta or {}
+    sorted_tracks: dict[int, list[dict[str, Any]]] = {
+        int(tid): sorted(samples, key=lambda s: int(s["frame"]))
+        for tid, samples in filtered_tracks.items()
+        if samples
+    }
+
+    buckets: dict[tuple[str, int], list[tuple[int, int, int]]] = defaultdict(list)
+    for tid in sorted(sorted_tracks.keys()):
+        ident = identities.get(tid)
+        meta = tracks_meta.get(tid)
+        ok, scope_key, num = _is_fragment_eligible_for_identity_merge(
+            ident,
+            meta,
+            min_confidence=min_confidence,
+            min_confirmed_frames=min_confirmed_frames,
+        )
+        if not ok or scope_key is None or num is None:
+            continue
+        ss = sorted_tracks[tid]
+        buckets[(scope_key, num)].append((tid, int(ss[0]["frame"]), int(ss[-1]["frame"])))
+
+    merged_tracks: dict[int, list[dict[str, Any]]] = {}
+    segments_by_tid: dict[int, list[list[dict[str, Any]]]] = {}
+    seg_ranges_by_tid: dict[int, list[list[int]]] = {}
+    merged_identities: dict[int, dict[str, Any]] = {}
+    aliases: dict[int, int] = {}
+    source_tids_by_tid: dict[int, list[int]] = {}
+    merged_groups: list[list[int]] = []
+    consumed: set[int] = set()
+
+    for (scope_key, _num), items in sorted(buckets.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        items.sort(key=lambda it: (it[1], it[2], it[0]))
+        groups: list[list[tuple[int, int, int]]] = []
+        for cand in items:
+            _, c_start, c_end = cand
+            placed = False
+            for grp in groups:
+                # Strict chronological separation against EVERY member prevents
+                # direct, interleaved, touching, and transitive overlaps.
+                if all(m_end < c_start or c_end < m_start for _, m_start, m_end in grp):
+                    grp.append(cand)
+                    placed = True
+                    break
+            if not placed:
+                groups.append([cand])
+
+        for grp in groups:
+            if len(grp) < 2:
+                continue
+            grp.sort(key=lambda it: (it[1], it[2], it[0]))
+            group_tids = [it[0] for it in grp]
+            canon_tid = group_tids[0]
+            segs = [list(sorted_tracks[t]) for t in group_tids]
+            seg_ranges = [[int(seg[0]["frame"]), int(seg[-1]["frame"])] for seg in segs]
+            merged_samples = [s for seg in segs for s in seg]
+
+            merged_tracks[canon_tid] = merged_samples
+            segments_by_tid[canon_tid] = segs
+            seg_ranges_by_tid[canon_tid] = seg_ranges
+            source_tids_by_tid[canon_tid] = list(group_tids)
+            merged_identities[canon_tid] = _merge_identity_records(
+                group_tids, identities, seg_ranges, scope_key
+            )
+            merged_groups.append(list(group_tids))
+            for t in group_tids:
+                consumed.add(t)
+                if t != canon_tid:
+                    aliases[t] = canon_tid
+
+    # Carry over all unmerged tracks unchanged with single-segment provenance.
+    for tid in sorted(sorted_tracks.keys()):
+        if tid in consumed:
+            continue
+        ss = list(sorted_tracks[tid])
+        merged_tracks[tid] = ss
+        segments_by_tid[tid] = [ss]
+        seg_ranges_by_tid[tid] = [[int(ss[0]["frame"]), int(ss[-1]["frame"])]]
+        source_tids_by_tid[tid] = [tid]
+        if tid in identities:
+            id_copy = dict(identities[tid])
+            meta = tracks_meta.get(tid)
+            sc, st, _ = resolve_identity_scope(meta, id_copy)
+            id_copy.setdefault("identity_scope", sc if st else None)
+            id_copy.setdefault("scope_stable", bool(st and sc is not None))
+            id_copy.setdefault("source_track_ids", [tid])
+            id_copy.setdefault("segment_frame_ranges", [[int(ss[0]["frame"]), int(ss[-1]["frame"])]])
+            merged_identities[tid] = id_copy
+
+    return {
+        "tracks": merged_tracks,
+        "segments": segments_by_tid,
+        "segment_ranges": seg_ranges_by_tid,
+        "identities": merged_identities,
+        "aliases": aliases,
+        "source_tids": source_tids_by_tid,
+        "merged_groups": merged_groups,
+    }
+
+
 def build_roster(
     identities: dict[int, dict[str, Any]],
     sides_by_tid: dict[int, str | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collapse per-track identities into a sorted roster summary by jersey number."""
-    by_num: dict[int, dict[str, Any]] = {}
+    """Collapse per-track identities into a sorted roster summary scoped by
+    reliable identity scope and jersey number (never grouping rival or
+    unknown-scope tracks solely by jersey number)."""
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
     sides_by_tid = sides_by_tid or {}
     for tid, ident in identities.items():
         if not isinstance(ident, dict):
@@ -1050,22 +1838,31 @@ def build_roster(
         num = _parse_jersey_int(ident.get("number"))
         if num is None or ident.get("mixed_identities", False):
             continue
-        slot = by_num.setdefault(num, {
+        scope_key, scope_stable, display_side = resolve_identity_scope(
+            meta=None, ident=ident, side_fallback=sides_by_tid.get(tid)
+        )
+        group_scope = (
+            scope_key if (scope_key is not None and scope_stable) else f"unknown_track:{tid}"
+        )
+        slot = by_key.setdefault((group_scope, num), {
             "number": num,
             "name": ident.get("name") or f"#{num}",
             "tracks": 0,
             "weight": 0.0,
             "confidence": 0.0,
             "sides": set(),
+            "scope": scope_key if (scope_key is not None and scope_stable) else None,
         })
         slot["tracks"] += 1
         slot["weight"] += float(ident.get("weight", 0.0))
         slot["confidence"] = max(slot["confidence"], float(ident.get("confidence", 0.0)))
-        side = sides_by_tid.get(tid)
-        if side is not None:
-            slot["sides"].add(str(side))
+        if display_side is not None:
+            slot["sides"].add(str(display_side))
 
-    roster = sorted(by_num.values(), key=lambda d: d["number"])
+    roster = sorted(
+        by_key.values(),
+        key=lambda d: (d["number"], str(d.get("scope") or ""), sorted(d["sides"])),
+    )
     for slot in roster:
         slot["weight"] = round(slot["weight"], 3)
         slot["confidence"] = round(slot["confidence"], 3)
@@ -1073,6 +1870,8 @@ def build_roster(
             slot["sides"] = sorted(slot["sides"])
         else:
             slot.pop("sides", None)
+        if slot.get("scope") is None:
+            slot.pop("scope", None)
     return roster
 
 
@@ -1147,6 +1946,8 @@ class JerseyIdentifier:
         min_crop_px: int = 18,
         min_shoulder_aspect: float = 0.24,
         min_blur_var: float = 25.0,
+        fps: float = 30.0,
+        min_harvest_interval_s: float = 0.4,
         spill_root: str | Path | None = None,
         client: Any = None,
         call_fn: Callable[[list[PreparedCrop], int, int], dict[str, Any]] | None = None,
@@ -1165,6 +1966,17 @@ class JerseyIdentifier:
         self.min_shoulder_aspect = float(min_shoulder_aspect)
         self.min_blur_var = float(min_blur_var)
 
+        fps_val = float(fps)
+        if not math.isfinite(fps_val) or fps_val <= 0.0:
+            fps_val = 30.0
+        interval_val = float(min_harvest_interval_s)
+        if not math.isfinite(interval_val) or interval_val < 0.0:
+            interval_val = 0.4
+        self.fps = fps_val
+        self.min_harvest_interval_s = interval_val
+        self._harvest_gap_frames = max(3, int(round(self.fps * self.min_harvest_interval_s)))
+        self._harvest_retry_frames = max(3, self._harvest_gap_frames // 4)
+
         self._spill_root = str(spill_root) if spill_root is not None else None
         self._harvest_dir: Path | None = None
         self._finalizer: weakref.finalize | None = None
@@ -1173,10 +1985,15 @@ class JerseyIdentifier:
         self._client = client
         self._client_lock = threading.Lock()
         self._call_fn = call_fn
-        self._candidates: dict[int, list[CropCandidate]] = defaultdict(list)
+        self._candidates: dict[int, list[CropCandidate]] = {}
         self._fragment_last_frame: dict[int, int] = {}
-        self._fallback_frame_counter: dict[int, int] = defaultdict(int)
+        self._next_eligible_frame: dict[int, int] = {}
+        self._rejected_only_order: OrderedDict[int, int] = OrderedDict()
+        self._fallback_frame_counter: dict[int, int] = {}
+        self.spill_write_failures: int = 0
         self.last_stitch_candidates: list[dict[str, Any]] = []
+        self.last_resolve_stats: dict[str, Any] = {}
+        self._stats_lock = threading.Lock()
 
     def _ensure_harvest_dir(self) -> Path:
         if self._harvest_dir is None:
@@ -1189,9 +2006,12 @@ class JerseyIdentifier:
         return self._harvest_dir
 
     def close(self) -> None:
-        """Delete temporary spilled crop PNGs and clear harvested metadata."""
+        """Delete temporary spilled native crops and clear all harvested/gating metadata."""
         self._candidates.clear()
         self._fragment_last_frame.clear()
+        self._next_eligible_frame.clear()
+        self._rejected_only_order.clear()
+        self._fallback_frame_counter.clear()
         if self._finalizer is not None and self._finalizer.alive:
             self._finalizer()
         elif self._harvest_dir is not None and self._harvest_dir.exists():
@@ -1199,15 +2019,43 @@ class JerseyIdentifier:
         self._harvest_dir = None
         self._finalizer = None
 
-    def _spill_png_pair(self, tid: int, fidx: int, tight_png: bytes, wide_png: bytes) -> tuple[str, str]:
+    def _spill_crop_pair(
+        self,
+        tid: int,
+        fidx: int,
+        tight_bgr: np.ndarray,
+        wide_bgr: np.ndarray,
+    ) -> tuple[str, str]:
         hdir = self._ensure_harvest_dir()
         self._file_seq += 1
         seq = self._file_seq
-        t_name = f"t{tid}_f{fidx}_{seq}_t.png"
-        w_name = f"t{tid}_f{fidx}_{seq}_w.png"
-        (hdir / t_name).write_bytes(tight_png)
-        (hdir / w_name).write_bytes(wide_png)
+        t_name = f"t{tid}_f{fidx}_{seq}_t.npy"
+        w_name = f"t{tid}_f{fidx}_{seq}_w.npy"
+        t_path = hdir / t_name
+        w_path = hdir / w_name
+        try:
+            _write_native_crop(t_path, tight_bgr)
+            _write_native_crop(w_path, wide_bgr)
+        except Exception:
+            for p in (t_path, w_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
         return t_name, w_name
+
+    def _record_rejected_only(self, tid: int, fidx: int) -> None:
+        """Track bounded retry state for IDs that have no harvested candidates yet."""
+        if tid in self._candidates:
+            return
+        self._rejected_only_order[tid] = fidx
+        self._rejected_only_order.move_to_end(tid)
+        while len(self._rejected_only_order) > self.max_raw_fragments:
+            victim_tid, _ = self._rejected_only_order.popitem(last=False)
+            if victim_tid not in self._candidates:
+                self._next_eligible_frame.pop(victim_tid, None)
+                self._fallback_frame_counter.pop(victim_tid, None)
 
     def _evict_fragment_if_full(self, incoming_tid: int) -> None:
         if incoming_tid in self._candidates or len(self._candidates) < self.max_raw_fragments:
@@ -1219,6 +2067,9 @@ class JerseyIdentifier:
         )
         dropped_list = self._candidates.pop(victim_tid, [])
         self._fragment_last_frame.pop(victim_tid, None)
+        self._next_eligible_frame.pop(victim_tid, None)
+        self._fallback_frame_counter.pop(victim_tid, None)
+        self._rejected_only_order.pop(victim_tid, None)
         for c in dropped_list:
             _unlink_candidate_files(c, self._harvest_dir)
 
@@ -1257,6 +2108,42 @@ class JerseyIdentifier:
             )
             return self._client
 
+    def compute_fragment_endpoint_color(
+        self,
+        raw_tid: int,
+        end: str = "tail",
+        *,
+        max_samples: int = 3,
+    ) -> tuple[float, float, float] | None:
+        """Lazily sample up to `max_samples` existing native tight torso crops
+        near the outgoing ('tail') or incoming ('head') end of `raw_tid` and
+        return a CPU Lab median descriptor `(L*, a*, b*)`, or None if unknown."""
+        if self._harvest_dir is None:
+            return None
+        cands = self._candidates.get(int(raw_tid))
+        if not cands:
+            return None
+        ordered = sorted(cands, key=lambda c: c.frame)
+        k = max(1, int(max_samples))
+        picked = ordered[-k:] if end == "tail" else ordered[:k]
+        descs: list[tuple[float, float, float]] = []
+        for cand in picked:
+            try:
+                bgr = cand.load_tight_bgr(self._harvest_dir)
+            except (OSError, ValueError, RuntimeError, EOFError):
+                continue
+            desc = compute_torso_lab_descriptor(bgr)
+            if desc is not None:
+                descs.append(desc)
+        if not descs:
+            return None
+        arr = np.asarray(descs, dtype=np.float32)
+        return (
+            round(float(np.median(arr[:, 0])), 3),
+            round(float(np.median(arr[:, 1])), 3),
+            round(float(np.median(arr[:, 2])), 3),
+        )
+
     def observe(
         self,
         tid: int,
@@ -1267,16 +2154,25 @@ class JerseyIdentifier:
     ) -> bool:
         """Harvest a pose-guided torso candidate during tracking (CPU-only, zero OCR).
 
-        Spills encoded lossless PNG pairs to the temporary harvest directory on
-        disk and keeps up to `max_candidates_per_fragment` temporally spread
-        metadata slots per raw track fragment (bounded by `max_raw_fragments`).
+        Gates work per raw track ID via `next_eligible_frame` BEFORE calling
+        `extract_torso_variants()` so skipped calls do not read pixels, check
+        pose, score quality, do I/O, or extend deadlines. Accepted tight/wide
+        native BGR crops are spilled as uncompressed `.npy` (`allow_pickle=False`)
+        under the temporary harvest directory; PNG preparation is deferred until
+        post-stitch resolution. On spill write failure, both partial files are
+        removed, existing candidates are preserved, a bounded retry cooldown is
+        applied, and `spill_write_failures` is incremented.
         """
         tid_int = int(tid)
         if frame_idx is None:
-            fidx = self._fallback_frame_counter[tid_int]
-            self._fallback_frame_counter[tid_int] += 1
+            fidx = self._fallback_frame_counter.get(tid_int, 0)
+            self._fallback_frame_counter[tid_int] = fidx + 1
         else:
             fidx = int(frame_idx)
+
+        next_ok = self._next_eligible_frame.get(tid_int)
+        if next_ok is not None and fidx < next_ok:
+            return False
 
         ext = extract_torso_variants(
             frame,
@@ -1288,36 +2184,24 @@ class JerseyIdentifier:
             check_quality=True,
         )
         if ext is None:
+            self._next_eligible_frame[tid_int] = fidx + self._harvest_retry_frames
+            self._record_rejected_only(tid_int, fidx)
             return False
 
+        try:
+            t_file, w_file = self._spill_crop_pair(tid_int, fidx, ext.tight_bgr, ext.wide_bgr)
+        except (OSError, ValueError):
+            self.spill_write_failures += 1
+            self._next_eligible_frame[tid_int] = fidx + self._harvest_retry_frames
+            self._record_rejected_only(tid_int, fidx)
+            return False
+
+        self._rejected_only_order.pop(tid_int, None)
         self._evict_fragment_if_full(tid_int)
-        cands = self._candidates[tid_int]
+        cands = self._candidates.setdefault(tid_int, [])
         self._fragment_last_frame[tid_int] = max(fidx, self._fragment_last_frame.get(tid_int, -1))
+        self._next_eligible_frame[tid_int] = fidx + self._harvest_gap_frames
 
-        # Skip redundant immediate neighbors unless quality improves (keeps PNG encoding cheap).
-        if cands and abs(fidx - cands[-1].frame) < 3:
-            if ext.quality_score <= cands[-1].quality_score:
-                return False
-            tight_png = prepare_crop_png(ext.tight_bgr)
-            wide_png = prepare_crop_png(ext.wide_bgr)
-            t_file, w_file = self._spill_png_pair(tid_int, fidx, tight_png, wide_png)
-            old_cand = cands[-1]
-            cands[-1] = CropCandidate(
-                frame=fidx,
-                quality_score=ext.quality_score,
-                blur_var=ext.blur_var,
-                torso_min_side=ext.torso_min_side,
-                shoulder_aspect=ext.shoulder_aspect,
-                pose_used=ext.pose_used,
-                tight_file=t_file,
-                wide_file=w_file,
-            )
-            _unlink_candidate_files(old_cand, self._harvest_dir)
-            return True
-
-        tight_png = prepare_crop_png(ext.tight_bgr)
-        wide_png = prepare_crop_png(ext.wide_bgr)
-        t_file, w_file = self._spill_png_pair(tid_int, fidx, tight_png, wide_png)
         cands.append(CropCandidate(
             frame=fidx,
             quality_score=ext.quality_score,
@@ -1366,6 +2250,34 @@ class JerseyIdentifier:
         )
         return _extract_response_json(resp)
 
+    def _unresolved_track_result(self, reason: str) -> dict[str, Any]:
+        return {
+            "number": None,
+            "name": "desconocida",
+            "confidence": 0.0,
+            "votes": 0,
+            "confirmed_frames": 0,
+            "weight": 0.0,
+            "total_crops": 0,
+            "second_choice": None,
+            "mixed_identities": False,
+            "needs_review": True,
+            "ambiguity_note": None,
+            "conflict_note": None,
+            "conflict_fallback": False,
+            "auto_merge_eligible": False,
+            "distinct_numbers": [],
+            "per_image": [],
+            "reason": reason,
+            "pass_used": 0,
+            "engine": self.model,
+            "source": "auto_ocr",
+        }
+
+    def _bump_resolve_stat(self, key: str, delta: int = 1) -> None:
+        with self._stats_lock:
+            self.last_resolve_stats[key] = int(self.last_resolve_stats.get(key, 0)) + delta
+
     def _resolve_single_track(
         self,
         tid: int,
@@ -1373,88 +2285,148 @@ class JerseyIdentifier:
         crops_out_dir: Path | None,
         out_root: Path | None,
     ) -> dict[str, Any]:
-        selected = select_diverse_candidates(merged_cands, max_crops=self.max_crops_per_track)
+        selected = select_diverse_candidates(
+            merged_cands,
+            max_crops=min(self.max_crops_per_track, MAX_PNG_ENCODES_PER_TRACK),
+        )
         if not selected:
-            return {
-                "number": None,
-                "name": "desconocida",
-                "confidence": 0.0,
-                "votes": 0,
-                "weight": 0.0,
-                "total_crops": 0,
-                "second_choice": None,
-                "mixed_identities": False,
-                "distinct_numbers": [],
-                "conflict_note": None,
-                "per_image": [],
-                "reason": "Sin recortes de torso válidos tras filtros de calidad/pose.",
-                "pass_used": 0,
-                "engine": self.model,
-                "source": "auto_ocr",
-            }
+            return self._unresolved_track_result(
+                "Sin recortes de torso válidos tras filtros de calidad/pose."
+            )
 
-        # Pass 1: 4 sharpest temporally spread PNGs (3 tight + 1 wide).
-        pass1_crops = build_pass1_crops(selected, harvest_dir=self._harvest_dir)
-        final_crops = pass1_crops
-        pass_used = 1
+        png_cache: dict[tuple[int, str], bytes] = {}
         try:
-            raw1 = self._call_helium(pass1_crops, 1, self.pass1_thinking_budget)
-            parsed = _normalize_helium_payload(raw1, pass1_crops)
-        except Exception as exc:
-            parsed = {
-                "number": None,
-                "second_choice": None,
-                "confidence": 0.0,
-                "agree_tiles": 0,
-                "mixed_identities": False,
-                "distinct_numbers": [],
-                "per_image": [
-                    {
-                        "idx": c.idx,
-                        "frame": c.frame,
-                        "reading": None,
-                        "legible": False,
-                        "view": "error",
-                        "variant": c.variant,
-                    }
-                    for c in pass1_crops
-                ],
-                "reason": f"Error en Pass 1: {exc}",
-            }
-
-        # Pass 2 escalation: up to 12 individual PNGs (at least 2 wide).
-        if _needs_pass2(parsed):
-            pass2_crops = build_pass2_crops(selected, harvest_dir=self._harvest_dir)
+            # Pass 1: up to 4 sharpest temporally spread PNGs (3 tight + 1 wide),
+            # prepared lazily and isolated per track so corrupt/missing crops
+            # never abort other tracks.
+            p1_errors: list[str] = []
             try:
-                raw2 = self._call_helium(pass2_crops, 2, self.pass2_thinking_budget)
-                parsed = _normalize_helium_payload(raw2, pass2_crops)
-                final_crops = pass2_crops
-                pass_used = 2
+                pass1_crops = build_pass1_crops(
+                    selected,
+                    harvest_dir=self._harvest_dir,
+                    png_cache=png_cache,
+                    skip_corrupt=True,
+                    errors=p1_errors,
+                )
             except Exception as exc:
-                parsed["reason"] = (
-                    (parsed.get("reason") or "") + f" | Error en Pass 2: {exc}"
-                ).strip(" |")
+                pass1_crops = []
+                p1_errors.append(str(exc))
 
-        # Optional: persist the selected individual PNGs into <out_dir>/ocr_crops/.
-        if crops_out_dir is not None:
-            track_dir = crops_out_dir / f"track_{tid}"
-            track_dir.mkdir(parents=True, exist_ok=True)
-            crop_by_idx = {c.idx: c for c in final_crops}
-            for entry in parsed["per_image"]:
-                c = crop_by_idx.get(entry["idx"])
-                if c is None:
-                    continue
-                fname = f"img_{c.idx:02d}_f{c.frame}_{c.variant}.png"
-                fpath = track_dir / fname
-                fpath.write_bytes(c.png_bytes)
-                if out_root is not None:
-                    try:
-                        rel = fpath.relative_to(out_root).as_posix()
-                    except ValueError:
-                        rel = f"ocr_crops/track_{tid}/{fname}"
+            if not pass1_crops:
+                self._bump_resolve_stat("prep_failures")
+                err_summary = "; ".join(p1_errors[:3]) if p1_errors else "sin recortes legibles"
+                return self._unresolved_track_result(
+                    f"Sin evidencia utilizable tras error al preparar recortes: {err_summary}"
+                )
+
+            final_crops = pass1_crops
+            pass_used = 1
+            self._bump_resolve_stat("requests")
+            try:
+                raw1 = self._call_helium(pass1_crops, 1, self.pass1_thinking_budget)
+                parsed = _normalize_helium_payload(raw1, pass1_crops)
+            except Exception as exc:
+                self._bump_resolve_stat("failures")
+                msg = str(exc)
+                if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "RATE" in msg.upper():
+                    self._bump_resolve_stat("throttling")
+                parsed = {
+                    "number": None,
+                    "second_choice": None,
+                    "confidence": 0.0,
+                    "agree_tiles": 0,
+                    "confirmed_frames": 0,
+                    "mixed_identities": False,
+                    "needs_review": True,
+                    "ambiguity_note": None,
+                    "auto_merge_eligible": False,
+                    "distinct_numbers": [],
+                    "per_image": [
+                        {
+                            "idx": c.idx,
+                            "frame": c.frame,
+                            "reading": None,
+                            "legible": False,
+                            "view": "error",
+                            "variant": c.variant,
+                        }
+                        for c in pass1_crops
+                    ],
+                    "reason": f"Error en Pass 1: {exc}",
+                }
+
+            # Pass 2 escalation: up to 12 individual PNGs (at least 2 wide),
+            # prepared only on escalation and capped at 12 distinct encodes total.
+            # If escalation prep fails or adds no new usable crops due to crop errors,
+            # preserve the valid Pass 1 result cleanly.
+            if _needs_pass2(parsed):
+                p2_errors: list[str] = []
+                try:
+                    pass2_crops = build_pass2_crops(
+                        selected,
+                        harvest_dir=self._harvest_dir,
+                        pass1_crops=pass1_crops,
+                        png_cache=png_cache,
+                        max_png_encodes=MAX_PNG_ENCODES_PER_TRACK,
+                        skip_corrupt=True,
+                        errors=p2_errors,
+                    )
+                except Exception as exc:
+                    pass2_crops = []
+                    p2_errors.append(str(exc))
+
+                p1_keys = {(c.frame, c.variant) for c in pass1_crops}
+                p2_keys = {(c.frame, c.variant) for c in pass2_crops}
+                prep_failed_without_new_evidence = (not pass2_crops) or (
+                    bool(p2_errors) and p2_keys.issubset(p1_keys)
+                )
+                if prep_failed_without_new_evidence:
+                    self._bump_resolve_stat("prep_failures")
+                    err_summary = "; ".join(p2_errors[:3]) if p2_errors else "sin recortes adicionales"
+                    parsed["reason"] = (
+                        (parsed.get("reason") or "")
+                        + f" | Error al preparar Pass 2 (Pass 1 conservado): {err_summary}"
+                    ).strip(" |")
                 else:
-                    rel = f"ocr_crops/track_{tid}/{fname}"
-                entry["crop_file"] = rel
+                    self._bump_resolve_stat("escalations")
+                    self._bump_resolve_stat("requests")
+                    try:
+                        raw2 = self._call_helium(pass2_crops, 2, self.pass2_thinking_budget)
+                        parsed = _normalize_helium_payload(raw2, pass2_crops)
+                        final_crops = pass2_crops
+                        pass_used = 2
+                    except Exception as exc:
+                        self._bump_resolve_stat("failures")
+                        msg = str(exc)
+                        if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "RATE" in msg.upper():
+                            self._bump_resolve_stat("throttling")
+                        parsed["reason"] = (
+                            (parsed.get("reason") or "") + f" | Error en Pass 2: {exc}"
+                        ).strip(" |")
+
+            # Optional: persist the selected individual PNGs into <out_dir>/ocr_crops/
+            # reusing cached bytes from the final sent crops.
+            if crops_out_dir is not None:
+                track_dir = crops_out_dir / f"track_{tid}"
+                track_dir.mkdir(parents=True, exist_ok=True)
+                crop_by_idx = {c.idx: c for c in final_crops}
+                for entry in parsed["per_image"]:
+                    c = crop_by_idx.get(entry["idx"])
+                    if c is None:
+                        continue
+                    fname = f"img_{c.idx:02d}_f{c.frame}_{c.variant}.png"
+                    fpath = track_dir / fname
+                    fpath.write_bytes(c.png_bytes)
+                    if out_root is not None:
+                        try:
+                            rel = fpath.relative_to(out_root).as_posix()
+                        except ValueError:
+                            rel = f"ocr_crops/track_{tid}/{fname}"
+                    else:
+                        rel = f"ocr_crops/track_{tid}/{fname}"
+                    entry["crop_file"] = rel
+        finally:
+            png_cache.clear()
 
         num = parsed["number"]
         agree = int(parsed["agree_tiles"])
@@ -1466,12 +2438,17 @@ class JerseyIdentifier:
             "name": name,
             "confidence": round(conf, 3),
             "votes": agree,
+            "confirmed_frames": int(parsed.get("confirmed_frames", agree)),
             "weight": round(conf * agree, 3),
             "total_crops": len(final_crops),
             "second_choice": parsed["second_choice"],
             "mixed_identities": bool(parsed["mixed_identities"]),
-            "distinct_numbers": list(parsed["distinct_numbers"]),
+            "needs_review": bool(parsed.get("needs_review", False)),
+            "ambiguity_note": parsed.get("ambiguity_note"),
             "conflict_note": None,
+            "conflict_fallback": False,
+            "auto_merge_eligible": bool(parsed.get("auto_merge_eligible", False)),
+            "distinct_numbers": list(parsed["distinct_numbers"]),
             "per_image": parsed["per_image"],
             "reason": parsed["reason"],
             "pass_used": pass_used,
@@ -1483,15 +2460,25 @@ class JerseyIdentifier:
         self,
         aliases: dict[int, int] | None = None,
         allowed_tids: set[int] | None = None,
+        retained_frames_by_tid: dict[int, set[int]] | None = None,
     ) -> dict[int, list[CropCandidate]]:
-        """Merge raw-fragment candidates into stitched survivor track buckets."""
+        """Merge raw-fragment candidates into stitched survivor track buckets,
+        intersecting with each survivor's retained frames when provided."""
         aliases = aliases or {}
         merged: dict[int, list[CropCandidate]] = defaultdict(list)
         for raw_tid, cands in self._candidates.items():
             surv = _canonical_tid(raw_tid, aliases)
             if allowed_tids is not None and surv not in allowed_tids:
                 continue
-            merged[surv].extend(cands)
+            if retained_frames_by_tid is not None and surv in retained_frames_by_tid:
+                keep_frames = retained_frames_by_tid[surv]
+                if not keep_frames:
+                    continue
+                kept = [c for c in cands if int(c.frame) in keep_frames]
+                if kept:
+                    merged[surv].extend(kept)
+            else:
+                merged[surv].extend(cands)
         if allowed_tids is not None:
             for tid in allowed_tids:
                 merged.setdefault(int(tid), [])
@@ -1505,24 +2492,63 @@ class JerseyIdentifier:
         out_root: str | Path | None = None,
         fps: float | None = None,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
-        """Resolve all surviving post-stitch tracks via Vertex AI Gemini Helium,
+        """Resolve surviving post-stitch tracks via Vertex AI Gemini Helium,
         cleaning up the temporary spilled harvest directory when finished.
+
+        Distinguishes `tracks_meta=None` (legacy unrestricted call) from
+        `tracks_meta={}` (zero survivors: returns empty results immediately
+        without creating a Vertex client or sending requests, releasing temp files).
 
         Returns `(identities_by_tid, ocr_stitch_candidates)`.
         """
-        tracks_meta = tracks_meta or {}
-        allowed_tids = {int(t) for t in tracks_meta.keys()} if tracks_meta else None
+        t0 = time.perf_counter()
+        self.last_resolve_stats = {
+            "max_workers": self.max_workers,
+            "tracks_total": 0,
+            "requests": 0,
+            "escalations": 0,
+            "failures": 0,
+            "throttling": 0,
+            "prep_failures": 0,
+            "latency_ms": 0.0,
+        }
+
+        if tracks_meta is None:
+            tracks_meta_norm: dict[int, dict[str, Any]] = {}
+            allowed_tids: set[int] | None = None
+            retained_frames_by_tid: dict[int, set[int]] | None = None
+        else:
+            tracks_meta_norm = {int(k): v for k, v in tracks_meta.items()}
+            allowed_tids = set(tracks_meta_norm.keys())
+            if not allowed_tids:
+                try:
+                    self.last_stitch_candidates = []
+                    self.last_resolve_stats["latency_ms"] = round(
+                        (time.perf_counter() - t0) * 1000.0, 2
+                    )
+                    return {}, []
+                finally:
+                    self.close()
+            retained_frames_by_tid = {}
+            for tid, meta in tracks_meta_norm.items():
+                if isinstance(meta, dict) and "frames" in meta and meta["frames"] is not None:
+                    retained_frames_by_tid[tid] = {int(f) for f in meta["frames"]}
+
         merged_by_tid = self.merge_post_stitch_candidates(
-            aliases=aliases, allowed_tids=allowed_tids
+            aliases=aliases,
+            allowed_tids=allowed_tids,
+            retained_frames_by_tid=retained_frames_by_tid,
         )
         crops_dir_path = Path(crops_out_dir) if crops_out_dir is not None else None
         out_root_path = Path(out_root) if out_root is not None else None
 
         identities: dict[int, dict[str, Any]] = {}
         tids_sorted = sorted(merged_by_tid.keys())
+        self.last_resolve_stats["tracks_total"] = len(tids_sorted)
         try:
             if tids_sorted:
-                # Initialize paid-tier Vertex AI client once before launching workers.
+                # Initialize paid-tier Vertex AI client once before launching workers,
+                # only if at least one survivor has retained candidate crops.
                 if self._call_fn is None and any(merged_by_tid[t] for t in tids_sorted):
                     self._get_client()
                 workers = min(self.max_workers, len(tids_sorted))
@@ -1549,10 +2575,12 @@ class JerseyIdentifier:
         finally:
             self.close()
 
-        # Global per-side simultaneous overlap conflict resolution.
-        resolve_side_conflicts(identities, tracks_meta, roster=self.roster)
+        self.last_resolve_stats["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        # Global per-scope simultaneous overlap conflict resolution.
+        resolve_side_conflicts(identities, tracks_meta_norm, roster=self.roster)
 
         # Post-conflict non-overlapping same-jersey stitch suggestions.
-        stitch_candidates = find_stitch_candidates(identities, tracks_meta, fps=fps)
+        stitch_candidates = find_stitch_candidates(identities, tracks_meta_norm, fps=fps)
         self.last_stitch_candidates = stitch_candidates
         return identities, stitch_candidates
