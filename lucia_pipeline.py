@@ -441,6 +441,8 @@ def ingest_match(
     person_model_path: str | None = None,
     ball_detector: str = "yolo",
     ball_model_path: str | None = None,
+    ball_imgsz: int | None = None,
+    ball_classes: str | None = None,
     vballnet_model: str | None = None,
     vballnet_stride: int = 1,
     vballnet_threshold: float = 0.5,
@@ -644,6 +646,8 @@ def ingest_match(
             person_model_path=eff_person_model,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
+            ball_imgsz=ball_imgsz,
+            ball_classes=ball_classes,
             vballnet_model=vballnet_model,
             vballnet_stride=vballnet_stride,
             vballnet_threshold=vballnet_threshold,
@@ -827,6 +831,10 @@ Ejemplos:
         help="Detector de balon: yolo o vballnet (motion-based)."
     )
     p.add_argument("--ball-model", default=None, help="Modelo YOLO custom de balon (.pt).")
+    p.add_argument("--ball-imgsz", type=int, default=None,
+                   help="Resolucion imgsz para --ball-model (default: imgsz del modelo o 640).")
+    p.add_argument("--ball-class", default=None, dest="ball_classes",
+                   help="Mapeo explicito de clase(s) de balon para --ball-model (ID o nombre, separado por comas).")
     p.add_argument("--vballnet-model", default=None, help="Modelo VballNet (.onnx).")
     p.add_argument("--vballnet-stride", type=int, default=1)
     p.add_argument("--vballnet-pred-step", type=int, choices=[1, 3], default=1,
@@ -951,6 +959,8 @@ def main() -> None:
             person_model_path=args.person_model,
             ball_detector=args.ball_detector,
             ball_model_path=args.ball_model,
+            ball_imgsz=args.ball_imgsz,
+            ball_classes=args.ball_classes,
             vballnet_model=args.vballnet_model,
             vballnet_stride=args.vballnet_stride,
             vballnet_threshold=args.vballnet_threshold,
