@@ -821,6 +821,11 @@ def test_cli_defaults_preserved_and_vballnet_pred_step_forwarded(tmp_path, monke
     with pytest.raises(SystemExit):
         parser.parse_args(["match.mp4", "--vballnet-pred-step", "2"])
 
+    # Check the real API before replacing clara.run with the forwarding spy.
+    sig = inspect.signature(clara.run)
+    assert sig.parameters["vballnet_pred_step"].default == 1
+    assert sig.parameters["ball_detector"].default == "yolo"
+
     # Forward through lucia_pipeline.ingest_match -> clara.run
     monkeypatch.setattr(lucia_pipeline.device_utils, "pick_torch_device", lambda: "cuda")
     monkeypatch.setattr(lucia_pipeline, "prepare_for_clara", lambda vp, **kw: {
@@ -836,11 +841,6 @@ def test_cli_defaults_preserved_and_vballnet_pred_step_forwarded(tmp_path, monke
     )
     assert captured["vballnet_pred_step"] == 3
     assert captured["vballnet_stride"] == 1
-
-    # clara.run() signature accepts vballnet_pred_step with default 1
-    sig = inspect.signature(clara.run)
-    assert sig.parameters["vballnet_pred_step"].default == 1
-    assert sig.parameters["ball_detector"].default == "yolo"
 
 
 def test_homography_history_and_dense_reconstruction_per_frame_projection():

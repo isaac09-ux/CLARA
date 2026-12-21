@@ -19,7 +19,6 @@ Uso:
 import argparse
 import json
 import logging
-import os
 import sys
 import time
 from pathlib import Path
@@ -293,7 +292,6 @@ def _build_scouting_report(
     touches = data.get("touches", [])
     rallies = data.get("rallies", [])
     court_size = data.get("court_size_m") or [9, 18]
-    court_w = court_size[0] if court_size else 9.0
     frame_size = data.get("frame_size_px") or []
     frame_w = float(frame_size[0]) if len(frame_size) >= 1 and frame_size[0] else None
 
@@ -554,10 +552,10 @@ def ingest_match(
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 0: Pre-procesamiento de video
     # ═══════════════════════════════════════════════════════════════════════
-    print(f"\n┌─ LUCIA Pipeline ─────────────────────────────")
+    print("\n┌─ LUCIA Pipeline ─────────────────────────────")
     print(f"│ {time.ctime()}")
     print(f"│ Video: {video_path.name}")
-    print(f"├──────────────────────────────────────────────")
+    print("├──────────────────────────────────────────────")
 
     preprocess_result = prepare_for_clara(video_path, skip_preprocess=skip_preprocess)
     processed_path = preprocess_result["processed_path"]
@@ -586,11 +584,11 @@ def ingest_match(
     print(f"│ Force (sin cal): {force}")
     print(f"│ Mode: {mode}")
     if mode == "scouting":
-        print(f"│ === MODO SCOUTING ACTIVO === team_a: left | team_b: right")
+        print("│ === MODO SCOUTING ACTIVO === team_a: left | team_b: right")
     if scouting_gpu_auto:
         print(f"│ GPU Scouting default: pose={eff_pose_mode} "
               f"({eff_person_model}, yolo_half={eff_yolo_half})")
-    print(f"└──────────────────────────────────────────────\n")
+    print("└──────────────────────────────────────────────\n")
 
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 1-5: Delegar a clara.run() el pipeline de inferencia
@@ -938,7 +936,7 @@ def main() -> None:
 
     # ── Ejecutar pipeline ─────────────────────────────────────────────────
     try:
-        result = ingest_match(
+        ingest_match(
             video_path=video_path,
             calibration_path=args.calibration,
             output_dir=args.out,

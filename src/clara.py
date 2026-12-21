@@ -2617,13 +2617,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _person_weights = _resolve_person_model(person_model_path, pose_mode)
     _person_model_label = Path(str(_person_weights)).stem
 
-    print(f"\n┌─ CLARA v0.8 ─────────────────────────────")
+    print("\n┌─ CLARA v0.8 ─────────────────────────────")
     print(f"│ Video: {Path(video_path).name}")
     print(f"│ {W}x{Hf} @ {fps:.1f}fps | {total_frames/fps/60:.2f} min")
     if calibrated:
         print(f"│ Cancha: {court_w}x{court_h}m {'[HALF]' if half_court else '[FULL]'}")
     else:
-        print(f"│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
+        print("│ Cancha: SIN CALIBRACIÓN (solo coords de imagen)")
     print(f"│ Balón: {ball_detector}")
     _pose_banner = pose_mode
     if pose_mode == "yolo":
@@ -2638,7 +2638,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         )
     print(f"│ Pose:  {_pose_banner}")
     print(f"│ Stride: {stride}")
-    print(f"└──────────────────────────────────────────\n")
+    print("└──────────────────────────────────────────\n")
 
     # Reparto GPU integrada + CPU: detecta el acelerador (el que sea) y lo
     # usa para la inferencia; la CPU corre el resto del pipeline y los ops
@@ -4422,7 +4422,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                      "REGULAR" if score >= 40 else
                      "BAJO — interpreta con cuidado")
 
-    print(f"\n┌─ Resultado ────────────────────────────")
+    print("\n┌─ Resultado ────────────────────────────")
     print(f"│ Tracks limpios: {len(filtered)} "
           f"(de {n_tracks_before_stitch} crudos → {len(raw_tracks)} tras cosido)")
     if n_stitched > 0:
@@ -4443,7 +4443,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _pose_res_suffix = f" ({_yolo_name})" if pose_mode == "yolo" else ""
         print(f"│ Pose: {len(pose_stats)} tracks con keypoints{_pose_res_suffix}")
     else:
-        print(f"│ Pose: deshabilitado")
+        print("│ Pose: deshabilitado")
     if identifier:
         named = [t for t in metrics["tracks"] if (t.get("identity") or {}).get("number")]
         print(f"│ Jersey: {len(named)}/{len(metrics['tracks'])} tracks "
@@ -4464,13 +4464,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
           f"rtmpose={_mpf['rtmpose']:.2f} · "
           f"id_harvest={_mpf['id_harvest']:.2f} · "
           f"post_loop={_mpf['post_loop']:.2f}")
-    print(f"│")
+    print("│")
     if identity_merge_aliases:
         print(f"│ ★ CALIDAD FÍSICA (pre-fusión OCR): {physical_score}/100")
     print(f"│ ★ CALIDAD: {score}/100 — {quality_label}")
     for k, v in score_breakdown.items():
         print(f"│   {k}: {v}")
-    print(f"└────────────────────────────────────────")
+    print("└────────────────────────────────────────")
     return metrics
 
 
@@ -5865,7 +5865,6 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                              (sx1 - card_pad, by_cur - int(round(8 * ui))),
                              DIVIDER, 1, cv2.LINE_AA)
                 front_cnt = sum(zone_counts.get(f"{prefix}{z}", 0) for z in (4, 3, 2))
-                back_cnt = sum(zone_counts.get(f"{prefix}{z}", 0) for z in (5, 6, 1))
                 if s_tot > 0:
                     fp = int(round(100.0 * front_cnt / s_tot))
                     bp = 100 - fp
