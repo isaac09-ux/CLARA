@@ -1,0 +1,6 @@
+# Imagen experimental construida sobre el overlay del commit bajo prueba.
+FROM clara-code:local
+ENV RF_HOME=/opt/rfdetr-models
+RUN python -m pip install --no-cache-dir "numpy<2" "rfdetr==1.13.2" "supervision==0.34.0" \
+    && python -c "from rfdetr import RFDETRKeypointPreview; RFDETRKeypointPreview(device='cpu')"
+# El modelo de balón es independiente y se monta desde GCS cuando se solicita.

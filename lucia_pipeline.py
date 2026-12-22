@@ -532,10 +532,14 @@ def ingest_match(
         yolo_half_raw=yolo_half,
         cuda_active=cuda_active_now,
     )
-    if eff_pose_mode not in ("none", "rtmlib", "yolo"):
+    if eff_pose_mode not in ("none", "rtmlib", "yolo", "rfdetr"):
         raise ValueError(
-            f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo')."
+            f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo', 'rfdetr')."
         )
+    if eff_pose_mode == "rfdetr" or ball_detector == "rfdetr":
+        from rfdetr_backend import validate_options
+        validate_options(eff_pose_mode, eff_person_model, imgsz_override,
+                         yolo_half, yolo_trt, ball_detector, ball_model_path)
     if eff_pose_mode == "yolo" and ball_detector == "yolo" and not ball_model_path:
         raise ValueError(
             "--pose yolo usa un modelo YOLO-pose (solo clase 0 'person', sin clase 32 "
@@ -575,8 +579,11 @@ def ingest_match(
 
     # ── Determinar imgsz final ────────────────────────────────────────────
     effective_imgsz = imgsz_override if imgsz_override is not None else recommended_imgsz
-    print(f"│ imgsz YOLO: {effective_imgsz}", end="")
-    if imgsz_override is not None:
+    if eff_pose_mode == "rfdetr":
+        effective_imgsz = 576 if imgsz_override is None else imgsz_override
+    detector_name = "RF-DETR" if eff_pose_mode == "rfdetr" else "YOLO"
+    print(f"│ imgsz {detector_name}: {effective_imgsz}", end="")
+    if imgsz_override is not None and eff_pose_mode != "rfdetr":
         print(f" (manual, recomendado era {recommended_imgsz})", end="")
     print()
 
@@ -788,7 +795,7 @@ Ejemplos:
     )
     p.add_argument(
         "--imgsz", type=int, default=None, dest="imgsz_override",
-        help="Override manual del imgsz para YOLO. Si no se da, se calcula "
+        help="Resolución de personas (RF-DETR 576 u 888, default 576). Si no se da, se calcula "
              "automaticamente segun la resolucion del video."
     )
 
@@ -810,7 +817,7 @@ Ejemplos:
     p.add_argument(
         "--person-model",
         default=None,
-        help="Pesos YOLO de deteccion de jugadoras (default: $CLARA_YOLO_MODEL o yolo26m.pt; con --pose yolo: yolo26x-pose.pt)."
+        help="Pesos RF-DETR Keypoint (.pth, opcional) o YOLO de jugadoras (default: $CLARA_YOLO_MODEL o yolo26m.pt; con --pose yolo: yolo26x-pose.pt)."
     )
     p.add_argument(
         "--ball-conf", type=float, default=0.10,
@@ -823,10 +830,10 @@ Ejemplos:
 
     # ── Balón ─────────────────────────────────────────────────────────────
     p.add_argument(
-        "--ball-detector", choices=["yolo", "vballnet"], default="yolo",
-        help="Detector de balon: yolo o vballnet (motion-based)."
+        "--ball-detector", choices=["yolo", "vballnet", "rfdetr"], default="yolo",
+        help="Detector de balón: yolo, vballnet o rfdetr con --ball-model."
     )
-    p.add_argument("--ball-model", default=None, help="Modelo YOLO custom de balon (.pt).")
+    p.add_argument("--ball-model", default=None, help="YOLO de balón (.pt) o RF-DETR de una clase (.pth).")
     p.add_argument("--vballnet-model", default=None, help="Modelo VballNet (.onnx).")
     p.add_argument("--vballnet-stride", type=int, default=1)
     p.add_argument("--vballnet-pred-step", type=int, choices=[1, 3], default=1,
@@ -836,8 +843,8 @@ Ejemplos:
 
     # ── Pose ──────────────────────────────────────────────────────────────
     p.add_argument(
-        "--pose", choices=["none", "rtmlib", "yolo"], default=None,
-        help="Keypoints por jugadora: yolo (single-pass YOLO-pose COCO-17; default en --mode scouting con CUDA), rtmlib (RTMPose 17 pts COCO, fallback A/B) o none (default en CPU / modo normal)."
+        "--pose", choices=["none", "rtmlib", "yolo", "rfdetr"], default=None,
+        help="Keypoints por jugadora: rfdetr (Keypoint Preview, --imgsz 576 u 888), yolo (single-pass YOLO-pose COCO-17; default en --mode scouting con CUDA), rtmlib (RTMPose 17 pts COCO, fallback A/B) o none (default en CPU / modo normal)."
     )
     p.add_argument(
         "--pose-mode", choices=["lightweight", "balanced", "performance"], default="balanced",

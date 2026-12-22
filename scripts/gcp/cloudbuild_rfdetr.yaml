@@ -1,0 +1,55 @@
+# Solo para la imagen experimental. El registro recibe la imagen tras las pruebas.
+timeout: 1800s
+steps:
+- name: gcr.io/cloud-builders/docker
+  args:
+    - build
+    - -f
+    - Dockerfile.gcp
+    - --build-arg
+    - BASE_IMAGE=us-central1-docker.pkg.dev/$PROJECT_ID/clara-repo/clara:base-cu13
+    - --build-arg
+    - CLARA_GIT_SHA=${_GIT_SHA}
+    - -t
+    - clara-code:local
+    - .
+- name: gcr.io/cloud-builders/docker
+  args:
+    - build
+    - -f
+    - scripts/gcp/Dockerfile.rfdetr
+    - -t
+    - us-central1-docker.pkg.dev/$PROJECT_ID/clara-repo/clara:rfdetr-${_GIT_SHA}
+    - .
+- name: gcr.io/cloud-builders/docker
+  args:
+    - run
+    - --rm
+    - --entrypoint=bash
+    - -v
+    - /workspace:/workspace
+    - -w
+    - /workspace
+    - us-central1-docker.pkg.dev/$PROJECT_ID/clara-repo/clara:rfdetr-${_GIT_SHA}
+    - -ceu
+    - |
+      python -m pip install -q --no-cache-dir pytest flake8
+      python -m flake8 --select=F,E9 src/clara.py src/rfdetr_backend.py lucia_pipeline.py tests/test_rfdetr_backend.py
+      python -m pytest -q --tb=short
+      # Contrato real de PyTorch a ambas resoluciones. No mide rendimiento de la L4.
+      PYTHONPATH=src python - <<'PY'
+      from pathlib import Path
+      import numpy as np
+      import yaml
+      from rfdetr_backend import RFDetrPose
+      config = yaml.safe_load(Path("src/bytetrack_clara.yaml").read_text())
+      for size in (576, 888):
+          pose = RFDetrPose(None, size, "cpu")
+          pose.start_tracker(config)
+          result = pose.track_frame(np.zeros((360, 640, 3), np.uint8), 0.1)
+          assert result.keypoints.xy.shape == (len(result.boxes), 17, 2)
+          print(pose.identity())
+          del pose
+      PY
+images:
+- us-central1-docker.pkg.dev/$PROJECT_ID/clara-repo/clara:rfdetr-${_GIT_SHA}
