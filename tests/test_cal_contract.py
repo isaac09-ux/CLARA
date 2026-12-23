@@ -89,6 +89,24 @@ class TestPixelCornersContract(unittest.TestCase):
         self.assertIsNotNone(region)
         self.assertEqual(len(region), 4)
 
+    def test_balon_alto_sobre_cancha_baja(self):
+        # smoke_20261010, cuadro 1908. El antiguo corte en y=362 perdía el balón.
+        cal = {"pixel_corners": [[1311, 686], [1930, 721], [868, 1063], [181, 834]]}
+        region = clara.ball_valid_region(cal, 1080, 1920)
+        self.assertIsNotNone(region)
+        self.assertTrue(clara.point_in_polygon(983.7, 48.6, region))
+        self.assertTrue(clara.point_in_polygon(984, 0, region))
+        self.assertFalse(clara.point_in_polygon(984, -1, region))
+
+    def test_region_balon_conserva_margenes_laterales_e_inferior(self):
+        cal = {"pixel_corners": [[300, 320], [700, 320], [800, 450], [200, 450]]}
+        region = clara.ball_valid_region(cal, 500, 1000)
+        # El margen del 3 % permite 30 px a cada lado y 15 px por debajo.
+        for x, y in [(170, 10), (830, 10), (500, 465)]:
+            self.assertTrue(clara.point_in_polygon(x, y, region))
+        for x, y in [(169, 10), (831, 10), (500, 466)]:
+            self.assertFalse(clara.point_in_polygon(x, y, region))
+
     def test_backends_auto_emiten_pixel_corners(self):
         """Candado de código: el cal de seg/keypoints DEBE emitir pixel_corners,
         directo o vía build_calibration_core (el SoT que lo emite).

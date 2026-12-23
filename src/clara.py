@@ -85,22 +85,9 @@ PAL_REJECT = (60, 60, 165)
 
 
 # ── Región de validez del balón en píxeles ──────────────────
-# El balón vuela ENCIMA del plano de cancha. Proyectarlo por la homografía
-# del piso lo manda a coordenadas de cancha falsas (un balón aéreo "aterriza"
-# fuera de las líneas). Por eso el balón NO se filtra con is_in_court sobre
-# court_x/court_y — se filtra en PÍXELES contra el polígono de la cancha
-# (pixel_corners de MIRA) estirado hacia arriba para darle aire al balón.
-# Estas 3 constantes son las únicas perillas de criterio; se calibran mirando
-# los resultados sobre tu propio video.
-BALL_HEADROOM_FRAC = 0.30      # aire SOBRE la cancha que cuenta como válido,
-                               # fracción del alto del frame. 30% cubre el ápice
-                               # de un remate potente (~3 m de altura visto desde
-                               # ángulo de TV) sin admitir público en gradas altas.
-                               # Un FP de más lo limpia filter_ball_tracks; matar
-                               # un balón aéreo real reproduce el bug que arreglamos.
-BALL_SIDE_MARGIN_FRAC = 0.03   # margen lateral, fracción del ancho del frame.
-                               # Apretado: un balón muy fuera de banda es
-                               # del público / otra cancha.
+# La homografía describe el piso. Para el balón en vuelo usamos la posición
+# en la imagen y admitimos toda la altura visible sobre la cancha.
+BALL_SIDE_MARGIN_FRAC = 0.03   # margen lateral e inferior relativo al ancho y alto
 BALL_MAX_JUMP_PX_PER_FRAME = 0.09  # salto máximo del balón entre frames,
                                    # fracción del ancho. Escala con el gap
                                    # temporal dentro de filter_ball_tracks.
@@ -543,7 +530,7 @@ def point_in_polygon(px, py, polygon):
 
     UNIFICADO: única prueba punto-en-polígono de CLARA. La usan tanto el ROI
     de jugadoras (court_roi_polygon — trapecio en perspectiva) como el filtro
-    del balón (ball_valid_region — bbox recto con headroom). Acepta el polígono
+    del balón (ball_valid_region — rectángulo). Acepta el polígono
     como np.array (N,2) o lista de (x,y), en float o int. polygon None => sin
     filtro => todo pasa.
     """
@@ -554,18 +541,12 @@ def point_in_polygon(px, py, polygon):
 
 
 def ball_valid_region(cal, frame_h, frame_w):
-    """Polígono (en píxeles) donde un balón es válido: la cancha estirada
-    hacia arriba para darle aire al balón aéreo.
+    """Región del balón desde la cancha hasta el borde superior de la imagen.
 
-    Variante del mismo concepto que court_roi_polygon (el footprint de la
-    cancha en la imagen), pero con geometría distinta a propósito:
-      - court_roi_polygon proyecta la cancha+margen por la homografía → trapecio
-        en perspectiva. Correcto para el PIE de una jugadora (está en el piso).
-      - aquí se usa el BOUNDING BOX recto de pixel_corners, expandido mucho
-        hacia ARRIBA (headroom) y poco a los lados/abajo. Un bbox recto y no
-        las bandas prolongadas porque prolongar las bandas convergentes hasta
-        el techo las cruza en el punto de fuga y el polígono se autointersecta.
-        El box recto siempre contiene la cancha y no tiene esa patología.
+    Las esquinas del piso delimitan el ancho de la cancha y el fondo cercano.
+    Una defensa alta puede alcanzar el borde superior aunque la cancha ocupe
+    solo la parte baja del cuadro. Usamos un rectángulo porque las bandas
+    prolongadas se cruzarían en el punto de fuga.
 
     Parte de pixel_corners de MIRA (las 4 esquinas de la cancha en píxeles).
     Devuelve 4 vértices [(x,y)...] o None si no hay pixel_corners utilizables
@@ -584,13 +565,12 @@ def ball_valid_region(cal, frame_h, frame_w):
     xs = [c[0] for c in corners]
     ys = [c[1] for c in corners]
     side = BALL_SIDE_MARGIN_FRAC * frame_w
-    bottom_m = BALL_SIDE_MARGIN_FRAC * frame_h     # tolerancia bajo la red
-    headroom = BALL_HEADROOM_FRAC * frame_h        # aire sobre la cancha
+    bottom_m = BALL_SIDE_MARGIN_FRAC * frame_h
 
     left = min(xs) - side
     right = max(xs) + side
     y_bottom = max(ys) + bottom_m
-    y_top = max(0.0, min(ys) - headroom)
+    y_top = 0.0
 
     return [
         (left, y_bottom),    # inferior izq (bajo la línea cercana)
