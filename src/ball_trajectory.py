@@ -113,8 +113,10 @@ def _segment_flights(run, min_pts_fit, max_residual_px, depth=0, max_depth=6):
     if fit is None or len(run) < min_pts_fit:
         return [(run, None)]
     fx, fy, rms, f0 = fit
-    if rms <= max_residual_px or depth >= max_depth:
+    if rms <= max_residual_px:
         return [(run, fit)]
+    if depth >= max_depth:
+        return [(run, None)]
     # Partir en el peor punto interior (no en los extremos: un contacto deja
     # al menos un par de muestras de cada lado).
     t = np.array([p["frame"] - f0 for p in run], dtype=np.float64)
@@ -169,7 +171,8 @@ def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
       summary: {real, interpolated, total, flights, reconstructed_flights}.
     """
     pts = _dedup_by_frame([p for p in ball_pts
-                           if "img_x" in p and "img_y" in p])
+                           if "img_x" in p and "img_y" in p
+                           and not p.get("is_interpolated") and not p.get("interp")])
     summary = {"real": len(pts), "interpolated": 0, "total": len(pts),
                "flights": 0, "reconstructed_flights": 0}
 

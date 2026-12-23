@@ -176,12 +176,42 @@ def _interpolation_confidence(gap_frames, min_conf=0.25, max_conf=0.90,
     return round(max(min_conf, min(max_conf, decay)), 3)
 
 
-def filter_ball_detections(detections, fps=30):
+def _bounded_predictions(points, fps, width):
+    """Fill brief, bracketed gaps only. Do not extrapolate into a pause.
+
+    Both endpoints must be real. Interpolate between them, not along the
+    incoming velocity past a possible contact. Reject implausible speed.
+    """
+    left = None
+    pending = []
+    for point in points:
+        if point["is_interpolated"]:
+            pending.append(point)
+            continue
+        if left is not None and pending:
+            dt = point["frame"] - left["frame"]
+            dx = point["img_x"] - left["img_x"]
+            dy = point["img_y"] - left["img_y"]
+            if (dt == len(pending) + 1 and dt <= max(2, round(.15 * fps))
+                    and np.hypot(dx, dy) * fps <= 3.5 * width * dt):
+                for p in pending:
+                    u = (p["frame"] - left["frame"]) / dt
+                    p["img_x"] = left["img_x"] + u * dx
+                    p["img_y"] = left["img_y"] + u * dy
+                    yield p
+        pending.clear()
+        yield point
+        left = point
+
+
+def filter_ball_detections(detections, fps=30, *, frame_width=None):
     """
     Toma una lista de detecciones crudas y devuelve la trayectoria suavizada/interpolada.
     detections: list of dicts with 'frame', 'img_x', 'img_y'
 
-    Punto de verdad ÚNICO para el corte de hueco: MAX_MISSED_FRAMES, aplicado por
+    Con frame_width se exigen dos mediciones cercanas para rellenar y se
+    reinicia el estimador al reaparecer tras un hueco largo. Sin frame_width,
+    se conserva el contrato previo de MAX_MISSED_FRAMES, aplicado por
     BallKalmanTracker.predict() cuando devuelve (None, None) (el bucle de abajo
     descarta ese frame con `continue`). El antiguo parámetro `max_gap=10` era una
     perilla MUERTA:
@@ -216,6 +246,8 @@ def filter_ball_detections(detections, fps=30):
     for f in range(start_f, end_f + 1):
         if f in det_map:
             x, y, conf, area, peak = det_map[f]
+            if frame_width and optimizer.tracker.gap_frames >= round(.15 * fps):
+                optimizer = BallTrajectoryOptimizer(fps=fps)
             res = optimizer.process(f, x, y)
             res['conf'] = conf
         else:
@@ -237,4 +269,6 @@ def filter_ball_detections(detections, fps=30):
             "peak": peak,
         })
 
+    if frame_width:
+        return list(_bounded_predictions(smoothed, fps, frame_width))
     return smoothed

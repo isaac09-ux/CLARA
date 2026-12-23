@@ -1326,7 +1326,7 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
                   half_court=False, net_y=9.0, net_margin_m=0.35,
                   base_jump_m=1.2, max_speed_mps=4.5,
                   color_descriptor_fn=None, min_color_sim=0.68,
-                  stitch_stats=None):
+                  stitch_stats=None, protected_starts=None, protected_ends=None):
     """
     Cose tracks fragmentados. ByteTrack parte una jugadora en varios IDs
     cuando se ocluye; esta funcion une los pedazos con ranking global
@@ -1455,6 +1455,10 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
         if not a or not b:
             return None
 
+        # Una oclusión ambigua sólo se puede resolver con evidencia OCR.
+        if ((protected_ends and frag_chain[tid_a][-1] in protected_ends)
+                or (protected_starts and frag_chain[tid_b][0] in protected_starts)):
+            return None
         a_end_frame = a[-1]["frame"]
         b_start_frame = b[0]["frame"]
         gap = b_start_frame - a_end_frame
@@ -1715,10 +1719,59 @@ def _filter_active_ball_points(pts, fps, frame_w,
     return active
 
 
+def _ball_pauses(pts, fps, frame_w):
+    """Sustained stillness evidenced by multiple nearby observations.
+
+    A gap in detections alone is not evidence of dead play. Avoid treating
+    a normal flight apex or a single slow contact as a rally boundary.
+    """
+    if not pts or not frame_w or not fps:
+        return []
+    pauses = []
+    start = 0
+    radius = .025 * frame_w
+    for i in range(1, len(pts) + 1):
+        anchor = pts[start]
+        last = pts[i - 1]["frame"]
+        if i < len(pts):
+            p = pts[i]
+            if (p["frame"] - last <= max(2, .20 * fps)
+                    and (p["img_x"] - anchor["img_x"]) ** 2
+                    + (p["img_y"] - anchor["img_y"]) ** 2 <= radius ** 2):
+                continue
+        if i - start >= 5 and last - anchor["frame"] >= .65 * fps:
+            pauses.append((anchor["frame"], last))
+        start = i
+    return pauses
+
+
+def _mark_ball_play(points, rallies, pauses):
+    """Keep detector coverage independent of play status, including unknowns."""
+    counts = Counter()
+    r = p = 0
+    for b in points:  # sorted by source frame
+        f = b["frame"]
+        while r < len(rallies) and rallies[r]["end_frame"] < f:
+            r += 1
+        while p < len(pauses) and pauses[p][1] < f:
+            p += 1
+        if p < len(pauses) and pauses[p][0] <= f:
+            state = "pause"
+        elif r < len(rallies) and rallies[r]["start_frame"] <= f:
+            state = "rally"
+        else:
+            state = "unknown"
+        b["play_state"] = state
+        if not b.get("is_interpolated"):
+            counts[state] += 1
+    return dict(counts)
+
+
 def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
                     min_points=3, court_h=18.0, half_court=False,
                     frame_w=None, min_speed_frac_per_s=0.09,
-                    min_window_span_frac=0.055, active_window_s=0.6):
+                    min_window_span_frac=0.055, active_window_s=0.6,
+                    pause_intervals=None):
     """Agrupa las detecciones de balon en rallies (periodos de juego continuo).
 
     Idea: entre rallies el balon esta quieto/sostenido o rebotando lento. Cuando
@@ -1744,7 +1797,10 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
 
     pts = sorted(real_pts, key=lambda b: b["frame"])
     has_img = all("img_x" in p and "img_y" in p for p in pts)
+    pauses = []
     if has_img and frame_w and min_speed_frac_per_s > 0:
+        pauses = (_ball_pauses(pts, fps, frame_w)
+                  if pause_intervals is None else pause_intervals)
         pts = _filter_active_ball_points(
             pts, fps, frame_w,
             min_speed_frac_per_s=min_speed_frac_per_s,
@@ -1755,12 +1811,17 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
             return [], empty_summary
 
     max_gap_f = max_gap_s * fps
-    groups = [[pts[0]]]
-    for p in pts[1:]:
-        if p["frame"] - groups[-1][-1]["frame"] <= max_gap_f:
-            groups[-1].append(p)
-        else:
-            groups.append([p])
+    groups = []
+    k = 0
+    for p in pts:
+        while k < len(pauses) and pauses[k][1] < p["frame"]:
+            k += 1
+        if k < len(pauses) and pauses[k][0] <= p["frame"]:
+            continue
+        if (not groups or p["frame"] - groups[-1][-1]["frame"] > max_gap_f
+                or (k and groups[-1][-1]["frame"] < pauses[k-1][0])):
+            groups.append([])
+        groups[-1].append(p)
 
     rallies = []
     for g in groups:
@@ -3135,6 +3196,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # OCR de tracks partidos por ByteTrack tras stitch_tracks (ver resolve()).
     stitch_aliases = {}
 
+    from tracking_continuity import CrossingGuard, dive_continuation, raw_spans
+    crossings = CrossingGuard(fps, stride) if identifier is not None else None
+    dive_boxes = 0
     raw_tracks = defaultdict(list)
     rejected_counts = defaultdict(int)
     ball_detections = []
@@ -3787,6 +3851,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         "conf": conf,
                     })
 
+            valid_persons = []
             if r.boxes is not None:
                 cls = r.boxes.cls.int().cpu().tolist()
                 xyxy = r.boxes.xyxy.cpu().numpy()
@@ -3814,7 +3879,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     else (None, None)
                 )
 
-                valid_persons = []
                 for i, (c, box, conf, tid) in enumerate(zip(cls, xyxy, confs, ids)):
                     x1, y1, x2, y2 = box
                     if calibrated:
@@ -3830,7 +3894,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             regime_confs.append(float(conf))
                             if conf >= person_conf:
                                 regime_n_postconf += 1
-                        if conf < person_conf or tid is None:
+                        if tid is None:
+                            continue
+                        dive = conf < person_conf
+                        if dive and not (crossings and conf >= max(.20, person_conf * .5)
+                                         and dive_continuation(raw_tracks.get(tid), box,
+                                                               actual_frame, fps, stride)):
                             continue
                         status, _ = classify_detection(
                             box, Hf, W, court_horizon_y,
@@ -3856,6 +3925,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             )
                             if _pose_entry is not None:
                                 sample["pose"] = _pose_entry
+                        if dive:
+                            prev = raw_tracks[tid][-1]
+                            sample["_dive_anchor"] = prev.get("_dive_anchor", prev["frame"])
+                            dive_boxes += 1
                         raw_tracks[tid].append(sample)
                         # OJO: el identificador de jersey TAMBIÉN consume esta
                         # lista. Condicionarla solo a pose/ViT hacía que
@@ -3929,6 +4002,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     _t0_id_harvest = time.perf_counter()
                     try:
                         for tid, sample, bb in valid_persons:
+                            if "_dive_anchor" in sample:
+                                continue
                             try:
                                 identifier.observe(
                                     tid, frame_img, bb,
@@ -3941,6 +4016,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     finally:
                         _t_id_harvest_s += time.perf_counter() - _t0_id_harvest
 
+            if crossings is not None:
+                crossings.observe(actual_frame, valid_persons)
             samples_processed += 1
             _publish_progress(_frames_read)
             if samples_processed % 200 == 0:
@@ -4086,12 +4163,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # ─── Filtro local de residuales polinomiales en espacio de imagen ANTES del Kalman ───
     # Los detectores de cajas pueden emitir varios candidatos por instante.
-    # VBallNet conserva el filtro histórico por índice de detección.
+    # V1 conserva el filtro histórico. V4c usa el tiempo de video real.
     _ball_raw_count = len(ball_detections)
     _ball_raw_unique_frames = len({int(d["frame"]) for d in ball_detections})
     _ball_gate_enabled = bool(ball_physics_gate)
     _box_gate = _ball_gate_enabled and ball_detector in ("yolo", "rfdetr")
     _ball_gate_method = "local_poly2_image_index_mad" if _ball_gate_enabled else "disabled"
+    _is_v4c = str((_vball_meta_block or {}).get("contract") or "").lower().startswith("v4c")
+    if _is_v4c and _ball_gate_enabled:
+        _ball_gate_method = "v4c_poly2_image_time_mad"
     _ball_gate_rejections = {}
     if _box_gate:
         from ball_trajectory_physics import gate_box_candidates
@@ -4109,7 +4189,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         from ball_trajectory_physics import gate_outliers
         ball_detections.sort(key=lambda d: d["frame"])
         _pts = np.array([[d["img_x"], d["img_y"]] for d in ball_detections], float)
-        _keep = gate_outliers(_pts)
+        if _is_v4c:
+            from ball_trajectory_physics import gate_v4c_points
+            _keep = gate_v4c_points(
+                _pts, [d["frame"] for d in ball_detections],
+                fps=fps, stride=vballnet_stride, frame_width=W)
+        else:
+            _keep = gate_outliers(_pts)
         _ndrop = int((~_keep).sum())
         _ball_gate_rejections["ball_physics_outlier"] = _ndrop
         if _ndrop:
@@ -4126,7 +4212,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if ball_detections:
         from ball_tracker import filter_ball_detections
         print(f"[•] Optimizando trayectoria del balón ({len(ball_detections)} pts crudos)...")
-        ball_detections = filter_ball_detections(ball_detections, fps=fps)
+        ball_detections = filter_ball_detections(
+            ball_detections, fps=fps, frame_width=W)
 
         # Proyectar las posiciones interpoladas/suavizadas usando la H de CADA frame
         # cuando --track-court está activo (nunca proyectar toda la corrida con la H final).
@@ -4164,6 +4251,24 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
     _write_raw_tracks(out / "raw_tracks.json", raw_tracks)
+    origins = {tid: tid for tid in raw_tracks}
+    partitions = {}
+    disputed = 0
+    if crossings is not None:
+        before = sum(regime_fragment_lens)
+        raw_tracks, stops_in, stops_out, partitions = crossings.partition(raw_tracks)
+        disputed = before - sum(map(len, raw_tracks.values()))
+        if partitions:
+            identifier.partition_candidates(partitions)
+            for raw_id, windows in partitions.items():
+                for _, _, frag in windows:
+                    origins[frag] = raw_id
+        print(f"[ID] IDs con cruces={len(partitions)} · muestras ambiguas={disputed} "
+              f"· cajas de defensa recuperadas={dive_boxes}")
+    fragments_before_stitch = len(raw_tracks)
+    for frag, ss in raw_tracks.items():
+        for sample in ss:
+            sample["_fragment"] = frag
     # En cancha completa calibrada, la barrera de red evita unir lados opuestos
     # y el límite de velocidad descarta saltos imposibles en huecos cortos.
     # En raw_tracks.json de v4, pasar de 5 a 8 s con un tope de 6 m redujo
@@ -4190,6 +4295,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             color_descriptor_fn=identifier.compute_fragment_endpoint_color,
             min_color_sim=DEFAULT_STITCH_MIN_COLOR_SIM,
             stitch_stats=_pre_ocr_stitch_stats,
+            protected_starts=stops_in, protected_ends=stops_out,
         )
         print(f"[•] Stitch pre-OCR conservador: max_gap_s=0.8 · base_jump_m=0.6 · "
               f"max_speed_mps=4.0 · color_gate(ok={_pre_ocr_stitch_stats.get('color_accepted', 0)}, "
@@ -4203,7 +4309,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    max_jump_px=(0.25 * W if not calibrated else None),
                                    half_court=half_court,
                                    net_y=_stitch_net_y)
-    n_stitched = n_tracks_before_stitch - len(raw_tracks)
+    n_stitched = fragments_before_stitch - len(raw_tracks)
 
     # Equipo por apariencia (rama "color" del gate): SigLIP → UMAP → KMeans
     # (receta roboflow/sports) sobre los recortes ya cosidos, repartido iGPU+CPU
@@ -4586,9 +4692,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     )
 
     # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
+    pause_intervals = _ball_pauses(
+        [p for p in ball_clean if not p.get("is_interpolated")], fps, W)
     rallies, play_summary = segment_rallies(
         ball_clean, fps, court_h=court_h or 18.0, half_court=half_court,
-        frame_w=W)
+        frame_w=W, pause_intervals=pause_intervals)
+    play_counts = _mark_ball_play(ball_clean, rallies, pause_intervals)
+    print(f"[Ball play] frames medidos={play_counts} · pausas={len(pause_intervals)}")
 
     # ─── Score de calidad ───
     # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
@@ -4636,6 +4746,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
           # peak=máx del heatmap. None en frames interpolados / detector YOLO.
           "area": b.get("area"),
           "peak": (round(float(b["peak"]), 3) if b.get("peak") is not None else None),
+          "play_state": b["play_state"],
           "is_interpolated": bool(b.get("is_interpolated", False))}
          for b in ball_clean),
         key=lambda b: b["frame"])
@@ -4751,6 +4862,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "ocr_resolve_stats": (dict(identifier.last_resolve_stats) if identifier else None),
         "ocr_stitch_candidates": ocr_stitch_candidates,
         "raw_tracks": n_tracks_before_stitch,
+        "tracking_continuity": {
+            "enabled": crossings is not None,
+            "fragments_before_stitch": fragments_before_stitch,
+            "ambiguous_samples_excluded": disputed,
+            "raw_partitions": partitions,
+            "low_conf_dive_boxes": dive_boxes,
+        },
         "tracks_after_stitch": len(raw_tracks),
         "tracks_stitched": n_stitched,
         "tracks_before_identity_merge": len(physical_filtered),
@@ -4787,6 +4905,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "physical_quality_breakdown": physical_score_breakdown,
         "play_summary": play_summary,
         "rallies": rallies,
+        "ball_pause_intervals": pause_intervals,
+        "ball_play_real_frames": play_counts,
         # Legacy: trayectoria en coords de cancha de las detecciones reales.
         # Se conserva por compatibilidad con clara_report; para análisis usa
         # ball_track (real) y ball_track_reconstructed (densa).
@@ -4894,6 +5014,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "overall_span_s": round(overall_span_s, 1),
             "segments": seg_ranges,
             "source_track_ids": src_tids,
+            "raw_spans": raw_spans(samples, origins, stride),
             "reliability": reliability,
             "distance_m": dist_m,
             "avg_speed_m_per_s": speed,
@@ -4930,7 +5051,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if calibrated:
         metrics["track_samples"] = [
             {"id": tid,
-             "samples": [{"frame": s["frame"],
+             "samples": [{"frame": s["frame"], "fragment": s["_fragment"],
                           "court_x": round(s["court_x"], 2),
                           "court_y": round(s["court_y"], 2)} for s in ss]}
             for tid, ss in filtered.items()
@@ -5045,7 +5166,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print(f"⚠ birdseye no generado ({e})")
 
     # ── Video anotado con supervision (CONECTA detections_adapter al pipeline) ──
-    # Dibuja jugadoras (con tracker_id) + balón sobre las detecciones que CLARA ya
+    # Dibuja sólo IDs finales, tras filtrado y OCR, sobre las detecciones que CLARA ya
     # calculó, usando sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink. Pura
     # visualización: NO afecta el scouting_data.json (es un output extra que el coach
     # puede ver). annotate_video es defensiva: si supervision falla, el análisis no
@@ -5053,8 +5174,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t0_annotate = time.perf_counter()
     if annotate:
         import detections_adapter
+        dorsals = None
+        if identifier is not None:
+            from jersey_id import confirmed_dorsal
+            dorsals = {tid: confirmed_dorsal(identities.get(tid)) for tid in filtered}
         detections_adapter.annotate_video(
-            video_path, raw_tracks, ball_track, str(out / "annotated.mp4"))
+            video_path, filtered, ball_track, str(out / "annotated.mp4"),
+            dorsals=dorsals)
     else:
         print("[supervision] video anotado omitido (--no-annotate)")
     _annotation_s = time.perf_counter() - _t0_annotate if annotate else 0.0

@@ -22,11 +22,15 @@ if globals().get('ALBA_FUSIONADA'):
 # ---------- recarga limpia ----------
 print('[1/4] recargando base limpia...', flush=True)
 t0 = time.time()
-try:
-    del model
-    torch.cuda.empty_cache()
-except Exception:
-    pass
+# Datos de la celda anterior. Verificar antes de modificar pesos.
+_requeridos = ('PROMPT_V3', 'val_rows')
+_faltan = [k for k in _requeridos if k not in globals()]
+if _faltan:
+    raise RuntimeError("Ejecuta primero la celda de preparación. Faltan " + ", ".join(_faltan))
+PROMPT_V3, val_rows = (globals()[k] for k in _requeridos)
+
+globals().pop("model", None)
+torch.cuda.empty_cache()
 proc = AutoProcessor.from_pretrained(BASE)
 model = AutoModelForImageTextToText.from_pretrained(
     BASE, dtype=torch.bfloat16, device_map='auto')

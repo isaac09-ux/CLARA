@@ -9,6 +9,13 @@ from collections import Counter, defaultdict
 import torch
 from safetensors.torch import load_file
 
+# Datos de la celda anterior. Verificar antes de modificar pesos.
+_requeridos = ('model', 'trio', 'antes_txt', 'juzgar', 'val_rows')
+_faltan = [k for k in _requeridos if k not in globals()]
+if _faltan:
+    raise RuntimeError("Ejecuta primero la celda de preparación. Faltan " + ", ".join(_faltan))
+model, trio, antes_txt, juzgar, val_rows = (globals()[k] for k in _requeridos)
+
 CKPT = '/content/drive/MyDrive/CLARA/alba_v1_ckpt/checkpoint-157'
 N_VARA = 150
 

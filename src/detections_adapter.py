@@ -227,7 +227,33 @@ def ball_to_sv(center_xy, radius_px=6.0, confidence=1.0):
                          class_id=np.array([1]))
 
 
-def annotate_video(video_path, tracks_by_id, ball_track, out_path):
+def player_label(tid, dorsals=None, estimated=False):
+    # ASCII for OpenCV's built-in fonts. Never write a tracker ID as a jersey.
+    if estimated:
+        return f"~T{tid}"
+    if dorsals is None:
+        return f"T{tid}"
+    number = dorsals.get(tid)
+    return f"#{number} | T{tid}" if number is not None else f"#? | T{tid}"
+
+
+def draw_ball(cv2, frame, point):
+    """Red square = observed. Amber ring = estimated. Gray = pause."""
+    xy = (round(point["img_x"]), round(point["img_y"]))
+    pause = point.get("play_state") == "pause"
+    if point.get("is_interpolated"):
+        cv2.circle(frame, xy, 10, (0, 190, 255), 2)
+    elif pause:
+        cv2.circle(frame, xy, 10, (190, 190, 190), 2)
+        cv2.putText(frame, "PAUSA", (xy[0]+12, xy[1]),
+                    cv2.FONT_HERSHEY_SIMPLEX, .45, (210, 210, 210), 1, cv2.LINE_AA)
+    else:
+        x, y = xy
+        cv2.rectangle(frame, (x-8, y-8), (x+8, y+8), (0, 0, 255), 2)
+
+
+def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
+                   dorsals=None):
     """Escribe un video anotado con supervision a partir de las detecciones que
     CLARA YA calculó (jugadoras con tracker_id + balón). CONECTA supervision al
     pipeline: usa sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink (API
@@ -245,23 +271,25 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path):
         print(f"⚠ anotación supervision omitida (import: {e})")
         return None
     try:
+        from tracking_continuity import visual_gaps
+        info = sv.VideoInfo.from_video_path(str(video_path))
+        width, height = int(info.width), int(info.height)
+        fps = float(info.fps) if getattr(info, "fps", None) else 30.0
         players = defaultdict(list)
         for tid, samples in (tracks_by_id or {}).items():
             for s in samples:
                 bb = s.get("bbox")
                 if bb and s.get("frame") is not None:
-                    players[int(s["frame"])].append((bb, int(tid)))
-        ball = {int(b["frame"]): (b["img_x"], b["img_y"])
-                for b in (ball_track or []) if b.get("img_x") is not None}
-
-        info = sv.VideoInfo.from_video_path(str(video_path))
-        width, height = int(info.width), int(info.height)
-        fps = float(info.fps) if getattr(info, "fps", None) else 30.0
+                    players[int(s["frame"])].append((bb, int(tid), False))
+            for f, bb in visual_gaps(samples, fps):
+                players[f].append((bb, int(tid), True))
+        ball = {int(b["frame"]): b for b in (ball_track or [])
+                if b.get("img_x") is not None and b.get("img_y") is not None
+                and np.isfinite([b["img_x"], b["img_y"]]).all()}
 
         def _render_into_sink(sink_obj) -> int:
             box = sv.BoxAnnotator(thickness=2)
             lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
-            ball_box = sv.BoxAnnotator(color=sv.Color.RED, thickness=2)
             cap = cv2.VideoCapture(str(video_path))
             count = 0
             try:
@@ -278,9 +306,10 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path):
                                             class_id=np.zeros(len(items), int),
                                             tracker_id=tids)
                         frame = box.annotate(frame, det)
-                        frame = lab.annotate(frame, det, labels=[f"#{t}" for t in tids])
+                        labels = [player_label(t, dorsals, est) for _, t, est in items]
+                        frame = lab.annotate(frame, det, labels=labels)
                     if idx in ball:
-                        frame = ball_box.annotate(frame, ball_to_sv(ball[idx], radius_px=8))
+                        draw_ball(cv2, frame, ball[idx])
                     sink_obj.write_frame(frame)
                     idx += 1
                     count += 1

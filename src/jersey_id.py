@@ -1575,7 +1575,7 @@ def _is_fragment_eligible_for_identity_merge(
     if ident.get("conflict_fallback", False) or ident.get("conflict_note"):
         return False, None, None
     conf = float(ident.get("confidence", 0.0) or 0.0)
-    if conf < float(min_confidence):
+    if not math.isfinite(conf) or conf < float(min_confidence):
         return False, None, None
     if _distinct_confirmed_frames(ident, num) < int(min_confirmed_frames):
         return False, None, None
@@ -1583,6 +1583,14 @@ def _is_fragment_eligible_for_identity_merge(
     if scope_key is None or not scope_stable:
         return False, None, None
     return True, scope_key, num
+
+
+def confirmed_dorsal(ident):
+    """A visible jersey label needs exact evidence, not a second choice."""
+    if not ident:
+        return None
+    ok, _, num = _is_fragment_eligible_for_identity_merge(ident, None)
+    return num if ok else None
 
 
 def _merge_identity_records(
@@ -2107,6 +2115,21 @@ class JerseyIdentifier:
                 location=self.gcp_location,
             )
             return self._client
+
+    def partition_candidates(self, partitions):
+        """Route each stored crop by source frame before computing endpoint colors.
+
+        Called after the final observe(). Crops inside an unresolved overlap
+        must not vote for either fragment, even when the same tracker ID persists.
+        """
+        for raw_tid, intervals in partitions.items():
+            for cand in self._candidates.pop(raw_tid, []):
+                for lo, hi, frag in intervals:
+                    if lo <= cand.frame <= hi:
+                        self._candidates.setdefault(frag, []).append(cand)
+                        break
+                else:
+                    _unlink_candidate_files(cand, self._harvest_dir)
 
     def compute_fragment_endpoint_color(
         self,

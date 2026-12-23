@@ -296,7 +296,7 @@ def attribute_touches(touches, tracks, ball_track_by_frame,
         best_tid, best_dist = None, float("inf")
         for tid, samples in track_idx.items():
             pos = _player_pos_at_frame(frame, samples, player_max_gap_frames)
-            if pos is None:
+            if pos is None or None in pos:
                 continue
             dx = pos[0] - bx
             dy = pos[1] - by
@@ -402,12 +402,20 @@ def _player_pos_at_frame(frame, samples, max_gap):
             break
     if before is None and after is None:
         return None
+    # New exports identify fragments. Never extrapolate past a protected cut.
+    if ((before is None and "fragment" in after)
+            or (after is None and "fragment" in before and before["frame"] != frame)):
+        return None
     if before is None:
         return (after["court_x"], after["court_y"]) if after["frame"] - frame <= max_gap else None
     if after is None:
         return (before["court_x"], before["court_y"]) if frame - before["frame"] <= max_gap else None
     gap = after["frame"] - before["frame"]
-    if gap > max_gap:
+    if None in (before["court_x"], before["court_y"], after["court_x"], after["court_y"]):
+        return None
+    if frame == before["frame"]:
+        return before["court_x"], before["court_y"]
+    if gap > max_gap or before.get("fragment") != after.get("fragment"):
         return None
     u = (frame - before["frame"]) / gap
     return (
@@ -418,14 +426,37 @@ def _player_pos_at_frame(frame, samples, max_gap):
 
 # ─── 5. Rallies ─────────────────────────────────────────────────────────
 
-def group_into_rallies(touches, fps, gap_seconds=RALLY_GAP_SECONDS):
+def _check_contact_evidence(touches, data):
+    """Never award an interpolated or disputed touch as an individual stat."""
+    if "tracking_continuity" not in data:
+        return
+    rows = {int(row["id"]): row for row in data.get("tracks", [])}
+    for t in touches:
+        tid = t.get("track_id")
+        if tid is None:
+            continue
+        row = rows.get(int(tid), {})
+        identity = row.get("identity") or {}
+        reason = None
+        if t.get("is_interpolated"):
+            reason = "estimated_ball"
+        elif identity.get("mixed_identities"):
+            reason = "mixed_identity"
+        elif not any(lo <= t["frame"] <= hi for _, lo, hi in row.get("raw_spans", ())):
+            reason = "missing_player_segment"
+        if reason:
+            t.update(candidate_track_id=tid, track_id=None, attribution_withheld=reason)
+
+
+def group_into_rallies(touches, fps, gap_seconds=RALLY_GAP_SECONDS, *, pauses=()):
     if not touches:
         return []
     gap_frames = int(gap_seconds * fps)
     rallies = []
     current = [touches[0]]
     for t in touches[1:]:
-        if t["frame"] - current[-1]["frame"] > gap_frames:
+        if (t["frame"] - current[-1]["frame"] > gap_frames
+                or any(current[-1]["frame"] < lo <= t["frame"] for lo, _ in pauses)):
             rallies.append(_finalize_rally(current, len(rallies), fps))
             current = [t]
         else:
@@ -722,6 +753,14 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         print("⚠ no hay datos de balón suficientes")
         return None
 
+    # Do not let interpolation, smoothing or audio re-create dead-ball contacts.
+    pauses = data.get("ball_pause_intervals") or []
+    for start, end in pauses:
+        lo = max(0, int(start) - ball["f_min"])
+        hi = max(0, int(end) + 1 - ball["f_min"])
+        ball["x"][lo:hi] = np.nan
+        ball["y"][lo:hi] = np.nan
+        ball["present"][lo:hi] = False
     touches, accel, accel_frames = detect_touches(
         ball, fps, accel_pct=accel_pct, min_prominence=min_prominence,
         min_spacing_s=min_spacing_s)
@@ -767,7 +806,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         rt_path = _find_raw_tracks(scouting_path, raw_tracks)
         if rt_path is not None:
             import touch_gate
-            rt_compartido = touch_gate.load_raw_tracks(rt_path)
+            rt_compartido = touch_gate.canonical_poses(touch_gate.load_raw_tracks(rt_path), data)
             pixel_rescued = rescue_attribution_pixel(
                 touches, rt_compartido, fps)
             print(f"▸ rescate en píxeles: +{pixel_rescued} toques atribuidos "
@@ -790,7 +829,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
             try:
                 import touch_gate
                 rt = (rt_compartido if rt_compartido is not None
-                      else touch_gate.load_raw_tracks(rt_path))
+                      else touch_gate.canonical_poses(touch_gate.load_raw_tracks(rt_path), data))
                 gate_summary = touch_gate.gate_attributed_touches(
                     touches, rt, fps)
                 c = gate_summary["counts"]
@@ -842,7 +881,11 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         except Exception as e:
             print(f"⚠ touch_audio_fusion no aplicado ({e}); sigo sin fusión de audio")
 
-    rallies = group_into_rallies(touches, fps)
+    if pauses:
+        touches = [t for t in touches
+                   if not any(lo <= t["frame"] <= hi for lo, hi in pauses)]
+    _check_contact_evidence(touches, data)
+    rallies = group_into_rallies(touches, fps, pauses=pauses)
     print(f"▸ rallies:  {len(rallies)}")
 
     # net_y: top-level (runs nuevos) o dentro de calibration (compat)
@@ -921,6 +964,9 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         except Exception as e:
             print(f"⚠ touch_video_fusion no aplicado ({e}); sigo sin fusión de video")
 
+    if video_fusion and pauses:
+        touches = [t for t in touches
+                   if not any(lo <= t["frame"] <= hi for lo, hi in pauses)]
     data["touch_machine_version"] = VERSION
     data["touches"] = touches
     if fuse_diag is not None:

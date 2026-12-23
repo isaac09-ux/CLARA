@@ -209,6 +209,28 @@ def load_raw_tracks(path):
     return out
 
 
+def canonical_poses(raw_tracks, scouting):
+    """Apply both stitch stages by source ID *and time*, excluding rejected samples."""
+    rows = scouting.get("tracks")
+    if not isinstance(rows, list) or not any("raw_spans" in r for r in rows):
+        return raw_tracks  # legacy file
+    from bisect import bisect_left, bisect_right
+    out = {}
+    frames = {}
+    for row in rows:
+        samples = []
+        for raw, start, end in row.get("raw_spans", ()):
+            key = str(raw)
+            source = raw_tracks.get(key, ())
+            if key not in frames:
+                frames[key] = [s["frame"] for s in source]
+            keys = frames[key]
+            samples.extend(source[bisect_left(keys, start):bisect_right(keys, end)])
+        if samples:
+            out[str(row["id"])] = samples
+    return out
+
+
 def _nearest_sample(samples, frame, max_gap):
     """La muestra cuyo frame está más cerca de `frame`, o None si la más cercana
     queda a más de `max_gap` frames (evita gatear contra una pose lejana)."""
@@ -383,7 +405,7 @@ def run(target, raw_tracks_arg=None, out_path=None,
             "(CLARA lo exporta con --pose rtmlib). Sin él no se puede re-validar.")
 
     data = json.loads(enriched.read_text())
-    raw_tracks = load_raw_tracks(rt_path)
+    raw_tracks = canonical_poses(load_raw_tracks(rt_path), data)
     fps = data.get("fps", 30.0)
     touches = data.get("touches", [])
 

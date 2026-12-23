@@ -476,6 +476,36 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
     return keep
 
 
+def gate_v4c_points(points_px, frames, *, fps, stride, frame_width):
+    """Preserve sharp contacts when BOTH flight legs predict the same vertex."""
+    pts = np.asarray(points_px, dtype=float)
+    fr = np.asarray(frames, dtype=float)
+    keep = gate_outliers_time_aware(
+        pts, fr, window_frames=8 * stride + 1,
+        max_gap_frames=6 * stride, min_resid_px=.01 * frame_width)
+    # Freeze the mask: a restored point must not justify its neighbor.
+    original = keep.copy()
+    for i in np.flatnonzero(~original):
+        if i < 2 or i + 2 >= len(fr):
+            continue
+        if not (original[i-2:i].all() and original[i+1:i+3].all()):
+            continue
+        dt = np.diff(fr[i-2:i+3])
+        if not np.all((dt > 0) & (dt <= 2 * stride)):
+            continue
+        incoming = (pts[i-1] - pts[i-2]) / dt[0]
+        outgoing = (pts[i+2] - pts[i+1]) / dt[3]
+        if max(np.linalg.norm(incoming), np.linalg.norm(outgoing)) * fps > 3.5 * frame_width:
+            continue
+        predicted_left = pts[i-1] + incoming * dt[1]
+        predicted_right = pts[i+1] - outgoing * dt[2]
+        tolerance = max(3., .006 * frame_width)
+        if (np.linalg.norm(predicted_left - pts[i]) <= tolerance
+                and np.linalg.norm(predicted_right - pts[i]) <= tolerance):
+            keep[i] = True
+    return keep
+
+
 if __name__ == "__main__":
     phys = VolleyballPhysics()
     # Topspin jump serve sanity check
