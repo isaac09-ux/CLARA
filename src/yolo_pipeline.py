@@ -7,12 +7,17 @@ from ultralytics.models.yolo.pose.predict import PosePredictor
 
 def warmup_yolo(model, frame_shape, *, is_trt, **kwargs):
     """Prepara el predictor que reutilizará track() en el mismo hilo CUDA."""
-    # Tras el primer track(), incluso predict() ejecuta los callbacks de ByteTrack.
+    if not str(kwargs.get("device")).startswith("cuda"):
+        return False
     if getattr(model, "predictor", None) is not None or not hasattr(model, "predict"):
         return False
 
-    # Adelantar la importación costosa sin registrar callbacks ni crear un tracker.
-    from ultralytics import trackers  # noqa: F401
+    # .to() puede borrar el predictor y conservar los callbacks de track(). En ese
+    # caso hasta predict() crearía ByteTrack y avanzaría su contador con el dummy.
+    from ultralytics.trackers.track import on_predict_start
+    callbacks = getattr(model, "callbacks", {}).get("on_predict_start", ())
+    if any(getattr(cb, "func", cb) is on_predict_start for cb in callbacks):
+        return False
 
     dummy = np.zeros(frame_shape, dtype=np.uint8)
     first = dummy

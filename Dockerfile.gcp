@@ -1,8 +1,12 @@
 # Overlay liviano de codigo sobre la imagen base congelada (CUDA 13 + cuDNN 9 + TensorRT 10.16 + yolo26x-pose.pt).
-# Reconstruye en ~25s dentro del free tier de Cloud Build (`./scripts/gcp/build_image.sh`).
 # Para actualizar dependencias Python o CUDA/cuDNN/TensorRT reconstruye `Dockerfile.base` (`--base`).
 ARG BASE_IMAGE=us-central1-docker.pkg.dev/gen-lang-client-0253000117/clara-repo/clara:base-cu13
 FROM ${BASE_IMAGE}
+
+# Verificar la base recibida antes de copiar el código que cambia en cada build.
+# El engine en GCS requiere la misma versión de TensorRT que lo exportó.
+COPY scripts/gcp/check_gpu_stack.py /app/scripts/gcp/
+RUN python /app/scripts/gcp/check_gpu_stack.py "tensorrt==10.16.1.11"
 
 ARG CLARA_GIT_SHA=unknown
 ENV CLARA_GIT_SHA=${CLARA_GIT_SHA}

@@ -724,15 +724,16 @@ class VballNetPredictor:
 
     def warmup(self):
         """Calienta la sesión CUDA sin avanzar el anillo ni los contadores del video."""
-        active_providers = (
-            list(self.session.get_providers())
-            if hasattr(self.session, "get_providers") else self.providers
-        )
-        if "CUDAExecutionProvider" not in active_providers:
+        get_providers = getattr(self.session, "get_providers", None)
+        if get_providers is None or "CUDAExecutionProvider" not in get_providers():
             return False
         dummy = np.zeros((1, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
         for _ in range(2):
             self.session.run(None, {self.input_name: dummy})
+            # ORT puede reintentar el primer run en CPU sin propagar el error.
+            self.providers = list(get_providers())
+            if "CUDAExecutionProvider" not in self.providers:
+                raise RuntimeError(f"ORT desactivó CUDA durante el warmup. Activo: {self.providers}")
         return True
 
     def _run_current_window(self) -> np.ndarray:

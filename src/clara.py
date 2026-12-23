@@ -2022,6 +2022,7 @@ def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
     """Prepara ambos modelos en sus hilos de inferencia, sin solapar la captura CUDA."""
     start = time.perf_counter()
     ready = []
+    errors = []
     if str(yolo_kwargs["device"]).startswith("cuda") and hasattr(person_model, "predict"):
         try:
             from yolo_pipeline import warmup_yolo
@@ -2029,16 +2030,17 @@ def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
                                   is_trt=is_trt, **yolo_kwargs).result():
                 ready.append("YOLO TRT" if is_trt else "YOLO CUDA")
         except Exception as exc:
-            print(f"⚠ [warmup] YOLO: {exc}")
+            errors.append(f"YOLO: {exc}")
     if hasattr(vballnet, "warmup"):
         try:
             if ball_worker.submit(vballnet.warmup).result():
                 ready.append("VballNet CUDA")
         except Exception as exc:
-            print(f"⚠ [warmup] VballNet: {exc}")
-    if ready:
-        print(f"[warmup] GPU listo en {time.perf_counter() - start:.1f}s "
-              f"({' + '.join(ready)})", flush=True)
+            errors.append(f"VballNet: {exc}")
+    if ready or errors:
+        status = "⚠ preparación incompleta" if errors else "GPU listo"
+        details = " + ".join(ready + errors)
+        print(f"[warmup] {status} en {time.perf_counter() - start:.1f}s ({details})", flush=True)
 
 
 def _tensorrt_importable() -> bool:

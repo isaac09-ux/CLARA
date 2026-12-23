@@ -47,32 +47,9 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip uninstall -y onnxruntime \
     && pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.27.0
 
-# Reproducir el orden de carga de la L4 en un solo proceso. ldd solo ve enlaces
-# directos y transitivos. /proc/self/maps incluye los componentes abiertos por dlopen.
-# En CPython para Linux RTLD_NOW se expone en os.
-RUN python -c "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes; \
-import os, subprocess; from pathlib import Path; \
-print('torch:', torch.__version__, 'CUDA:', torch.version.cuda, 'TensorRT:', trt.__version__, 'ORT:', ort.__version__); \
-assert torch.version.cuda == '13.2' and trt.__version__ == '10.16.1.11' and ort.__version__ == '1.27.0'; \
-eps = ort.get_available_providers(); \
-print('ORT providers:', eps); \
-assert 'CUDAExecutionProvider' in eps, f'CUDAExecutionProvider ausente: {eps}'; \
-cnn = ctypes.CDLL('libcudnn_cnn.so.9', mode=os.RTLD_NOW); \
-graph = ctypes.CDLL('libcudnn_graph.so.9', mode=os.RTLD_NOW); \
-cudnn = Path(os.environ['CUDNN_LIB']).resolve(strict=True); \
-loaded = {Path(ln.split()[-1]).resolve().parent for ln in Path('/proc/self/maps').read_text().splitlines() if '/libcudnn' in ln and '.so.9' in ln}; \
-assert loaded == {cudnn}, f'cuDNN cargado desde {loaded}, se esperaba {cudnn}'; \
-capi = Path(ort.__file__).resolve().parent / 'capi'; \
-so = capi / 'libonnxruntime_providers_cuda.so'; \
-assert so.is_file(), f'Falta {so}'; \
-env = dict(os.environ, LD_LIBRARY_PATH=str(capi) + ':' + os.environ.get('LD_LIBRARY_PATH', '')); \
-out = subprocess.check_output(['ldd', str(so)], text=True, env=env); \
-print(out); \
-missing = [ln.strip() for ln in out.splitlines() if 'not found' in ln and not any(h in ln for h in ('libcuda.so', 'libnvidia-'))]; \
-assert not missing, f'Libs CUDA/cuDNN faltantes en imagen: {missing}'; \
-linked = {Path(ln.split('=>')[-1].split()[0]).resolve().parent for ln in out.splitlines() if 'libcudnn' in ln and '.so.9' in ln}; \
-assert linked == {cudnn}, f'cuDNN de ORT en {linked}, se esperaba {cudnn}'; \
-import onnx, onnxslim; print('ONNX:', onnx.__version__)"
+# El overlay también comprueba la base que recibe de Artifact Registry.
+COPY scripts/gcp/check_gpu_stack.py /app/scripts/gcp/
+RUN python /app/scripts/gcp/check_gpu_stack.py "tensorrt==10.16.1.11"
 
 # Pre-descargar yolo26x-pose.pt en /app (WORKDIR; /app/models y /app/modelos
 # se sobre-montan en runtime por startup_clara.sh) para que las VMs Spot nunca

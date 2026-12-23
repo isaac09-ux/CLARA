@@ -145,7 +145,8 @@ def test_trt_engine_cache_key_naming_and_cache_dir_resolution(tmp_path, monkeypa
 #  2. Cache HIT (explicit task="pose"), Cache MISS export, & graceful fallbacks
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypatch):
+@pytest.mark.parametrize("group_size", [1, 4])
+def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypatch, group_size):
     clara = _import_clara_safe(monkeypatch)
     import torch
 
@@ -198,10 +199,11 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
         def track(self, frame, **kw):
             nonlocal now
             assert workers["yolo"] == threading.get_ident()
-            assert len(predict_calls) == 2 and frame.any()
-            now += 0.025
+            frames = frame if isinstance(frame, list) else [frame]
+            assert len(predict_calls) == 2 and all(img.any() for img in frames)
+            now += 0.025 * len(frames)
             track_calls.append(dict(kw))
-            return [_dummy_pose_result()]
+            return [_dummy_pose_result() for _ in frames]
 
     class _FakeVball:
         session = types.SimpleNamespace(
@@ -244,6 +246,7 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
             vballnet_cache=False,
             allow_uncalibrated=True, annotate=False, save_diagnostic=False,
             yolo_half=True, yolo_trt=True, trt_cache_dir=str(cache_dir),
+            yolo_group_size=group_size,
         )
 
     # Cargó directamente el .engine con task="pose", sin cargar .pt ni exportar
@@ -253,7 +256,7 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
         assert frame.shape == (360, 640, 3) and frame.dtype == np.uint8 and not frame.any()
         assert kw == {k: v for k, v in track_calls[0].items() if k not in ("persist", "tracker")}
         assert kw["verbose"] is False
-    assert len(track_calls) == 4
+    assert len(track_calls) == 4 // group_size
     assert ball_frames == [0, 1, 2, 3]
     for kw in track_calls:
         assert kw["persist"] is True
@@ -266,13 +269,13 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
     assert [s for s in lines if "[warmup]" in s] == [
         "[warmup] GPU listo en 2.0s (YOLO TRT + VballNet CUDA)"
     ]
-    assert "[progreso] 1/4 (25.0%) · 40.0 fps efectivos" in next(
+    assert f"[progreso] {group_size}/4 ({group_size * 25:.1f}%) · 40.0 fps efectivos" in next(
         s for s in lines if s.startswith("[progreso]")
     )
     progress = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
     assert progress["fps_bucle"] == progress["fps_efectivo"] == 40.0
     assert progress["elapsed_ms"] == pytest.approx(100)
-    assert progress["timing"]["calls"] == {"yolo_track": 4, "vballnet": 4, "rtmpose": 0}
+    assert progress["timing"]["calls"] == {"yolo_track": 4 // group_size, "vballnet": 4, "rtmpose": 0}
 
     assert metrics["yolo_trt"] is True
     assert metrics["yolo_half"] is True
@@ -321,6 +324,30 @@ def test_warmup_skips_cpu_and_live_trackers_and_recovers_from_errors(monkeypatch
         assert calls == ["predict", "ball"] and model.predictor is None
     log = capsys.readouterr().out
     assert "predict failed" in log and "session failed" in log and "GPU listo" not in log
+    assert log.count("[warmup]") == 1
+
+
+def test_warmup_skips_registered_bytetrack_after_predictor_reset():
+    from ultralytics.trackers import register_tracker
+    from yolo_pipeline import warmup_yolo
+
+    # Ultralytics mantiene los callbacks del modelo incluso al invalidar el predictor.
+    class Model:
+        predictor = None
+
+        def __init__(self):
+            self.callbacks = {}
+
+        def add_callback(self, event, callback):
+            self.callbacks.setdefault(event, []).append(callback)
+
+        def predict(self, *args, **kwargs):
+            pytest.fail("predict would dispatch the registered tracker callbacks")
+
+    model = Model()
+    register_tracker(model, persist=True)
+    assert not warmup_yolo(model, (32, 32, 3), is_trt=False, device="cuda")
+    assert model.predictor is None
 
 
 def test_vballnet_warmup_only_runs_cuda_and_preserves_window(monkeypatch):
@@ -348,6 +375,26 @@ def test_vballnet_warmup_only_runs_cuda_and_preserves_window(monkeypatch):
         assert x.shape == (1, 9, 288, 512) and x.dtype == np.float32 and not x.any()
     assert predictor._next == 0 and predictor.buffer_indices == []
     assert np.all(predictor._planes == 1)
+
+
+def test_warmup_detects_ort_fallback_during_first_run(monkeypatch, capsys):
+    import ball_vballnet as vb
+
+    clara = _import_clara_safe(monkeypatch)
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    session = types.SimpleNamespace(
+        get_providers=lambda: providers.copy(),
+        run=lambda *_: providers.remove("CUDAExecutionProvider"),
+    )
+    predictor = object.__new__(vb.VballNetPredictor)
+    predictor.session = session
+    predictor.input_name = "seq"
+    predictor._planes = np.empty(0, dtype=np.float32)
+    with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
+        clara._warmup_gpu(yolo, ball, None, predictor, (32, 32, 3), {"device": "cpu"}, False)
+    log = capsys.readouterr().out
+    assert "VballNet" in log and "CPUExecutionProvider" in log and "GPU listo" not in log
+    assert predictor.providers == ["CPUExecutionProvider"]
 
 
 def test_trt_cache_miss_exports_once_atomically_and_falls_back_on_error(tmp_path, monkeypatch):
@@ -764,6 +811,29 @@ def test_nvenc_video_writer_exit_real_subprocess_clean_and_error(tmp_path, monke
 #  5. Dockerfile.base/gcp, build_image.sh & startup_clara.sh checks
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def test_build_gate_checks_loaded_and_linked_cudnn(tmp_path):
+    from scripts.gcp.check_gpu_stack import check_cudnn_paths
+
+    cudnn = tmp_path / "nvidia" / "cudnn" / "lib"
+    cnn = (cudnn / "libcudnn_cnn.so.9").as_posix()
+    graph = (cudnn / "libcudnn_graph.so.9").as_posix()
+    other = "/usr/lib/x86_64-linux-gnu/libcudnn_cnn.so.9"
+    maps = f"7f00-7fff r-xp 0 08:01 1 {cnn}\n7f00-7fff r-xp 0 08:01 2 {graph}"
+    ldd = (f"libcudnn.so.9 => {cudnn.as_posix()}/libcudnn.so.9 (0x123)\n"
+           f"libcudnn_cnn.so.9 => {cnn} (0x456)\nlibcuda.so.1 => not found")
+    check_cudnn_paths(cudnn, maps, ldd)
+    for bad_maps, bad_ldd in (
+        (maps.replace(cnn, other), ldd),
+        (maps, ldd.replace(cnn, other)),
+        (maps, "libcudnn.so.9 => not found"),
+        (maps, ldd + "\nlibcurand.so.10 => not found"),
+        (maps, ""),
+        ("", ldd),
+    ):
+        with pytest.raises(RuntimeError, match="cuDNN"):
+            check_cudnn_paths(cudnn, bad_maps, bad_ldd)
+
+
 def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
     dockerfile_base = (ROOT / "Dockerfile.base").read_text(encoding="utf-8")
     dockerfile_gcp = (ROOT / "Dockerfile.gcp").read_text(encoding="utf-8")
@@ -777,10 +847,15 @@ def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
     assert "torch==2.16.0" in requirements
     assert "onnxruntime-gpu==1.27.0" in requirements and "onnxruntime-gpu==1.27.0" in dockerfile_base
     assert "-cudnn-runtime" not in dockerfile_base and "LD_LIBRARY_PATH=${CUDNN_LIB}:" in dockerfile_base
-    assert "import torch; import tensorrt as trt; import onnxruntime as ort; import ctypes" in dockerfile_base
+    gate = 'RUN python /app/scripts/gcp/check_gpu_stack.py "tensorrt==10.16.1.11"'
+    for dockerfile in (dockerfile_base, dockerfile_gcp):
+        assert dockerfile.index("COPY scripts/gcp/check_gpu_stack.py /app/scripts/gcp/") < dockerfile.index(gate)
+    check = (ROOT / "scripts/gcp/check_gpu_stack.py").read_text(encoding="utf-8")
+    imports = [line.strip() for line in check.splitlines() if line.startswith("    import ")]
+    assert imports[:4] == ["import torch", "import tensorrt as trt", "import onnxruntime as ort", "import ctypes"]
+    assert "CUDAExecutionProvider" in check
     for lib in ("libcudnn_cnn.so.9", "libcudnn_graph.so.9"):
-        assert f"ctypes.CDLL('{lib}', mode=os.RTLD_NOW)" in dockerfile_base
-    assert "assert loaded == {cudnn}" in dockerfile_base and "assert linked == {cudnn}" in dockerfile_base
+        assert f'ctypes.CDLL("{lib}", mode=os.RTLD_NOW)' in check
 
     # Code-only overlay inherits frozen base-cu13 with zero apt/pip/weight layers
     assert "ARG BASE_IMAGE=us-central1-docker.pkg.dev/gen-lang-client-0253000117/clara-repo/clara:base-cu13" in dockerfile_gcp
@@ -794,7 +869,8 @@ def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
     gcp_instructions = "\n".join(
         ln for ln in dockerfile_gcp.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
     )
-    for heavy_cmd in ("RUN ", "apt-get", "pip install", "yolo26x-pose.pt"):
+    assert [line for line in gcp_instructions.splitlines() if line.startswith("RUN ")] == [gate]
+    for heavy_cmd in ("apt-get", "pip install", "yolo26x-pose.pt"):
         assert heavy_cmd not in gcp_instructions
 
     # Cloud Build default omits paid machineType (stays in free tier) and supports _DOCKERFILE
