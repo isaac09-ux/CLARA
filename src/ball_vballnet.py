@@ -972,8 +972,18 @@ def detect_balls_with_metadata(
             if flushed:
                 detections.extend(flushed)
 
+            expected_frames = int(total) if total > 0 else None
+            decoded_frames = int(frame_idx)
+            if expected_frames is not None:
+                decode_complete = bool(decoded_frames == expected_frames and decoded_frames > 0)
+            else:
+                decode_complete = None
+
             meta = {
                 "model_meta": predictor.model_metadata(),
+                "decoded_frames": decoded_frames,
+                "expected_frames": expected_frames,
+                "decode_complete": decode_complete,
                 "admitted_frames": int(predictor.admitted_frames),
                 "eligible_frames": int(predictor.eligible_frames),
                 "forward_calls": int(predictor.forward_calls),
@@ -1068,6 +1078,13 @@ def detect_balls_with_metadata(
                     f"detecciones: {len(detections)}"
                 )
 
+        expected_frames = int(total) if total > 0 else None
+        decoded_frames = int(frame_idx)
+        if expected_frames is not None:
+            decode_complete = bool(decoded_frames == expected_frames and decoded_frames > 0)
+        else:
+            decode_complete = None
+
         model_meta = spec.to_metadata_dict()
         model_meta["providers"] = providers
         model_meta["threshold"] = float(threshold)
@@ -1075,6 +1092,9 @@ def detect_balls_with_metadata(
         model_meta["pred_step"] = eff_step
         meta = {
             "model_meta": model_meta,
+            "decoded_frames": decoded_frames,
+            "expected_frames": expected_frames,
+            "decode_complete": decode_complete,
             "admitted_frames": int(admitted),
             "eligible_frames": int(evaluated),
             "forward_calls": int(evaluated),

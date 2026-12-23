@@ -472,7 +472,7 @@ class TestVballNetCache(unittest.TestCase):
         def detect_balls(video_path, model_path, threshold=0.5, stride=1,
                          verbose=True, device=None, pred_step=1):
             self.calls["n"] += 1
-            return [{"frame": 4, "x": 1.0, "y": 2.0, "radius": 3.0,
+            return [{"frame": 4 * int(stride), "x": 1.0, "y": 2.0, "radius": 3.0,
                      "confidence": 0.9}]
 
         fake.detect_balls = detect_balls

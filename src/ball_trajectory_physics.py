@@ -4,8 +4,9 @@ ball_trajectory_physics.py
 Physics-informed ball trajectory model for CLARA (volleyball CV pipeline).
 
 Two roles:
-  1. Single-camera (current CLARA): kinematic prior over VballNet pixel
-     detections — outlier gating + occlusion gap-filling. NO metric claims.
+  1. Single-camera (current CLARA): local degree-2 polynomial residual filter
+     in 2D image pixels (indexed by detection position in `gate_outliers`) +
+     polynomial gap-filling. NO 3D aerodynamic/metric claims.
   2. Metric 3D (multi-cam / calibrated, future): full inverse fit of a
      drag+Magnus flight model to recover launch velocity, spin, and
      scouting metrics (serve speed, apex, landing, time-of-flight, range).
@@ -165,17 +166,22 @@ def fit_trajectory_3d(times, points_xyz, phys=None, fit_spin=False,
 
 
 # --------------------------------------------------------------------------
-# IMAGE-SPACE prior (single-camera, usable TODAY on VballNet pixel output).
-# These use a local constant-acceleration (deg-2) fit per axis. This is a
-# KINEMATIC GATE, not the 3D flight model — perspective makes the true 3D
-# model inapplicable directly in pixels.
+# IMAGE-SPACE local polynomial residual filter (single-camera, 2D pixels).
+# `gate_outliers` fits a local degree-2 polynomial per axis indexed by
+# DETECTION ARRAY POSITION (not source frame timestamps and NOT the 3D
+# drag+Magnus flight equations). Perspective and unknown depth make the
+# 3D aerodynamic model inapplicable directly in 2D image pixels.
 # --------------------------------------------------------------------------
 
 def gate_outliers(points_px, window=9, max_resid_px=None, poly_deg=2):
     """
-    Flag implausible VballNet detections in IMAGE SPACE. Returns boolean mask
-    `keep` (True = plausible). Rows with NaN are missing -> keep=False.
-    Threshold: robust 4*MAD on local fit residuals if max_resid_px is None.
+    Production local degree-2 polynomial residual filter in 2D IMAGE SPACE
+    indexed by detection array position (legacy path; does NOT use source
+    frame timestamps or 3D drag+Magnus physics).
+
+    Returns boolean mask `keep` (True = plausible). Rows with NaN are missing
+    -> keep=False. Threshold: robust 4*MAD on local fit residuals if
+    `max_resid_px` is None.
     """
     pts = np.asarray(points_px, float)
     n = len(pts)
@@ -239,6 +245,103 @@ def interpolate_gaps(points_px, max_gap=12, poly_deg=2, window=15):
                     filled[k] = True
         i = j
     return pts, filled
+
+
+# --------------------------------------------------------------------------
+# EXPERIMENTAL offline comparison helpers (NOT wired into production without
+# labeled ground-truth evidence):
+#   - `select_one_candidate_per_frame`: deterministic deduplication preserving
+#     the input raw candidate list untouched.
+#   - `gate_outliers_time_aware`: local degree-2 polynomial residual filter
+#     parameterized by ACTUAL source frame indices and segmented across long
+#     occlusions (> max_gap_frames).
+# --------------------------------------------------------------------------
+
+def select_one_candidate_per_frame(detections):
+    """Deterministic one-candidate-per-frame selection (highest `conf`, then
+    lowest `(img_x, img_y)`). Preserves the input raw candidates untouched."""
+    best = {}
+    for idx, d in enumerate(detections):
+        fr = int(d["frame"])
+        conf = float(d.get("conf", d.get("confidence", 0.0)))
+        ix = float(d.get("img_x", d.get("x", 0.0)))
+        iy = float(d.get("img_y", d.get("y", 0.0)))
+        rank = (-conf, ix, iy, idx)
+        prev = best.get(fr)
+        if prev is None or rank < prev[0]:
+            best[fr] = (rank, dict(d))
+    return [best[fr][1] for fr in sorted(best)]
+
+
+def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
+                             max_gap_frames=6, max_resid_px=None, poly_deg=2):
+    """Experimental time-aware local degree-2 polynomial residual filter in 2D
+    image space using ACTUAL source frame indices `frames`.
+
+    Segments detections whenever consecutive frames differ by more than
+    `max_gap_frames` so long occlusions do not distort polynomial fits across
+    unrelated flights. Evaluates each point using neighbors within
+    `|frame[j] - frame[i]| <= window_frames // 2` in the same temporal segment.
+    """
+    pts = np.asarray(points_px, float)
+    frs = np.asarray(frames, float)
+    n = len(pts)
+    if len(frs) != n:
+        raise ValueError(f"frames length ({len(frs)}) != points_px length ({n})")
+    keep = np.ones(n, bool)
+    valid = np.isfinite(pts).all(axis=1) & np.isfinite(frs)
+    keep[~valid] = False
+    if n == 0:
+        return keep
+
+    # Partition into contiguous temporal segments separated by gaps > max_gap_frames
+    segments = []
+    cur = []
+    last_f = None
+    for idx in range(n):
+        if not valid[idx]:
+            if cur:
+                segments.append(cur)
+                cur = []
+                last_f = None
+            continue
+        fi = frs[idx]
+        if last_f is not None and (fi - last_f > max_gap_frames or fi < last_f):
+            segments.append(cur)
+            cur = [idx]
+        else:
+            cur.append(idx)
+        last_f = fi
+    if cur:
+        segments.append(cur)
+
+    half_win = float(window_frames) / 2.0
+    resid = np.full(n, np.nan)
+    for seg in segments:
+        seg_arr = np.asarray(seg, dtype=int)
+        seg_f = frs[seg_arr]
+        for idx in seg:
+            fi = frs[idx]
+            in_win = seg_arr[np.abs(seg_f - fi) <= half_win]
+            if len(in_win) < poly_deg + 2:
+                continue
+            tt = frs[in_win] - fi
+            if len(np.unique(tt)) < poly_deg + 1:
+                continue
+            rx = np.polyval(np.polyfit(tt, pts[in_win, 0], poly_deg), 0.0)
+            ry = np.polyval(np.polyfit(tt, pts[in_win, 1], poly_deg), 0.0)
+            resid[idx] = np.hypot(pts[idx, 0] - rx, pts[idx, 1] - ry)
+
+    if max_resid_px is None:
+        r = resid[np.isfinite(resid)]
+        if len(r):
+            med = np.median(r)
+            mad = np.median(np.abs(r - med)) + 1e-6
+            max_resid_px = med + 4.0 * 1.4826 * mad
+        else:
+            max_resid_px = np.inf
+    keep[np.isfinite(resid) & (resid > max_resid_px)] = False
+    return keep
 
 
 if __name__ == "__main__":

@@ -580,6 +580,41 @@ def ball_valid_region(cal, frame_h, frame_w):
     ]
 
 
+def ball_valid_region_for_homography(cal, frame_h, frame_w, H_base, H_frame):
+    """Polígono de validez del balón en píxeles ajustado a la homografía del frame.
+
+    Cuando la cámara es estática (`H_frame is None` o `H_frame == H_base`) delega
+    exactamente en `ball_valid_region(cal, frame_h, frame_w)`. En paneo de cámara
+    (`--track-court`), remapea `pixel_corners` desde el frame base al frame actual
+    vía `inv(H_frame) @ H_base` para que un balón válido sobre la cancha paneada
+    no sea descartado por cruzar el borde original del frame 0.
+    """
+    if (H_frame is None or H_base is None
+            or np.array_equal(H_frame, H_base)):
+        return ball_valid_region(cal, frame_h, frame_w)
+    pc = cal.get("pixel_corners")
+    if not pc or len(pc) != 4:
+        return None
+    try:
+        corners = np.asarray([[float(x), float(y)] for x, y in pc], dtype=np.float64)
+        if not np.isfinite(corners).all():
+            return None
+        H_f = np.asarray(H_frame, dtype=np.float64)
+        H_0 = np.asarray(H_base, dtype=np.float64)
+        M_0_to_f = np.linalg.inv(H_f) @ H_0
+        if not np.isfinite(M_0_to_f).all():
+            return ball_valid_region(cal, frame_h, frame_w)
+        warped = cv2.perspectiveTransform(
+            corners.reshape(-1, 1, 2).astype(np.float32),
+            M_0_to_f.astype(np.float64),
+        ).reshape(-1, 2)
+        if not np.isfinite(warped).all():
+            return ball_valid_region(cal, frame_h, frame_w)
+    except (TypeError, ValueError, np.linalg.LinAlgError, cv2.error):
+        return ball_valid_region(cal, frame_h, frame_w)
+    return ball_valid_region({"pixel_corners": warped.tolist()}, frame_h, frame_w)
+
+
 def filter_ball_tracks(detections, stride, frame_w, max_gap=None,
                        max_jump_px_per_frame=None, min_track_len=2):
     """Agrupa detecciones de balón en tracks por cercanía temporal y espacial,
@@ -801,8 +836,80 @@ def _validate_cached_vballnet_detections(dets):
     return True
 
 
+def _is_nonneg_int_or_none(val):
+    if val is None:
+        return True
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _validate_vballnet_cache_consistency(
+    dets,
+    *,
+    stride,
+    admitted_frames=None,
+    eligible_frames=None,
+    decoded_frames=None,
+    expected_frames=None,
+):
+    """Valida invariantes estructurales y temporales de un caché VballNet.
+
+    Rechaza:
+      - conteos imposibles de `decoded_frames` vs `expected_frames` (decodificador truncado),
+      - `admitted_frames` incompatible con `(decoded_frames, stride)`,
+      - `eligible_frames` incompatible con `max(0, admitted_frames - 8)`,
+      - timestamps duplicados,
+      - puntos fuera del `stride` o fuera de la ventana elegible `[4, admitted - 5]`.
+    Preserva corridas válidas sin detecciones (`dets == []`).
+    """
+    if not _validate_cached_vballnet_detections(dets):
+        return False
+    eff_stride = int(stride)
+    if eff_stride < 1:
+        return False
+    for val in (admitted_frames, eligible_frames, decoded_frames, expected_frames):
+        if not _is_nonneg_int_or_none(val):
+            return False
+    if decoded_frames is not None and expected_frames is not None:
+        if decoded_frames <= 0 or decoded_frames != expected_frames:
+            return False
+
+    eff_admitted = admitted_frames
+    if decoded_frames is not None:
+        exp_admitted = ((decoded_frames + eff_stride - 1) // eff_stride) if decoded_frames > 0 else 0
+        if eff_admitted is not None and eff_admitted != exp_admitted:
+            return False
+        eff_admitted = exp_admitted
+
+    if eff_admitted is not None:
+        exp_eligible = max(0, eff_admitted - 8)
+        if eligible_frames is not None and eligible_frames != exp_eligible:
+            return False
+
+    seen_frames = set()
+    for d in dets:
+        fr = int(d["frame"])
+        if fr in seen_frames:
+            return False
+        seen_frames.add(fr)
+        if fr % eff_stride != 0:
+            return False
+        adm_idx = fr // eff_stride
+        if adm_idx < 4:
+            return False
+        if eff_admitted is not None:
+            if eff_admitted < 9 or adm_idx > eff_admitted - 5:
+                return False
+
+    if eff_admitted is not None and len(seen_frames) > max(0, eff_admitted - 8):
+        return False
+    if eligible_frames is not None and len(seen_frames) > eligible_frames:
+        return False
+    return True
+
+
 def _load_vballnet_cache_entry(video_path, model_path, threshold, stride,
                                cache_path=None, *, pred_step=1,
+                               expected_frames=None,
                                video_sha256=None, video_bytes=None,
                                model_sha256=None, model_bytes=None,
                                preproc_decoder_version=None):
@@ -838,13 +945,24 @@ def _load_vballnet_cache_entry(video_path, model_path, threshold, stride,
                 if not isinstance(actual_val, Real) or float(actual_val) != float(expected_val):
                     return None
         dets = cached.get("detections")
-        if not _validate_cached_vballnet_detections(dets):
-            return None
         elig = cached.get("eligible_frames")
-        if elig is not None and (isinstance(elig, bool) or not isinstance(elig, int) or elig < 0):
-            return None
         adm = cached.get("admitted_frames")
-        if adm is not None and (isinstance(adm, bool) or not isinstance(adm, int) or adm < 0):
+        dec = cached.get("decoded_frames")
+        exp = cached.get("expected_frames")
+        if expected_frames is not None:
+            exp_req = int(expected_frames)
+            if dec is not None and dec != exp_req:
+                return None
+            if exp is not None and exp != exp_req:
+                return None
+        if not _validate_vballnet_cache_consistency(
+            dets,
+            stride=key["stride"],
+            admitted_frames=adm,
+            eligible_frames=elig,
+            decoded_frames=dec,
+            expected_frames=exp,
+        ):
             return None
         meta = cached.get("model_meta")
         if meta is not None:
@@ -862,6 +980,8 @@ def _load_vballnet_cache_entry(video_path, model_path, threshold, stride,
             "model_meta": meta,
             "eligible_frames": elig,
             "admitted_frames": adm,
+            "decoded_frames": dec,
+            "expected_frames": exp,
         }
     except Exception as e:
         print(f"⚠ [vballnet-cache] Error leyendo cache ({cache_path}): {e}")
@@ -870,12 +990,13 @@ def _load_vballnet_cache_entry(video_path, model_path, threshold, stride,
 
 def _load_vballnet_cache(video_path, model_path, threshold, stride,
                          cache_path=None, *, pred_step=1, return_meta=False,
+                         expected_frames=None,
                          video_sha256=None, video_bytes=None,
                          model_sha256=None, model_bytes=None,
                          preproc_decoder_version=None):
     entry = _load_vballnet_cache_entry(
         video_path, model_path, threshold, stride, cache_path=cache_path,
-        pred_step=pred_step,
+        pred_step=pred_step, expected_frames=expected_frames,
         video_sha256=video_sha256, video_bytes=video_bytes,
         model_sha256=model_sha256, model_bytes=model_bytes,
         preproc_decoder_version=preproc_decoder_version,
@@ -889,6 +1010,7 @@ def _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
                          cache_path=None, *, pred_step=1,
                          model_meta=None, eligible_frames=None,
                          admitted_frames=None,
+                         decoded_frames=None, expected_frames=None,
                          video_sha256=None, video_bytes=None,
                          model_sha256=None, model_bytes=None,
                          preproc_decoder_version=None):
@@ -901,12 +1023,21 @@ def _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
         model_sha256=model_sha256, model_bytes=model_bytes,
         preproc_decoder_version=preproc_decoder_version,
     )
-    if key is None or not _validate_cached_vballnet_detections(raw):
+    if key is None or not _validate_vballnet_cache_consistency(
+        raw,
+        stride=key["stride"],
+        admitted_frames=admitted_frames,
+        eligible_frames=eligible_frames,
+        decoded_frames=decoded_frames,
+        expected_frames=expected_frames,
+    ):
         return False
     payload = {
         "cache_version": VBALLNET_CACHE_VERSION,
         "key": key,
         "model_meta": dict(model_meta) if isinstance(model_meta, dict) else None,
+        "decoded_frames": (int(decoded_frames) if decoded_frames is not None else None),
+        "expected_frames": (int(expected_frames) if expected_frames is not None else None),
         "eligible_frames": (int(eligible_frames) if eligible_frames is not None else None),
         "admitted_frames": (int(admitted_frames) if admitted_frames is not None else None),
         "detections": raw,
@@ -928,18 +1059,36 @@ def _save_vballnet_cache(video_path, model_path, threshold, stride, raw,
         return False
 
 
+def _probe_video_expected_frames(video_path):
+    """Consulta el conteo de frames reportado por el contenedor (>0) o None si es incierto."""
+    try:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return None
+        try:
+            n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        finally:
+            cap.release()
+        return n if n > 0 else None
+    except Exception:
+        return None
+
+
 def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
                             use_cache=True, cache_path=None, device=None,
                             pred_step=1):
     """detect_balls envuelto en cache versionado en disco. Devuelve la lista cruda
-    de detecciones (frame, x, y, radius, confidence, ...). Nunca abre sesión ONNX en HIT."""
+    de detecciones (frame, x, y, radius, confidence, ...). Nunca abre sesión ONNX en HIT.
+    Rehúsa publicar caché si el decodificador se truncó o si la completitud es incierta."""
     v_sha, v_bytes = _hash_file_sha256_and_size(video_path)
     m_sha, m_bytes = _hash_file_sha256_and_size(model_path)
+    probed_expected = _probe_video_expected_frames(video_path) if use_cache else None
 
     if use_cache:
         entry = _load_vballnet_cache(
             video_path, model_path, threshold, stride,
             cache_path=cache_path, pred_step=pred_step, return_meta=True,
+            expected_frames=probed_expected,
             video_sha256=v_sha, video_bytes=v_bytes,
             model_sha256=m_sha, model_bytes=m_bytes,
         )
@@ -957,6 +1106,9 @@ def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
     model_meta = None
     eligible_frames = None
     admitted_frames = None
+    decoded_frames = None
+    expected_frames = None
+    can_publish_cache = True
     if hasattr(_vb, "detect_balls_with_metadata"):
         raw, meta = _vb.detect_balls_with_metadata(
             video_path, model_path,
@@ -967,6 +1119,22 @@ def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
         model_meta = meta.get("model_meta")
         eligible_frames = meta.get("eligible_frames")
         admitted_frames = meta.get("admitted_frames")
+        decoded_frames = meta.get("decoded_frames")
+        expected_frames = meta.get("expected_frames")
+        decode_complete = meta.get("decode_complete")
+        if decode_complete is False:
+            can_publish_cache = False
+            print(
+                f"⚠ [vballnet-cache] Decodificación truncada/incompleta "
+                f"(decoded={decoded_frames} != expected={expected_frames}); "
+                f"no se publica caché."
+            )
+        elif decode_complete is None:
+            can_publish_cache = False
+            print(
+                f"⚠ [vballnet-cache] Conteo esperado de frames desconocido/incierto "
+                f"(decoded={decoded_frames}); procesado sin publicar caché."
+            )
     else:
         sig = inspect.signature(_vb.detect_balls)
         extra_kw = {"pred_step": pred_step} if "pred_step" in sig.parameters else {}
@@ -976,12 +1144,13 @@ def _vballnet_detect_cached(video_path, model_path, threshold, stride, verbose,
             device=device, **extra_kw,
         )
 
-    if use_cache:
+    if use_cache and can_publish_cache:
         if _save_vballnet_cache(
             video_path, model_path, threshold, stride, raw,
             cache_path=cache_path, pred_step=pred_step,
             model_meta=model_meta, eligible_frames=eligible_frames,
             admitted_frames=admitted_frames,
+            decoded_frames=decoded_frames, expected_frames=expected_frames,
             video_sha256=v_sha, video_bytes=v_bytes,
             model_sha256=m_sha, model_bytes=m_bytes,
         ):
@@ -1696,7 +1865,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      vballnet_stride, ball_conf, person_conf,
                      min_track_samples=15, yolo_half=False,
                      pose_stride=1, pose_mode=None, yolo_group_size=1,
-                     yolo_trt=False, vballnet_pred_step=1):
+                     yolo_trt=False, vballnet_pred_step=1,
+                     ball_imgsz=None, ball_classes=None):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1719,6 +1889,10 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["pose_mode"] = "yolo"
     if int(vballnet_pred_step) != 1:
         p["vballnet_pred_step"] = int(vballnet_pred_step)
+    if ball_imgsz is not None:
+        p["ball_imgsz"] = int(ball_imgsz)
+    if ball_classes is not None:
+        p["ball_classes"] = str(ball_classes)
     return p
 
 
@@ -1886,6 +2060,193 @@ def _validate_yolo_pose_model(person_model, weights_path):
             f"pero '{weights_path}' no parece ser un modelo de pose. Usa "
             f"{DEFAULT_POSE_MODEL} u otro checkpoint *-pose.pt."
         )
+
+
+_YOLO_BALL_CLASS_NAMES = frozenset({
+    "ball", "volleyball", "sports ball", "sports_ball",
+    "balon", "balón", "vball", "volley_ball", "volley-ball",
+})
+_YOLO_PERSON_CLASS_NAMES = frozenset({
+    "person", "people", "player", "players",
+    "human", "jugadora", "jugador",
+})
+
+
+def _normalize_yolo_names(model):
+    """Extrae `{int_class_id: class_name}` desde un modelo YOLO (dict o lista)."""
+    raw = getattr(model, "names", None)
+    if raw is None:
+        inner = getattr(model, "model", None)
+        raw = getattr(inner, "names", None) if inner is not None else None
+    if isinstance(raw, dict):
+        out = {}
+        for k, v in raw.items():
+            try:
+                out[int(k)] = str(v)
+            except (TypeError, ValueError):
+                continue
+        return out
+    if isinstance(raw, (list, tuple)):
+        return {i: str(v) for i, v in enumerate(raw)}
+    return {}
+
+
+def _resolve_ball_yolo_imgsz(ball_model, ball_imgsz=None, default=640):
+    """Resuelve el imgsz efectivo del detector dedicado de balón YOLO."""
+    if ball_imgsz is not None:
+        if isinstance(ball_imgsz, bool) or int(ball_imgsz) <= 0:
+            raise ValueError(f"--ball-imgsz inválido: {ball_imgsz!r} (debe ser entero > 0)")
+        return int(ball_imgsz)
+    for src in (
+        getattr(ball_model, "overrides", None),
+        getattr(getattr(ball_model, "model", None), "args", None),
+    ):
+        if isinstance(src, dict) and src.get("imgsz") is not None:
+            val = src["imgsz"]
+            if isinstance(val, (list, tuple)) and val:
+                nums = [int(x) for x in val if isinstance(x, (int, np.integer)) and int(x) > 0]
+                if nums:
+                    return max(nums)
+            elif isinstance(val, (int, np.integer)) and not isinstance(val, bool) and int(val) > 0:
+                return int(val)
+    return int(default)
+
+
+def _validate_and_resolve_ball_yolo_model(ball_model, weights_path, *, ball_classes=None):
+    """Valida que `--ball-model` sea un detector (`task='detect'`) y resuelve
+    sus clases de balón de forma explícita y segura.
+
+    Reglas:
+      - Rechaza tareas distintas de `detect` (p.ej. `pose`, `segment`, `classify`).
+      - Jamás trata una clase de persona (`person`/`player`/...) como balón.
+      - Para modelos single-class exige que la única clase sea una clase de balón
+        reconocida (p.ej. `volleyball`/`ball`/`sports ball`), salvo mapeo explícito
+        no-persona vía `--ball-class`.
+      - Para modelos multi-clase (p.ej. COCO con clase 32 `sports ball` o modelos
+        mixtos) selecciona la única clase de balón inequívoca o exige `--ball-class`.
+    """
+    task = getattr(ball_model, "task", None)
+    ckpt = getattr(ball_model, "ckpt_path", None) or weights_path
+    if task is not None:
+        if str(task).lower() != "detect":
+            raise ValueError(
+                f"--ball-model requiere un modelo YOLO de detección (task='detect'), "
+                f"pero '{weights_path}' tiene task={task!r}."
+            )
+        eff_task = "detect"
+    else:
+        if _is_pose_model_name(ckpt) or _is_pose_model_name(weights_path):
+            raise ValueError(
+                f"--ball-model requiere un modelo YOLO de detección (task='detect'), "
+                f"pero '{weights_path}' parece ser un modelo de pose."
+            )
+        eff_task = "detect"
+
+    names = _normalize_yolo_names(ball_model)
+
+    # 1. Mapeo explícito de clase(s) vía --ball-class / ball_classes
+    if ball_classes is not None:
+        if isinstance(ball_classes, (list, tuple, set)):
+            tokens = [str(t).strip() for t in ball_classes if str(t).strip()]
+        else:
+            tokens = [t.strip() for t in str(ball_classes).split(",") if t.strip()]
+        if not tokens:
+            raise ValueError(
+                f"--ball-class vacío/inválido para '{weights_path}': {ball_classes!r}."
+            )
+        resolved = []
+        lower_to_ids = defaultdict(list)
+        for cid, cname in names.items():
+            lower_to_ids[cname.strip().lower()].append(cid)
+        for tok in tokens:
+            cid_match = None
+            if re.fullmatch(r"\d+", tok):
+                cid = int(tok)
+                if names and cid not in names:
+                    raise ValueError(
+                        f"--ball-class={tok!r} no existe en '{weights_path}' "
+                        f"(clases disponibles: {names})."
+                    )
+                cid_match = cid
+            else:
+                low = tok.lower()
+                ids_for_name = lower_to_ids.get(low, [])
+                if len(ids_for_name) != 1:
+                    raise ValueError(
+                        f"--ball-class={tok!r} no coincide de forma única en "
+                        f"'{weights_path}' (clases disponibles: {names})."
+                    )
+                cid_match = ids_for_name[0]
+            cname_norm = names.get(cid_match, "").strip().lower()
+            if cname_norm in _YOLO_PERSON_CLASS_NAMES:
+                raise ValueError(
+                    f"--ball-class={tok!r} apunta a clase {cid_match} ({names[cid_match]!r}) "
+                    f"en '{weights_path}': nunca se trata una clase de persona como balón."
+                )
+            resolved.append(cid_match)
+        class_ids = sorted(set(resolved))
+        return {
+            "task": eff_task,
+            "class_ids": class_ids,
+            "class_names": {cid: names.get(cid) for cid in class_ids},
+            "all_names": dict(names),
+            "mapping_source": "explicit",
+        }
+
+    # 2. Resolución automática segura desde `model.names`
+    if names:
+        if len(names) == 1:
+            cid, cname = next(iter(names.items()))
+            low = cname.strip().lower()
+            if low in _YOLO_PERSON_CLASS_NAMES:
+                raise ValueError(
+                    f"--ball-model '{weights_path}' solo declara clase {cid}={cname!r}; "
+                    f"nunca se trata una clase de persona (clase 0) como balón."
+                )
+            if (low in _YOLO_BALL_CLASS_NAMES
+                    or "ball" in low or "balon" in low or "balón" in low):
+                return {
+                    "task": eff_task,
+                    "class_ids": [cid],
+                    "class_names": {cid: cname},
+                    "all_names": dict(names),
+                    "mapping_source": "single_class_verified",
+                }
+            raise ValueError(
+                f"--ball-model single-class '{weights_path}' declara clase "
+                f"{cid}={cname!r} (no reconocida como balón/volleyball). "
+                f"Pasa --ball-class {cid} explícitamente si este peso realmente detecta balón."
+            )
+
+        # Multi-clase: buscar coincidencia exacta e inequívoca de clase de balón
+        exact_matches = [
+            cid for cid, cname in sorted(names.items())
+            if cname.strip().lower() in _YOLO_BALL_CLASS_NAMES
+            and cname.strip().lower() not in _YOLO_PERSON_CLASS_NAMES
+        ]
+        if len(exact_matches) == 1:
+            cid = exact_matches[0]
+            return {
+                "task": eff_task,
+                "class_ids": [cid],
+                "class_names": {cid: names[cid]},
+                "all_names": dict(names),
+                "mapping_source": "multiclass_name_match",
+            }
+        raise ValueError(
+            f"--ball-model multi-clase '{weights_path}' tiene clases ambiguas o sin "
+            f"clase de balón inequívoca (coincidencias={exact_matches}, clases={names}). "
+            f"Pasa --ball-class <id|nombre> explícitamente."
+        )
+
+    # Stub sintético sin `.names` (nunca ocurre en checkpoints reales de Ultralytics)
+    return {
+        "task": eff_task,
+        "class_ids": None,
+        "class_names": {},
+        "all_names": {},
+        "mapping_source": "unverified_stub_no_names",
+    }
 
 
 def _to_numpy_array(x):
@@ -2302,7 +2663,8 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
                            vball_calls=0, rtmpose_calls=0,
                            t_id_harvest_s=0.0,
                            loop_wall_s=None,
-                           vballnet_counters=None):
+                           vballnet_counters=None,
+                           ball_yolo_timing=None):
     """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame)."""
     denom = max(1, int(frames_read))
     stages_ms = {
@@ -2328,6 +2690,8 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
         summary["loop_fps"] = round(int(frames_read) / max(float(loop_wall_s), 1e-6), 2)
     if vballnet_counters is not None:
         summary["vballnet_counters"] = dict(vballnet_counters)
+    if ball_yolo_timing is not None:
+        summary["ball_yolo"] = dict(ball_yolo_timing)
     return summary
 
 
@@ -2378,7 +2742,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         fg_filter=True,
         yolo_half=False, yolo_group_size=1,
         yolo_trt=False, trt_cache_dir=None,
-        vballnet_pred_step=1):
+        vballnet_pred_step=1,
+        ball_imgsz=None,
+        ball_classes=None):
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -2798,15 +3164,47 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
           f"match_thresh={_eff_bt.get('match_thresh')} · "
           f"mode={'ocr' if identifier is not None else 'default'}")
 
-    # Optimización Fase 2: Cargar modelo de balón antes del loop para procesar en una sola pasada.
+    # Optimización Fase 2: Cargar y validar modelo dedicado de balón antes del loop.
     ball_model = None
+    _ball_yolo_info = None
+    _ball_yolo_sha256, _ball_yolo_bytes = (None, None)
+    _ball_yolo_device = None
+    _eff_ball_imgsz = None
+    _is_ball_yolo_trt = False
+    _eff_ball_yolo_half = False
+    _ball_yolo_precision = None
+    _ball_yolo_backend = None
     if ball_detector == "yolo" and ball_model_path:
-        ball_model = YOLO(ball_model_path)
-        if yolo_device != "cpu":
+        _is_ball_yolo_trt = str(ball_model_path).lower().endswith(".engine")
+        ball_model = (
+            YOLO(ball_model_path, task="detect")
+            if _is_ball_yolo_trt else YOLO(ball_model_path)
+        )
+        _ball_yolo_info = _validate_and_resolve_ball_yolo_model(
+            ball_model, ball_model_path, ball_classes=ball_classes,
+        )
+        _ball_yolo_sha256, _ball_yolo_bytes = _hash_file_sha256_and_size(ball_model_path)
+        _eff_ball_imgsz = _resolve_ball_yolo_imgsz(ball_model, ball_imgsz=ball_imgsz, default=640)
+        _ball_yolo_device = yolo_device
+        if not _is_ball_yolo_trt and yolo_device != "cpu":
             try:
                 ball_model.to(yolo_device)
             except Exception as e:
                 print(f"⚠ Ball model no pudo usar '{yolo_device}' ({e}); usando CPU.")
+                _ball_yolo_device = "cpu"
+        _eff_ball_yolo_half = bool(
+            (_is_ball_yolo_trt or _eff_yolo_half)
+            and str(_ball_yolo_device).startswith("cuda")
+        )
+        _ball_yolo_precision = "fp16" if _eff_ball_yolo_half else "fp32"
+        _ball_yolo_backend = "tensorrt" if _is_ball_yolo_trt else "pytorch"
+        print(
+            f"[Ball YOLO] model={Path(str(ball_model_path)).name} "
+            f"task={_ball_yolo_info['task']} classes={_ball_yolo_info['class_ids']} "
+            f"({_ball_yolo_info['mapping_source']}) imgsz={_eff_ball_imgsz} "
+            f"device={_ball_yolo_device} precision={_ball_yolo_precision} "
+            f"conf={ball_conf}"
+        )
 
     # Fusión Fase 2: VballNet en tiempo real si no hay cache.
     # Reusar SHA-256 de video y modelo dentro de la corrida (cache + proveniencia + predictor).
@@ -2832,6 +3230,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 vballnet_threshold, vballnet_stride,
                 pred_step=vballnet_pred_step,
                 return_meta=True,
+                expected_frames=total_frames,
                 video_sha256=_video_sha256, video_bytes=_video_bytes,
                 model_sha256=_vball_model_sha256, model_bytes=_vball_model_bytes,
             )
@@ -2946,9 +3345,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 pred_step=int(vballnet_pred_step),
             )
         elif ball_detector == "yolo" and ball_model_path:
-            registro.modelo("ball", nombre="YOLO (ball)",
-                            checkpoint=Path(str(ball_model_path)).name,
-                            checkpoint_sha256=sha256_archivo(ball_model_path))
+            registro.modelo(
+                "ball", nombre="YOLO (ball)",
+                checkpoint=Path(str(ball_model_path)).name,
+                checkpoint_sha256=(
+                    _ball_yolo_sha256
+                    if _ball_yolo_sha256 is not None
+                    else sha256_archivo(ball_model_path)
+                ),
+                task=(_ball_yolo_info["task"] if _ball_yolo_info else "detect"),
+                classes=(_ball_yolo_info["class_ids"] if _ball_yolo_info else None),
+                imgsz=_eff_ball_imgsz,
+                precision=_ball_yolo_precision,
+            )
         elif ball_detector == "yolo":
             registro.modelo("ball",
                             nombre=f"{_yolo_name} clase sports-ball (checkpoint de "
@@ -3023,10 +3432,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t_vball_s = 0.0
     _t_rtmpose_s = 0.0
     _t_id_harvest_s = 0.0
+    _t_ball_yolo_s = 0.0
     _frames_read = 0
     _yolo_calls = 0
     _vball_calls = 0
     _rtmpose_calls = 0
+    _ball_yolo_calls = 0
+    _ball_yolo_candidates = 0
+    _ball_yolo_accepted_candidates = 0
+    _ball_yolo_accepted_frames = set()
+    _ball_yolo_call_kw = None
+    if ball_model is not None:
+        _ball_yolo_call_kw = {
+            "verbose": False,
+            "conf": ball_conf,
+            "imgsz": _eff_ball_imgsz,
+            "device": _ball_yolo_device,
+            **_yolo_track_extra_kwargs(
+                _eff_ball_yolo_half, is_trt_engine=_is_ball_yolo_trt
+            ),
+        }
+        if _ball_yolo_info and _ball_yolo_info["class_ids"] is not None:
+            _ball_yolo_call_kw["classes"] = list(_ball_yolo_info["class_ids"])
     _yolo_kw = dict(
         classes=classes_to_track, conf=min(person_conf, ball_conf),
         device=yolo_device, imgsz=eff_imgsz, verbose=False,
@@ -3212,6 +3639,61 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if track_court and use_roi:
                 roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m)
 
+            # Detector dedicado de balón YOLO: corre en TODOS los frames muestreados,
+            # independientemente de si el detector de personas/pose devolvió cajas.
+            if ball_model is not None:
+                _t0_by = time.perf_counter()
+                ball_res = ball_model(frame_img, **_ball_yolo_call_kw)[0]
+                _t_ball_yolo_s += time.perf_counter() - _t0_by
+                _ball_yolo_calls += 1
+                _allowed_bcls = (
+                    set(_ball_yolo_info["class_ids"])
+                    if (_ball_yolo_info and _ball_yolo_info["class_ids"] is not None)
+                    else None
+                )
+                if ball_res.boxes is not None and len(ball_res.boxes) > 0:
+                    _b_xyxy = ball_res.boxes.xyxy.cpu().numpy()
+                    _b_conf = ball_res.boxes.conf.cpu().tolist()
+                    _b_cls_raw = getattr(ball_res.boxes, "cls", None)
+                    _b_cls = (
+                        _b_cls_raw.int().cpu().tolist()
+                        if _b_cls_raw is not None else [None] * len(_b_conf)
+                    )
+                    _h_ball = (
+                        homography_history.get(actual_frame)
+                        if homography_history is not None else H
+                    )
+                    for b_cls, box, conf in zip(_b_cls, _b_xyxy, _b_conf):
+                        if _allowed_bcls is not None and b_cls is not None and int(b_cls) not in _allowed_bcls:
+                            continue
+                        if conf < ball_conf:
+                            continue
+                        _ball_yolo_candidates += 1
+                        x1, y1, x2, y2 = box
+                        status, _ = classify_detection(
+                            box, Hf, W, court_horizon_y,
+                            max_h_ratio, max_w_ratio, is_ball=True,
+                        )
+                        if status != "ok":
+                            rejected_counts[f"ball_{status}"] += 1
+                            continue
+                        cx = (x1 + x2) / 2.0
+                        cy = (y1 + y2) / 2.0
+                        if calibrated:
+                            cx_m, cy_m = project(_h_ball, cx, cy)
+                            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                        else:
+                            bx_m, by_m = None, None
+                        _ball_yolo_accepted_candidates += 1
+                        _ball_yolo_accepted_frames.add(int(actual_frame))
+                        ball_detections.append({
+                            "frame": actual_frame,
+                            "img_x": float(cx), "img_y": float(cy),
+                            "court_x": bx_m,
+                            "court_y": by_m,
+                            "conf": conf,
+                        })
+
             if r.boxes is not None:
                 cls = r.boxes.cls.int().cpu().tolist()
                 xyxy = r.boxes.xyxy.cpu().numpy()
@@ -3230,34 +3712,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         pts_to_project.append([cx, gy])
 
                     projected = pool.project_fast(H, pts_to_project)
-
-                if ball_model is not None:
-                    ball_res = ball_model(frame_img, verbose=False, conf=ball_conf)[0]
-                    if ball_res.boxes is not None and len(ball_res.boxes) > 0:
-                        for box, conf in zip(ball_res.boxes.xyxy.cpu().numpy(),
-                                             ball_res.boxes.conf.cpu().tolist()):
-                            x1, y1, x2, y2 = box
-                            status, _ = classify_detection(
-                                box, Hf, W, court_horizon_y,
-                                max_h_ratio, max_w_ratio, is_ball=True,
-                            )
-                            if status != "ok":
-                                rejected_counts[f"ball_{status}"] += 1
-                                continue
-                            cx = (x1 + x2) / 2.0
-                            cy = (y1 + y2) / 2.0
-                            if calibrated:
-                                cx_m, cy_m = project(H, cx, cy)
-                                bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
-                            else:
-                                bx_m, by_m = None, None
-                            ball_detections.append({
-                                "frame": actual_frame,
-                                "img_x": float(cx), "img_y": float(cy),
-                                "court_x": bx_m,
-                                "court_y": by_m,
-                                "conf": conf,
-                            })
 
                 # Single-pass YOLO-pose: convertir tensores UNA sola vez por frame
                 # e indexar con el índice crudo `i` de `r.boxes` al pasar filtros.
@@ -3318,7 +3772,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             valid_persons.append((tid, sample,
                                                   [float(x1), float(y1),
                                                    float(x2), float(y2)]))
-                    elif c == 32 and ball_detector == "yolo" and conf >= ball_conf:
+                    elif c == 32 and ball_detector == "yolo" and ball_model is None and conf >= ball_conf:
+                        _ball_yolo_candidates += 1
                         status, _ = classify_detection(
                             box, Hf, W, court_horizon_y,
                             max_h_ratio, max_w_ratio, is_ball=True,
@@ -3328,6 +3783,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             continue
                         cx = (x1 + x2) / 2.0
                         cy = (y1 + y2) / 2.0
+                        _ball_yolo_accepted_candidates += 1
+                        _ball_yolo_accepted_frames.add(int(actual_frame))
                         ball_detections.append({
                             "frame": actual_frame,
                             "img_x": float(cx), "img_y": float(cy),
@@ -3513,7 +3970,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Una corrida interrumpida nunca debe dejar un caché parcial para la siguiente.
     if (vballnet_predictor is not None and vballnet_cache
-            and _frames_read == total_frames):
+            and _frames_read == total_frames and total_frames > 0):
         _cache_meta_to_save = (
             vballnet_predictor.model_metadata()
             if hasattr(vballnet_predictor, "model_metadata")
@@ -3527,17 +3984,18 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             model_meta=_cache_meta_to_save,
             eligible_frames=_vball_eligible_frames,
             admitted_frames=_vball_admitted_frames,
+            decoded_frames=_frames_read,
+            expected_frames=total_frames,
             video_sha256=_video_sha256, video_bytes=_video_bytes,
             model_sha256=_vball_model_sha256, model_bytes=_vball_model_bytes,
         ):
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
-    # ─── Prior FÍSICO de píxeles (gate de outliers) ANTES del Kalman ───
-    # ball_trajectory_physics.gate_outliers descarta detecciones físicamente
-    # imposibles (saltos incoherentes con un vuelo) que el Kalman, al solo
-    # SUAVIZAR, integraría como ruido. interpolate_gaps NO se usa aquí: el relleno
-    # de huecos cortos ya lo hace el Kalman (filter_ball_detections) — no duplicar.
-    # Activo por defecto (prompt de física, "prior activo hoy"); --no-ball-gate apaga.
+    # ─── Filtro local de residuales polinomiales en espacio de imagen ANTES del Kalman ───
+    # ball_trajectory_physics.gate_outliers ajusta un polinomio local grado 2 por
+    # índice de detección (2D píxeles, umbral 4*MAD; NO es el modelo 3D drag+Magnus)
+    # para descartar saltos aislados que el Kalman suavizaría como ruido.
+    # Activo por defecto; --no-ball-gate lo apaga.
     _ball_raw_count = len(ball_detections)
     _ball_raw_unique_frames = len({int(d["frame"]) for d in ball_detections})
     _ball_gate_enabled = bool(ball_physics_gate)
@@ -3552,8 +4010,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if _ndrop:
             rejected_counts["ball_physics_outlier"] = _ndrop
             ball_detections = [d for d, k in zip(ball_detections, _keep) if k]
-            print(f"[•] Prior físico de balón: {_ndrop} outliers descartados "
-                  f"(gate cinemático drag+Magnus).")
+            print(f"[•] Filtro polinomial local de balón (imagen, grado 2, MAD): "
+                  f"{_ndrop} outliers descartados.")
     _ball_after_gate_count = len(ball_detections)
 
     # ─── Filtrado de tracks del balón (Kalman) ───
@@ -3842,14 +4300,29 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Se filtra con el píxel del balón contra la cancha-en-imagen estirada
     # hacia arriba. court_x/court_y se conservan: son fiables cuando el balón
     # está cerca del piso (para saber en qué zona cayó la jugada).
+    _ball_region_per_frame = False
     if not calibrated:
         ball_clean = list(ball_detections)
         ball_filter_mode = "uncalibrated_image_only"
     else:
         ball_region = ball_valid_region(cal, Hf, W)
         if ball_region is not None:
-            ball_clean = [b for b in ball_detections
-                          if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
+            if homography_history is not None:
+                _region_cache = {}
+                ball_clean = []
+                for b in ball_detections:
+                    _h_b = homography_history.get(b["frame"])
+                    _hk = id(_h_b)
+                    if _hk not in _region_cache:
+                        _region_cache[_hk] = ball_valid_region_for_homography(
+                            cal, Hf, W, H_base, _h_b
+                        )
+                    if point_in_polygon(b["img_x"], b["img_y"], _region_cache[_hk]):
+                        ball_clean.append(b)
+                _ball_region_per_frame = True
+            else:
+                ball_clean = [b for b in ball_detections
+                              if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
             ball_filter_mode = "pixel_polygon"
         else:
             # Calibración sin pixel_corners (cal viejo): cae al filtro anterior.
@@ -3874,19 +4347,124 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # se miden sobre lo REALMENTE detectado, no sobre la trayectoria rellenada.
     # Los frames interpolados van aparte (ball_interpolated_frames) para explicar
     # la densidad de la trayectoria sin inflar la tasa.
-    ball_frames_oncourt = len({b["frame"] for b in ball_clean
-                               if not b.get("is_interpolated", False)})
-    ball_interpolated_frames = len({b["frame"] for b in ball_clean
+    _ball_real_final_frames = {int(b["frame"]) for b in ball_clean
+                               if not b.get("is_interpolated", False)}
+    ball_frames_oncourt = len(_ball_real_final_frames)
+    ball_interpolated_frames = len({int(b["frame"]) for b in ball_clean
                                     if b.get("is_interpolated", False)})
     # Denominador honesto: frames que el detector de balón REALMENTE evaluó.
-    # vballnet corre sobre el video completo / vballnet_stride; yolo va en el
-    # loop de personas, con su stride. (El bug previo dividía frames de balón
-    # a tasa completa entre samples_processed, que va con stride: unidades
-    # distintas, tasa subestimada.)
+    # Se conserva exactamente igual para mantener el significado histórico de
+    # ball_detection_rate y compute_quality_score.
     if ball_detector == "vballnet":
         ball_frames_evaluated = max(1, total_frames // max(vballnet_stride, 1))
+        _admitted_seq = list(range(0, total_frames, max(1, int(vballnet_stride))))
+        _eligible_frame_set = (
+            set(_admitted_seq[4:-4]) if len(_admitted_seq) >= 9 else set()
+        )
+        _ball_eligible_frames_count = (
+            _vball_eligible_frames
+            if _vball_eligible_frames is not None
+            else len(_eligible_frame_set)
+        )
     else:
         ball_frames_evaluated = max(1, samples_processed)
+        _eligible_frame_set = set(range(0, total_frames, max(1, int(stride))))
+        _ball_eligible_frames_count = int(samples_processed)
+    _ball_eligible_real_unique = len(_ball_real_final_frames & _eligible_frame_set)
+    _whole_video_real_cov = (
+        round(ball_frames_oncourt / total_frames, 4) if total_frames > 0 else None
+    )
+    _eligible_real_cov = (
+        round(_ball_eligible_real_unique / _ball_eligible_frames_count, 4)
+        if (_ball_eligible_frames_count is not None and _ball_eligible_frames_count > 0)
+        else None
+    )
+
+    # Telemetría estructurada del detector YOLO de balón (dedicado o clase 32 compartida)
+    _ball_yolo_meta_block = None
+    _ball_yolo_timing = None
+    if ball_detector == "yolo":
+        if ball_model is not None:
+            _by_calls = int(_ball_yolo_calls)
+            _by_acc_frames = len(_ball_yolo_accepted_frames)
+            _by_misses = max(0, _by_calls - _by_acc_frames)
+            _b_pred = getattr(ball_model, "predictor", None)
+            _b_dev_eff = str(getattr(_b_pred, "device", _ball_yolo_device))
+            _b_fp16_attr = getattr(getattr(_b_pred, "model", None), "fp16", None)
+            if isinstance(_b_fp16_attr, bool) and not _is_ball_yolo_trt:
+                _b_prec_eff = "fp16" if _b_fp16_attr else "fp32"
+            else:
+                _b_prec_eff = _ball_yolo_precision
+            _ball_yolo_meta_block = {
+                "mode": "dedicated_model",
+                "model_name": Path(str(ball_model_path)).name,
+                "model_sha256": _ball_yolo_sha256,
+                "model_bytes": _ball_yolo_bytes,
+                "task": (_ball_yolo_info["task"] if _ball_yolo_info else "detect"),
+                "class_ids": (_ball_yolo_info["class_ids"] if _ball_yolo_info else None),
+                "class_names": (
+                    {str(k): v for k, v in _ball_yolo_info["class_names"].items()}
+                    if _ball_yolo_info else {}
+                ),
+                "class_mapping_source": (
+                    _ball_yolo_info["mapping_source"] if _ball_yolo_info else None
+                ),
+                "imgsz": int(_eff_ball_imgsz),
+                "device": _b_dev_eff,
+                "precision": _b_prec_eff,
+                "backend": _ball_yolo_backend,
+                "conf_threshold": float(ball_conf),
+                "stride": int(stride),
+                "calls": _by_calls,
+                "candidate_count": int(_ball_yolo_candidates),
+                "accepted_candidates": int(_ball_yolo_accepted_candidates),
+                "accepted_real_frame_count": int(_by_acc_frames),
+                "miss_frames": int(_by_misses),
+            }
+            _by_total_ms = float(_t_ball_yolo_s) * 1000.0
+            _ball_yolo_timing = {
+                "calls": _by_calls,
+                "total_ms": round(_by_total_ms, 1),
+                "ms_per_frame": round(_by_total_ms / max(1, int(_frames_read)), 2),
+                "ms_per_call": round(_by_total_ms / max(1, _by_calls), 2),
+            }
+        else:
+            _by_calls = int(samples_processed)
+            _by_acc_frames = len(_ball_yolo_accepted_frames)
+            _by_misses = max(0, _by_calls - _by_acc_frames)
+            _shared_sha, _shared_bytes = _hash_file_sha256_and_size(_yolo_ckpt)
+            _pm_pred = getattr(person_model, "predictor", None)
+            _pm_dev_eff = str(getattr(_pm_pred, "device", yolo_device))
+            _pm_task = str(
+                getattr(person_model, "task", None)
+                or ("pose" if pose_mode == "yolo" else "detect")
+            ).lower()
+            _pm_names = _normalize_yolo_names(person_model)
+            _pm_has_ball32 = (32 in _pm_names) or (_pm_task == "detect" and not _pm_names)
+            _ball_yolo_meta_block = {
+                "mode": "shared_person_model",
+                "model_name": Path(str(_yolo_ckpt)).name,
+                "model_sha256": _shared_sha,
+                "model_bytes": _shared_bytes,
+                "task": _pm_task,
+                "class_ids": ([32] if _pm_has_ball32 else []),
+                "class_names": ({"32": _pm_names[32]} if 32 in _pm_names else {}),
+                "class_mapping_source": (
+                    "coco_sports_ball_class32"
+                    if _pm_has_ball32 else "shared_model_lacks_ball_class"
+                ),
+                "imgsz": int(eff_imgsz),
+                "device": _pm_dev_eff,
+                "precision": ("fp16" if _eff_yolo_half else "fp32"),
+                "backend": ("tensorrt" if _eff_yolo_trt else "pytorch"),
+                "conf_threshold": float(ball_conf),
+                "stride": int(stride),
+                "calls": _by_calls,
+                "candidate_count": int(_ball_yolo_candidates),
+                "accepted_candidates": int(_ball_yolo_accepted_candidates),
+                "accepted_real_frame_count": int(_by_acc_frames),
+                "miss_frames": int(_by_misses),
+            }
 
     # ─── Reconstrucción de trayectoria del balón (rellena huecos) ───
     # VballNet detecta ~1 de cada 3 frames; entre dos contactos el balón vuela
@@ -3985,7 +4563,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 pose_stride=(pose_stride if pose_enabled else 1),
                 pose_mode=pose_mode,
                 yolo_trt=_eff_yolo_trt,
-                vballnet_pred_step=vballnet_pred_step)),
+                vballnet_pred_step=vballnet_pred_step,
+                ball_imgsz=ball_imgsz,
+                ball_classes=ball_classes)),
         "video": Path(video_path).name,
         "total_frames": int(total_frames),
         "duration_s": round(total_frames / fps, 1),
@@ -4015,22 +4595,31 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "expected_tracks": expected_tracks,
         "ball_detector": ball_detector,
         "vballnet": _vball_meta_block,
+        "ball_yolo": _ball_yolo_meta_block,
         "ball_metrics": {
             "raw_detections": int(_ball_raw_count),
             "raw_unique_frames": int(_ball_raw_unique_frames),
             "physics_gate_enabled": bool(_ball_gate_enabled),
+            "physics_gate_method": "local_poly2_image_index_mad",
             "after_physics_gate": int(_ball_after_gate_count),
             "physics_gate_discarded": int(_ball_gate_discarded),
             "post_kalman_real_frames": int(_ball_post_kalman_real_frames),
             "post_kalman_interpolated_frames": int(_ball_post_kalman_interp_frames),
             "final_real_unique_frames": int(ball_frames_oncourt),
             "final_interpolated_unique_frames": int(ball_interpolated_frames),
+            "whole_video_frames": int(total_frames),
+            "whole_video_real_coverage": _whole_video_real_cov,
+            "evaluated_frames": int(ball_frames_evaluated),
+            "eligible_frames": _ball_eligible_frames_count,
+            "eligible_real_unique_frames": int(_ball_eligible_real_unique),
+            "eligible_real_coverage": _eligible_real_cov,
             "vballnet_input_updates": (int(_vball_calls) if ball_detector == "vballnet" else 0),
             "vballnet_executed_forwards": int(_vball_executed_forwards),
             "vballnet_eligible_frames": _vball_eligible_frames,
             "vballnet_distinct_real_detections": int(_vball_distinct_real_dets),
             "vballnet_cache_hit": bool(_vball_cache_hit),
             "moving_camera_homography_corrected": bool(calibrated and track_court),
+            "ball_region_per_frame": bool(_ball_region_per_frame),
             "homography_snapshots": (
                 homography_history.snapshot_count
                 if homography_history is not None
@@ -4299,6 +4888,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             t_id_harvest_s=_t_id_harvest_s,
             loop_wall_s=_loop_s,
             vballnet_counters=_vball_timing_counters,
+            ball_yolo_timing=_ball_yolo_timing,
         )
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             if _compact_scouting:
@@ -4359,6 +4949,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         t_id_harvest_s=_t_id_harvest_s,
         loop_wall_s=_loop_s,
         vballnet_counters=_vball_timing_counters,
+        ball_yolo_timing=_ball_yolo_timing,
     )
     if (birdseye or annotate) and not _compact_scouting:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
@@ -4393,6 +4984,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "vballnet_pred_step": (int(vballnet_pred_step) if ball_detector == "vballnet" else None),
             "vballnet_cache_hit": (bool(_vball_cache_hit) if ball_detector == "vballnet" else False),
             "vballnet_executed_forwards": (int(_vball_executed_forwards) if ball_detector == "vballnet" else 0),
+            "ball_yolo_calls": (_ball_yolo_timing["calls"] if _ball_yolo_timing else None),
+            "ball_yolo_ms_per_frame": (_ball_yolo_timing["ms_per_frame"] if _ball_yolo_timing else None),
             "timing_ms_per_frame": metrics["timing"]["ms_per_frame"],
             "timing": metrics["timing"],
         }))
@@ -6301,6 +6894,12 @@ if __name__ == "__main__":
     p.add_argument("--ball-model", default=None,
                    help="Modelo YOLO custom de balón (.pt). Si no existe la "
                         "ruta, CLARA aborta (antes lo saltaba en silencio).")
+    p.add_argument("--ball-imgsz", type=int, default=None,
+                   help="Resolución imgsz efectiva para --ball-model (default: "
+                        "imgsz del modelo o 640).")
+    p.add_argument("--ball-class", default=None, dest="ball_classes",
+                   help="Mapeo explícito de clase(s) de balón para --ball-model "
+                        "(ID numérico o nombre, separado por comas; nunca persona).")
     p.add_argument("--vballnet-model", default=None,
                    help="Modelo VballNet (.onnx) para --ball-detector vballnet")
     p.add_argument("--vballnet-stride", type=int, default=1,
@@ -6527,6 +7126,8 @@ if __name__ == "__main__":
             person_model_path=a.person_model,
             ball_detector=a.ball_detector,
             ball_model_path=a.ball_model,
+            ball_imgsz=a.ball_imgsz,
+            ball_classes=a.ball_classes,
             vballnet_model=a.vballnet_model,
             vballnet_stride=a.vballnet_stride,
             vballnet_threshold=a.vballnet_threshold,
