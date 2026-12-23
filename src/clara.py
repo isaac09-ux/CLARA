@@ -4085,27 +4085,42 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
 
     # ─── Filtro local de residuales polinomiales en espacio de imagen ANTES del Kalman ───
-    # ball_trajectory_physics.gate_outliers ajusta un polinomio local grado 2 por
-    # índice de detección (2D píxeles, umbral 4*MAD; NO es el modelo 3D drag+Magnus)
-    # para descartar saltos aislados que el Kalman suavizaría como ruido.
-    # Activo por defecto; --no-ball-gate lo apaga.
+    # Los detectores de cajas pueden emitir varios candidatos por instante.
+    # VBallNet conserva el filtro histórico por índice de detección.
     _ball_raw_count = len(ball_detections)
     _ball_raw_unique_frames = len({int(d["frame"]) for d in ball_detections})
     _ball_gate_enabled = bool(ball_physics_gate)
-    _ball_gate_discarded = 0
-    if ball_detections and ball_physics_gate:
+    _box_gate = _ball_gate_enabled and ball_detector in ("yolo", "rfdetr")
+    _ball_gate_method = "local_poly2_image_index_mad" if _ball_gate_enabled else "disabled"
+    _ball_gate_rejections = {}
+    if _box_gate:
+        from ball_trajectory_physics import gate_box_candidates
+        _ball_gate_method = "box_per_frame_poly2_image_time_mad"
+        ball_detections, _ball_gate_rejections = gate_box_candidates(
+            ball_detections, fps=fps, stride=stride, frame_width=W,
+            evaluated_frames=samples_processed, fixed_camera=not track_court,
+        )
+        print(f"[Ball gate] {ball_detector} {_ball_raw_count} → {len(ball_detections)} "
+              f"antes de Kalman · fondo fijo={_ball_gate_rejections['ball_static_background']} "
+              f"· mismo frame={_ball_gate_rejections['ball_same_frame']} "
+              f"· saltos={_ball_gate_rejections['ball_physics_outlier']} "
+              f"· inválidos={_ball_gate_rejections['ball_invalid']}")
+    elif ball_detections and _ball_gate_enabled:
         from ball_trajectory_physics import gate_outliers
         ball_detections.sort(key=lambda d: d["frame"])
         _pts = np.array([[d["img_x"], d["img_y"]] for d in ball_detections], float)
         _keep = gate_outliers(_pts)
         _ndrop = int((~_keep).sum())
-        _ball_gate_discarded = _ndrop
+        _ball_gate_rejections["ball_physics_outlier"] = _ndrop
         if _ndrop:
-            rejected_counts["ball_physics_outlier"] = _ndrop
             ball_detections = [d for d, k in zip(ball_detections, _keep) if k]
             print(f"[•] Filtro polinomial local de balón (imagen, grado 2, MAD): "
                   f"{_ndrop} outliers descartados.")
     _ball_after_gate_count = len(ball_detections)
+    _ball_gate_discarded = _ball_raw_count - _ball_after_gate_count
+    for _reason, _count in _ball_gate_rejections.items():
+        if _count:
+            rejected_counts[_reason] += _count
 
     # ─── Filtrado de tracks del balón (Kalman) ───
     if ball_detections:
@@ -4696,7 +4711,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "raw_detections": int(_ball_raw_count),
             "raw_unique_frames": int(_ball_raw_unique_frames),
             "physics_gate_enabled": bool(_ball_gate_enabled),
-            "physics_gate_method": "local_poly2_image_index_mad",
+            "physics_gate_method": _ball_gate_method,
+            "static_background_filter_enabled": bool(_box_gate and not track_court),
+            "physics_gate_rejections": _ball_gate_rejections,
             "after_physics_gate": int(_ball_after_gate_count),
             "physics_gate_discarded": int(_ball_gate_discarded),
             "post_kalman_real_frames": int(_ball_post_kalman_real_frames),
@@ -7114,9 +7131,8 @@ if __name__ == "__main__":
                         "bandas; esquina=cámara en un rincón, cancha en diagonal "
                         "con un fondo fuera de cuadro.")
     p.add_argument("--no-ball-gate", action="store_true",
-                   help="Desactiva el prior FÍSICO de píxeles (gate de outliers "
-                        "drag+Magnus, ball_trajectory_physics) que corre antes del "
-                        "Kalman del balón. Por defecto está ACTIVO.")
+                   help="Desactiva el filtro de balón en píxeles previo al Kalman, "
+                        "incluida la selección de cajas y el rechazo de fondo fijo.")
     p.add_argument("--birdseye", action="store_true",
                    help="Genera un minimapa cenital (birdseye.mp4 + heatmap) "
                         "reusando las court coords ya calibradas. Win visual.")

@@ -4,9 +4,9 @@ ball_trajectory_physics.py
 Physics-informed ball trajectory model for CLARA (volleyball CV pipeline).
 
 Two roles:
-  1. Single-camera (current CLARA): local degree-2 polynomial residual filter
-     in 2D image pixels (indexed by detection position in `gate_outliers`) +
-     polynomial gap-filling. NO 3D aerodynamic/metric claims.
+  1. Single-camera (current CLARA): image-space filtering using source
+     frames for box detectors and the legacy detection index for VBallNet.
+     Polynomial gap-filling. NO 3D aerodynamic/metric claims.
   2. Metric 3D (multi-cam / calibrated, future): full inverse fit of a
      drag+Magnus flight model to recover launch velocity, spin, and
      scouting metrics (serve speed, apex, landing, time-of-flight, range).
@@ -248,13 +248,7 @@ def interpolate_gaps(points_px, max_gap=12, poly_deg=2, window=15):
 
 
 # --------------------------------------------------------------------------
-# EXPERIMENTAL offline comparison helpers (NOT wired into production without
-# labeled ground-truth evidence):
-#   - `select_one_candidate_per_frame`: deterministic deduplication preserving
-#     the input raw candidate list untouched.
-#   - `gate_outliers_time_aware`: local degree-2 polynomial residual filter
-#     parameterized by ACTUAL source frame indices and segmented across long
-#     occlusions (> max_gap_frames).
+# Multi-candidate box detectors. Work on raw image centers BEFORE Kalman.
 # --------------------------------------------------------------------------
 
 def select_one_candidate_per_frame(detections):
@@ -271,6 +265,75 @@ def select_one_candidate_per_frame(detections):
         if prev is None or rank < prev[0]:
             best[fr] = (rank, dict(d))
     return [best[fr][1] for fr in sorted(best)]
+
+
+def _persistent_background(xy, frames, *, frame_width, sample_fps, evaluated_frames):
+    """Find small image-space clusters present throughout a fixed-camera run.
+
+    Count distinct sampled frames, including misses in the denominator. Demand
+    six seconds of support, at least half the run, and simultaneous distant
+    candidates for half a second. A held ball alone is insufficient evidence.
+    """
+    blocked = np.zeros(len(frames), dtype=bool)
+    required = max(12, int(np.ceil(6 * sample_fps)), (evaluated_frames + 1) // 2)
+    if len(frames) < required:
+        return blocked
+
+    # A disk can straddle four grid cells. Use cells only to find seeds,
+    # then verify actual distances around the local median, never mask a tile.
+    radius = max(3.0, 0.0075 * frame_width)
+    cells = np.floor(xy / (2 * radius))
+    seeds, counts = np.unique(cells, axis=0, return_counts=True)
+    for seed in seeds[counts * 4 >= required]:
+        center = (seed + 0.5) * (2 * radius)
+        near = np.all(np.abs(xy - center) <= 2 * radius, axis=1)
+        center = np.median(xy[near], axis=0)
+        dist2 = np.sum((xy - center) ** 2, axis=1)
+        hits = dist2 <= radius ** 2
+        support = np.unique(frames[hits])
+        if len(support) < required:
+            continue
+        simultaneous = np.intersect1d(support, frames[dist2 > (4 * radius) ** 2])
+        if len(simultaneous) >= max(3, int(np.ceil(0.5 * sample_fps))):
+            blocked |= hits
+    return blocked
+
+
+def gate_box_candidates(detections, *, fps, stride, frame_width, evaluated_frames,
+                        fixed_camera=True):
+    """Return one measured box per surviving frame and disjoint discard counts.
+
+    Remove persistent distractors before confidence ranking so a second,
+    lower-confidence ball can still win. Never invent a missing observation.
+    """
+    valid = [d for d in detections if np.isfinite(
+        (d["img_x"], d["img_y"], d.get("conf", 0.0))
+    ).all()]
+    step = max(1, int(stride))
+    candidates = valid
+    if fixed_camera and valid:
+        blocked = _persistent_background(
+            np.asarray([(d["img_x"], d["img_y"]) for d in valid], dtype=float),
+            np.asarray([d["frame"] for d in valid], dtype=int),
+            frame_width=frame_width, sample_fps=fps / step,
+            evaluated_frames=evaluated_frames,
+        )
+        candidates = [d for d, drop in zip(valid, blocked) if not drop]
+
+    selected = select_one_candidate_per_frame(candidates)
+    keep = gate_outliers_time_aware(
+        [(d["img_x"], d["img_y"]) for d in selected],
+        [d["frame"] for d in selected],
+        window_frames=8 * step + 1, max_gap_frames=6 * step,
+        min_resid_px=0.01 * frame_width,
+    )
+    result = [d for d, ok in zip(selected, keep) if ok]
+    return result, {
+        "ball_invalid": len(detections) - len(valid),
+        "ball_static_background": len(valid) - len(candidates),
+        "ball_same_frame": len(candidates) - len(selected),
+        "ball_physics_outlier": len(selected) - len(result),
+    }
 
 
 def _robust_local_poly_predict_zero(tt, xs, ys, poly_deg=2):
@@ -334,15 +397,17 @@ def _robust_local_poly_predict_zero(tt, xs, ys, poly_deg=2):
 
 
 def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
-                             max_gap_frames=6, max_resid_px=None, poly_deg=2):
-    """Experimental time-aware local degree-2 polynomial residual filter in 2D
+                             max_gap_frames=6, max_resid_px=None, poly_deg=2,
+                             min_resid_px=0.0):
+    """Time-aware local degree-2 polynomial residual filter in 2D
     image space using ACTUAL source frame indices `frames`.
 
     Segments detections whenever consecutive frames differ by more than
     `max_gap_frames` so long occlusions do not distort polynomial fits across
     unrelated flights. Evaluates each point against a robust leave-self-out
     polynomial fit over neighbors within `|frame[j] - frame[i]| <= window_frames // 2`
-    in the same temporal segment.
+    in the same temporal segment. A pixel floor on the adaptive threshold
+    avoids treating normal localization noise as an outlier on smooth clips.
     """
     pts = np.asarray(points_px, float)
     frs = np.asarray(frames, float)
@@ -350,10 +415,10 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
     if len(frs) != n:
         raise ValueError(f"frames length ({len(frs)}) != points_px length ({n})")
     keep = np.ones(n, bool)
-    valid = np.isfinite(pts).all(axis=1) & np.isfinite(frs)
-    keep[~valid] = False
     if n == 0:
         return keep
+    valid = np.isfinite(pts).all(axis=1) & np.isfinite(frs)
+    keep[~valid] = False
 
     # Partition into contiguous temporal segments separated by gaps > max_gap_frames
     segments = []
@@ -381,9 +446,13 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
     for seg in segments:
         seg_arr = np.asarray(seg, dtype=int)
         seg_f = frs[seg_arr]
-        for idx in seg:
+        # Each segment is sorted. Avoid a full-segment scan per frame on long matches.
+        starts = np.searchsorted(seg_f, seg_f - half_win, side="left")
+        stops = np.searchsorted(seg_f, seg_f + half_win, side="right")
+        for idx, start, stop in zip(seg_arr, starts, stops):
             fi = frs[idx]
-            in_win = seg_arr[(np.abs(seg_f - fi) <= half_win) & (seg_arr != idx)]
+            neighbors = seg_arr[start:stop]
+            in_win = neighbors[neighbors != idx]
             if len(in_win) < poly_deg + 1:
                 continue
             tt = frs[in_win] - fi
@@ -400,7 +469,7 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
         if len(r):
             med = np.median(r)
             mad = np.median(np.abs(r - med)) + 1e-6
-            max_resid_px = med + 4.0 * 1.4826 * mad
+            max_resid_px = max(min_resid_px, med + 4.0 * 1.4826 * mad)
         else:
             max_resid_px = np.inf
     keep[np.isfinite(resid) & (resid > max_resid_px)] = False

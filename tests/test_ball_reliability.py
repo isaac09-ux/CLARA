@@ -169,11 +169,12 @@ def test_dedicated_ball_yolo_runs_when_pose_has_no_boxes_and_records_telemetry(
                 return [types.SimpleNamespace(boxes=b)]
             if idx == 1:
                 b = types.SimpleNamespace(
-                    cls=torch.tensor([0, 9]),
-                    conf=torch.tensor([0.88, 0.99]),
+                    cls=torch.tensor([0, 9, 0]),
+                    conf=torch.tensor([0.88, 0.99, 0.4]),
                     xyxy=torch.tensor([
                         [160.0, 120.0, 180.0, 140.0],
                         [300.0, 120.0, 320.0, 140.0],
+                        [420.0, 120.0, 440.0, 140.0],
                     ]),
                 )
                 return [types.SimpleNamespace(boxes=b)]
@@ -212,8 +213,8 @@ def test_dedicated_ball_yolo_runs_when_pose_has_no_boxes_and_records_telemetry(
     assert by["precision"] == "fp16"
     assert by["conf_threshold"] == pytest.approx(0.15)
     assert by["calls"] == 6
-    # Bogus class 9 box on frame 1 was filtered out -> only 4 ball-class candidates!
-    assert by["candidate_count"] == 4
+    # Class 9 is filtered upstream. Both class 0 boxes on frame 1 count as raw.
+    assert by["candidate_count"] == 5
     assert by["accepted_real_frame_count"] == 4
     assert by["miss_frames"] == 2
 
@@ -224,6 +225,10 @@ def test_dedicated_ball_yolo_runs_when_pose_has_no_boxes_and_records_telemetry(
 
     # Separate whole-video and eligible coverage (no 4-frame trim for YOLO)
     bm = metrics["ball_metrics"]
+    assert bm["physics_gate_method"] == "box_per_frame_poly2_image_time_mad"
+    assert bm["raw_detections"] == 5
+    assert bm["raw_unique_frames"] == bm["after_physics_gate"] == 4
+    assert bm["physics_gate_discarded"] == bm["physics_gate_rejections"]["ball_same_frame"] == 1
     assert bm["whole_video_frames"] == 6
     assert bm["eligible_frames"] == 6
     assert bm["final_real_unique_frames"] == 4
@@ -427,7 +432,7 @@ def test_multi_candidate_same_frame_and_long_occlusion_experiment():
 
     raw_snapshot = [dict(d) for d in raw_candidates]
 
-    # Path A — Legacy production filter on raw multi-candidate list (array-indexed)
+    # Path A — Legacy filter on raw multi-candidate list (array-indexed)
     pts_legacy = np.array([[d["img_x"], d["img_y"]] for d in raw_candidates], dtype=float)
     keep_legacy = btp.gate_outliers(pts_legacy)
     legacy_kept = [d for d, k in zip(raw_candidates, keep_legacy) if k]
