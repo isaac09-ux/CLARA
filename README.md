@@ -2,453 +2,314 @@
 
 **Computer vision tentacle of LUCIA — Las Chispas volleyball analytics**
 
-CLARA processes match video into structured scouting data: player tracks, ball trajectories, zone-by-zone heatmaps, biomechanical pose data, and a self-reported quality score.
+CLARA processes match video into structured scouting data: player tracks, ball trajectories, zone-by-zone heatmaps, COCO-17 biomechanical pose data, jersey numbers, live progress/timing telemetry, and a self-reported quality score.
 
-```
-┌────────────────────────────────────────────────────────┐
-│  CLARA · TENTACULO DE LUCIA                            │
-│                                                        │
-│   video.mp4  →  CLARA  →  scouting_data.json           │
-│                       →  topdown.png                   │
-│                       →  scouting_report.html          │
-│                       →  pose_sample.png (opcional)    │
-│                       →  diagnostic.png                │
-└────────────────────────────────────────────────────────┘
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│  CLARA · TENTÁCULO DE VISIÓN DE LUCÍA                                   │
+│                                                                         │
+│   video.mp4  →  lucia_pipeline.py / src/clara.py                        │
+│                 ├── scouting_data.json  (+ run provenance & timing)     │
+│                 ├── raw_tracks.json     (bboxes + COCO-17 keypoints)    │
+│                 ├── topdown.png         (+ first/second half heatmaps)  │
+│                 ├── diagnostic.png      (+ pose_sample.png, progress)   │
+│                 ├── annotated.mp4       (h264_nvenc / CPU, opt-out)     │
+│                 ├── birdseye.mp4/.png   (optional --birdseye)           │
+│                 └── scouting_report.html (via src/clara_report.py)      │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## What CLARA does
 
-- **Player tracking** via YOLO26 + ByteTrack
-- **Ball detection** in 3 modes:
-  - YOLO26 base (no setup, low recall)
-  - YOLO26 custom (high recall in trained gym, requires labeling)
-  - **VballNet** (motion-based, ~70% recall in any gym, **no training needed**)
-- **Pose estimation** via RTMPose (optional): 17 keypoints per player
-- **Player identification** (optional): reads jersey numbers via OCR and
-  matches them to a known roster — turns anonymous track IDs into named players
-- **Court projection** via homography from 4 corner points
-- **Auto-calibration** (no manual corner marking): 4 training-free backends —
-  keypoints (`--court-model`), segmentation (`--court-seg-model`), motion
-  (`--court-motion`), and **SAM 3** (`--court-sam`) — the last being the most
-  robust on multi-use / oblique gyms, segmenting the floor and ignoring other
-  sports' painted lines (requires gated `sam3.pt`)
-- **Zone analytics** mapped to official volleyball zones 1-6 per side
-- **Foreground filtering** discards spectators between camera and court
-- **Quality scoring** 0-100 self-evaluation
-- **Biomechanical analytics**: torso lean, stance width, knee flexion
+- **Player detection & tracking**: YOLO26 (`yolo26m.pt` / `yolo26x-pose.pt`) + ByteTrack with FPS-scaled occlusion buffers, net-barrier + velocity-gated track stitching (`stitch_tracks`), and optional appearance embeddings (`--vit`, SigLIP / DINOv2).
+- **Pose estimation (`--pose`, COCO-17)**:
+  - **`yolo`** (recommended on CUDA; default in `lucia_pipeline.py --mode scouting`): single-pass `yolo26x-pose.pt` with `--yolo-half` (FP16), cached TensorRT FP16 engine (`--yolo-trt`), and batched CUDA Graph groups (`--yolo-group-size`).
+  - **`rfdetr`** (opt-in native PyTorch FP32): RF-DETR Keypoint Preview (`--imgsz 576` or `888`) preserving COCO-17 alignment across ByteTrack confidence splits.
+  - **`rtmlib`**: RTMPose ONNX (`--pose-mode lightweight|balanced|performance`, `--pose-stride`).
+  - **`none`**: bounding boxes only.
+- **Ball detection (`--ball-detector`)**:
+  - **`vballnet`** (recommended without custom training): VBallNet V4c explicit contract, opt-in `--vballnet-pred-step 3`, versioned cache with completeness/decoder validation, and per-frame homography projection under `--track-court`.
+  - **`yolo`**: base YOLO class 32 or hardened dedicated `--ball-model` (`.pt`/`.engine` validated as `task="detect"`, explicit `--ball-class`, `--ball-imgsz`, decoupled from person boxes, full telemetry).
+  - **`rfdetr`** (opt-in): single-class native RF-DETR volleyball checkpoint (`.pth`).
+  - **Aerial & pan-aware filtering**: pixel-space ball validity extends up to the top of the image (`y_top = 0.0`) so high defensive arcs are never clipped, and warps per frame during camera pans (`--track-court`).
+- **Player identification (`--identify`, OCR V8)**: zero-GPU-impact pose-guided torso harvesting during tracking (privacy-cropped strictly below the nose) + post-stitch adaptive 2-pass multimodal OCR with **Vertex AI `gemini-helium`** (Paid Tier, full 1–99 jersey domain, per-side exclusivity, anti-ID-switch detection) + fast human review UI ([src/ocr_review_ui.py](src/ocr_review_ui.py)).
+- **Court calibration & MIRA**:
+  - Manual / visual calibration with **MIRA** (`mira/` Next.js app or OpenCV UI via `--calibrate` / `--calibrate --ui`), supporting full-court, half-court, lateral, and corner (`esquina`) camera angles, plus `--track-court` optical-flow homography tracking.
+  - Training-free auto-calibration chain: keypoints (`--court-model`) → segmentation (`--court-seg-model`) → **SAM 3** floor segmentation (`--court-sam`), plus assisted calibration (`src/calibrate_assisted.py`).
+  - Supports uncalibrated scouting runs (`--mode scouting` / `--force`).
+- **Video preprocessing & GCP L4 Spot runner**: automatic HDR10→SDR tonemapping + resolution scaling (`lucia_pipeline.py`), pre-loop GPU warmup, `h264_nvenc` hardware video writing, and a 2-layer Docker stack (`Dockerfile.base` + `Dockerfile.gcp`) for ephemeral NVIDIA L4 Spot VMs processing >50 GB Drive matches.
+- **Analytics & quality**: volleyball zones 1–6 per side, foreground occluder filtering, biomechanical metrics (torso lean, stance width, knee flexion), audio events (`--audio`), deterministic `run` provenance + `run_signature`, and an honest 0–100 quality score.
 
-> **Rama hermana — CLARA-VLM** (`src/clara_vlm.py`, guía en `docs/clara_vlm.md`):
-> percepción *semántica* con Gemini — lee tendencias, patrones y debilidades de un
-> clip rival → scouting estructurado en JSON. Corre **independiente** de esta rama
-> CV (no usa YOLO/homografía/calibración); LUCÍA fusiona ambas por `clip_id`.
+> **Rama hermana — CLARA-VLM** (`src/clara_vlm.py`, guía en [docs/clara_vlm.md](docs/clara_vlm.md)):
+> percepción *semántica* con Gemini — lee tendencias, patrones y debilidades de un clip rival → scouting estructurado en JSON. Corre independiente de esta rama CV; LUCÍA fusiona ambas por `clip_id`.
+
+---
 
 ## Quick start
 
+### Local installation
+
 ```bash
-# 1. Install
 pip install -r requirements.txt
+```
 
-# 2. Calibrate (one-time per camera position) — manual, 4 clicks:
+### 1. Calibrate the court (one-time per camera angle)
+
+```bash
+# Option A — MIRA web calibrator integrated into CLARA (recommended; requires Node.js)
+python src/clara.py video.mp4 --calibrate-only --ui --calibration cal.json
+
+# Option B — Assisted calibration (segmentation proposes corners, you refine)
+python src/calibrate_assisted.py video.mp4 --court-seg-model court_best.pt --out cal.json
+
+# Option C — Classic 4-click manual calibration
 python src/setup_calibration.py video.mp4 --out cal.json
-#    …o ASISTIDA (recomendada): la segmentación propone las 4 esquinas y tú
-#    solo arrastras las que salieron mal (con --side-view si la cámara está
-#    al costado de la cancha):
-python src/calibrate_assisted.py video.mp4 --court-seg-model court_best.pt \
-    --out cal.json
-#    …o sáltalo con auto-calibración: pásale a clara.py uno de
-#    --court-sam sam3.pt  /  --court-motion  /  --court-seg-model best.pt
-#    y genera cal_auto.json solo (SAM 3 es el más robusto en gimnasios multiuso).
 
-# 3. Process video (3 modes)
+# Option D — Auto-calibration inside clara.py (no manual clicks):
+# pass --court-sam sam3.pt, --court-seg-model best.pt, or --court-model court_kp.pt
+```
 
-# A — Solo YOLO26 base (rápido, low recall en balón)
-python src/clara.py video.mp4 --calibration cal.json --out results/
+### 2. Run the pipeline
 
-# B — Con modelo YOLO26 custom entrenado
-python src/clara.py video.mp4 --calibration cal.json \
-    --ball-detector yolo --ball-model clara_balon_v1.pt \
+Use `lucia_pipeline.py` (recommended entry point: handles HDR10→SDR preprocessing and scouting GPU defaults) or call `src/clara.py` directly:
+
+```bash
+# A — Recommended GPU scouting profile (auto-enables yolo26x-pose + FP16 + cached TensorRT on CUDA)
+python lucia_pipeline.py video.mp4 --mode scouting --calibration cal.json \
+    --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
+    --stride 1 --out results/
+
+# B — Dedicated custom YOLO volleyball detector (validated detect task + decoupled from pose)
+python lucia_pipeline.py video.mp4 --mode scouting --calibration cal.json \
+    --ball-detector yolo --ball-model volleyball.pt --ball-imgsz 960 \
+    --stride 1 --out results/
+
+# C — Opt-in native RF-DETR pose (576 or 888) and/or RF-DETR single-class ball (.pth)
+python lucia_pipeline.py video.mp4 --mode scouting --calibration cal.json \
+    --pose rfdetr --imgsz 576 \
+    --ball-detector rfdetr --ball-model volleyball.pth \
+    --stride 1 --out results/
+
+# D — With jersey identification (Vertex AI Gemini Helium, Paid Tier) + crop export for review UI
+python lucia_pipeline.py video.mp4 --mode scouting --calibration cal.json \
+    --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
+    --identify --roster roster.json --save-ocr-crops \
     --out results/
 
-# C — Con VballNet (recomendado: motion-based, sin entrenar)
+# E — Direct clara.py invocation with RTMPose fallback + moving camera tracking
 python src/clara.py video.mp4 --calibration cal.json \
     --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
+    --pose rtmlib --pose-mode balanced --track-court \
     --out results/
+```
 
-# D — Full multimodal: VballNet + pose
-python src/clara.py video.mp4 --calibration cal.json \
-    --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
-    --pose rtmlib \
-    --out results/
+### 3. Generate reports & review OCR
 
-# E — Con identificación de jugadora por número de jersey
-#     (copia roster.example.json -> roster.json y pon tus jugadoras primero)
-python src/clara.py video.mp4 --calibration cal.json \
-    --identify --roster roster.json \
-    --out results/
-
-# E2 — Identificación SIN roster (open-set): descubre todos los dorsales
-#      1-99 que logre leer y los nombra #N (útil para scoutear rivales)
-python src/clara.py video.mp4 --calibration cal.json \
-    --identify \
-    --out results/
-
-# 4. Generate HTML report
+```bash
+# HTML scouting report
 python src/clara_report.py results/scouting_data.json --topdown results/topdown.png
+
+# 30-second human review UI for jersey OCR (requires --save-ocr-crops)
+python src/ocr_review_ui.py results/
 ```
 
-## Player identification (`--identify`)
+---
 
-CLARA's ByteTrack IDs are anonymous and reset every video: track #5 today is
-not track #5 tomorrow. With `--identify`, CLARA reads the jersey number of
-each track via OCR and matches it to a roster, so `scouting_data.json` carries
-a real player name per track.
+## Ball detectors & A/B comparison
 
-1. Copy `roster.example.json` to `roster.json` and fill in your players
-   (`{jersey_number: name}`).
-2. Run with `--identify --roster roster.json`.
-
-It works best alongside `--pose rtmlib` (pose keypoints crop the number region
-precisely), but falls back to a bbox-ratio crop without pose.
-
-**How it stays robust:** the number is only legible in a fraction of frames,
-so CLARA votes across the whole track instead of trusting any single frame —
-each OCR read is a confidence-weighted vote, the dominant number wins. Votes
-survive track stitching: if ByteTrack split a player into several IDs that
-CLARA later sews back together, her OCR evidence is folded into the surviving
-track. Only numbers present in the roster count, so OCR misreads are discarded
-and rival players (not in the roster) stay anonymous on purpose. Output per
-track: `identity = {number, name, confidence, votes, weight}`.
-
-**OCR engine — a two-stage cascade (`--id-engine`, default `cascade`):** two
-complementary readers working *together*, not one or the other:
-
-1. **PARSeq-small** ([`baudm/parseq`](https://github.com/baudm/parseq), PARSeq-S
-   loaded via `torch.hub`) — a compact, fast scene-text-recognition model. It's
-   the **fast reader**: it runs on *every* pose-cropped torso and, when it reads
-   a roster number with high confidence, votes and moves on. This is the cheap
-   path that handles the bulk of clean frames.
-2. **GLM-OCR** ([`zai-org/GLM-OCR`](https://huggingface.co/zai-org/GLM-OCR), a
-   Z.ai multimodal VLM via `transformers`) — heavier but far more robust to low
-   contrast and blur. It's the **adjudicator**: invoked *only* when PARSeq is
-   unsure (blurry crop, low-contrast Kit Casa, half-turned back) — exactly the
-   hard frames where a big VLM wins. Its read votes too.
-3. When **both engines agree** on the same number, that number gets an
-   **agreement bonus** — two independent models concurring is strong evidence.
-
-Both feed the **same per-track ballot** and pass the **same roster filter**, so
-the cascade just splits the cost: PARSeq does the easy work fast and reserves
-the expensive VLM for the hard cases. It **degrades gracefully** — if PARSeq's
-deps are missing the cascade runs GLM-only (the prior behaviour); if GLM is
-missing it runs PARSeq-only. Use `--id-engine parseq` or `--id-engine glm` to
-force a single engine.
-
-Both are fully local (no API key). Needs `transformers>=5.1.0`, `torch`,
-`torchvision`, `timm`, `pytorch-lightning` and `pillow`
-(`pip install -r requirements.txt`). They use CUDA/MPS automatically if present;
-on CPU it's slower, so raise `--id-stride` / `--stride`.
-
-**Device dispatch (iGPU + CPU, mandatory):** both OCR engines (PARSeq-small and
-GLM-OCR) are PyTorch models, so they follow CLARA's vendor-agnostic device split
-(`device_utils`): the integrated GPU runs the nets, the CPU runs the rest. The
-split is **not selectable and there is no CPU-only mode** — see the *GPU
-integrada + CPU* section below. By hardware:
-
-| Hardware | Accelerator | How |
-|----------|-----------|-----|
-| **AMD discrete RDNA4 (RX 9070 / 9060), Windows or Linux** | cuda (ROCm/HIP) | torch ROCm wheels |
-| **AMD iGPU (Radeon 780M etc.), Windows** | dml | `torch-directml` (OCR); person-det on CPU |
-| **AMD discrete (any), Linux** | cuda (ROCm/HIP) | torch ROCm |
-| NVIDIA (discrete/Jetson) | cuda | torch CUDA |
-| Apple Silicon | mps | torch MPS |
-| **Intel iGPU** | xpu | intel-extension-for-pytorch |
-
-Install the right runtime for your hardware (see `requirements.txt`). On an **AMD
-RDNA4 discrete card (RX 9070)** the Windows ROCm PyTorch wheels expose `cuda`
-(HIP), so the OCR nets run on the GPU. On an **AMD iGPU (780M)** ROCm isn't
-available on Windows, so OCR runs on the iGPU via `torch-directml` and person
-detection falls back to CPU (ultralytics doesn't take the DML device) — still a
-real GPU+CPU split.
-
-**CPU optimizations:** on CPU the cascade itself is the biggest win — PARSeq-small
-is tiny and fast, so it clears most frames and the heavy VLM only fires on the
-hard ones. GLM-OCR runs in float32 with a capped image resolution
-(`--ocr-max-side`, default 448 — fewer vision tokens), all cores (`--threads`),
-and `inference_mode`. INT8 quantization is **off by default**: quantizing the
-vision encoder corrupts the read (it turned `21`→`IH` on clean crops) and
-decoder-only INT8 gave no CPU speedup over float32 — enable the safe
-decoder-only variant with `--quantize` if your CPU benefits. Tune for speed:
-lower `--ocr-max-side` (e.g. 320), `--max-new-tokens` (e.g. 8), raise `--stride`
-/ `--id-stride`, or force `--id-engine parseq` to skip the VLM entirely. (These
-tune the CPU half of the split — there is no CPU-only mode to force.)
-
-### Standalone: descubrir el roster (`jersey_id.py`)
-
-`jersey_id.py` is also runnable on its own to **discover the numbers** in a
-video or image(s) without a pre-known roster:
-
-```bash
-# Open-set: escupe TODOS los dorsales que detecta (1-99)
-python src/jersey_id.py partido.mp4 --stride 6 --out roster_detectado.json
-
-# Conjunto cerrado + nombres: filtra por tu roster y nombra a las jugadoras
-python src/jersey_id.py partido.mp4 --roster roster.json
-
-# También acepta una imagen o una carpeta de imágenes
-python src/jersey_id.py fotos_equipo/
-```
-
-It detects people with YOLO (`--detector`, default `yolo26m.pt`), tracks them
-across the video so reads accumulate per player, runs the **cascade OCR**
-(PARSeq-small → GLM-OCR, pick with `--engine cascade|parseq|glm`) on each torso
-crop, and prints a roster table (`#número  nombre  tracks  conf  peso`). Without
-`--roster` names default to `#<número>`; with `--roster` they map to your
-players. Use `--out` to also dump JSON (`{engine, roster, tracks}`).
-
-## Ball detector comparison
-
-| Detector | Setup | Recall (own gym) | Recall (new gym) | Training |
-|---|---|---|---|---|
-| `yolo` (base) | None | ~0% | ~0% | None |
-| `yolo --ball-model custom.pt` | Label + train | 14-30% | 5-15% | 2-4 hours |
-| **`vballnet`** | Download .onnx | **34%** | **68%** | **None** |
-
-VballNet uses 9-frame temporal context — ignores static lamps/banners, catches blurred/occluded balls.
-
-Get the pretrained model: https://github.com/asigatchov/fast-volleyball-tracking-inference (models/ folder)
-
-### Tuning ball recall (it gates everything downstream)
-
-Ball recall feeds `segment_rallies` *and* `touch_machine`, so raising it is the
-single best lever. From cheapest to most involved:
-
-- **`--vballnet-threshold`** (default 0.5): lower it (e.g. `0.35`) to trade
-  precision for recall. The trajectory fit and `touch_machine` tolerate isolated
-  false balls, so lowering usually wins. It's part of the cache key, so changing
-  it recomputes.
-- **`src/ball_threshold_sweep.py`**: runs VballNet once and sweeps the threshold
-  by confidence (no re-inference). With a labeled `ball.csv`
-  (`Frame,Visibility,X,Y`) it reports **real** recall/precision/F1 per threshold
-  and marks the best F1.
-- **Fine-tune VballNet** on your gym (same `seq9` architecture, just better
-  weights) — see [docs/training_vballnet.md](docs/training_vballnet.md).
-
-## Pose estimation (rtmlib)
-
-When `--pose rtmlib`, CLARA extracts 17 COCO keypoints per detected player and computes:
-
-- **Torso lean angle** — forward lean indicator (useful for spike approach analysis)
-- **Stance width** — distance between ankles (defensive readiness)
-- **Knee flexion** — depth of defensive stance
-
-Output goes into `scouting_data.json` under each `tracks[].pose_stats`.
-
-## Quality score
-
-CLARA evaluates its own output across 5 dimensions:
-
-| Component | Max | What it measures |
+| Detector (`--ball-detector`) | Weights | Highlights |
 |---|---|---|
-| Tracks identified | 30 | Tracks found vs. expected (12 full / 6 half) |
-| Zone coverage | 25 | Zones with meaningful activity |
-| Ball detection rate | 20 | % of frames with ball (50%+ = max) |
-| Filter acceptance | 15 | Detections kept vs. rejected as foreground |
-| Track stability | 10 | Average track duration |
+| **`vballnet`** | `.onnx` (9-frame seq) | Motion-based (~34–68% recall without training), `--vballnet-threshold`, `--vballnet-stride`, opt-in `--vballnet-pred-step 3`, versioned cache with completeness checks |
+| **`yolo`** (dedicated) | `--ball-model .pt/.engine` | Hardened `task="detect"` & ball-class validation (`--ball-class`, `--ball-imgsz`), decoupled from pose boxes, per-call latency & candidate telemetry |
+| **`yolo`** (shared base) | Base YOLO class 32 | Zero setup, low recall (cannot be paired with pose-only person models) |
+| **`rfdetr`** (opt-in) | `--ball-model .pth` | Native PyTorch FP32 single-class RF-DETR volleyball detector (runs asynchronously with stride) |
 
-**Interpretation:**
-- **80-100:** scouting confiable, datos accionables
-- **60-79:** scouting útil con caveats
-- **40-59:** insight de zonas, no de jugadoras individuales
-- **<40:** re-grabar o re-calibrar
+### Comparing ball runs cleanly
 
-## Touch & rally detection (post-processor)
-
-`src/touch_machine.py` turns a `scouting_data.json` into per-touch and per-rally
-data **without re-reading the video**. It finds ball contacts as spikes in the
-ball's acceleration and attributes each to the nearest player:
+Use [scripts/compare_ball_detectors.py](scripts/compare_ball_detectors.py) to run matched A/B comparisons (VBallNet, strict `--mode yolo-ball`, or cross-commit `--mode parity --allow-change`):
 
 ```bash
-pip install scipy
-python src/touch_machine.py results/scouting_data.json   # -> *_enriched.json
+# VBallNet matched A/B
+python scripts/compare_ball_detectors.py BASE/scouting_data.json CANDIDATE/scouting_data.json
+
+# Strict YOLO-ball comparison (verifies completion & controls)
+python scripts/compare_ball_detectors.py --mode yolo-ball --expect model-only \
+    BASE/scouting_data.json CANDIDATE/scouting_data.json
+
+# Threshold sweep without re-running ONNX inference
+python src/ball_threshold_sweep.py video.mp4 --model VballNetV1_seq9_grayscale_148_h288_w512.onnx
 ```
 
-It adds `touches[]` (frame, position, attributed `track_id`) and `rallies[]`
-(grouped by ball silence). Runs on CLARA v0.8.1+ output as-is — it needs
-`ball_track` + `track_samples`, both emitted by default. See
-[docs/integrations.md](docs/integrations.md#touch_machine-touch--rally-detection).
+See [docs/vballnet.md](docs/vballnet.md) and [docs/training_vballnet.md](docs/training_vballnet.md) for threshold tuning and fine-tuning.
 
-## Touch gate — guarda espacial de la atribución (post-processor)
+---
 
-`src/touch_gate.py` fixes a perspective trap in the attribution above. `touch_machine`
-asigna cada toque a la jugadora más cercana **en metros**, pero en el contacto el
-balón está 2-3 m de altura y la homografía (plano del piso) lo proyecta lejos de
-los pies — en scrambles eso cuelga toques fantasma (balón al otro lado de la
-cancha). `touch_gate` verifica **en píxeles** que el balón tocó de verdad la
-silueta de esa jugadora (keypoints + segmentos de extremidades, escalado por
-torso), usando el `bbox`/`pose` que CLARA ya guarda en `raw_tracks.json`:
+## Player identification (`--identify`, OCR V8)
+
+Legacy local OCR (PARSeq + GLM-OCR) has been replaced by a **cloud-multimodal Vertex AI pipeline** ([src/jersey_id.py](src/jersey_id.py)):
+
+1. **Zero-GPU harvesting during tracking**: `observe()` runs on CPU only, gated per raw track interval, using COCO-17 keypoints to extract tight and wide torso crops (strictly below the nose when visible to exclude faces), rejecting blurry or arm-occluded crops, and spilling raw `.npy` crops lazily.
+2. **Post-stitch merging & lazy PNG preparation**: crops are merged across stitched ByteTrack fragments and prepared as lossless Lanczos-upscaled PNGs only inside `resolve()`.
+3. **Vertex AI `gemini-helium` adaptive 2-pass cascade (Paid Tier)**:
+   - **Pass 1**: 4 sharp temporally spread crops (3 tight + 1 wide).
+   - **Pass 2 (escalation)**: up to 12 individual PNGs only when Pass 1 is `None`, `< 0.85` confidence, `< 2` agreeing crops, or flags `mixed_identities`.
+   - Full **1–99** jersey domain, per-image anti-ID-switch schema, global per-side exclusivity (Side A / Side B), and post-conflict `ocr_stitch_candidates`.
+   - Optional `--roster roster.json` (`{number: name}`, copy from `roster.example.json`) acts as disambiguation context; without it, CLARA runs full open-set discovery (`#1`–`#99`).
+4. **Human supervision UI**: run `python src/ocr_review_ui.py <out_dir>` (when `--save-ocr-crops` was enabled) to triage red/yellow/green tracks, confirm or edit numbers atomically back into `scouting_data.json`, and regenerate `ocr_audit_summary.html`.
+
+Set `GOOGLE_CLOUD_PROJECT` (or pass `--gcp-project` / `--gcp-location`, default `global`) with Vertex AI credentials active.
+
+---
+
+## Pose estimation (`--pose`)
+
+| Mode | Engine | Best for |
+|---|---|---|
+| **`yolo`** | `yolo26x-pose.pt` (single-pass CUDA, optional `--yolo-half` / `--yolo-trt` / `--yolo-group-size`) | Production GPU scouting on NVIDIA L4 / CUDA |
+| **`rfdetr`** | RF-DETR Keypoint Preview (`--imgsz 576` or `888`, PyTorch FP32) | Opt-in A/B accuracy evaluation (see [scripts/gcp/RFDETR.md](scripts/gcp/RFDETR.md)) |
+| **`rtmlib`** | RTMPose ONNX (`--pose-mode lightweight\|balanced\|performance`, `--pose-stride`) | CPU / DirectML / OpenVINO / A/B fallback |
+| **`none`** | Bounding boxes only | Fastest baseline without keypoints |
+
+All pose backends emit 17 COCO keypoints per tracked sample into `raw_tracks.json` and compute per-track biomechanical stats (`torso_lean_deg`, `stance_width`, `knee_flexion`) in `scouting_data.json`.
+
+---
+
+## Cloud execution (Google Cloud Spot NVIDIA L4)
+
+For full matches (>50 GB in Google Drive), CLARA runs on ephemeral `g2-standard-8` Spot VMs (1× NVIDIA L4 + 375 GB Local SSD) with automatic shutdown and `preproc/` resume checkpoints:
+
+- **`Dockerfile.base` → `:base-cu13`**: frozen GPU runtime (CUDA 13, unified cuDNN 9, TensorRT `10.16.1.11`, `onnxruntime-gpu==1.27.0`, `yolo26x-pose.pt`) verified by [scripts/gcp/check_gpu_stack.py](scripts/gcp/check_gpu_stack.py).
+- **`Dockerfile.gcp` → `:latest`**: lightweight code-only overlay (~25 s in Cloud Build free tier) that re-verifies the base stack before shipping code.
+- **`scripts/gcp/Dockerfile.rfdetr`**: experimental RF-DETR image validated by `bash scripts/gcp/validate_rfdetr.sh`.
 
 ```bash
-python src/clara.py video.mp4 --pose rtmlib              # exporta raw_tracks.json
-python src/touch_machine.py results/scouting_data.json   # gatea solo si está el raw
-#   -> *_enriched.json: cada toque con gate_verdict (real/suspect/reject/unknown),
-#      gate_ratio y contact_confidence; los reject se DESATRIBUYEN (no se borran).
+# Build frozen base image (only when CUDA/TensorRT/requirements-gcp.txt change)
+./scripts/gcp/build_image.sh --base
+
+# Fast code-only overlay build (~25 s)
+./scripts/gcp/build_image.sh
+
+# Launch a match on a Spot L4 VM from Google Drive
+./scripts/gcp/launch_match.sh copa_20261010 "gdrive:Volley/match.mp4" 300 2100 \
+    "--mode scouting --calibration /mnt/scratch/modelos/cal_copa.json --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx --identify --save-ocr-crops"
 ```
 
-Corre **sola** dentro de `touch_machine` cuando `raw_tracks.json` está junto al
-JSON (sin él, comportamiento idéntico al anterior); o como post-filtro standalone
-para re-validar salidas viejas: `python src/touch_gate.py results/scouting_data_enriched.json`.
-Confirma **proximidad, no causalidad** — el upgrade de fondo sigue siendo el
-event-spotting. See [docs/touch_gate.md](docs/touch_gate.md).
+Full setup (APIs, GCS lifecycle, Secret Manager, IAM, L4 benchmarking, and RF-DETR A/B protocol): [docs/gcp_runbook.md](docs/gcp_runbook.md) and [scripts/gcp/RFDETR.md](scripts/gcp/RFDETR.md).
 
-## Jump index (post-processor)
+---
 
-`src/jump_index.py` ranks players by how high they spring **relative to their
-own height**, straight from the pose keypoints CLARA already saves in
-`raw_tracks.json` when run with `--pose rtmlib`:
+## Post-processors & MIRA
+
+All post-processors operate on CLARA's exported JSONs without re-decoding the video:
+
+- **Touch & rally detection (`src/touch_machine.py`)**: finds ball contacts from trajectory acceleration peaks and attributes them to players (`*_enriched.json`). Automatically invokes **`src/touch_gate.py`** (pixel-space silhouette/limb proximity check using `raw_tracks.json`) to reject phantom attributions. See [docs/touch_gate.md](docs/touch_gate.md) and [docs/integrations.md](docs/integrations.md).
+- **Video & audio touch fusion (`src/touch_video_fusion.py`, `src/video_judge.py`, `src/touch_audio_fusion.py`)**: second-stage multimodal verification of candidate touches. See [docs/touch_video_fusion.md](docs/touch_video_fusion.md).
+- **Play gate (`src/play_gate.py`)**: ball-independent PLAY/NO-PLAY rally segmentation from player motion energy & court occupancy. See [docs/play_gate.md](docs/play_gate.md).
+- **Jump index (`src/jump_index.py`)**: relative jump height ranking normalized by player standing height from `raw_tracks.json`.
+- **Event labels (`src/event_labels.py`)**: weak-label bootstrap for E2E-Spot / T-DEED event spotting. See [docs/event_spotting.md](docs/event_spotting.md).
+- **Rival heatmaps & coach zones (`src/heatmaps_rivales.py`, `src/coach_zones.py`)**: per-jersey heatmaps and zone review bridges for **MIRA** ([mira/README.md](mira/README.md), [docs/coach_zones.md](docs/coach_zones.md)).
 
 ```bash
-pip install scipy
+python src/touch_machine.py results/scouting_data.json
+python src/play_gate.py results/scouting_data.json
 python src/jump_index.py results/raw_tracks.json --roster roster.json
 ```
 
-It finds each takeoff as a dip in hip-center `y` (in image space, jumping makes
-`y` decrease) and normalizes the rise by the player's standing height in pixels,
-so the index is comparable across players and ~invariant to camera distance. It
-reports a **relative index, not centimeters** — a single floor-calibrated camera
-can't honestly recover cm once a player leaves the ground. `--out jump.json`
-saves the ranking. See
-[docs/integrations.md](docs/integrations.md#jump_index-relative-jump-height).
+---
 
-## Play gate — PLAY/NO-PLAY sin depender del balón (post-processor)
+## Quality score
 
-`src/play_gate.py` segments play from the **players**, not the ball:
-`segment_rallies` cuts rallies on *ball-detection gaps*, so VballNet's 34-68%
-recall partes los rallies de más. `play_gate` reads `track_samples` (player court
-positions CLARA already emits) and gates play on **motion energy + court
-occupancy** — signals that survive ball dropouts:
+CLARA evaluates every run across 5 dimensions (0–100):
 
-```bash
-pip install scipy   # numpy ya viene; scipy lo comparte con los otros post-proc
-python src/play_gate.py results/scouting_data.json   # -> *_enriched.json
-```
-
-It writes `play_segments[]` and, if the JSON has the ball-based `rallies`,
-a cross-check (`gate_only_play_s` = play the ball recall lost). Training-free
-version of the PLAY/NO-PLAY gate in `masouduut94/volleyball_analytics`; the
-learned upgrade plugs into the same output contract. See
-[docs/play_gate.md](docs/play_gate.md).
-
-## Event labels — bootstrap para Precise Event Spotting (post-processor)
-
-`src/event_labels.py` turns `touch_machine`'s `touches[]` into **training labels**
-for a learned event spotter (E2E-Spot / T-DEED), so you can fine-tune a real
-action-spotting model instead of labeling from scratch:
-
-```bash
-python src/touch_machine.py results/scouting_data.json          # -> *_enriched.json
-python src/event_labels.py results/scouting_data_enriched.json --format both
-#   -> *_e2espot.json  +  *_soccernet_labels.json
-```
-
-These are **weak labels** (serve = first touch of the rally, rest contact) to
-correct in a labeler and train. The trained spotter then beats the heuristic and
-is ball-recall-independent. Full plan in
-[docs/event_spotting.md](docs/event_spotting.md).
-
-## GPU/CPU AMD-first (reparto OBLIGATORIO, con excepción AMD CPU)
-
-CLARA está **orientada a AMD** y **reparte la inferencia entre la GPU y la CPU**.
-La GPU corre las redes; la CPU corre el resto del pipeline y los ops que la GPU
-no soporte. **No hay modo solo-CPU en hardware no-AMD:** si pides correr solo en
-CPU (`--no-gpu` / `--device cpu` / `CLARA_DEVICE=cpu`), CLARA **aborta** y te
-obliga al reparto GPU+CPU; y si **ningún** motor alcanza una GPU (falta el
-runtime), también aborta —con código 2 y el `pip install` exacto—.
-
-**Excepción AMD (AMD-first):** una **CPU AMD** (Ryzen/EPYC) es un objetivo de
-cómputo válido por sí sola. En una máquina AMD sin GPU utilizable CLARA **NO
-aborta**: corre en la CPU AMD (acelerada con **ZenDNN/zentorch** si está
-instalado) y solo-CPU está permitido. Si hay una GPU AMD sin runtime, te avisa
-para que lo instales pero **no bloquea**.
-
-| Hardware | Acelerador usado | Extra a instalar |
+| Component | Max | What it measures |
 |---|---|---|
-| **AMD discreta RDNA4 (RX 9070/9060)** | ROCm → torch `cuda` (HIP): YOLO/ViT/SAM en GPU | Win: `pip install --index-url https://rocm.nightlies.amd.com/v2/gfx1201/ --pre torch torchvision` · Linux: torch ROCm (pytorch.org) |
-| **AMD iGPU (Radeon 780M / Vega)** | Win: DirectML (ONNX/OCR; YOLO/ViT en CPU) · Linux: ROCm + `HSA_OVERRIDE_GFX_VERSION` | `onnxruntime-directml` (Win) · torch ROCm + override (Linux) |
-| **AMD CPU (Ryzen/EPYC)** | CPU vía ZenDNN/zentorch; objetivo válido **sin GPU** | `pip install zentorch` |
-| NVIDIA (discreta) | CUDA | `onnxruntime-gpu` + torch CUDA |
-| Intel iGPU (UHD/Iris) | OpenVINO `HETERO:GPU,CPU` + `xpu` | `onnxruntime-openvino` (+ `intel-extension-for-pytorch`) |
-| Apple Silicon (M1/M2/M3) | PyTorch `mps` / CoreML | — (out-of-the-box) |
+| Tracks identified | 30 | Clean tracks vs. expected (`sides_in_frame × players_per_side`) |
+| Zone coverage | 25 | Zones with meaningful activity |
+| Ball detection rate | 20 | Real (non-interpolated) ball detection coverage |
+| Filter acceptance | 15 | Detections kept vs. rejected as foreground |
+| Track stability | 10 | Average track duration |
+
+- **80–100**: scouting confiable, datos accionables
+- **60–79**: scouting útil con caveats
+- **40–59**: insight de zonas, no de jugadoras individuales
+- **<40**: re-grabar o re-calibrar
+
+---
+
+## Local hardware dispatch (AMD-first GPU+CPU split)
+
+On local machines, CLARA enforces a vendor-agnostic GPU+CPU split (`src/device_utils.py`): neural nets run on the accelerator and tracking/homography/analytics run on CPU. Requesting CPU-only (`--no-gpu` / `--device cpu` / `CLARA_DEVICE=cpu`) aborts on non-AMD hardware; **AMD CPUs (Ryzen/EPYC)** are an explicit valid compute target (accelerated via `zentorch`/ZenDNN when installed).
+
+| Hardware | Accelerator | Extra runtime |
+|---|---|---|
+| **NVIDIA (L4 / RTX / Jetson)** | CUDA + TensorRT FP16 + NVENC | `torch` CUDA + `onnxruntime-gpu` + `tensorrt` |
+| **AMD discrete RDNA4 (RX 9070/9060)** | ROCm → `torch.cuda` (HIP) | PyTorch ROCm wheels |
+| **AMD iGPU (Radeon 780M / Vega)** | DirectML (Windows) / ROCm (Linux) | `onnxruntime-directml` (Win) / ROCm (Linux) |
+| **AMD CPU (Ryzen/EPYC)** | CPU valid standalone target | `zentorch` (optional) |
+| **Intel iGPU (UHD/Iris)** | OpenVINO `HETERO:GPU,CPU` + `xpu` | `onnxruntime-openvino` + IPEX |
+| **Apple Silicon (M1–M4)** | PyTorch `mps` / CoreML | Built-in |
+
+Diagnose your environment without processing video:
 
 ```bash
-python src/clara.py video.mp4 --calibration cal.json                # reparto GPU+CPU (si hay GPU)
-python src/clara.py video.mp4 --calibration cal.json --no-gpu       # CPU AMD: ✓ corre · no-AMD: ✖ ABORTA
-python src/clara.py video.mp4 --calibration cal.json --device cpu   # idem: solo-CPU permitido en CPU AMD
+python src/clara.py --device-check
 ```
 
-En hardware con GPU el dispositivo **no se elige:** `--device` solo sirve para
-pedir solo-CPU (permitido únicamente en **CPU AMD**); cualquier otro valor
-(`auto`/`gpu`/`cuda`/…) produce el mismo reparto GPU+CPU.
+See [docs/amd_compatibility.md](docs/amd_compatibility.md) for the per-module AMD compatibility matrix.
 
-**Diagnóstico (sin procesar video):**
-
-```bash
-python src/clara.py --device-check     # o:  python src/device_utils.py
-```
-
-imprime a qué dispositivo va cada motor y, si la iGPU está presente pero **sin
-runtime**, el `pip install` exacto para tu hardware.
-
-Las variantes de `onnxruntime` (`-openvino` / `-directml` / `-gpu`) son
-**mutuamente excluyentes**: desinstala `onnxruntime` antes de instalar otra. Ver
-las notas en `requirements.txt`.
-
-**Compatibilidad AMD por recurso** (YOLO/ViT/SAM3/VballNet/RTMPose/OCR, con
-estado verificado y caveats): [docs/amd_compatibility.md](docs/amd_compatibility.md).
+---
 
 ## Project structure
 
-```
-clara/
+```text
+CLARA/
+├── lucia_pipeline.py             — unified match ingestion CLI (preprocessing + scouting defaults)
+├── Dockerfile.base               — frozen CUDA 13 + cuDNN 9 + TensorRT 10.16 + yolo26x-pose image
+├── Dockerfile.gcp                — fast code-only overlay image for Cloud Build
 ├── src/
-│   ├── clara.py              — main pipeline (v0.8.0)
-│   ├── device_utils.py       — selección de dispositivo (GPU integrada + CPU)
-│   ├── clara_report.py       — HTML report generator
-│   ├── touch_machine.py      — touch & rally detection (post-processor)
-│   ├── touch_gate.py         — spatial guard for touch attribution (post-processor)
-│   ├── jump_index.py         — relative jump-height index (post-processor)
-│   ├── ball_threshold_sweep.py — VballNet threshold sweep (recall/precision/F1)
-│   ├── play_gate.py          — PLAY/NO-PLAY gate, ball-recall-independent (post-proc)
-│   ├── event_labels.py       — event-spotting label bootstrap (post-processor)
-│   ├── ball_vballnet.py      — VballNet adapter
-│   ├── pose_rtmlib.py        — RTMPose wrapper + biomechanics
-│   ├── jersey_id.py          — jersey number identification (GLM-OCR, ejecutable)
-│   ├── setup_calibration.py  — interactive calibration
-│   ├── extract_frames.py     — frame extraction for training
-│   └── clara_vlm.py          — CLARA-VLM: semantic scouting via Gemini (independent branch)
-├── roster.example.json       — roster template for --identify
-├── calibration/              — example calibration JSONs
-├── docs/
-│   ├── architecture.md
-│   ├── training.md           — custom YOLO training guide
-│   ├── vballnet.md           — VballNet integration notes
-│   ├── training_vballnet.md  — VballNet threshold + fine-tune guide
-│   ├── play_gate.md          — PLAY/NO-PLAY gate design + learned upgrade
-│   ├── touch_gate.md         — spatial guard for touch attribution (px contact check)
-│   ├── event_spotting.md     — E2E-Spot / T-DEED roadmap + label bootstrap
-│   └── clara_vlm.md          — CLARA-VLM (Gemini) setup & usage
-└── clara_train_colab.ipynb   — Colab notebook for YOLO training
+│   ├── clara.py                  — core CV pipeline (tracking, pose, ball, calibration, metrics)
+│   ├── yolo_pipeline.py          — GPU warmup & SequentialPosePredictor (CUDA Graph groups)
+│   ├── rfdetr_backend.py         — opt-in native RF-DETR Keypoint & Ball adapters
+│   ├── ball_vballnet.py          — VBallNet V4c ONNX adapter, pred-step 1/3, versioned cache
+│   ├── ball_tracker.py           — 2D Kalman ball tracker
+│   ├── ball_trajectory.py        — parabolic flight reconstruction
+│   ├── ball_trajectory_physics.py — image-space outlier gating & time-aware robust comparison helpers
+│   ├── jersey_id.py              — OCR V8: pose-guided torso harvest + Vertex AI Gemini Helium
+│   ├── ocr_review_ui.py          — local web triage & human verification UI for jersey OCR
+│   ├── pose_rtmlib.py            — RTMPose ONNX wrapper + biomechanics
+│   ├── court_tracker.py          — optical-flow homography tracking (--track-court)
+│   ├── court_keypoints.py / court_segmentation.py / sam_court_calibration.py — auto-calibration
+│   ├── detections_adapter.py     — annotated video writer (h264_nvenc / supervision)
+│   ├── team_classifier.py / vit_processor.py — SigLIP + UMAP + KMeans appearance branch
+│   ├── device_utils.py           — mandatory GPU+CPU dispatch (CUDA / ROCm / DirectML / MPS / OpenVINO)
+│   ├── run_provenance.py / run_signature.py — deterministic run regime & SHA-256 provenance
+│   ├── clara_report.py           — HTML scouting report generator
+│   ├── touch_machine.py / touch_gate.py / touch_video_fusion.py / video_judge.py
+│   ├── play_gate.py / jump_index.py / event_labels.py / audio_events.py / birdseye.py
+│   ├── coach_zones.py / heatmaps_rivales.py / mira.py / setup_calibration.py
+│   └── clara_vlm.py              — semantic scouting via Gemini (independent branch)
+├── scripts/
+│   ├── compare_ball_detectors.py — matched A/B ball comparator (vballnet / yolo-ball / parity)
+│   └── gcp/                      — Spot L4 runner, Cloud Build, check_gpu_stack.py, RF-DETR A/B
+├── mira/                         — Next.js web calibrator & touch/zone reviewer
+├── calibration/                  — example calibration JSONs
+├── tests/                        — unit & integration test suite (pytest)
+├── docs/                         — architecture, GCP runbook, training & integration guides
+└── roster.example.json           — roster template for --identify
 ```
 
-## Versioning
+---
 
-- **v0.1**: HTML prototype with TensorFlow.js
-- **v0.2-0.3**: Python pipeline with YOLOv8 + ByteTrack + homography
-- **v0.4**: HTML reports, zone-marked topdowns
-- **v0.5**: Half-court mode, foreground filter, quality score
-- **v0.5.1**: Bug fixes (score rebalancing, ball filter, efficiency)
-- **v0.6**: VballNet integration, rtmlib pose estimation
-- **v0.6.1-0.6.2**: Foreground filter fixes (horizon band, bottom edge)
-- **v0.7.0**: Player identification by jersey number (`--identify`)
-- **v0.8.0**: YOLO11m detector, honest quality metrics, coach-ready per-player scouting data, multi-gym validation
+## Versioning & recent milestones
+
+- **v0.1–v0.5**: HTML prototype → YOLOv8/YOLO11 + ByteTrack + homography + HTML reports + half-court mode + quality score.
+- **v0.6**: VballNet ONNX integration, RTMPose biomechanics, foreground filter hardening.
+- **v0.7**: Jersey identification (`--identify`), MIRA web calibrator, post-processors (`touch_machine`, `touch_gate`, `play_gate`, `jump_index`).
+- **v0.8**:
+  - **GCP L4 Spot & GPU perf**: 2-layer Docker stack (`:base-cu13` + `:latest`), unified CUDA 13/cuDNN 9/TensorRT 10.16 build gate, single-pass `yolo26x-pose` FP16 + cached TensorRT engine, `h264_nvenc` writer, pre-loop GPU warmup, redesigned topdown heatmap UI.
+  - **OCR V8**: replaced PARSeq/GLM with Vertex AI `gemini-helium` adaptive 2-pass multimodal OCR, zero-GPU pose-guided harvest gating, conservative stitching, and local `ocr_review_ui.py`.
+  - **Ball detection V4c & reliability**: explicit VBallNet V4c contract + `--vballnet-pred-step 3` + validated versioned cache, hardened decoupled YOLO ball detector + telemetry, high-arc pixel region (`y_top = 0.0`) + per-frame pan region, and `compare_ball_detectors.py`.
+  - **RF-DETR (opt-in)**: native RF-DETR Keypoint Preview (`--pose rfdetr`) and single-class volleyball detector (`--ball-detector rfdetr`) with L4 validation workflow.
 
 ## License
 
