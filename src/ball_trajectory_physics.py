@@ -273,6 +273,66 @@ def select_one_candidate_per_frame(detections):
     return [best[fr][1] for fr in sorted(best)]
 
 
+def _robust_local_poly_predict_zero(tt, xs, ys, poly_deg=2):
+    """Predict (x, y) at dt=0 via a robust local polynomial fit resistant to
+    single/edge outliers in the neighbor window.
+
+    Uses exact Sherman-Morrison leave-one-out initialization (which neutralizes
+    high-leverage edge outliers that mask themselves in plain OLS) followed by
+    Tukey biweight IRLS so all clean inliers contribute with full efficiency.
+    """
+    m = len(tt)
+    if m < poly_deg + 1 or len(np.unique(tt)) < poly_deg + 1:
+        return None
+    t_scale = max(float(np.max(np.abs(tt))), 1.0)
+    u = tt / t_scale
+    X = np.vander(u, N=poly_deg + 1, increasing=True)
+    XtX = X.T @ X
+    if np.linalg.cond(XtX) > 1e12:
+        return None
+    pinv = np.linalg.pinv(XtX)
+    bx_ols = pinv @ (X.T @ xs)
+    by_ols = pinv @ (X.T @ ys)
+    ex_ols = xs - X @ bx_ols
+    ey_ols = ys - X @ by_ols
+    best_bx, best_by = bx_ols, by_ols
+    best_r = np.hypot(ex_ols, ey_ols)
+
+    if m >= poly_deg + 2:
+        PXt = pinv @ X.T
+        H_diag = np.einsum("ij,ji->i", X, PXt)
+        best_med = float(np.median(best_r))
+        for k in range(m):
+            denom = 1.0 - H_diag[k]
+            if denom <= 1e-6:
+                continue
+            step = PXt[:, k] / denom
+            bx_k = bx_ols - step * ex_ols[k]
+            by_k = by_ols - step * ey_ols[k]
+            rk = np.hypot(xs - X @ bx_k, ys - X @ by_k)
+            med_k = float(np.median(rk))
+            if med_k < best_med:
+                best_med = med_k
+                best_bx, best_by, best_r = bx_k, by_k, rk
+
+    bx, by, r = best_bx, best_by, best_r
+    for _ in range(5):
+        med = float(np.median(r))
+        scale = max(1.4826 * med, 1e-3)
+        z = r / (4.685 * scale)
+        w = np.where(z < 1.0, (1.0 - z * z) ** 2, 0.0)
+        if np.count_nonzero(w > 1e-6) < poly_deg + 1:
+            break
+        XtWX = X.T @ (w[:, None] * X)
+        if np.linalg.cond(XtWX) > 1e12:
+            break
+        bx = np.linalg.solve(XtWX, X.T @ (w * xs))
+        by = np.linalg.solve(XtWX, X.T @ (w * ys))
+        r = np.hypot(xs - X @ bx, ys - X @ by)
+
+    return float(bx[0]), float(by[0])
+
+
 def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
                              max_gap_frames=6, max_resid_px=None, poly_deg=2):
     """Experimental time-aware local degree-2 polynomial residual filter in 2D
@@ -280,8 +340,9 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
 
     Segments detections whenever consecutive frames differ by more than
     `max_gap_frames` so long occlusions do not distort polynomial fits across
-    unrelated flights. Evaluates each point using neighbors within
-    `|frame[j] - frame[i]| <= window_frames // 2` in the same temporal segment.
+    unrelated flights. Evaluates each point against a robust leave-self-out
+    polynomial fit over neighbors within `|frame[j] - frame[i]| <= window_frames // 2`
+    in the same temporal segment.
     """
     pts = np.asarray(points_px, float)
     frs = np.asarray(frames, float)
@@ -322,14 +383,16 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
         seg_f = frs[seg_arr]
         for idx in seg:
             fi = frs[idx]
-            in_win = seg_arr[np.abs(seg_f - fi) <= half_win]
-            if len(in_win) < poly_deg + 2:
+            in_win = seg_arr[(np.abs(seg_f - fi) <= half_win) & (seg_arr != idx)]
+            if len(in_win) < poly_deg + 1:
                 continue
             tt = frs[in_win] - fi
-            if len(np.unique(tt)) < poly_deg + 1:
+            pred = _robust_local_poly_predict_zero(
+                tt, pts[in_win, 0], pts[in_win, 1], poly_deg=poly_deg
+            )
+            if pred is None:
                 continue
-            rx = np.polyval(np.polyfit(tt, pts[in_win, 0], poly_deg), 0.0)
-            ry = np.polyval(np.polyfit(tt, pts[in_win, 1], poly_deg), 0.0)
+            rx, ry = pred
             resid[idx] = np.hypot(pts[idx, 0] - rx, pts[idx, 1] - ry)
 
     if max_resid_px is None:

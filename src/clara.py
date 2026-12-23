@@ -3713,10 +3713,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     if (_ball_yolo_info and _ball_yolo_info["class_ids"] is not None)
                     else None
                 )
-                if ball_res.boxes is not None and len(ball_res.boxes) > 0:
-                    _b_xyxy = ball_res.boxes.xyxy.cpu().numpy()
-                    _b_conf = ball_res.boxes.conf.cpu().tolist()
-                    _b_cls_raw = getattr(ball_res.boxes, "cls", None)
+                _b_boxes = ball_res.boxes
+                _b_xyxy_raw = getattr(_b_boxes, "xyxy", None) if _b_boxes is not None else None
+                if _b_xyxy_raw is not None and len(_b_xyxy_raw) > 0:
+                    _b_xyxy = _b_xyxy_raw.cpu().numpy()
+                    _b_conf = _b_boxes.conf.cpu().tolist()
+                    _b_cls_raw = getattr(_b_boxes, "cls", None)
                     _b_cls = (
                         _b_cls_raw.int().cpu().tolist()
                         if _b_cls_raw is not None else [None] * len(_b_conf)

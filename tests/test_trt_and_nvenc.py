@@ -328,6 +328,7 @@ def test_warmup_skips_cpu_and_live_trackers_and_recovers_from_errors(monkeypatch
 
 
 def test_warmup_skips_registered_bytetrack_after_predictor_reset():
+    from collections import defaultdict
     from ultralytics.trackers import register_tracker
     from yolo_pipeline import warmup_yolo
 
@@ -336,10 +337,11 @@ def test_warmup_skips_registered_bytetrack_after_predictor_reset():
         predictor = None
 
         def __init__(self):
-            self.callbacks = {}
+            # Ultralytics >=8.4.x indexa directamente model.callbacks[event] en register_tracker.
+            self.callbacks = defaultdict(list)
 
         def add_callback(self, event, callback):
-            self.callbacks.setdefault(event, []).append(callback)
+            self.callbacks[event].append(callback)
 
         def predict(self, *args, **kwargs):
             pytest.fail("predict would dispatch the registered tracker callbacks")

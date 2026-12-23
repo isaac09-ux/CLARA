@@ -401,8 +401,8 @@ def test_multi_candidate_same_frame_and_long_occlusion_experiment():
     """Preserves raw candidates and compares legacy index-based polynomial filter
     against deterministic one-candidate-per-frame + time-aware frame-indexed filter."""
     raw_candidates = []
-    # Flight 1 (frames 10..22): clean parabolic arc
-    for f in range(10, 23):
+    # Flight 1 (frames 10..29, 20 frames): clean parabolic arc
+    for f in range(10, 30):
         t = f - 10
         x = 100.0 + 12.0 * t
         y = 300.0 - 18.0 * t + 1.2 * (t ** 2)
@@ -411,16 +411,16 @@ def test_multi_candidate_same_frame_and_long_occlusion_experiment():
         if f in (12, 14, 16, 18):
             raw_candidates.append({"frame": f, "img_x": 550.0, "img_y": 50.0, "conf": 0.35, "tag": "fp_dup"})
 
-    # Long occlusion gap: frames 23..82 (60 frames absent)
-    # Flight 2 (frames 83..95): clean parabolic arc on the opposite side of the image
-    for f in range(83, 96):
-        t = f - 83
+    # Long occlusion gap: frames 30..89 (60 frames absent)
+    # Flight 2 (frames 90..102, 13 frames): clean parabolic arc on the opposite side of the image
+    for f in range(90, 103):
+        t = f - 90
         x = 580.0 - 14.0 * t
         y = 260.0 - 15.0 * t + 1.1 * (t ** 2)
         raw_candidates.append({"frame": f, "img_x": x, "img_y": y, "conf": 0.90, "tag": "true_f2"})
-    # Inject one clear single-frame outlier inside Flight 2 (frame 89)
+    # Inject one clear single-frame outlier inside Flight 2 (frame 96)
     for d in raw_candidates:
-        if d["frame"] == 89 and d["tag"] == "true_f2":
+        if d["frame"] == 96 and d["tag"] == "true_f2":
             d["img_x"] = 40.0
             d["img_y"] = 20.0
             d["tag"] = "outlier_f2"
@@ -438,7 +438,7 @@ def test_multi_candidate_same_frame_and_long_occlusion_experiment():
     assert dedup == dedup_rev  # deterministic & order-independent
     # Raw candidates MUST be preserved untouched!
     assert raw_candidates == raw_snapshot
-    assert len(dedup) == 26  # 13 frames in Flight 1 + 13 frames in Flight 2
+    assert len(dedup) == 33  # 20 frames in Flight 1 + 13 frames in Flight 2
     assert all(d["tag"] != "fp_dup" for d in dedup)
 
     pts_dedup = np.array([[d["img_x"], d["img_y"]] for d in dedup], dtype=float)
@@ -452,20 +452,20 @@ def test_multi_candidate_same_frame_and_long_occlusion_experiment():
     )
     time_aware_kept = [d for d, k in zip(dedup, keep_time_aware) if k]
 
-    # Verify time-aware filter cleanly retains all 25 true parabolic points across the
-    # 60-frame occlusion AND rejects the single-frame outlier at frame 89!
+    # Verify time-aware filter cleanly retains all 32 true parabolic points across the
+    # 60-frame occlusion AND rejects the single-frame outlier at frame 96!
     ta_tags = [d["tag"] for d in time_aware_kept]
-    assert ta_tags.count("true_f1") == 13
+    assert ta_tags.count("true_f1") == 20
     assert ta_tags.count("true_f2") == 12
     assert "outlier_f2" not in ta_tags
 
     # Contrast with legacy paths:
     # 1) Legacy without dedup suffers duplicate/cross-occlusion distortion (drops true points or keeps fp_dup)
     legacy_true_kept = sum(1 for d in legacy_kept if d["tag"] in ("true_f1", "true_f2"))
-    assert legacy_true_kept < 25 or any(d["tag"] == "fp_dup" for d in legacy_kept)
+    assert legacy_true_kept < 32 or any(d["tag"] == "fp_dup" for d in legacy_kept)
     # 2) Legacy index-based filter even after dedup bridges the 60-frame gap and penalizes boundary frames
     dedup_legacy_true_kept = sum(1 for d in dedup_legacy_kept if d["tag"] in ("true_f1", "true_f2"))
-    assert dedup_legacy_true_kept < 25
+    assert dedup_legacy_true_kept < 32
 
 
 # ============================================================
