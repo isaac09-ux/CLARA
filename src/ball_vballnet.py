@@ -853,6 +853,20 @@ class VballNetPredictor:
             return dets[0] if dets else None
         return dets
 
+    def replay_step1(self, frame, frame_idx, detections):
+        """Recrear el anillo de nueve cuadros sin inferencia ni doble conteo."""
+        if self.pred_step != 1 or self.input_stride != 1 or frame_idx != self.admitted_frames:
+            raise ValueError("Checkpoint VballNet fuera de secuencia")
+        eligible = frame_idx >= SEQ_LEN - 1
+        if detections and (not eligible or len(detections) != 1
+                           or detections[0]["frame"] != frame_idx - self.center):
+            raise ValueError("Checkpoint VballNet con detección desfasada")
+        self._push_frame(frame, frame_idx)
+        if eligible:
+            self.eligible_frames += 1
+            self._last_evaluated_admitted = frame_idx - self.center
+            self.distinct_detections += len(detections)
+
     def flush(self) -> list[dict]:
         """Drena predicciones pendientes en EOF de forma idempotente.
 

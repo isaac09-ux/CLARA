@@ -3,7 +3,8 @@ ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 WORKDIR /app
 COPY scripts/gcp/check_gpu_stack.py /app/scripts/gcp/
-RUN python -m pip install --no-cache-dir --no-deps ultralytics==8.4.254 \
+RUN python -m pip install --no-cache-dir 'google-cloud-storage>=2.16,<4' \
+    && python -m pip install --no-cache-dir --no-deps ultralytics==8.4.254 \
     && python /app/scripts/gcp/check_gpu_stack.py "tensorrt==10.16.1.11"
 
 COPY src/player_tracking.py src/deepocsort_clara.yaml /app/src/
@@ -12,6 +13,7 @@ RUN python /app/scripts/gcp/check_deepocsort.py
 
 ARG CLARA_GIT_SHA
 ENV CLARA_GIT_SHA=${CLARA_GIT_SHA}
+RUN python -c "import os, re; assert re.fullmatch('[a-f0-9]{40}', os.environ['CLARA_GIT_SHA'])"
 COPY src/ /app/src/
 COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/
 COPY scripts/ /app/scripts/

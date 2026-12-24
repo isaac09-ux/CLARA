@@ -62,6 +62,7 @@ from ultralytics import YOLO
 
 import device_utils
 import player_tracking
+from spot_checkpoint import Bucket, CheckpointError, Journal
 import court_constants
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
@@ -355,7 +356,7 @@ class AsyncFrameReader:
 
 
 def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride,
-                       *, prepare=None, flush_ball=None):
+                       *, prepare=None, flush_ball=None, replay=None):
     """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
 
     El consumidor recibe cuadros en orden. El grupo siguiente se puede inferir
@@ -368,6 +369,8 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
         if prepare is not None:
             prepare(yolo, ball)
         start = 0
+        if replay is not None:
+            start = yield from replay()
         while start < total_frames or pending:
             while start < total_frames and len(pending) < (2 if group_size > 1 else 1):
                 t0 = time.perf_counter()
@@ -3544,6 +3547,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print(f"✗ {e}")
         raise SystemExit(2)
 
+    journal = None
+    checkpoint_uri = os.environ.get("CLARA_CHECKPOINT_URI")
+    if checkpoint_uri:
+        if (pose_mode != "yolo" or ball_detector != "vballnet" or vballnet_predictor is None
+                or yolo_group_size != 1 or stride != 1 or vballnet_pred_step != 1
+                or vballnet_stride != 1 or vit or (identify and identifier is None)
+                or ultralytics.__version__ != "8.4.254"):
+            raise CheckpointError("Usa la imagen de tracking, YOLO-pose + VballNet sin caché, "
+                                  "grupo, stride y pred_step iguales a 1 y sin ViT")
+        commit = os.getenv("CLARA_GIT_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise CheckpointError("La imagen necesita CLARA_GIT_SHA completo")
+        contract = dict(
+            commit=commit, run=run_block, tracker=player_tracker,
+            engine=sha256_archivo(_active_engine_path) if _active_engine_path else None,
+            resolution=[W, Hf], fps=fps, min_track_samples=min_track_samples,
+            pose_stride=pose_stride, person_conf=person_conf, ball_conf=ball_conf,
+            vballnet_threshold=vballnet_threshold, track_court=track_court,
+            fg_filter=fg_filter, use_roi=use_roi, roi_margin=roi_margin_m,
+            physics=ball_physics_gate, roster=sha256_archivo(roster_path) if roster_path else None,
+            project=gcp_project, location=gcp_location, args=sys.argv[1:],
+        )
+        journal = Journal(Bucket(checkpoint_uri), contract, total_frames,
+                          int(os.getenv("CLARA_CHECKPOINT_FRAMES", "300")))
+        if identifier is not None:
+            identifier.checkpoint = journal
+
     # Inicialización del pipeline asíncrono y paralelo
     pool = InferencePool()
 
@@ -3679,7 +3709,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     (Hf, W, 3), _yolo_kw, _eff_yolo_trt)
         _prog_t0 = time.perf_counter()
 
+    def _replay():
+        nonlocal _prog_t0, _t_yolo_s, _t_vball_s, _t_decode_s
+        yield from journal.replay(reader, person_model, vballnet_predictor, tracker_check)
+        if journal.resume_at:
+            _prog_t0 -= journal.previous_s
+            _t_yolo_s = journal.prior_timing["yolo"]
+            _t_vball_s = journal.prior_timing["vball"]
+            _t_decode_s = journal.prior_timing["decode"]
+        return journal.resume_at
+
     def _publish_progress(_done):
+        if journal and _done <= journal.resume_at:
+            return
         nonlocal _prog_last_json, _prog_last_print
         # El coste del primer grupo ya se pagó entero al recibir su primer cuadro.
         if _done < min(yolo_group_size, total_frames):
@@ -3728,7 +3770,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         reader, total_frames, yolo_group_size, _run_yolo_timed,
         ball_step, stride if rf_ball is not None else vballnet_stride,
         prepare=_prepare_inference,
-        flush_ball=_flush_cb,
+        flush_ball=_flush_cb, replay=_replay if journal else None,
     )
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
@@ -3740,7 +3782,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _frames_read += 1
             _t_decode_s += dt_dec
             _t_yolo_s += dt_yolo
-            _yolo_calls += int(group_start)
+            _replayed = journal is not None and frame_idx < journal.resume_at
+            _yolo_calls += int(group_start or _replayed)
 
             # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
             # se desplaza poco entre frames — trackear cada 2do frame (reusando
@@ -4041,6 +4084,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if crossings is not None:
                 crossings.observe(actual_frame, valid_persons)
             samples_processed += 1
+            if journal is not None and not _replayed:
+                journal.record(frame_idx, r, dets_out, person_model.predictor.trackers[0],
+                               tracker_check, dict(elapsed=time.perf_counter() - _prog_t0,
+                                                   yolo=_t_yolo_s, vball=_t_vball_s, decode=_t_decode_s))
             _publish_progress(_frames_read)
             if samples_processed % 200 == 0:
                 pct = actual_frame / total_frames * 100
@@ -4054,6 +4101,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     finally:
         inference.close()
         reader.stop()
+        if journal is not None:
+            journal.close()
 
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
@@ -4453,6 +4502,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
                   f"{_n_named}/{len(identities)} tracks identificados, {_n_mixed} mezclados, "
                   f"{len(ocr_stitch_candidates)} stitch candidates pre-merge")
+        except CheckpointError:
+            raise
         except Exception as e:
             print(f"⚠ OCR Vertex AI falló ({e}). Continúo sin identidades.")
             identities = {}
@@ -5131,6 +5182,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             save_pose_sample(video_path, filtered,
                               out / "pose_sample.png")
 
+    if journal is not None:
+        metrics["checkpoint"] = {
+            "replayed_frames": journal.resume_at,
+            "new_frames": _frames_read - journal.resume_at,
+            "replay_s": round(journal.replay_s, 3),
+            "previous_loop_s": round(journal.previous_s, 3),
+            "block_frames": journal.block,
+            "resume_signature": journal.signature,
+            "vballnet_replayed_forwards": max(0, journal.resume_at - 8),
+            "benchmark_eligible": not journal.resume_at,
+        }
     _compact_scouting = sum(len(ss) for ss in filtered.values()) > 50_000
     _vball_timing_counters = (
         {
@@ -5238,6 +5300,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         (out / "progress.json").write_text(json.dumps({
             "frame": _frames_read,
             "phase": "done",
+            **({"checkpoint": metrics["checkpoint"]} if journal else {}),
             "total": total_frames,
             "pct": 100.0,
             "fps_efectivo": round(_end_fps, 2),
