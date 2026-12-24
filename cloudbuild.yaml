@@ -16,6 +16,8 @@ steps:
       - BASE_IMAGE=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/clara:${_BASE_TAG}
       - --build-arg
       - CLARA_GIT_SHA=${_GIT_SHA}
+      - --build-arg
+      - CLARA_TRACKING_REVISION=${_GIT_SHA}
       - -t
       - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/clara:${_TAG}
       - .

@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import ball_vballnet as vb
 import clara
 from jersey_id import JerseyIdentifier, PreparedCrop
-from spot_checkpoint import CheckpointError, Journal
+from spot_checkpoint import CheckpointError, Journal, image_identity
 
 
 class Memory:
@@ -33,6 +33,21 @@ class Memory:
             raise CheckpointError("incompatible")
 
 
+def test_resume_requires_launch_revision_and_identical_image():
+    env = {"CLARA_GIT_SHA": "a" * 40, "CLARA_CHECKPOINT_REVISION": "a" * 40,
+           "CLARA_CHECKPOINT_IMAGE_ID": "sha256:" + "b" * 64}
+    store = Memory()
+    Journal(store, image_identity(env), 300).close()
+    for bad in ("unknown", "a" * 8, "c" * 40):
+        with pytest.raises(CheckpointError, match="commit"):
+            image_identity(dict(env, CLARA_GIT_SHA=bad))
+    with pytest.raises(CheckpointError, match="imagen"):
+        image_identity(dict(env, CLARA_CHECKPOINT_IMAGE_ID="tracking:latest"))
+    env["CLARA_CHECKPOINT_IMAGE_ID"] = "sha256:" + "c" * 64
+    with pytest.raises(CheckpointError, match="incompatible"):
+        Journal(store, image_identity(env), 300)
+
+
 class Encoder:
     def __call__(self, image, dets):
         return [np.array([1., 0.] if box[0] < 70 else [0., 1.], np.float32) for box in dets]
@@ -47,7 +62,7 @@ def predictor(kind, monkeypatch):
                            callbacks={"on_predict_postprocess_end": []})
 
 
-def ball_predictor(monkeypatch):
+def ball_predictor(monkeypatch, channels):
     monkeypatch.setattr(vb, "MODEL_H", 6)
     monkeypatch.setattr(vb, "MODEL_W", 10)
 
@@ -56,28 +71,32 @@ def ball_predictor(monkeypatch):
         # Cada ventana debe ser consecutiva, incluso la primera tras la reanudación.
         seq = np.rint(x[0, :, 0, 0] * 255).astype(int)
         np.testing.assert_array_equal(np.diff(seq), np.ones(8))
-        out = np.zeros((1, 9, 6, 10), dtype=np.float32)
+        out = np.zeros((1, channels, 6, 10), dtype=np.float32)
         if seq[4] % 2 == 0:
             out[0, 4, 2, 5] = .8
+            if channels == 18:
+                out[0, 13, 2, 5] = .0625
         return [out]
 
-    def node(name):
-        return [SimpleNamespace(name=name, shape=[1, 9, 6, 10], type="tensor(float)")]
+    def node(name, count):
+        return [SimpleNamespace(name=name, shape=[1, count, 6, 10], type="tensor(float)")]
 
-    session = SimpleNamespace(run=run, get_inputs=lambda: node("input"),
-                              get_outputs=lambda: node("activation_6"))
+    session = SimpleNamespace(run=run, get_inputs=lambda: node("input", 9),
+                              get_outputs=lambda: node("activation_6", channels))
     monkeypatch.setattr(vb.device_utils, "make_ort_session", lambda *a, **kw: session)
-    return vb.VballNetPredictor("VballNetV1.onnx", verbose=False)
+    contract = vb.CONTRACT_V4C_PROB9_RADIUS9 if channels == 18 else vb.CONTRACT_V1_PROB9
+    return vb.VballNetPredictor("fixture.onnx", model_contract=contract, verbose=False)
 
 
 @pytest.mark.parametrize("kind", ["bytetrack", "deepocsort"])
-def test_preemption_and_eof_replay_preserve_ids_poses_and_ball(monkeypatch, kind):
+@pytest.mark.parametrize("channels", [9, 18], ids=["v1", "v4c"])
+def test_preemption_and_eof_replay_preserve_ids_poses_and_ball(monkeypatch, kind, channels):
     n = 19
 
     def execute(store, stop):
         journal = Journal(store, dict(tracker=kind), n, block=6)
         pred = predictor(kind, monkeypatch)
-        ball = ball_predictor(monkeypatch)
+        ball = ball_predictor(monkeypatch, channels)
         images = iter(np.full((160, 160, 3), i, np.uint8) for i in range(n))
         reader = SimpleNamespace(get=lambda: next(images))
         seen = []
@@ -129,6 +148,8 @@ def test_preemption_and_eof_replay_preserve_ids_poses_and_ball(monkeypatch, kind
         return rows
 
     baseline = execute(Memory(), n)
+    if channels == 18:
+        assert baseline[8][-1][0]["v4c_radius_px"] == 10.0
     bucket = Memory()
     assert execute(bucket, 14) == baseline[:14]
     assert len(bucket.keys("blocks/")) == 2

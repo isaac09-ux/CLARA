@@ -62,7 +62,7 @@ from ultralytics import YOLO
 
 import device_utils
 import player_tracking
-from spot_checkpoint import Bucket, CheckpointError, Journal
+from spot_checkpoint import Bucket, CheckpointError, Journal, image_identity
 import court_constants
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
@@ -3556,18 +3556,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 or ultralytics.__version__ != "8.4.254"):
             raise CheckpointError("Usa la imagen de tracking, YOLO-pose + VballNet sin caché, "
                                   "grupo, stride y pred_step iguales a 1 y sin ViT")
-        commit = os.getenv("CLARA_GIT_SHA", "")
-        if not re.fullmatch(r"[0-9a-f]{40}", commit):
-            raise CheckpointError("La imagen necesita CLARA_GIT_SHA completo")
         contract = dict(
-            commit=commit, run=run_block, tracker=player_tracker,
+            **image_identity(os.environ), run=run_block, tracker=player_tracker,
             engine=sha256_archivo(_active_engine_path) if _active_engine_path else None,
             resolution=[W, Hf], fps=fps, min_track_samples=min_track_samples,
             pose_stride=pose_stride, person_conf=person_conf, ball_conf=ball_conf,
             vballnet_threshold=vballnet_threshold, track_court=track_court,
             fg_filter=fg_filter, use_roi=use_roi, roi_margin=roi_margin_m,
             physics=ball_physics_gate, roster=sha256_archivo(roster_path) if roster_path else None,
-            project=gcp_project, location=gcp_location, args=sys.argv[1:],
+            project=gcp_project, location=gcp_location,
+            args_sha256=hashlib.sha256(json.dumps(sys.argv[1:]).encode()).hexdigest(),
         )
         journal = Journal(Bucket(checkpoint_uri), contract, total_frames,
                           int(os.getenv("CLARA_CHECKPOINT_FRAMES", "300")))
