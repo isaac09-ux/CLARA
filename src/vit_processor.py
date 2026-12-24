@@ -7,9 +7,8 @@ por recorte de jugadora con un ViT de HuggingFace. Lo consumen:
   - asignación de equipo           (clustering A/B de embeddings de track)
   - (scaffolding) acción y número de jersey (secuencia de embeddings)
 
-Patrón espejo de pose_rtmlib.PoseEstimator: import perezoso de transformers,
-device explícito, inferencia por lote, fallo con mensaje claro si falta el
-paquete (como rtmlib/easyocr).
+Import perezoso de transformers, device explícito, inferencia por lote y fallo
+con mensaje claro si falta el paquete opcional.
 
 Default: facebook/dinov2-small — features auto-supervisadas, mejores para
 APARIENCIA/re-ID que un ViT-ImageNet. Cambia con model_name / --vit-model.

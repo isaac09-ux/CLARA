@@ -65,39 +65,19 @@ python src/clara.py video.mp4 --calibration cal.json \
 
 ---
 
-## rtmlib (RTMPose keypoints)
+## YOLO26x-pose (COCO-17 keypoints)
 
-Source: https://github.com/Tau-J/rtmlib
-
-rtmlib is a lightweight wrapper around RTMPose models. No mmcv/mmpose/mmdet dependencies. Apache 2.0.
-
-### Por qué rtmlib y no OpenPose
-
-OpenPose (CMU) es el clásico, pero es un mal encaje para CLARA y por eso **no** se integra:
-
-| Eje | OpenPose (CMU) | rtmlib (RTMPose) |
-|---|---|---|
-| Enfoque | bottom-up (PAF): re-detecta todo el frame | top-down: recibe el bbox de cada jugadora ya trackeada |
-| Dependencias | Caffe + CUDA/cuDNN + build C++ | `pip install rtmlib onnxruntime` |
-| CUDA | obligatorio de facto (en CPU se desploma) | **no requiere CUDA**; corre por ORT/DirectML |
-| iGPU AMD (la caja real) | sin soporte → CPU C++ ≈ inviable a video | acelera en la 780M vía DirectML (`device_utils`) |
-| Licencia | **no comercial** (CMU) | **Apache 2.0** |
-| Manos/cara/pies | sí (133-135 kp) — su único diferenciador | sí, vía el modelo **wholebody** (ver abajo) |
-
-Lo único que OpenPose hacía mejor (manos/cara/pies) se **canibaliza** sin reintroducir CUDA ni la licencia no-comercial: el modelo **RTMW wholebody (133 kp)** corre en el mismo runtime ONNX/DirectML.
-
-### Setup
-
-```bash
-pip install rtmlib
-```
-
-First run downloads the model (~50MB) to `~/.cache/rtmlib/`.
+CLARA estimates 17 COCO keypoints per player in a single GPU forward pass via
+`yolo26x-pose.pt` (`--pose yolo`), with ByteTrack/Deep OC-SORT tracking,
+keypoint unpacking, biomechanics (`src/pose_utils.py`), and OCR crop harvesting
+running cleanly on CPU. (Legacy `rtmlib`/`RTMPose` was removed.)
 
 ### Usage
 
 ```bash
-python src/clara.py video.mp4 --calibration cal.json --pose rtmlib
+python src/clara.py video.mp4 --calibration cal.json \
+    --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
+    --pose yolo --yolo-half
 ```
 
 ### Output
@@ -120,13 +100,13 @@ For each track that has valid pose detections, CLARA records in `scouting_data.j
 
 ### Biomechanical metrics
 
-The wrapper `src/pose_rtmlib.py` computes 3 base metrics:
+The CPU module `src/pose_utils.py` computes 3 base metrics:
 
 - **`torso_lean_deg`**: angle of torso from vertical. 0 = upright. Positive = leaning forward (typical of approach to spike). Useful for analyzing spike approach mechanics.
 - **`stance_width_px`**: ankle-to-ankle distance in pixels. Wider = more defensive stance.
 - **`knee_flexion_deg`**: hip-knee-ankle angle. 180 = straight leg. <150 = good defensive squat.
 
-These are derived from the 17 COCO keypoints. Easy to extend in `pose_rtmlib.py`:
+These are derived from the 17 COCO keypoints. Easy to extend in `src/pose_utils.py`:
 
 ```python
 def my_metric(keypoints, scores, min_score=0.5):
@@ -134,44 +114,6 @@ def my_metric(keypoints, scores, min_score=0.5):
     if scores[9] < min_score: return None
     # ... compute and return
 ```
-
-### Wholebody (133 keypoints) — manos/cara/pies
-
-`PoseEstimator(keypoint_set="wholebody")` carga el modelo RTMW de 133 keypoints
-en vez de los 17 COCO. **Los índices 0-16 son idénticos a COCO**, así que todas
-las métricas de cuerpo (torso/stance/rodilla/salto) y `touch_gate` siguen igual
-sin tocarse; encima quedan disponibles:
-
-| Rango | Región | Helper |
-|---|---|---|
-| 0-16 | cuerpo (COCO) | `torso_lean_angle`, `stance_width`, `knee_flexion` |
-| 17-22 | pies | — |
-| 23-90 | cara (68) | — (se estima, no se dibuja) |
-| 91-111 | mano izquierda (21) | `hand_center(..., "left")` |
-| 112-132 | mano derecha (21) | `hand_center(..., "right")`, `hands_overhead(...)` |
-
-- **`hand_center(keypoints, scores, side)`** — centro robusto de la mano (promedio
-  de sus 21 puntos), la posición **real** de la mano (no solo la muñeca COCO).
-  Útil para contacto del balón y forma de colocación.
-- **`hands_overhead(keypoints, scores)`** — manos sobre la cabeza + su separación
-  en px (≈ ancho de bloqueo / ventana de colocación).
-
-```bash
-# Prueba el modelo wholebody sobre una imagen
-python src/pose_rtmlib.py jugadora.jpg --wholebody --out pose_wb.jpg
-```
-
-> Coste: el modelo wholebody es un poco más pesado que body (más keypoints a
-> decodificar). Úsalo solo cuando analices contacto/manos; para métricas de
-> cuerpo y salto, `body` (default) basta y es más barato.
-
-### Performance cost
-
-Pose adds ~3-5x to processing time (one inference per player per sampled frame). For long videos, expect tradeoffs:
-- 30s clip @ stride 5 + 6 players: +10-15s
-- 5min match @ stride 5 + 12 players: +3-5 min
-
-For exploration runs, leave `--pose none`. Enable only when analyzing specific plays.
 
 ---
 
@@ -183,7 +125,7 @@ Source: [`baudm/parseq`](https://github.com/baudm/parseq) (PARSeq) + [`zai-org/G
 the jersey number and matching it to a roster. It runs inside CLARA
 (`--identify`) and standalone (`python src/jersey_id.py …`). It **reuses what
 CLARA already builds**: ByteTrack track IDs (votes accumulate per track),
-RTMPose keypoints (`--pose rtmlib` crops the number region precisely), and the
+YOLO26x-pose keypoints (`--pose yolo` crops the number region precisely), and the
 roster closed-set filter.
 
 ### The cascade: PARSeq-small + GLM-OCR working together
@@ -242,7 +184,7 @@ the GPU runs the nets, the CPU runs the rest.
 ```bash
 # Inside CLARA — names tracks in scouting_data.json (identity per track)
 python src/clara.py video.mp4 --calibration cal.json \
-    --identify --roster roster.json --pose rtmlib --out results/
+    --identify --roster roster.json --pose yolo --out results/
 
 # Force a single engine, or space out the (expensive) OCR on CPU
 python src/clara.py video.mp4 --calibration cal.json \
@@ -374,7 +316,7 @@ Plus `touch_gate_version` + `touch_gate_summary` on the JSON root.
 | Field | Provides | From |
 |---|---|---|
 | `touches[].img_x/img_y` | ball pixel position at the touch | `touch_machine` |
-| `raw_tracks.json` (`bbox` + `pose`) | per-frame player pixels | `clara.py --pose rtmlib` |
+| `raw_tracks.json` (`bbox` + `pose`) | per-frame player pixels | `clara.py --pose yolo` |
 
 `raw_tracks.json` is written **pre-stitch**, but a stitched survivor keeps its
 original id (`stitch_tracks` merges B into A and keeps A), so a post-stitch
@@ -433,7 +375,7 @@ never re-reads the video, so you can re-tune thresholds and re-run it in seconds
 4. **Peaks** — `scipy.signal.find_peaks` on the inverted signal; each peak is a
    takeoff, kept only if it rises past a fraction of standing height.
 
-### Prerequisites (auto-satisfied by CLARA with `--pose rtmlib`)
+### Prerequisites (auto-satisfied by CLARA with `--pose yolo`)
 
 `raw_tracks.json` is a dict `{track_id: [samples]}`; each sample carries the
 fields `jump_index` reads:
@@ -445,7 +387,7 @@ fields `jump_index` reads:
 | `pose` | `{"kp": [[x, y], …], "sc": […], "avg": …}` — 17 COCO keypoints |
 
 `clara.py` writes `raw_tracks.json` to the `--out` dir on every run; the `pose`
-block is only present when CLARA ran with `--pose rtmlib`. Run with a low
+block is only present when CLARA ran with `--pose yolo` (or `--pose rfdetr`). Run with a low
 `--stride` so takeoffs aren't sampled away.
 
 ### Install & run

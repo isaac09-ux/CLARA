@@ -5,8 +5,8 @@ lucia_pipeline.py — Orquestador principal CLARA → LUCIA.
 Flujo completo:
   1. Pre-procesamiento de video (escalado de >4K a 4K) vía video_preprocessor
   2. Calibración de cancha (auto o manual)
-  3. Detección YOLO26m/x + seguimiento ByteTrack o Deep OC-SORT (+ pose single-pass opcional con --pose yolo)
-  4. Pose estimation (YOLO-pose o RTMPose) + VballNet detección de balón
+  3. Detección y pose single-pass YOLO26x-pose (GPU) + seguimiento ByteTrack / Deep OC-SORT (CPU)
+  4. VballNet detección de balón + post-procesado biomecánico en CPU
   5. Scouting cognitivo (juez VLM opcional)
 
 Uso:
@@ -451,7 +451,6 @@ def ingest_match(
     vballnet_pred_step: int = 1,
     # ── Pose ──────────────────────────────────────────────────────────────
     pose_mode: str | None = None,
-    pose_quality: str = "balanced",
     pose_stride: int = 1,
     # ── Apariencia / Identificación ───────────────────────────────────────
     vit: bool = False,
@@ -488,7 +487,7 @@ def ingest_match(
     Orquesta el pipeline completo:
       1. Pre-procesamiento (escalado) si el video > 4K
       2. Calibración de cancha (auto o manual)
-      3. Inferencia: YOLO + ByteTrack + VballNet + RTMPose + Juez VLM
+      3. Inferencia: YOLO26x-pose (GPU) + ByteTrack/Deep OC-SORT (CPU) + VballNet + Juez VLM
 
     En modo "scouting", adicionalmente:
       - Relaja la guarda de calibración (acepta --force automático si no hay cal)
@@ -537,9 +536,9 @@ def ingest_match(
         yolo_half_raw=yolo_half,
         cuda_active=cuda_active_now,
     )
-    if eff_pose_mode not in ("none", "rtmlib", "yolo", "rfdetr"):
+    if eff_pose_mode not in ("none", "yolo", "rfdetr"):
         raise ValueError(
-            f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo', 'rfdetr')."
+            f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'yolo', 'rfdetr')."
         )
     player_tracking.validate_tracker(player_tracker, eff_pose_mode, reid_model)
     if eff_pose_mode == "rfdetr" or ball_detector == "rfdetr":
@@ -667,7 +666,6 @@ def ingest_match(
             vballnet_cache=vballnet_cache,
             vballnet_pred_step=vballnet_pred_step,
             pose_mode=eff_pose_mode,
-            pose_quality=pose_quality,
             pose_stride=pose_stride,
             court_model=court_model,
             court_seg_model=court_seg_model,
@@ -857,16 +855,12 @@ Ejemplos:
 
     # ── Pose ──────────────────────────────────────────────────────────────
     p.add_argument(
-        "--pose", choices=["none", "rtmlib", "yolo", "rfdetr"], default=None,
-        help="Keypoints por jugadora: rfdetr (Keypoint Preview, --imgsz 576 u 888), yolo (single-pass YOLO-pose COCO-17; default en --mode scouting con CUDA), rtmlib (RTMPose 17 pts COCO, fallback A/B) o none (default en CPU / modo normal)."
-    )
-    p.add_argument(
-        "--pose-mode", choices=["lightweight", "balanced", "performance"], default="balanced",
-        help="Calidad RTMPose (solo --pose rtmlib): lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) o performance (rtmpose-x 384x288)."
+        "--pose", choices=["none", "yolo", "rfdetr"], default=None,
+        help="Keypoints por jugadora: yolo (single-pass yolo26x-pose COCO-17 en GPU + post-procesado CPU; default en --mode scouting con CUDA), rfdetr (opt-in Keypoint Preview, --imgsz 576 u 888) o none (default en CPU / modo normal)."
     )
     p.add_argument(
         "--pose-stride", type=int, default=1,
-        help="Extrae pose 1 de cada N muestras procesadas (default 1 = todas; YOLO tracking y VballNet siguen a tasa completa)."
+        help="Desempaca y guarda keypoints en CPU 1 de cada N muestras procesadas (default 1 = todas; YOLO tracking y VballNet siguen a tasa completa)."
     )
 
     # ── Apariencia / Identificación ───────────────────────────────────────
@@ -900,7 +894,7 @@ Ejemplos:
     half_grp = p.add_mutually_exclusive_group()
     half_grp.add_argument(
         "--yolo-half", dest="yolo_half", action="store_true", default=None,
-        help="Ejecuta YOLO en FP16 (Tensor Cores) en CUDA (activo por defecto en --mode scouting CUDA con single-pass yolo26x-pose; VballNet y RTMPose quedan en FP32)."
+        help="Ejecuta YOLO en FP16 (Tensor Cores) en CUDA (activo por defecto en --mode scouting CUDA con single-pass yolo26x-pose; VballNet queda en FP32)."
     )
     half_grp.add_argument(
         "--no-yolo-half", dest="yolo_half", action="store_false",
@@ -983,7 +977,6 @@ def main() -> None:
             vballnet_cache=not args.no_vballnet_cache,
             vballnet_pred_step=args.vballnet_pred_step,
             pose_mode=args.pose,
-            pose_quality=args.pose_mode,
             pose_stride=args.pose_stride,
             vit=args.vit,
             vit_model=args.vit_model,

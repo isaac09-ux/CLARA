@@ -219,7 +219,9 @@ def test_dedicated_ball_yolo_runs_when_pose_has_no_boxes_and_records_telemetry(
     assert by["miss_frames"] == 2
 
     # Player timing counters preserved exactly; ball_yolo latency stored separately
-    assert metrics["timing"]["calls"] == {"yolo_track": 6, "vballnet": 0, "rtmpose": 0}
+    assert metrics["timing"]["calls"] == {"yolo_track": 6, "vballnet": 0}
+    assert "rtmpose" not in metrics["timing"]["calls"]
+    assert "rtmpose" not in metrics["timing"]["ms_per_frame"]
     assert metrics["timing"]["ball_yolo"]["calls"] == 6
     assert metrics["timing"]["ball_yolo"]["total_ms"] >= 0.0
 

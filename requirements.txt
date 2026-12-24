@@ -7,12 +7,11 @@ numpy>=1.26,<2   # sam3 exige numpy<2; supervision/torch/scipy/cv2 funcionan en 
 # ⚠ iGPU AMD/Intel (Windows): si usas onnxruntime-directml, NO re-instales
 #   este requirements sin excluir la línea de abajo — el paquete `onnxruntime`
 #   (CPU) PISA al de directml y el proveedor DML desaparece en silencio
-#   (VballNet/RTMPose caen a CPU; nos pasó 2026-07-05). Receta para DML:
+#   (VballNet cae a CPU; nos pasó 2026-07-05). Receta para DML:
 #   pip uninstall -y onnxruntime onnxruntime-directml && pip install onnxruntime-directml
 onnxruntime>=1.16.0
 
-# Optional: pose estimation
-rtmlib>=0.0.13
+# Pose estimation uses single-pass yolo26x-pose via ultralytics (above).
 
 # Optional: jersey number identification (--identify, Vertex AI Gemini Helium)
 # y CLARA-VLM (rama de percepción semántica con Gemini).
@@ -68,7 +67,7 @@ scikit-learn>=1.3.0
 #       # Linux: torch ROCm desde https://pytorch.org
 #       # El balón/pose (ONNX) se acelera aparte:  pip install onnxruntime-directml
 #   AMD iGPU (Radeon 780M, Vega 8/11, …) — DirectML en Windows (ROCm no las
-#   soporta ahí); acelera VballNet/RTMPose/OCR, YOLO/ViT quedan en CPU:
+#   soporta ahí); acelera VballNet/OCR, YOLO/ViT quedan en CPU:
 #       pip install onnxruntime-directml
 #       # Linux: torch ROCm + export HSA_OVERRIDE_GFX_VERSION=9.0.0 (Vega) / 11.0.0 (780M)
 #   AMD CPU (Ryzen/EPYC) — objetivo válido SIN GPU; acelera la mitad-CPU:

@@ -7,11 +7,10 @@ lap>=0.5.12
 opencv-python-headless>=4.8.0
 numpy>=1.26,<2
 
-# CUDA 13 + cuDNN 9 para VballNet y RTMPose. Dockerfile.base quita el ORT de CPU de rtmlib.
+# CUDA 13 + cuDNN 9 para VballNet (ONNX Runtime GPU). Pose corre en single-pass yolo26x-pose (PyTorch/TensorRT).
 # ORT también enlaza libcurand.so.10, que torch 2.16 omite de sus extras.
 cuda-toolkit[curand]==13.2.2
 onnxruntime-gpu==1.27.0
-rtmlib>=0.0.13
 
 # Identificación por dorsal (PARSeq-small + GLM-OCR)
 pillow>=10.0.0

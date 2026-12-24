@@ -108,7 +108,6 @@ def _write_run(
         "yolo_trt": yolo_trt,
         "pose_mode": "yolo",
         "pose_model": "yolo26x-pose",
-        "pose_quality": None,
         "identify": identify,
         "id_model": ("gemini-helium" if identify else None),
         "id_max_workers": (12 if identify else None),
@@ -145,9 +144,9 @@ def _write_run(
         },
         "timing": {
             "frames": total_frames,
-            "ms_per_frame": {"decode": 0.5, "yolo_track": 12.0, "vballnet": 4.0, "rtmpose": 0.0, "id_harvest": 0.0, "post_loop": 1.0},
-            "total_ms": {"decode": 10.0, "yolo_track": 240.0, "vballnet": 80.0, "rtmpose": 0.0, "id_harvest": 0.0, "post_loop": 20.0},
-            "calls": {"yolo_track": total_frames, "vballnet": total_frames, "rtmpose": 0},
+            "ms_per_frame": {"decode": 0.5, "yolo_track": 12.0, "pose_cpu": 0.1, "vballnet": 4.0, "id_harvest": 0.0, "post_loop": 1.0},
+            "total_ms": {"decode": 10.0, "yolo_track": 240.0, "pose_cpu": 2.0, "vballnet": 80.0, "id_harvest": 0.0, "post_loop": 20.0},
+            "calls": {"yolo_track": total_frames, "vballnet": total_frames},
         },
     }
 
@@ -430,7 +429,6 @@ def _write_yolo_ball_run(
         "yolo_engine": yolo_engine,
         "pose_mode": "yolo",
         "pose_model": "yolo26x-pose",
-        "pose_quality": None,
         "identify": False,
         "id_model": None,
         "id_max_workers": None,
@@ -459,9 +457,9 @@ def _write_yolo_ball_run(
         },
         "timing": {
             "frames": total_frames,
-            "ms_per_frame": {"decode": 0.5, "yolo_track": 12.0, "vballnet": 0.0, "rtmpose": 0.0, "id_harvest": 0.0, "post_loop": 1.0},
-            "total_ms": {"decode": 10.0, "yolo_track": 240.0, "vballnet": 0.0, "rtmpose": 0.0, "id_harvest": 0.0, "post_loop": 20.0},
-            "calls": {"yolo_track": total_frames, "vballnet": 0, "rtmpose": 0},
+            "ms_per_frame": {"decode": 0.5, "yolo_track": 12.0, "pose_cpu": 0.1, "vballnet": 0.0, "id_harvest": 0.0, "post_loop": 1.0},
+            "total_ms": {"decode": 10.0, "yolo_track": 240.0, "pose_cpu": 2.0, "vballnet": 0.0, "id_harvest": 0.0, "post_loop": 20.0},
+            "calls": {"yolo_track": total_frames, "vballnet": 0},
             "ball_yolo": {"calls": total_frames, "total_ms": 40.0, "ms_per_frame": 2.0, "ms_per_call": 2.0},
             "loop_wall_s": 0.4,
             "loop_fps": 50.0,

@@ -275,7 +275,9 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
     progress = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
     assert progress["fps_bucle"] == progress["fps_efectivo"] == 40.0
     assert progress["elapsed_ms"] == pytest.approx(100)
-    assert progress["timing"]["calls"] == {"yolo_track": 4 // group_size, "vballnet": 4, "rtmpose": 0}
+    assert progress["timing"]["calls"] == {"yolo_track": 4 // group_size, "vballnet": 4}
+    assert "rtmpose" not in progress["timing"]["calls"]
+    assert "rtmpose" not in progress["timing_ms_per_frame"]
 
     assert metrics["yolo_trt"] is True
     assert metrics["yolo_half"] is True

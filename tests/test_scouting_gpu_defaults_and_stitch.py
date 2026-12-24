@@ -76,8 +76,11 @@ def test_lucia_cli_pose_and_yolo_half_opt_out_flags(tmp_path):
     args_no_half = parser.parse_args([str(video), "--mode", "scouting", "--no-yolo-half"])
     assert args_no_half.yolo_half is False
 
-    args_rtm = parser.parse_args([str(video), "--mode", "scouting", "--pose", "rtmlib"])
-    assert args_rtm.pose == "rtmlib"
+    # --pose rtmlib y --pose-mode fueron retirados
+    with pytest.raises(SystemExit):
+        parser.parse_args([str(video), "--mode", "scouting", "--pose", "rtmlib"])
+    with pytest.raises(SystemExit):
+        parser.parse_args([str(video), "--mode", "scouting", "--pose-mode", "balanced"])
 
     args_none = parser.parse_args([str(video), "--mode", "scouting", "--pose", "none"])
     assert args_none.pose == "none"
@@ -151,17 +154,15 @@ def test_scouting_cuda_auto_defaults_and_respects_overrides(tmp_path, monkeypatc
     assert cap_no_half["person_model_path"] == "yolo26x-pose.pt"
     assert cap_no_half["yolo_half"] is False
 
-    # 4. Scouting + CUDA + --pose rtmlib explícito -> respeta rtmlib y no fuerza yolo_half
-    cap_rtm = _run_ingest(
-        "o_rtm", "cuda",
-        mode="scouting",
-        ball_detector="vballnet",
-        vballnet_model="VballNet.onnx",
-        pose_mode="rtmlib",
-    )
-    assert cap_rtm["pose_mode"] == "rtmlib"
-    assert cap_rtm["person_model_path"] is None
-    assert cap_rtm["yolo_half"] is False
+    # 4. Scouting + CUDA + pose_mode='rtmlib' -> rechazado explícitamente
+    with pytest.raises(ValueError, match="pose_mode"):
+        _run_ingest(
+            "o_rtm", "cuda",
+            mode="scouting",
+            ball_detector="vballnet",
+            vballnet_model="VballNet.onnx",
+            pose_mode="rtmlib",
+        )
 
     # 5. Scouting + CUDA + --pose none explícito -> respeta none
     cap_none = _run_ingest(

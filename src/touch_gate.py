@@ -19,7 +19,7 @@ Medir la distancia balón→silueta EN PÍXELES, donde todo está donde se ve, c
 los keypoints Y los segmentos de extremidades de la pose, normalizada por el
 tamaño aparente del cuerpo (torso → estatura). Si el balón está demasiado lejos
 del cuerpo de la jugadora atribuida → la atribución se cae. CLARA ya guarda lo que
-hace falta en `raw_tracks.json` (con `--pose rtmlib`): `bbox` y
+hace falta en `raw_tracks.json` (con `--pose yolo`): `bbox` y
 `pose = {kp, sc, avg}` frame a frame, en los mismos píxeles que el balón
 (`touch.img_x/img_y`).
 
@@ -59,7 +59,7 @@ REJECT_RATIO = 1.00   # >= esto: más de una estatura de distancia → imposible
                       # y un casi-no-lo-toca se confunden ahí): se conserva marcado
                       # con contact_confidence bajo, NO se tira.
 KP_CONF_MIN = 0.30    # confianza mínima por keypoint para fiarse de él (igual que
-                      # jump_index.py / pose_rtmlib.py)
+                      # jump_index.py / pose_utils.py)
 MATCH_WINDOW_S = 0.30 # ventana temporal para casar el frame del toque con una
                       # muestra de raw_tracks.json. Acota el pre/post-stitch:
                       # raw_tracks.json es PRE-cosido y el track_id del toque es el
@@ -75,7 +75,7 @@ MATCH_WINDOW_S = 0.30 # ventana temporal para casar el frame del toque con una
 # que nunca pasaron por atribución.
 REJECTION_RATE_WARN_THRESHOLD = 0.50  # >50% de atribuciones caídas → warning
 
-# Esqueleto COCO-17 (mismos índices que pose_rtmlib.py). Segmentos para medir
+# Esqueleto COCO-17 (mismos índices que pose_utils.py). Segmentos para medir
 # contacto en antebrazo/muslo, no sólo en las articulaciones; incluye piernas
 # (un dig bajo / pancake toca cerca de los pies y debe contar) y cuello/cabeza
 # (0,3,4 → hombros) para no dejar hueco arriba.
@@ -83,14 +83,9 @@ COCO_EDGES = [(5, 7), (7, 9), (6, 8), (8, 10), (5, 6), (5, 11), (6, 12),
               (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
               (3, 5), (4, 6), (0, 5), (0, 6)]
 
-# COCO-WholeBody-133 añade pies (17-22) y manos (91-132). Si la pose viene en
-# wholebody (rtmlib RTMW/wholebody en vez de body-17), medimos también los
-# segmentos del PIE (tobillo→dedos/talón) para el dig/pancake bajo, donde el balón
-# toca cerca de los pies. Los keypoints de MANO (sets/remates/bloqueos) ya entran
-# como PUNTOS en ball_to_body_px (usa todos los kp presentes), así que con wholebody
-# el contacto balón-dedos mejora gratis. Para activarlo, pose_rtmlib debe emitir
-# wholebody (cambiar el modelo rtmlib); este gate es backward-compat: con body-17
-# usa solo COCO_EDGES.
+# COCO-WholeBody-133 añade pies (17-22) y manos (91-132). Este gate es
+# backward-compat: con body-17 (YOLO26x-pose) usa solo COCO_EDGES, y si un
+# productor futuro emite >=23 keypoints añade los segmentos de pie.
 WHOLEBODY_FOOT_EDGES = [(15, 17), (15, 18), (15, 19),   # tobillo izq → dedos/talón
                         (16, 20), (16, 21), (16, 22)]   # tobillo der → dedos/talón
 
@@ -373,7 +368,7 @@ def gate_attributed_touches(touches, raw_tracks, fps,
 #   python touch_gate.py <scouting_data_enriched.json | carpeta_clip>
 # Necesita raw_tracks.json (junto al JSON, o vía --raw-tracks). Sin él no puede
 # gatear: por eso, para auditar después, exporta SIEMPRE raw_tracks.json (CLARA
-# lo hace con --pose rtmlib).
+# lo hace con --pose yolo).
 
 def _resolve_paths(target, raw_tracks_arg):
     """Acepta una carpeta (busca los archivos dentro) o el JSON enriquecido
@@ -402,7 +397,7 @@ def run(target, raw_tracks_arg=None, out_path=None,
     if not rt_path.exists():
         raise FileNotFoundError(
             f"No encuentro {rt_path}. La guarda espacial necesita raw_tracks.json "
-            "(CLARA lo exporta con --pose rtmlib). Sin él no se puede re-validar.")
+            "(CLARA lo exporta con --pose yolo). Sin él no se puede re-validar.")
 
     data = json.loads(enriched.read_text())
     raw_tracks = canonical_poses(load_raw_tracks(rt_path), data)

@@ -290,6 +290,8 @@ def test_grouped_run_no_cache_and_benchmark_parity(tmp_path, monkeypatch, capsys
         assert progress[0].startswith(f"[progreso] {group}/11 ")
         results.append(benchmark_l4._measure(dest, group, 2.0, False))
     assert benchmark_l4.compare(*results)["exact_match"]
-    assert results[1][0]["timing"]["calls"] == {"yolo_track": 3, "vballnet": 11, "rtmpose": 0}
+    assert results[1][0]["timing"]["calls"] == {"yolo_track": 3, "vballnet": 11}
+    assert "rtmpose" not in results[1][0]["timing"]["calls"]
+    assert "rtmpose" not in results[1][0]["timing"]["ms_per_frame"]
     with pytest.raises(ValueError, match="yolo_group_size"):
         clara.run(str(video), None, output_dir=dest, yolo_group_size=0)

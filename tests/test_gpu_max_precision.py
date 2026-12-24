@@ -6,7 +6,6 @@ import time
 import types
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest import mock
 
 import cv2
 import numpy as np
@@ -99,102 +98,17 @@ def test_describe_labels_nvidia_cuda_and_warns_when_ort_missing_cuda(monkeypatch
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_gpu)
     text_ok = device_utils.describe("cuda")
     assert "GPU discreta NVIDIA (CUDA)" in text_ok
+    assert "PyTorch (YOLO-pose/ViT/SAM): cuda" in text_ok
     assert "CUDAExecutionProvider" in text_ok
-    assert "device=cuda" in text_ok
+    assert "RTMPose" not in text_ok
 
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_cpu)
     text_warn = device_utils.describe("cuda")
     assert "ONNX Runtime NO tiene CUDAExecutionProvider" in text_warn
+    assert "RTMPose" not in text_warn
 
 
-# ── 3. pose_rtmlib: mode selection, .onnx cache resolution & dynamic batching ─
-
-def test_pose_rtmlib_mode_onnx_cache_and_dynamic_batch(tmp_path, monkeypatch):
-    import pose_rtmlib as pr
-
-    # 3a. Sin caché local: performance apunta a rtmpose-x 384x288 URL
-    monkeypatch.setattr(pr, "_ROOT", tmp_path)
-    url_perf = pr._resolve_pose_model("body", "performance")
-    assert "rtmpose-x" in url_perf and "384x288" in url_perf
-    assert pr._POSE_MODELS["body"]["performance"]["input_size"] == (288, 384)
-
-    # 3b. Un .zip local NO debe pasarse a RTMPose (evita crash protobuf en rtmlib)
-    (tmp_path / "models").mkdir()
-    (tmp_path / "models" / "rtmpose-x_body7.zip").write_bytes(b"zip")
-    assert pr._resolve_pose_model("body", "performance").startswith("http")
-
-    # 3c. Un .onnx extraído en models/ SÍ se resuelve directo
-    cached_onnx = tmp_path / "models" / "rtmpose-x_body7.onnx"
-    cached_onnx.write_bytes(b"onnx")
-    assert pr._resolve_pose_model("body", "performance") == str(cached_onnx)
-
-    # 3d. Dynamic batching: 3 bboxes -> 1 sola llamada session.run con shape (3, 3, 384, 288)
-    run_shapes = []
-
-    class _FakeInput:
-        name = "input"
-        shape = ["batch", 3, 384, 288]
-
-    class _FakeOutput:
-        def __init__(self, name):
-            self.name = name
-
-    class _FakeSession:
-        def get_providers(self):
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-
-        def get_inputs(self):
-            return [_FakeInput()]
-
-        def get_outputs(self):
-            return [_FakeOutput("simcc_x"), _FakeOutput("simcc_y")]
-
-        def run(self, out_names, feed):
-            x = feed["input"]
-            run_shapes.append(x.shape)
-            n = x.shape[0]
-            return [np.ones((n, 17, 576), dtype=np.float32),
-                    np.ones((n, 17, 768), dtype=np.float32)]
-
-    class _FakeRTMPose:
-        init_calls = []
-
-        def __init__(self, onnx_model, model_input_size, backend, device):
-            self.init_calls.append((onnx_model, model_input_size, backend, device))
-            if device == "cuda" and len(self.init_calls) == 1:
-                raise RuntimeError("simulated CUDA init error")
-            self.model_input_size = model_input_size
-            self.session = _FakeSession()
-
-        def preprocess(self, img, bbox):
-            w, h = self.model_input_size
-            return np.zeros((h, w, 3), dtype=np.float32), np.array([100.0, 100.0]), np.array([50.0, 80.0])
-
-        def postprocess(self, outputs, center, scale):
-            return np.zeros((1, 17, 2), dtype=np.float32), np.full((1, 17), 0.9, dtype=np.float32)
-
-        def __call__(self, img, bboxes):
-            n = len(bboxes)
-            return np.zeros((n, 17, 2), dtype=np.float32), np.full((n, 17), 0.9, dtype=np.float32)
-
-    monkeypatch.setattr(pr, "RTMPose", _FakeRTMPose)
-
-    # First init simulates CUDA failure -> fallback to CPU cleanly
-    est = pr.PoseEstimator(mode="performance", device="cuda", backend="onnxruntime")
-    assert est.device == "cpu"
-    assert est.input_size == (288, 384)
-    assert est._dynamic_batch is True
-    assert len(_FakeRTMPose.init_calls) == 2
-    assert _FakeRTMPose.init_calls[0][1] == (288, 384)
-
-    frame = np.zeros((360, 640, 3), dtype=np.uint8)
-    bboxes = [[10, 20, 60, 150], [100, 30, 160, 180], [200, 40, 260, 190]]
-    res = est.estimate_batch(frame, bboxes)
-    assert len(res) == 3
-    assert run_shapes == [(3, 3, 384, 288)]
-
-
-# ── 4. clara: time-normalized reliability, O(N) save_pose_sample, --no-annotate ─
+# ── 3. clara: time-normalized reliability, O(N) save_pose_sample, --no-annotate ─
 
 def _import_clara_safe(monkeypatch):
     if "clara" in sys.modules and not hasattr(sys.modules["clara"], "_track_reliability"):
@@ -246,10 +160,10 @@ def test_save_pose_sample_linear_time_on_large_tracks(tmp_path, monkeypatch):
     for tid in range(4):
         tracks[tid].append({"frame": 12, "pose": dummy_pose})
 
-    fake_pose = types.ModuleType("pose_rtmlib")
+    fake_pose = types.ModuleType("pose_utils")
     drawn_calls = []
     fake_pose.draw_pose = lambda frame, kp, sc: (drawn_calls.append(1) or frame)
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", fake_pose)
+    monkeypatch.setitem(sys.modules, "pose_utils", fake_pose)
 
     out_png = tmp_path / "pose_sample.png"
     t0 = time.perf_counter()
@@ -259,7 +173,7 @@ def test_save_pose_sample_linear_time_on_large_tracks(tmp_path, monkeypatch):
     assert dt < 2.0, f"save_pose_sample demasiado lento ({dt:.2f}s) — posible regresión O(N^2)"
 
 
-# ── 5. lucia_pipeline CLI flags: --pose-mode, --min-track-samples, --no-annotate ─
+# ── 4. lucia_pipeline CLI flags: --pose yolo, --min-track-samples, --no-annotate ─
 
 def test_lucia_pipeline_forwards_max_precision_flags(tmp_path, monkeypatch):
     video = tmp_path / "clip.mp4"
@@ -273,17 +187,16 @@ def test_lucia_pipeline_forwards_max_precision_flags(tmp_path, monkeypatch):
         "--mode", "scouting",
         "--stride", "1",
         "--imgsz", "1280",
-        "--pose", "rtmlib",
-        "--pose-mode", "performance",
+        "--pose", "yolo",
         "--min-track-samples", "60",
         "--no-annotate",
-        "--person-model", "yolo26x.pt",
+        "--person-model", "yolo26x-pose.pt",
         "--ball-detector", "vballnet",
         "--vballnet-model", "VballNet.onnx",
     ])
     assert args.stride == 1
     assert args.imgsz_override == 1280
-    assert args.pose_mode == "performance"
+    assert args.pose == "yolo"
     assert args.min_track_samples == 60
     assert args.no_annotate is True
 
@@ -314,7 +227,6 @@ def test_lucia_pipeline_forwards_max_precision_flags(tmp_path, monkeypatch):
         ball_detector=args.ball_detector,
         vballnet_model=args.vballnet_model,
         pose_mode=args.pose,
-        pose_quality=args.pose_mode,
         min_track_samples=args.min_track_samples,
         annotate=not args.no_annotate,
         mode=args.mode,
@@ -322,7 +234,7 @@ def test_lucia_pipeline_forwards_max_precision_flags(tmp_path, monkeypatch):
 
     assert captured["args"][3] == 1  # stride
     assert captured["kwargs"]["person_imgsz"] == 1280
-    assert captured["kwargs"]["pose_quality"] == "performance"
+    assert captured["kwargs"]["pose_mode"] == "yolo"
     assert captured["kwargs"]["min_track_samples"] == 60
     assert captured["kwargs"]["annotate"] is False
     assert captured["kwargs"]["allow_uncalibrated"] is True
@@ -370,48 +282,6 @@ def test_make_ort_session_configures_non_spinning_cuda_session_options(monkeypat
         "session.intra_op.allow_spinning": "0",
         "session.inter_op.allow_spinning": "0",
     }
-
-
-def test_pose_rtmlib_replaces_cuda_session_with_non_spinning_make_ort_session(tmp_path, monkeypatch):
-    fake_rtmlib = types.ModuleType("rtmlib")
-
-    class _DefaultSpinningSession:
-        def get_providers(self):
-            return ["CUDAExecutionProvider"]
-
-    onnx_file = tmp_path / "end2end.onnx"
-    onnx_file.write_bytes(b"fake-onnx")
-
-    class _FakeRTMPose:
-        def __init__(self, onnx_model, model_input_size, backend, device):
-            self.onnx_model = str(onnx_file)
-            self.model_input_size = model_input_size
-            self.session = _DefaultSpinningSession()
-
-    fake_rtmlib.RTMPose = _FakeRTMPose
-    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtmlib)
-    monkeypatch.delitem(sys.modules, "pose_rtmlib", raising=False)
-    import pose_rtmlib as pr
-
-    class _NonSpinSession:
-        def get_providers(self):
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-
-        def get_inputs(self):
-            return [types.SimpleNamespace(name="input", shape=["batch", 3, 384, 288])]
-
-    replaced_calls = []
-
-    def _fake_make_ort(path, prefer=None, sess_options=None):
-        replaced_calls.append((str(path), prefer))
-        return _NonSpinSession()
-
-    monkeypatch.setattr(device_utils, "make_ort_session", _fake_make_ort)
-
-    est = pr.PoseEstimator(mode="performance", device="cuda", backend="onnxruntime")
-    assert replaced_calls == [(str(onnx_file), "cuda")]
-    assert isinstance(est.pose_model.session, _NonSpinSession)
-    assert est._dynamic_batch is True
 
 
 def test_cuda_thread_hygiene_env_caps_and_dockerfile(monkeypatch):
@@ -470,8 +340,8 @@ def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
         writer.write(np.zeros((360, 640, 3), dtype=np.uint8))
     writer.release()
 
-    yolo_pt = tmp_path / "yolo26x.pt"
-    yolo_pt.write_bytes(b"fake-yolo26x")
+    yolo_pt = tmp_path / "yolo26x-pose.pt"
+    yolo_pt.write_bytes(b"fake-yolo26x-pose")
     vball_onnx = tmp_path / "VballNet.onnx"
     vball_onnx.write_bytes(b"fake-vball")
 
@@ -493,16 +363,23 @@ def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
         conf = _T([0.92])
         id = _T([7])
 
+    class _Keypoints:
+        xy = _T([[[220.0, 150.0]] * 17])
+        conf = _T([[0.9] * 17])
+        def __len__(self):
+            return 1
+
     track_kwargs_seen = []
 
     class _FakeYOLO:
+        task = "pose"
         def __init__(self, p):
             self.ckpt_path = str(p)
         def to(self, d):
             return self
         def track(self, frame, **kw):
             track_kwargs_seen.append(dict(kw))
-            return [types.SimpleNamespace(boxes=_Boxes())]
+            return [types.SimpleNamespace(boxes=_Boxes(), keypoints=_Keypoints())]
 
     class _FakeVballPredictor:
         def __init__(self, model_path, threshold=0.5):
@@ -510,35 +387,22 @@ def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
         def update(self, frame, idx):
             return {"frame": idx, "x": 320.0, "y": 180.0, "confidence": 0.9}
 
-    class _FakePoseEstimator:
-        def __init__(self, **kw):
-            pass
-        def estimate_batch(self, frame, bboxes):
-            return [{"keypoints": [[220.0, 150.0]] * 17, "scores": [0.9] * 17, "avg_score": 0.9}
-                    for _ in bboxes]
-
     fake_vball_mod = types.ModuleType("ball_vballnet")
     fake_vball_mod.VballNetPredictor = _FakeVballPredictor
     monkeypatch.setitem(sys.modules, "ball_vballnet", fake_vball_mod)
 
-    fake_pose_mod = types.ModuleType("pose_rtmlib")
-    fake_pose_mod.PoseEstimator = _FakePoseEstimator
+    fake_pose_mod = types.ModuleType("pose_utils")
     fake_pose_mod.torso_lean_angle = lambda kp, sc, **kw: 15.0
     fake_pose_mod.stance_width = lambda kp, sc, **kw: 40.0
     fake_pose_mod.knee_flexion = lambda kp, sc, side="left", **kw: 155.0
     fake_pose_mod.draw_pose = lambda frame, kp, sc, **kw: frame
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", fake_pose_mod)
-
-    fake_rtmlib = types.ModuleType("rtmlib")
-    fake_rtmlib.__version__ = "0.0.13"
-    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtmlib)
+    monkeypatch.setitem(sys.modules, "pose_utils", fake_pose_mod)
 
     monkeypatch.setenv("CLARA_GIT_SHA", "abcdef123456")
     monkeypatch.setattr(clara, "YOLO", _FakeYOLO)
     monkeypatch.setattr(clara.device_utils, "require_acceleration", lambda: None)
     monkeypatch.setattr(clara.device_utils, "describe", lambda: "CUDA test")
     monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda: "cuda")
-    monkeypatch.setattr(clara.device_utils, "rtmlib_device_backend", lambda *a, **kw: ("cuda", "onnxruntime"))
 
     out_dir = tmp_path / "out_cuda_half"
     buf = io.StringIO()
@@ -549,7 +413,7 @@ def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
             person_model_path=str(yolo_pt),
             ball_detector="vballnet", vballnet_model=str(vball_onnx),
             vballnet_cache=False,
-            pose_mode="rtmlib", pose_quality="performance",
+            pose_mode="yolo",
             allow_uncalibrated=True, annotate=False, save_diagnostic=False,
             yolo_half=True,
         )
@@ -563,22 +427,28 @@ def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
     assert metrics["run"]["modelos"]["deteccion"]["precision"] == "fp16"
     assert metrics["run_signature"]["params"]["yolo_half"] is True
 
-    # Verificar timing breakdown en banner, scouting_data.json y progress.json
-    assert "Timing (ms/f): decode=" in buf.getvalue()
+    # Verificar timing breakdown en banner, scouting_data.json y progress.json (sin rtmpose)
+    stdout_text = buf.getvalue()
+    assert "Timing (ms/f): decode=" in stdout_text
+    assert "pose_cpu=" in stdout_text
+    assert "rtmpose" not in stdout_text
     saved_scouting = json.loads((out_dir / "scouting_data.json").read_text(encoding="utf-8"))
     saved_prog = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
 
-    for stage in ("decode", "yolo_track", "vballnet", "rtmpose", "post_loop"):
+    for stage in ("decode", "yolo_track", "pose_cpu", "vballnet", "post_loop"):
         assert stage in saved_scouting["timing"]["ms_per_frame"]
         assert stage in saved_scouting["timing"]["total_ms"]
         assert stage in saved_prog["timing_ms_per_frame"]
         assert saved_scouting["timing"]["total_ms"][stage] >= 0.0
+    assert "rtmpose" not in saved_scouting["timing"]["ms_per_frame"]
+    assert "rtmpose" not in saved_scouting["timing"]["total_ms"]
+    assert "rtmpose" not in saved_scouting["timing"]["calls"]
+    assert "rtmpose" not in saved_prog["timing_ms_per_frame"]
 
     assert saved_scouting["timing"]["frames"] == 4
     assert saved_scouting["timing"]["calls"] == {
         "yolo_track": 4,
         "vballnet": 4,
-        "rtmpose": 4,
     }
 
     # En CPU, --yolo-half se ignora (permanece FP32 y sin precision="fp16" en run)
@@ -602,127 +472,7 @@ def test_yolo_half_and_stage_timing_breakdown_end_to_end(tmp_path, monkeypatch):
     assert "yolo_half" not in metrics_cpu["run_signature"]["params"]
 
 
-# ── 7. Fast float32 RTMPose batch preprocessing, --pose-stride & quantize=16 ──
-
-def test_pose_rtmlib_fast_batch_preprocess_matches_rtmlib_reference():
-    from rtmlib import RTMPose as RealRTMPose
-    import pose_rtmlib as pr
-
-    rng = np.random.default_rng(1234)
-    frame = rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8)
-    bboxes = [
-        [100.2, 420.5, 165.8, 610.1],
-        [310.0, 380.3, 365.4, 540.9],
-        [520.7, 350.0, 568.2, 490.5],
-        [720.1, 450.2, 790.6, 650.8],
-        [910.4, 340.6, 955.9, 460.2],
-        [1120.3, 410.1, 1185.7, 595.4],
-        [1320.8, 360.4, 1370.1, 505.2],
-        [1510.2, 480.9, 1590.4, 710.3],
-        [1720.5, 430.1, 1795.2, 625.8],
-        [2.0, 500.0, 70.0, 700.0],
-        [1860.0, 880.0, 1919.0, 1079.0],
-        [800.0, 5.0, 860.0, 150.0],
-    ]
-
-    captured_batches = []
-
-    class _CaptureSession:
-        def get_inputs(self):
-            return [types.SimpleNamespace(name="input", shape=["batch", 3, 384, 288])]
-
-        def get_outputs(self):
-            return [types.SimpleNamespace(name="simcc_x"), types.SimpleNamespace(name="simcc_y")]
-
-        def run(self, out_names, feed):
-            x = feed["input"]
-            captured_batches.append(x.copy())
-            n = x.shape[0]
-            return [np.zeros((n, 17, 576), dtype=np.float32),
-                    np.zeros((n, 17, 768), dtype=np.float32)]
-
-    # Construir un RealRTMPose sin abrir archivo ONNX para comparar contra su preprocess real
-    ref_model = object.__new__(RealRTMPose)
-    ref_model.model_input_size = (288, 384)
-    ref_model.mean = (123.675, 116.28, 103.53)
-    ref_model.std = (58.395, 57.12, 57.375)
-    ref_model.to_openpose = False
-    ref_model.session = _CaptureSession()
-
-    ref_prepped = [RealRTMPose.preprocess(ref_model, frame, bb) for bb in bboxes]
-    ref_batch = np.stack(
-        [np.ascontiguousarray(img.transpose(2, 0, 1), dtype=np.float32)
-         for img, _, _ in ref_prepped],
-        axis=0,
-    )
-    ref_centers = np.stack([c for _, c, _ in ref_prepped], axis=0)
-    ref_scales = np.stack([s for _, _, s in ref_prepped], axis=0)
-
-    # PoseEstimator usando ruta rápida _run_ort_batch; preprocess del modelo NO debe llamarse
-    est = object.__new__(pr.PoseEstimator)
-    est.input_size = (288, 384)
-    est.backend = "onnxruntime"
-    est._dynamic_batch = True
-    fast_model = object.__new__(RealRTMPose)
-    fast_model.model_input_size = (288, 384)
-    fast_model.mean = (123.675, 116.28, 103.53)
-    fast_model.std = (58.395, 57.12, 57.375)
-    fast_model.to_openpose = False
-    fast_model.session = _CaptureSession()
-    fast_model.preprocess = lambda *a, **kw: (_ for _ in ()).throw(
-        AssertionError("rtmlib float64 preprocess no debe invocarse en _run_ort_batch")
-    )
-    est.pose_model = fast_model
-
-    fast_batch, fast_centers, fast_scales = est._preprocess_ort_batch(frame, bboxes)
-    assert fast_batch.shape == (12, 3, 384, 288)
-    assert fast_batch.dtype == np.float32
-    assert fast_batch.flags.c_contiguous is True
-    max_diff = float(np.max(np.abs(fast_batch - ref_batch)))
-    assert max_diff < 1e-4, f"max abs diff {max_diff} >= 1e-4 vs rtmlib.RTMPose.preprocess"
-    assert np.allclose(fast_centers, ref_centers, atol=1e-6)
-    assert np.allclose(np.stack(fast_scales, axis=0), ref_scales, atol=1e-6)
-
-    # _run_ort_batch end-to-end envía el mismo batch contiguo y decodifica 12 poses
-    kpts, scs = est._run_ort_batch(frame, bboxes)
-    assert kpts.shape == (12, 17, 2)
-    assert scs.shape == (12, 17)
-    assert len(captured_batches) == 1
-    assert float(np.max(np.abs(captured_batches[0] - ref_batch))) < 1e-4
-
-    # Crecimiento dinámico del buffer preasignado (>16 cajas) sigue contiguo y exacto
-    bboxes_20 = bboxes + bboxes[:8]
-    batch_20, _, _ = est._preprocess_ort_batch(frame, bboxes_20)
-    assert batch_20.shape == (20, 3, 384, 288)
-    assert batch_20.flags.c_contiguous is True
-    assert float(np.max(np.abs(batch_20[:12] - ref_batch))) < 1e-4
-
-    # Caso mean=None y caso frame float32 (ruta vectorizada general sin LUT)
-    fast_model.mean = None
-    ref_model_none = object.__new__(RealRTMPose)
-    ref_model_none.model_input_size = (288, 384)
-    ref_model_none.mean = None
-    ref_model_none.std = None
-    ref_none = np.stack(
-        [np.ascontiguousarray(RealRTMPose.preprocess(ref_model_none, frame, bb)[0].transpose(2, 0, 1), dtype=np.float32)
-         for bb in bboxes[:3]],
-        axis=0,
-    )
-    fast_none, _, _ = est._preprocess_ort_batch(frame, bboxes[:3])
-    assert float(np.max(np.abs(fast_none - ref_none))) < 1e-4
-
-    fast_model.mean = (123.675, 116.28, 103.53)
-    fast_model.std = (58.395, 57.12, 57.375)
-    frame_f32 = frame.astype(np.float32)
-    ref_f32 = np.stack(
-        [np.ascontiguousarray(RealRTMPose.preprocess(ref_model, frame_f32, bb)[0].transpose(2, 0, 1), dtype=np.float32)
-         for bb in bboxes[:3]],
-        axis=0,
-    )
-    fast_f32, _, _ = est._preprocess_ort_batch(frame_f32, bboxes[:3])
-    assert fast_f32.flags.c_contiguous is True
-    assert float(np.max(np.abs(fast_f32 - ref_f32))) < 1e-4
-
+# ── 6. --pose-stride (single-pass YOLO-pose CPU unpacking) & quantize=16 ────
 
 def test_yolo_fp16_kwargs_uses_quantize_16_and_falls_back_to_half(monkeypatch):
     import logging
@@ -769,7 +519,8 @@ def test_pose_stride_forwarding_execution_stats_sample_and_provenance(tmp_path, 
     assert args_def.pose_stride == 1
     args_s3 = parser.parse_args([
         str(tmp_path / "x.mp4"), "--mode", "scouting",
-        "--pose", "rtmlib", "--pose-stride", "3",
+        "--pose", "yolo", "--pose-stride", "3",
+        "--ball-detector", "vballnet", "--vballnet-model", "VballNet.onnx",
     ])
     assert args_s3.pose_stride == 3
 
@@ -801,14 +552,15 @@ def test_pose_stride_forwarding_execution_stats_sample_and_provenance(tmp_path, 
     lucia_pipeline.ingest_match(
         video_path=video, calibration_path=None,
         output_dir=str(tmp_path / "fwd_out"),
-        pose_mode="rtmlib", pose_quality="performance",
+        ball_detector="vballnet", vballnet_model="VballNet.onnx",
+        pose_mode="yolo",
         pose_stride=args_s3.pose_stride, mode="scouting",
     )
     assert forwarded["pose_stride"] == 3
 
-    # 2. End-to-end en clara.run: pose_stride=1 vs pose_stride=3
-    yolo_pt = tmp_path / "yolo26x.pt"
-    yolo_pt.write_bytes(b"fake-yolo")
+    # 2. End-to-end en clara.run: pose_stride=1 vs pose_stride=3 con --pose yolo
+    yolo_pt = tmp_path / "yolo26x-pose.pt"
+    yolo_pt.write_bytes(b"fake-yolo-pose")
     vball_onnx = tmp_path / "VballNet.onnx"
     vball_onnx.write_bytes(b"fake-vball")
 
@@ -826,25 +578,21 @@ def test_pose_stride_forwarding_execution_stats_sample_and_provenance(tmp_path, 
         conf = _T([0.92])
         id = _T([7])
 
+    class _Keypoints:
+        xy = _T([[[230.0, 150.0]] * 17])
+        conf = _T([[0.9] * 17])
+        def __len__(self): return 1
+
     class _FakeYOLO:
+        task = "pose"
         def __init__(self, p): self.ckpt_path = str(p)
         def to(self, d): return self
-        def track(self, frame, **kw): return [types.SimpleNamespace(boxes=_Boxes())]
+        def track(self, frame, **kw): return [types.SimpleNamespace(boxes=_Boxes(), keypoints=_Keypoints())]
 
     class _FakeVballPredictor:
         def __init__(self, model_path, threshold=0.5): pass
         def update(self, frame, idx):
             return {"frame": idx, "x": 320.0, "y": 180.0, "confidence": 0.9}
-
-    pose_frames_seen = []
-
-    class _FakePoseEstimator:
-        def __init__(self, **kw): pass
-        def estimate_batch(self, frame, bboxes):
-            # Recuperar frame index codificado en intensidad (20 + i*20)
-            pose_frames_seen.append(int(round((float(frame[0, 0, 0]) - 20.0) / 20.0)))
-            return [{"keypoints": [[230.0, 150.0]] * 17, "scores": [0.9] * 17, "avg_score": 0.9}
-                    for _ in bboxes]
 
     drawn_on_frames = []
 
@@ -856,24 +604,18 @@ def test_pose_stride_forwarding_execution_stats_sample_and_provenance(tmp_path, 
     fake_vball_mod.VballNetPredictor = _FakeVballPredictor
     monkeypatch.setitem(sys.modules, "ball_vballnet", fake_vball_mod)
 
-    fake_pose_mod = types.ModuleType("pose_rtmlib")
-    fake_pose_mod.PoseEstimator = _FakePoseEstimator
+    fake_pose_mod = types.ModuleType("pose_utils")
     fake_pose_mod.torso_lean_angle = lambda kp, sc, **kw: 14.0
     fake_pose_mod.stance_width = lambda kp, sc, **kw: 42.0
     fake_pose_mod.knee_flexion = lambda kp, sc, side="left", **kw: 150.0
     fake_pose_mod.draw_pose = _recording_draw_pose
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", fake_pose_mod)
-
-    fake_rtmlib = types.ModuleType("rtmlib")
-    fake_rtmlib.__version__ = "0.0.13"
-    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtmlib)
+    monkeypatch.setitem(sys.modules, "pose_utils", fake_pose_mod)
 
     monkeypatch.setenv("CLARA_GIT_SHA", "abcdef123456")
     monkeypatch.setattr(clara, "YOLO", _FakeYOLO)
     monkeypatch.setattr(clara.device_utils, "require_acceleration", lambda: None)
     monkeypatch.setattr(clara.device_utils, "describe", lambda: "CUDA test")
     monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda: "cuda")
-    monkeypatch.setattr(clara.device_utils, "rtmlib_device_backend", lambda *a, **kw: ("cuda", "onnxruntime"))
 
     # Default pose_stride=1: byte-identical schema (sin pose_stride en json/provenance/banner)
     out_s1 = tmp_path / "out_s1"
@@ -885,18 +627,18 @@ def test_pose_stride_forwarding_execution_stats_sample_and_provenance(tmp_path, 
             person_model_path=str(yolo_pt),
             ball_detector="vballnet", vballnet_model=str(vball_onnx),
             vballnet_cache=False,
-            pose_mode="rtmlib", pose_quality="performance", pose_stride=1,
+            pose_mode="yolo", pose_stride=1,
             allow_uncalibrated=True, annotate=False, save_diagnostic=True,
         )
     assert "pose_stride" not in m_s1
     assert "stride" not in m_s1["run"]["modelos"]["pose"]
     assert "pose_stride" not in m_s1["run_signature"]["params"]
     assert "pose_stride=" not in buf_s1.getvalue()
-    assert m_s1["timing"]["calls"] == {"yolo_track": 7, "vballnet": 7, "rtmpose": 7}
+    assert m_s1["timing"]["calls"] == {"yolo_track": 7, "vballnet": 7}
+    assert "rtmpose" not in m_s1["timing"]["calls"]
     assert m_s1["pose_stats"][7]["samples_with_pose"] == 7
 
-    # pose_stride=3 sobre 7 frames: YOLO y VballNet 7/7, RTMPose solo frames 0, 3, 6 (3 llamadas)
-    pose_frames_seen.clear()
+    # pose_stride=3 sobre 7 frames: YOLO y VballNet 7/7, pose CPU solo frames 0, 3, 6
     drawn_on_frames.clear()
     out_s3 = tmp_path / "out_s3"
     buf_s3 = io.StringIO()
@@ -907,11 +649,12 @@ def test_pose_stride_forwarding_execution_stats_sample_and_provenance(tmp_path, 
             person_model_path=str(yolo_pt),
             ball_detector="vballnet", vballnet_model=str(vball_onnx),
             vballnet_cache=False,
-            pose_mode="rtmlib", pose_quality="performance", pose_stride=3,
+            pose_mode="yolo", pose_stride=3,
             allow_uncalibrated=True, annotate=False, save_diagnostic=True,
         )
-    assert m_s3["timing"]["calls"] == {"yolo_track": 7, "vballnet": 7, "rtmpose": 3}
-    assert pose_frames_seen == [0, 3, 6]
+    assert m_s3["timing"]["calls"] == {"yolo_track": 7, "vballnet": 7}
+    raw_s3 = json.loads((out_s3 / "raw_tracks.json").read_text(encoding="utf-8"))
+    assert [s["frame"] for s in raw_s3["7"] if "pose" in s] == [0, 3, 6]
     assert m_s3["tracks"][0]["samples"] == 7
     assert m_s3["pose_stats"][7]["samples_with_pose"] == 3
     assert m_s3["pose_stats"][7]["torso_lean_deg_avg"] == 14.0

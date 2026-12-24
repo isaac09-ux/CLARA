@@ -15,7 +15,7 @@ soportado por autodetección. Rutas AMD:
     la GPU; el balón (ONNX) se acelera aparte con DirectML.
   • iGPU (Radeon 780M, Vega 8/11 y similares, gfx1103/gfx90c) → DirectML en
     Windows: ROCm no las soporta ahí (no están en la allowlist y HSA_OVERRIDE
-    no aplica en Windows). DirectML acelera VballNet/RTMPose/OCR; YOLO/ViT en CPU.
+    no aplica en Windows). DirectML acelera VballNet/OCR; YOLO/ViT en CPU.
   • Linux → ROCm para todo el torch path (+ onnxruntime-rocm para ONNX). Las
     iGPU (Vega/780M) corren con HSA_OVERRIDE_GFX_VERSION (9.0.0 Vega, 11.0.0
     RDNA3) por no estar en la allowlist.
@@ -28,7 +28,7 @@ Dos familias de modelos en CLARA, dos rutas:
     homografía, analítica de zonas, encoding) corre en CPU. Reparto a nivel
     pipeline: GPU = inferencia, CPU = lógica.
 
-  • ONNX Runtime (VballNet, RTMPose con backend onnxruntime):
+  • ONNX Runtime (VballNet):
         providers, opts = onnx_providers(prefer)
     Devuelve una lista de execution providers con el de la iGPU PRIMERO y
     CPUExecutionProvider SIEMPRE al final. ORT asigna cada nodo del grafo al
@@ -395,7 +395,7 @@ def pick_torch_device(prefer=None):
 
 
 # ============================================================
-#  ONNX Runtime (VballNet, RTMPose)
+#  ONNX Runtime (VballNet)
 # ============================================================
 def onnx_providers(prefer=None):
     """(providers, provider_options) para ort.InferenceSession.
@@ -436,7 +436,7 @@ def onnx_providers(prefer=None):
 def build_ort_session_options(ort_mod=None, cuda_active=False):
     """Construye ort.SessionOptions sin busy-wait spinning para sesiones CUDA.
 
-    Con dos sesiones ORT concurrentes (VballNet + RTMPose) más PyTorch/OpenCV en
+    Con sesiones ORT (VballNet) más PyTorch/OpenCV en
     un ThreadPoolExecutor, el default de ORT (hilos = todos los vCPUs y
     allow_spinning=1) provoca ~54% kernel CPU (%sy) por contención de futex/spin.
     """
@@ -514,37 +514,6 @@ def make_ort_session(model_path, prefer=None, sess_options=None):
         return ort.InferenceSession(
             str(model_path), sess_options=sess_options,
             providers=[_CPU_EP])
-
-
-def rtmlib_device_backend(prefer=None):
-    """(device, backend) para rtmlib.RTMPose.
-
-    rtmlib soporta backend 'onnxruntime' | 'openvino' | 'opencv' y device
-    'cpu' | 'cuda' | 'mps'. Mapea la iGPU al backend que la sabe usar:
-    Intel -> openvino, Apple -> onnxruntime+mps, NVIDIA -> onnxruntime+cuda.
-
-    AMD/ROCm: rtmlib mapea device='cuda' a CUDAExecutionProvider EXPLÍCITO, que
-    NO existe bajo ROCm (Linux expone ROCMExecutionProvider; Windows, DML). Como
-    rtmlib no tiene un device 'rocm'/'dml', pedir 'cuda' caería en silencio a
-    CPU; así que en ROCm devolvemos 'cpu' honestamente (RTMPose no alcanza la GPU
-    AMD por esta vía — VballNet sí, vía make_ort_session/DML).
-    """
-    normalize_prefer(prefer)
-    accel = torch_accelerators()
-    ort = _ort()
-    eps = set(ort.get_available_providers()) if ort is not None else set()
-
-    # Intel sin cuda/mps: OpenVINO reparte iGPU+CPU internamente.
-    if ("OpenVINOExecutionProvider" in eps and
-            "cuda" not in accel and "mps" not in accel):
-        return ("cpu", "openvino")
-    # CUDA real (NVIDIA): solo si CUDAExecutionProvider está realmente presente
-    # en onnxruntime (evita falsos positivos cuando onnxruntime es CPU-only).
-    if "CUDAExecutionProvider" in eps:
-        return ("cuda", "onnxruntime")
-    if "mps" in accel:
-        return ("mps", "onnxruntime")
-    return ("cpu", "onnxruntime")
 
 
 # ============================================================
@@ -692,10 +661,10 @@ def install_hint(vendor, name=None):
             if name:
                 # iGPU AMD (780M y cía.): ROCm no la soporta en Windows
                 # (no está en la allowlist, HSA_OVERRIDE no aplica) → DirectML
-                # acelera VballNet/RTMPose/OCR; YOLO/ViT quedan en CPU.
+                # acelera VballNet/OCR; YOLO/ViT quedan en CPU.
                 return ("AMD iGPU (Windows/DirectML)",
                         "pip install onnxruntime-directml   "
-                        "(acelera VballNet/RTMPose/OCR; YOLO/ViT en CPU — ROCm "
+                        "(acelera VballNet/OCR; YOLO/ViT en CPU — ROCm "
                         "no soporta esta iGPU en Windows)")
             # Sin modelo concreto: ofrece ambas rutas AMD/Windows.
             return ("AMD (Windows)",
@@ -828,18 +797,16 @@ def acceleration_plan(prefer=None):
     """Resumen estructurado: a qué dispositivo va cada motor y si alcanza GPU.
 
     Única fuente de verdad para el banner (describe), el chequeo de forzar
-    (require_acceleration) y el doctor (run_doctor). Combina las tres rutas
-    (PyTorch, ONNX, rtmlib) con la detección de GPU física.
+    (require_acceleration) y el doctor (run_doctor). Combina las rutas
+    (PyTorch y ONNX) con la detección de GPU física.
     """
     prefer = normalize_prefer(prefer)
     tdev = pick_torch_device(prefer)
     providers, _ = onnx_providers(prefer)
-    rdev, rbackend = rtmlib_device_backend(prefer)
 
     torch_on_gpu = tdev != "cpu"
     onnx_on_gpu = any(p != _CPU_EP for p in providers)
-    rtmlib_on_gpu = rdev in ("cuda", "mps") or rbackend == "openvino"
-    any_gpu = torch_on_gpu or onnx_on_gpu or rtmlib_on_gpu
+    any_gpu = torch_on_gpu or onnx_on_gpu
 
     gpus = detect_gpus()
     cpu = detect_cpu()
@@ -852,9 +819,6 @@ def acceleration_plan(prefer=None):
         "onnx_providers": providers,
         "onnx_on_gpu": onnx_on_gpu,
         "onnx_installed": _ort() is not None,
-        "rtmlib_device": rdev,
-        "rtmlib_backend": rbackend,
-        "rtmlib_on_gpu": rtmlib_on_gpu,
         "any_gpu": any_gpu,
         "physical_gpus": gpus,
         "missing_runtime": bool(gpus) and not any_gpu,
@@ -946,16 +910,14 @@ def describe(prefer=None):
               else "Reparto iGPU+CPU (fijo, sin elección de dispositivo):")
     lines = [
         header,
-        f"  PyTorch (YOLO/ViT/SAM): {torch_dev}{torch_note}",
-        f"  ONNX (VballNet):        {' + '.join(plan['onnx_providers'])}{ort_note}",
-        f"  RTMPose:                device={plan['rtmlib_device']}, "
-        f"backend={plan['rtmlib_backend']}",
+        f"  PyTorch (YOLO-pose/ViT/SAM): {torch_dev}{torch_note}",
+        f"  ONNX (VballNet):             {' + '.join(plan['onnx_providers'])}{ort_note}",
         cpu_line,
     ]
     if is_nvidia_cuda and not plan["onnx_on_gpu"]:
         lines.append(
             "  ⚠ PyTorch usa CUDA pero ONNX Runtime NO tiene CUDAExecutionProvider — "
-            "VballNet/RTMPose corren en CPU (verifica onnxruntime-gpu sin onnxruntime CPU)."
+            "VballNet corre en CPU (verifica onnxruntime-gpu sin onnxruntime CPU)."
         )
     if not plan["any_gpu"]:
         if plan["cpu_is_amd"]:

@@ -12,14 +12,12 @@ de los docs oficiales de AMD.
 
 | Recurso (motor) | RDNA4 discreta (RX 9070, gfx1201) | iGPU (780M / Vega) | CPU AMD (Ryzen/EPYC) | Estado |
 |---|---|---|---|---|
-| **YOLO26** (ultralytics, torch) | ✅ ROCm → `cuda` (HIP) | CPU (DirectML no lo toma ultralytics) | CPU (+zentorch opc.) | Verificado por docs |
+| **YOLO26 / YOLO26x-pose** (ultralytics, torch) | ✅ ROCm → `cuda` (HIP) | CPU (DirectML no lo toma ultralytics) | CPU (+zentorch opc.) | Verificado por docs |
 | **ViT / SigLIP / DINOv2** (transformers, torch) | ✅ ROCm `cuda` | CPU | CPU (+zentorch opc.) | Verificado por docs |
 | **GLM-OCR / PARSeq** (transformers / torch.hub) | ✅ ROCm `cuda` (fp16) | ✅ DirectML vía `torch-directml` (OCR) | CPU (fp32; INT8 opc. torchao) | Verificado por docs |
 | **SAM3** (transformers, torch) | ✅ ROCm `cuda` | CPU | CPU | ⚠ ver caveat DTensor |
 | **VballNet** (ONNX Runtime) | ✅ DML (Win) / ROCm EP (Linux) / CPU | ✅ DirectML | CPU | Verificado por docs |
-| **RTMPose** (rtmlib/ONNX) | CPU (rtmlib no alcanza GPU AMD) | CPU | CPU | Arreglado el "cuda falso" |
-| **torchao INT8** (OCR en CPU, opt-in) | n/a | n/a | ✅ soportado en AMD | Off por defecto |
-| **Detección de dispositivo** (`device_utils`) | ✅ | ✅ | ✅ | 66 tests |
+| **Detección de dispositivo** (`device_utils`) | ✅ | ✅ | ✅ | Tests en `test_device_utils.py` |
 
 Leyenda: ✅ = corre acelerado/soportado; CPU = corre, pero en CPU (no en esa GPU).
 
@@ -38,14 +36,12 @@ Leyenda: ✅ = corre acelerado/soportado; CPU = corre, pero en CPU (no en esa GP
   en CLARA es opt-in y solo INT8 en CPU (off por defecto), así que el riesgo es
   mínimo.
 
-## Arreglos hechos en esta auditoría
+## Nota de retiro de RTMPose / rtmlib
 
-- **RTMPose (rtmlib) ya no anuncia un `cuda` falso bajo ROCm.** rtmlib mapea
-  `device='cuda'` a `CUDAExecutionProvider`, que no existe en ROCm (Linux expone
-  `ROCMExecutionProvider`; Windows, DML). Antes devolvía `('cuda', ...)` y ORT
-  caía a CPU **en silencio**. Ahora `rtmlib_device_backend()` detecta ROCm
-  (`torch.version.hip`) y devuelve `('cpu', 'onnxruntime')` — honesto. VballNet
-  sí usa la GPU AMD porque va por `make_ort_session` (DML/ROCm EP), no por rtmlib.
+- **RTMPose (`rtmlib`) fue retirado de CLARA.** La estimación de esqueletos
+  COCO-17 se estandarizó sobre single-pass `yolo26x-pose` en GPU (con
+  post-procesado y biomecánica en CPU vía `pose_utils.py`). VballNet corre en
+  ONNX Runtime vía `make_ort_session` (CUDA / DirectML / ROCm EP).
 
 ## Caveats / pendiente de validar en hardware
 

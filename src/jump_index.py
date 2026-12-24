@@ -3,7 +3,7 @@ jump_index.py — índice de salto relativo por jugadora, desde raw_tracks.json 
 
 Mide cuánto despega cada jugadora respecto a su PROPIA estatura, a partir de los
 keypoints de pose que CLARA ya guarda frame a frame en raw_tracks.json (cuando
-corres con --pose rtmlib). Es un POST-PROCESADOR, igual que touch_machine.py:
+corres con --pose yolo). Es un POST-PROCESADOR, igual que touch_machine.py:
 no toca CLARA, solo lee su salida.
 
 QUÉ MIDE Y QUÉ NO
@@ -38,7 +38,7 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import find_peaks
 
-# ─── Índices de keypoints COCO (mismos que pose_rtmlib.py) ───
+# ─── Índices de keypoints COCO (mismos que pose_utils.py) ───
 L_SHO, R_SHO = 5, 6
 L_HIP, R_HIP = 11, 12
 
@@ -174,14 +174,14 @@ def run(raw_tracks_path, roster_path=None):
 def main():
     ap = argparse.ArgumentParser(
         description="Índice de salto relativo por jugadora desde raw_tracks.json de CLARA.")
-    ap.add_argument("raw_tracks", help="raw_tracks.json (CLARA con --pose rtmlib)")
+    ap.add_argument("raw_tracks", help="raw_tracks.json (CLARA con --pose yolo)")
     ap.add_argument("--roster", default=None, help="roster.json para nombrar dorsales")
     ap.add_argument("--out", default=None, help="guardar resultado en JSON")
     a = ap.parse_args()
 
     res = run(a.raw_tracks, a.roster)
     if not res:
-        print("Sin tracks con pose suficiente. ¿Corriste CLARA con --pose rtmlib "
+        print("Sin tracks con pose suficiente. ¿Corriste CLARA con --pose yolo "
               "y --stride bajo?")
         return
     ranked = sorted(res.items(), key=lambda kv: -kv[1]["max_index"])

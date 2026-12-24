@@ -413,7 +413,7 @@ LUCIA_ARGS=(
 )
 
 if [[ -n "${EXTRA_ARGS}" ]]; then
-  # Permite pasar flags extra desde metadatos (ej. --mode scouting --pose yolo --yolo-half o --pose rtmlib)
+  # Permite pasar flags extra desde metadatos (ej. --mode scouting --pose yolo --yolo-half)
   # shellcheck disable=SC2206
   EXTRA_ARR=( ${EXTRA_ARGS} )
   LUCIA_ARGS+=("${EXTRA_ARR[@]}")

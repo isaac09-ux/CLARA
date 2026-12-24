@@ -37,7 +37,7 @@ ratio = distancia_balón→silueta_px / estatura_aparente_px      (en "estaturas
   los keypoints alucinados (baja confianza) para que una muñeca mal estimada
   encima del balón no haga pasar por real un toque imposible.
 
-Insumo: CLARA ya guarda todo en **`raw_tracks.json`** (con `--pose rtmlib`) —
+Insumo: CLARA ya guarda todo en **`raw_tracks.json`** (con `--pose yolo`) —
 `bbox` y `pose = {kp, sc, avg}` frame a frame, en los mismos píxeles que el balón.
 Sin pose la guarda sigue corriendo contra el **bbox** (más grueso, pero igual
 tumba lo espacialmente imposible).
@@ -62,7 +62,7 @@ Corre **sola** dentro de `touch_machine` si `raw_tracks.json` está junto al
 `scouting_data.json`:
 
 ```bash
-python src/clara.py video.mp4 --pose rtmlib          # exporta raw_tracks.json
+python src/clara.py video.mp4 --pose yolo            # exporta raw_tracks.json
 python src/touch_machine.py results/scouting_data.json   # gatea automáticamente
 #   -> *_enriched.json con gate_ratio/gate_verdict/contact_confidence por toque
 #      y touch_gate_summary. Desactívala con --no-gate.
@@ -84,7 +84,7 @@ python src/touch_gate.py results/clip30s_scout          # o apuntando a la carpe
 - `ACCEPT_RATIO` (0.50) — `<=` esto en estaturas → `real`.
 - `REJECT_RATIO` (1.00) — `>=` esto (más de una estatura) → `reject`.
 - `KP_CONF_MIN` (0.30) — confianza mínima por keypoint para fiarse (igual que
-  `jump_index` / `pose_rtmlib`).
+  `jump_index` / `pose_utils`).
 - `MATCH_WINDOW_S` (0.30 s) — ventana para casar el frame del toque con una
   muestra de `raw_tracks.json`. Acota el desfase **pre/post-cosido**:
   `raw_tracks.json` es **pre-stitch** y el `track_id` del toque es el

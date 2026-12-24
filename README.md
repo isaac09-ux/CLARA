@@ -23,9 +23,8 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 
 - **Player detection & tracking**: YOLO26 (`yolo26m.pt` / `yolo26x-pose.pt`) + ByteTrack with FPS-scaled occlusion buffers, net-barrier + velocity-gated track stitching (`stitch_tracks`), and optional appearance embeddings (`--vit`, SigLIP / DINOv2).
 - **Pose estimation (`--pose`, COCO-17)**:
-  - **`yolo`** (recommended on CUDA; default in `lucia_pipeline.py --mode scouting`): single-pass `yolo26x-pose.pt` with `--yolo-half` (FP16), cached TensorRT FP16 engine (`--yolo-trt`), and batched CUDA Graph groups (`--yolo-group-size`).
+  - **`yolo`** (sole/default GPU pose+skeleton backend; default in `lucia_pipeline.py --mode scouting`): single-pass `yolo26x-pose.pt` with `--yolo-half` (FP16), cached TensorRT FP16 engine (`--yolo-trt`), and batched CUDA Graph groups (`--yolo-group-size`), with clean GPU inference + CPU tracking/post-processing split (`pose_cpu` telemetry).
   - **`rfdetr`** (opt-in native PyTorch FP32): RF-DETR Keypoint Preview (`--imgsz 576` or `888`) preserving COCO-17 alignment across ByteTrack confidence splits.
-  - **`rtmlib`**: RTMPose ONNX (`--pose-mode lightweight|balanced|performance`, `--pose-stride`).
   - **`none`**: bounding boxes only.
 - **Ball detection (`--ball-detector`)**:
   - **`vballnet`** (recommended without custom training): VBallNet V4c explicit contract, opt-in `--vballnet-pred-step 3`, versioned cache with completeness/decoder validation, and per-frame homography projection under `--track-court`.
@@ -96,10 +95,10 @@ python lucia_pipeline.py video.mp4 --mode scouting --calibration cal.json \
     --identify --roster roster.json --save-ocr-crops \
     --out results/
 
-# E — Direct clara.py invocation with RTMPose fallback + moving camera tracking
+# E — Direct clara.py invocation with YOLO26x-pose + moving camera tracking
 python src/clara.py video.mp4 --calibration cal.json \
     --ball-detector vballnet --vballnet-model VballNetV1_seq9_grayscale_148_h288_w512.onnx \
-    --pose rtmlib --pose-mode balanced --track-court \
+    --pose yolo --yolo-half --track-court \
     --out results/
 ```
 
@@ -165,9 +164,8 @@ Set `GOOGLE_CLOUD_PROJECT` (or pass `--gcp-project` / `--gcp-location`, default 
 
 | Mode | Engine | Best for |
 |---|---|---|
-| **`yolo`** | `yolo26x-pose.pt` (single-pass CUDA, optional `--yolo-half` / `--yolo-trt` / `--yolo-group-size`) | Production GPU scouting on NVIDIA L4 / CUDA |
+| **`yolo`** | `yolo26x-pose.pt` (single-pass GPU TensorRT/FP16 + CPU tracking & unpacking) | Default production scouting & local skeleton estimation |
 | **`rfdetr`** | RF-DETR Keypoint Preview (`--imgsz 576` or `888`, PyTorch FP32) | Opt-in A/B accuracy evaluation (see [scripts/gcp/RFDETR.md](scripts/gcp/RFDETR.md)) |
-| **`rtmlib`** | RTMPose ONNX (`--pose-mode lightweight\|balanced\|performance`, `--pose-stride`) | CPU / DirectML / OpenVINO / A/B fallback |
 | **`none`** | Bounding boxes only | Fastest baseline without keypoints |
 
 All pose backends emit 17 COCO keypoints per tracked sample into `raw_tracks.json` and compute per-track biomechanical stats (`torso_lean_deg`, `stance_width`, `knee_flexion`) in `scouting_data.json`.
@@ -276,7 +274,7 @@ CLARA/
 │   ├── ball_trajectory_physics.py — image-space outlier gating & time-aware robust comparison helpers
 │   ├── jersey_id.py              — OCR V8: pose-guided torso harvest + Vertex AI Gemini Helium
 │   ├── ocr_review_ui.py          — local web triage & human verification UI for jersey OCR
-│   ├── pose_rtmlib.py            — RTMPose ONNX wrapper + biomechanics
+│   ├── pose_utils.py             — pure CPU COCO-17 biomechanics & skeleton drawing
 │   ├── court_tracker.py          — optical-flow homography tracking (--track-court)
 │   ├── court_keypoints.py / court_segmentation.py / sam_court_calibration.py — auto-calibration
 │   ├── detections_adapter.py     — annotated video writer (h264_nvenc / supervision)
@@ -303,7 +301,7 @@ CLARA/
 ## Versioning & recent milestones
 
 - **v0.1–v0.5**: HTML prototype → YOLOv8/YOLO11 + ByteTrack + homography + HTML reports + half-court mode + quality score.
-- **v0.6**: VballNet ONNX integration, RTMPose biomechanics, foreground filter hardening.
+- **v0.6**: VballNet ONNX integration, COCO-17 pose biomechanics, foreground filter hardening.
 - **v0.7**: Jersey identification (`--identify`), MIRA web calibrator, post-processors (`touch_machine`, `touch_gate`, `play_gate`, `jump_index`).
 - **v0.8**:
   - **GCP L4 Spot & GPU perf**: 2-layer Docker stack (`:base-cu13` + `:latest`), unified CUDA 13/cuDNN 9/TensorRT 10.16 build gate, single-pass `yolo26x-pose` FP16 + cached TensorRT engine, `h264_nvenc` writer, pre-loop GPU warmup, redesigned topdown heatmap UI.

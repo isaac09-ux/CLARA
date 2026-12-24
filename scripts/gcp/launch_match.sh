@@ -18,7 +18,7 @@ set -euo pipefail
 #   BUCKET=clara-scouting-prod ./scripts/gcp/launch_match.sh \
 #     copa_20261010 "gdrive:Volley/20261010_174417.mp4" 300 2100
 #
-#   # Override explícito (ej. calibrado o fallback A/B con --pose rtmlib):
+#   # Override explícito (ej. calibrado con --pose yolo --yolo-half):
 #   BUCKET=clara-scouting-prod ./scripts/gcp/launch_match.sh \
 #     copa_20261010 "gdrive:Volley/20261010_174417.mp4" 300 2100 \
 #     "--mode scouting --pose yolo --yolo-half --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx"

@@ -96,10 +96,10 @@ def test_scouting_without_calibration_runs_full_cv_pass(tmp_path, monkeypatch):
         video_path=video,
         calibration_path=None,
         output_dir=str(out_dir),
-        person_model_path="yolo26x.pt",
+        person_model_path="yolo26x-pose.pt",
         ball_detector="vballnet",
         vballnet_model="VballNet.onnx",
-        pose_mode="rtmlib",
+        pose_mode="yolo",
         track_court=True,
         use_roi=True,
         force=args.force,
@@ -110,9 +110,9 @@ def test_scouting_without_calibration_runs_full_cv_pass(tmp_path, monkeypatch):
     assert captured["kwargs"]["allow_uncalibrated"] is True
     assert captured["kwargs"]["use_roi"] is False
     assert captured["kwargs"]["track_court"] is False
-    assert captured["kwargs"]["person_model_path"] == "yolo26x.pt"
+    assert captured["kwargs"]["person_model_path"] == "yolo26x-pose.pt"
     assert captured["kwargs"]["ball_detector"] == "vballnet"
-    assert captured["kwargs"]["pose_mode"] == "rtmlib"
+    assert captured["kwargs"]["pose_mode"] == "yolo"
     assert result["calibration_source"] is None
     assert result["force_no_cal"] is True
 
@@ -158,7 +158,7 @@ def test_normal_mode_force_without_calibration_remains_metadata_only(tmp_path, m
 
 def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
     """Ejecuta el src/clara.run() REAL con allow_uncalibrated=True sobre un MP4
-    sintético (YOLO + VballNet + RTMPose simulados) y verifica que no hay ningún
+    sintético (YOLO26x-pose + VballNet simulados) y verifica que no hay ningún
     crash por None en proyección, stitch, Kalman, trayectoria, rallies, pose,
     proveniencia ni _build_scouting_report."""
     import cv2
@@ -181,8 +181,8 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
     writer.release()
 
     # Checkpoints falsos reales en disco para sha256_archivo de run_provenance
-    fake_yolo_pt = tmp_path / "yolo26x.pt"
-    fake_yolo_pt.write_bytes(b"fake-yolo26x-weights")
+    fake_yolo_pt = tmp_path / "yolo26x-pose.pt"
+    fake_yolo_pt.write_bytes(b"fake-yolo26x-pose-weights")
     fake_vball_onnx = tmp_path / "VballNet.onnx"
     fake_vball_onnx.write_bytes(b"fake-vballnet-onnx")
 
@@ -235,15 +235,29 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
             self.conf = _FakeTensor([0.92, 0.88])
             self.id = _FakeTensor([tid_left, 2])
 
+    class _FakeKeypoints:
+        def __init__(self, bboxes):
+            kps = [
+                [[(bb[0] + bb[2]) / 2.0, bb[1] + 10.0 + j * 8.0] for j in range(17)]
+                for bb in bboxes
+            ]
+            self.xy = _FakeTensor(np.asarray(kps, dtype=np.float32))
+            self.conf = _FakeTensor(np.full((len(bboxes), 17), 0.85, dtype=np.float32))
+
+        def __len__(self):
+            return len(self.xy._arr)
+
     class _FakeRes:
         def __init__(self, frame_idx):
             self.boxes = _FakeBoxes(frame_idx)
+            self.keypoints = _FakeKeypoints(self.boxes.xyxy.tolist())
 
     tracker_paths = set()
 
     class _FakeYOLO:
         def __init__(self, weights):
             self.ckpt_path = str(weights)
+            self.task = "pose"
             self._n = 0
 
         def to(self, dev):
@@ -272,39 +286,20 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
                 "peak": 0.9,
             }
 
-    class _FakePoseEstimator:
-        def __init__(self, mode="balanced", device="cpu", backend="onnxruntime"):
-            pass
-
-        def estimate_batch(self, frame, bboxes):
-            out = []
-            for bb in bboxes:
-                cx = (bb[0] + bb[2]) / 2.0
-                kps = [[cx, bb[1] + 10.0 + j * 8.0] for j in range(17)]
-                scs = [0.85] * 17
-                out.append({"keypoints": kps, "scores": scs, "avg_score": 0.85})
-            return out
-
     fake_vb_mod = types.ModuleType("ball_vballnet")
     fake_vb_mod.VballNetPredictor = _FakeVballNet
     monkeypatch.setitem(sys.modules, "ball_vballnet", fake_vb_mod)
 
-    fake_rtmlib_pkg = types.ModuleType("rtmlib")
-    fake_rtmlib_pkg.__version__ = "0.0.13"
-    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtmlib_pkg)
-
-    fake_pose_mod = types.ModuleType("pose_rtmlib")
-    fake_pose_mod.PoseEstimator = _FakePoseEstimator
-    fake_pose_mod.torso_lean_angle = lambda kp, sc: 14.2
-    fake_pose_mod.stance_width = lambda kp, sc: 42.0
-    fake_pose_mod.knee_flexion = lambda kp, sc, side="left": 155.0
-    fake_pose_mod.draw_pose = lambda frame, kp, sc: frame
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", fake_pose_mod)
+    fake_pose_mod = types.ModuleType("pose_utils")
+    fake_pose_mod.torso_lean_angle = lambda kp, sc, **kw: 14.2
+    fake_pose_mod.stance_width = lambda kp, sc, **kw: 42.0
+    fake_pose_mod.knee_flexion = lambda kp, sc, side="left", **kw: 155.0
+    fake_pose_mod.draw_pose = lambda frame, kp, sc, **kw: frame
+    monkeypatch.setitem(sys.modules, "pose_utils", fake_pose_mod)
 
     monkeypatch.setattr(clara, "YOLO", _FakeYOLO)
     monkeypatch.setattr(clara.device_utils, "require_acceleration", lambda *a, **kw: None)
     monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda *a, **kw: "cpu")
-    monkeypatch.setattr(clara.device_utils, "rtmlib_device_backend", lambda *a, **kw: ("cpu", "onnxruntime"))
     monkeypatch.setattr(clara.device_utils, "free_torch_memory", lambda: None)
 
     # 1. Sin allow_uncalibrated sigue abortando duro si falta calibración
@@ -323,7 +318,7 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
         ball_detector="vballnet",
         vballnet_model=str(fake_vball_onnx),
         vballnet_cache=False,
-        pose_mode="rtmlib",
+        pose_mode="yolo",
         track_court=True,   # debe desactivarse limpiamente sin fallar
         birdseye=True,      # debe desactivarse limpiamente sin fallar
         allow_uncalibrated=True,
@@ -333,7 +328,7 @@ def test_clara_run_uncalibrated_end_to_end(tmp_path, monkeypatch):
     assert metrics["court_size_m"] is None
     assert metrics["frame_size_px"] == [640, 360]
     assert metrics["run"]["calibracion"] == {"habilitado": False, "visual_qc": None}
-    assert metrics["run"]["modelos"]["deteccion"]["nombre"] == "yolo26x"
+    assert metrics["run"]["modelos"]["deteccion"]["nombre"] == "yolo26x-pose"
     runtime_cfg = out_dir / "bytetrack_runtime.yaml"
     assert tracker_paths == {str(runtime_cfg)}
     assert yaml.safe_load(runtime_cfg.read_text(encoding="utf-8"))["track_buffer"] == 90

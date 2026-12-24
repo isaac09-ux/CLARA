@@ -187,64 +187,20 @@ class TestOnnxProviders(unittest.TestCase):
                              ["DmlExecutionProvider", "CPUExecutionProvider"])
 
 
-class TestRtmlibBackend(unittest.TestCase):
-    def test_intel_openvino(self):
-        with hardware(torch_mod=_fake_torch(),
-                      ort_providers=["OpenVINOExecutionProvider",
-                                     "CPUExecutionProvider"]):
-            dev, backend = device_utils.rtmlib_device_backend("auto")
-            self.assertEqual((dev, backend), ("cpu", "openvino"))
+class TestNoRtmlibBackend(unittest.TestCase):
+    """rtmlib/RTMPose fue retirado: device_utils solo expone PyTorch + ONNX."""
 
-    def test_cuda(self):
+    def test_rtmlib_helper_and_plan_keys_removed(self):
+        self.assertFalse(hasattr(device_utils, "rtmlib_device_backend"))
         with hardware(torch_mod=_fake_torch(cuda=True),
                       ort_providers=["CUDAExecutionProvider",
                                      "CPUExecutionProvider"]):
-            dev, backend = device_utils.rtmlib_device_backend("auto")
-            self.assertEqual((dev, backend), ("cuda", "onnxruntime"))
-
-    def test_apple_mps(self):
-        with hardware(torch_mod=_fake_torch(mps=True),
-                      ort_providers=["CoreMLExecutionProvider",
-                                     "CPUExecutionProvider"]):
-            dev, backend = device_utils.rtmlib_device_backend("auto")
-            self.assertEqual((dev, backend), ("mps", "onnxruntime"))
-
-    def test_cpu_fallback(self):
-        with hardware(torch_mod="absent", ort_providers="absent"):
-            self.assertEqual(device_utils.rtmlib_device_backend("auto"),
-                             ("cpu", "onnxruntime"))
-
-    def test_rocm_torch_not_routed_to_fake_cuda(self):
-        # ROCm: torch reporta cuda (HIP) pero rtmlib NO puede usar la GPU AMD
-        # (no hay CUDAExecutionProvider) -> 'cpu' honesto, no un 'cuda' falso
-        # que degradaría en silencio. Solo está DML (no lo usa rtmlib).
-        with hardware(torch_mod=_fake_torch(cuda=True),
-                      ort_providers=["DmlExecutionProvider",
-                                     "CPUExecutionProvider"]):
-            with mock.patch.object(device_utils, "_torch_is_rocm",
-                                   lambda: True):
-                self.assertEqual(device_utils.rtmlib_device_backend("auto"),
-                                 ("cpu", "onnxruntime"))
-
-    def test_real_nvidia_cuda_still_routes_to_cuda(self):
-        # Control: CUDA real (no ROCm) sí va a 'cuda' cuando CUDAExecutionProvider está presente.
-        with hardware(torch_mod=_fake_torch(cuda=True),
-                      ort_providers=["CUDAExecutionProvider",
-                                     "CPUExecutionProvider"]):
-            with mock.patch.object(device_utils, "_torch_is_rocm",
-                                   lambda: False):
-                self.assertEqual(device_utils.rtmlib_device_backend("auto"),
-                                 ("cuda", "onnxruntime"))
-
-    def test_torch_cuda_without_cuda_ep_stays_on_cpu(self):
-        # Si torch tiene CUDA pero onnxruntime instalado es CPU-only (sin CUDAExecutionProvider),
-        # rtmlib no debe reportar 'cuda' en falso.
-        with hardware(torch_mod=_fake_torch(cuda=True),
-                      ort_providers=["CPUExecutionProvider"]):
-            with mock.patch.object(device_utils, "_torch_is_rocm",
-                                   lambda: False):
-                self.assertEqual(device_utils.rtmlib_device_backend("auto"),
-                                 ("cpu", "onnxruntime"))
+            plan = device_utils.acceleration_plan("auto")
+            for removed_key in ("rtmlib_device", "rtmlib_backend", "rtmlib_on_gpu"):
+                self.assertNotIn(removed_key, plan)
+            desc = device_utils.describe("auto")
+            self.assertNotIn("RTMPose", desc)
+            self.assertNotIn("rtmlib", desc.lower())
 
 
 _INTEL_GPU = {"vendor": "intel", "name": "Intel iGPU", "kind": "igpu"}

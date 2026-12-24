@@ -22,7 +22,7 @@ Fusión v0.8 (ROI de jugadoras + parche del balón + reconstrucción):
 Cambios v0.5.1 → v0.6:
   - INTEGRACIÓN: VballNet (TrackNetV4) como detector de balón opcional
     Motion-based, ~70% recall sin entrenamiento en gyms nuevos
-  - INTEGRACIÓN: rtmlib (RTMPose) para keypoints de jugadoras
+  - INTEGRACIÓN: single-pass YOLO26x-pose para keypoints COCO-17 de jugadoras
     17 puntos COCO, análisis biomecánico básico
   - Mantiene compatibilidad con clara_balon_v1.pt (YOLO custom)
 
@@ -32,10 +32,9 @@ Selectores de detector de balón:
   --ball-detector rfdetr     (requiere --ball-model .pth de una clase de balón)
 
 Selectores de pose:
-  --pose none      (default — solo bounding boxes)
-  --pose rtmlib    (RTMPose ONNX en segunda pasada, 17 pts COCO)
-  --pose yolo      (YOLO-pose single-pass en la misma pasada CUDA, 17 pts COCO)
-  --pose rfdetr    (RF-DETR Keypoint Preview en PyTorch, 17 pts COCO)
+  --pose yolo      (YOLO26x-pose single-pass GPU + CPU post-processing, 17 pts COCO)
+  --pose rfdetr    (opt-in RF-DETR Keypoint Preview en PyTorch FP32, 17 pts COCO)
+  --pose none      (solo bounding boxes)
 """
 import cv2
 import numpy as np
@@ -668,7 +667,7 @@ def classify_detection(bbox, frame_h, frame_w, court_horizon_y=None,
                        edge_min_aspect_ratio=1.35, fg_filter=True):
     """Filtro pre-homografía (funciona calibrado Y sin calibración): descarta
     oclusores en primer plano (espectadores frente al tripié, niños en el borde
-    inferior, gente cruzando frente al lente) ANTES de correr RTMPose/tracking.
+    inferior, gente cruzando frente al lente) ANTES del tracking/pose en CPU.
 
     Reglas para personas (`not is_ball` y `fg_filter=True`):
       a) Oversized foreground passerby: altura > 55% del frame o ancho > 28%
@@ -2731,21 +2730,30 @@ def _load_person_model_with_optional_trt(
 
 
 def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
-                           t_rtmpose_s, t_post_s, yolo_calls=0,
-                           vball_calls=0, rtmpose_calls=0,
+                           t_post_s, yolo_calls=0,
+                           vball_calls=0,
+                           t_pose_cpu_s=0.0,
                            t_id_harvest_s=0.0,
                            loop_wall_s=None,
                            vballnet_counters=None,
                            track_stage="yolo_track",
                            rf_ball_timing=None,
                            ball_yolo_timing=None):
-    """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame)."""
+    """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame).
+
+    Reparto GPU/CPU para esqueletos y jugadoras (`--pose yolo`):
+      - `yolo_track`: forward pass único en GPU (`yolo26x-pose`, TensorRT FP16 / half)
+        + asociación del tracker en el hilo de inferencia.
+      - `pose_cpu`: desempacado y normalización de keypoints COCO-17 en CPU fuera del
+        hot path de GPU.
+      - `id_harvest`: cosecha CPU de recortes de torso guiada por pose (cero GPU).
+    """
     denom = max(1, int(frames_read))
     stages_ms = {
         "decode": float(t_decode_s) * 1000.0,
         track_stage: float(t_yolo_s) * 1000.0,
+        "pose_cpu": float(t_pose_cpu_s) * 1000.0,
         "vballnet": float(t_vball_s) * 1000.0,
-        "rtmpose": float(t_rtmpose_s) * 1000.0,
         "id_harvest": float(t_id_harvest_s) * 1000.0,
         "post_loop": float(t_post_s) * 1000.0,
     }
@@ -2758,7 +2766,6 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
         "calls": {
             track_stage: int(yolo_calls),
             "vballnet": int(vball_calls),
-            "rtmpose": int(rtmpose_calls),
         },
     }
     if rf_ball_timing is not None:
@@ -2785,7 +2792,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_threshold=0.5,
         vballnet_cache=True,
         pose_mode="none",
-        pose_quality="balanced",
         pose_stride=1,
         court_model=None,
         court_seg_model=None,
@@ -2844,9 +2850,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         raise ValueError("yolo_group_size debe estar entre 1 y 16")
     if yolo_group_size > 1 and pose_mode != "yolo":
         raise ValueError("--yolo-group-size > 1 requiere --pose yolo")
-    if pose_mode not in ("none", "rtmlib", "yolo", "rfdetr"):
+    if pose_mode not in ("none", "yolo", "rfdetr"):
         raise ValueError(
-            f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo', 'rfdetr')"
+            f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'yolo', 'rfdetr')"
         )
     if pose_mode == "rfdetr" or ball_detector == "rfdetr":
         from rfdetr_backend import validate_options
@@ -3074,11 +3080,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             f" ({_person_model_label}, pose_stride={pose_stride})"
             if pose_stride > 1 else f" ({_person_model_label})"
         )
-    elif pose_mode != "none":
-        _pose_banner += (
-            f" ({pose_quality}, pose_stride={pose_stride})"
-            if pose_stride > 1 else f" ({pose_quality})"
-        )
     print(f"│ Pose:  {_pose_banner}")
     print(f"│ Stride: {stride}")
     print("└──────────────────────────────────────────\n")
@@ -3142,21 +3143,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _fp16_note = (
             "(single-pass YOLO-pose FP16; VballNet permanece en FP32)"
             if pose_mode == "yolo"
-            else "(VballNet y RTMPose permanecen en FP32)"
+            else "(VballNet permanece en FP32)"
         )
         print(f"[YOLO] FP16 habilitado (--yolo-half) en {yolo_device} {_fp16_note}")
 
-    pose_estimator = None
-    if pose_mode == "rtmlib":
-        try:
-            from pose_rtmlib import PoseEstimator
-            pose_dev, pose_backend = device_utils.rtmlib_device_backend()
-            pose_estimator = PoseEstimator(mode=pose_quality,
-                                           device=pose_dev, backend=pose_backend)
-        except ImportError:
-            print("⚠ rtmlib no disponible. pip install rtmlib")
-            pose_mode = "none"
-    pose_enabled = (pose_mode in ("yolo", "rfdetr") or pose_estimator is not None)
+    pose_enabled = (pose_mode in ("yolo", "rfdetr"))
 
     # Embeddings de apariencia (ViT) para re-ID/cosido y equipo. Pesado en CPU:
     # se acota a VIT_MAX_OBS muestras por track (suficiente para la mediana).
@@ -3488,25 +3479,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             registro.modelo("ball", habilitado=False)
 
-        if pose_estimator is not None:
-            import rtmlib
-            # rtmlib no expone __version__ como atributo del módulo; la
-            # versión instalada vive en la metadata de la distribución.
-            _rtm_v = getattr(rtmlib, "__version__", None)
-            if _rtm_v is None:
-                try:
-                    import importlib.metadata
-                    _rtm_v = importlib.metadata.version("rtmlib")
-                except importlib.metadata.PackageNotFoundError:
-                    _rtm_v = None
-            if _rtm_v is None:
-                raise RunProvenanceError(
-                    "[run] rtmlib sin versión (ni __version__ ni metadata) "
-                    "— pose sin identidad estable, no se acepta")
-            registro.modelo("pose", nombre="RTMPose (rtmlib)",
-                            version=_rtm_v, mode=pose_quality,
-                            stride=(pose_stride if pose_stride > 1 else None))
-        elif rf_pose:
+        if rf_pose:
             registro.modelo("pose", **rf_identity, stride=pose_stride, schema="COCO-17")
         elif pose_mode == "yolo":
             registro.modelo("pose", nombre=f"YOLO-pose ({_yolo_name})",
@@ -3579,7 +3552,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t_decode_s = 0.0
     _t_yolo_s = 0.0
     _t_vball_s = 0.0
-    _t_rtmpose_s = 0.0
+    _t_pose_cpu_s = 0.0
     _t_id_harvest_s = 0.0
     _t_ball_yolo_s = 0.0
     _frames_read = 0
@@ -3588,7 +3561,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _rf_ball_calls = 0
     _yolo_calls = 0
     _vball_calls = 0
-    _rtmpose_calls = 0
     _ball_yolo_calls = 0
     _ball_yolo_candidates = 0
     _ball_yolo_accepted_candidates = 0
@@ -3731,7 +3703,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _eta_s = int((total_frames - _done) / max(_fps_ef, 1e-6))
             _live_timing = _format_timing_summary(
                 _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
-                _t_rtmpose_s, 0.0, _yolo_calls, _vball_calls, _rtmpose_calls,
+                0.0, _yolo_calls, _vball_calls,
+                t_pose_cpu_s=_t_pose_cpu_s,
                 t_id_harvest_s=_t_id_harvest_s,
                 track_stage=_track_stage,
                 rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if rf_ball is not None else None,
@@ -3934,13 +3907,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
                     projected = pool.project_fast(H, pts_to_project)
 
-                # Pose de una pasada (YOLO o RF-DETR): convertir tensores UNA sola vez por frame
-                # e indexar con el índice crudo `i` de `r.boxes` al pasar filtros.
-                yolo_kp_xy, yolo_kp_conf = (
-                    _extract_frame_yolo_keypoints(r)
-                    if (pose_mode in ("yolo", "rfdetr") and samples_processed % pose_stride == 0)
-                    else (None, None)
-                )
+                # Pose de una pasada (YOLO26x-pose GPU o RF-DETR): desempacado CPU
+                # UNA sola vez por frame e indexado con el índice crudo `i` de `r.boxes`.
+                if pose_mode in ("yolo", "rfdetr") and samples_processed % pose_stride == 0:
+                    _t0_pose_cpu = time.perf_counter()
+                    yolo_kp_xy, yolo_kp_conf = _extract_frame_yolo_keypoints(r)
+                    _t_pose_cpu_s += time.perf_counter() - _t0_pose_cpu
+                else:
+                    yolo_kp_xy, yolo_kp_conf = (None, None)
 
                 for i, (c, box, conf, tid) in enumerate(zip(cls, xyxy, confs, ids)):
                     x1, y1, x2, y2 = box
@@ -3983,9 +3957,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "bbox": [float(x1), float(y1), float(x2), float(y2)],
                         }
                         if yolo_kp_xy is not None:
+                            _t0_pose_entry = time.perf_counter()
                             _pose_entry = _build_yolo_pose_entry(
                                 yolo_kp_xy, yolo_kp_conf, i
                             )
+                            _t_pose_cpu_s += time.perf_counter() - _t0_pose_entry
                             if _pose_entry is not None:
                                 sample["pose"] = _pose_entry
                         if dive:
@@ -3993,11 +3969,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             sample["_dive_anchor"] = prev.get("_dive_anchor", prev["frame"])
                             dive_boxes += 1
                         raw_tracks[tid].append(sample)
-                        # OJO: el identificador de jersey TAMBIÉN consume esta
-                        # lista. Condicionarla solo a pose/ViT hacía que
-                        # --identify sin --pose diera 0 dorsales EN SILENCIO
-                        # (bug histórico, cazado 2026-07-06 con el embudo).
-                        if pose_estimator or vit_embedder or identifier:
+                        # OJO: el identificador de jersey y CrossingGuard consumen esta
+                        # lista. Condicionarla solo a ViT haría que --identify sin --vit
+                        # diera 0 dorsales en silencio.
+                        if vit_embedder or identifier:
                             valid_persons.append((tid, sample,
                                                   [float(x1), float(y1),
                                                    float(x2), float(y2)]))
@@ -4020,28 +3995,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "court_x": court_x, "court_y": court_y,
                             "conf": conf,
                         })
-
-                if (pose_estimator and valid_persons
-                        and samples_processed % pose_stride == 0):
-                    bboxes = [vp[2] for vp in valid_persons]
-                    _t0_pose = time.perf_counter()
-                    try:
-                        pose_results = pose_estimator.estimate_batch(
-                            frame_img, bboxes)
-                        for (tid, sample, _), pose_data in zip(
-                                valid_persons, pose_results):
-                            if pose_data["avg_score"] >= 0.3:
-                                sample["pose"] = {
-                                    "kp": pose_data["keypoints"],
-                                    "sc": pose_data["scores"],
-                                    "avg": pose_data["avg_score"],
-                                }
-                    except Exception as e:
-                        if samples_processed % 50 == 0:
-                            print(f"⚠ Pose error frame {actual_frame}: {e}")
-                    finally:
-                        _t_rtmpose_s += time.perf_counter() - _t0_pose
-                        _rtmpose_calls += 1
 
                 # ─── Embeddings de apariencia (ViT) ───
                 if vit_embedder and valid_persons:
@@ -4791,7 +4744,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     pose_stats = {}
     if pose_enabled:
         try:
-            from pose_rtmlib import torso_lean_angle, stance_width, knee_flexion
+            from pose_utils import torso_lean_angle, stance_width, knee_flexion
             for tid, samples in filtered.items():
                 stats = _compute_pose_stats(
                     samples, torso_lean_angle, stance_width, knee_flexion,
@@ -4927,7 +4880,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "yolo_half": _eff_yolo_half,
         "yolo_trt": _eff_yolo_trt,
         "pose_mode": pose_mode,
-        "pose_quality": (pose_quality if pose_estimator else None),
         "identify": bool(identifier),
         "id_model": (identifier.model if identifier else None),
         "id_engine": (identifier.model if identifier else None),
@@ -5206,9 +5158,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     def _write_scouting_json():
         metrics["timing"] = _format_timing_summary(
-            _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
+            _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
             time.perf_counter() - _t0_post,
-            _yolo_calls, _vball_calls, _rtmpose_calls,
+            _yolo_calls, _vball_calls,
+            t_pose_cpu_s=_t_pose_cpu_s,
             t_id_harvest_s=_t_id_harvest_s,
             track_stage=_track_stage,
             rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if rf_ball is not None else None,
@@ -5274,9 +5227,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Actualizar post_loop final (incluye birdseye/annotate si corrieron)
     metrics["timing"] = _format_timing_summary(
-        _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s, _t_rtmpose_s,
+        _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
         time.perf_counter() - _t0_post,
-        _yolo_calls, _vball_calls, _rtmpose_calls,
+        _yolo_calls, _vball_calls,
+        t_pose_cpu_s=_t_pose_cpu_s,
         t_id_harvest_s=_t_id_harvest_s,
         track_stage=_track_stage,
         rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if rf_ball is not None else None,
@@ -5373,9 +5327,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _ball_timing_label = f"rfdetr_ball={_mpf['rfdetr_ball']:.2f} · " if rf_ball is not None else ""
     print(f"│ Timing (ms/f): decode={_mpf['decode']:.2f} · "
           f"{_track_stage}={_mpf[_track_stage]:.2f} · "
+          f"pose_cpu={_mpf['pose_cpu']:.2f} · "
           f"{_ball_timing_label}"
           f"vballnet={_mpf['vballnet']:.2f} · "
-          f"rtmpose={_mpf['rtmpose']:.2f} · "
           f"id_harvest={_mpf['id_harvest']:.2f} · "
           f"post_loop={_mpf['post_loop']:.2f}")
     print("│")
@@ -7093,7 +7047,7 @@ def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
 def save_pose_sample(video_path, filtered_tracks, path):
     """Render frame with skeletons of detected players."""
     try:
-        from pose_rtmlib import draw_pose
+        from pose_utils import draw_pose
     except ImportError:
         return
 
@@ -7260,18 +7214,12 @@ if __name__ == "__main__":
     p.add_argument("--no-vballnet-cache", action="store_true",
                    help="No cachear ni leer la pasada de VballNet "
                         "(siempre recomputa). Por defecto cachea junto al video.")
-    p.add_argument("--pose", choices=["none", "rtmlib", "yolo", "rfdetr"], default="none",
-                   help="Keypoints por jugadora: rfdetr (Keypoint Preview, --imgsz 576 u 888), yolo (single-pass YOLO-pose COCO-17, "
-                        "recomendado en GPU), rtmlib (RTMPose 17 pts COCO, fallback A/B) "
-                        "o none (default, solo bounding boxes)")
-    p.add_argument("--pose-mode",
-                   choices=["lightweight", "balanced", "performance"],
-                   default="balanced",
-                   help="Calidad del modelo RTMPose (solo --pose rtmlib): "
-                        "lightweight (rtmpose-s), balanced (rtmpose-m 256x192, default) "
-                        "o performance (rtmpose-x 384x288, máxima precisión en GPU)")
+    p.add_argument("--pose", choices=["none", "yolo", "rfdetr"], default="none",
+                   help="Keypoints por jugadora: yolo (single-pass yolo26x-pose COCO-17 en GPU + "
+                        "post-procesado CPU, recomendado), rfdetr (opt-in Keypoint Preview, "
+                        "--imgsz 576 u 888) o none (solo bounding boxes)")
     p.add_argument("--pose-stride", type=int, default=1,
-                   help="Extrae pose 1 de cada N muestras procesadas "
+                   help="Desempaca y guarda keypoints en CPU 1 de cada N muestras procesadas "
                         "(default 1 = todas). Mantiene YOLO tracking y VballNet "
                         "a tasa completa.")
     p.add_argument("--identify", action="store_true",
@@ -7367,7 +7315,7 @@ if __name__ == "__main__":
     half_grp.add_argument("--yolo-half", dest="yolo_half", action="store_true",
                           default=None,
                           help="Ejecuta YOLO en FP16 (Tensor Cores) solo cuando corre en CUDA. "
-                               "VballNet y RTMPose permanecen en FP32.")
+                               "VballNet permanece en FP32.")
     half_grp.add_argument("--no-yolo-half", dest="yolo_half", action="store_false",
                           help="Desactiva FP16 en YOLO (fuerza FP32 incluso en CUDA).")
     trt_grp = p.add_mutually_exclusive_group()
@@ -7474,7 +7422,6 @@ if __name__ == "__main__":
             vballnet_cache=not a.no_vballnet_cache,
             vballnet_pred_step=a.vballnet_pred_step,
             pose_mode=a.pose,
-            pose_quality=a.pose_mode,
             pose_stride=a.pose_stride,
             court_model=a.court_model,
             court_seg_model=a.court_seg_model,

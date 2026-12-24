@@ -979,8 +979,8 @@ def test_clara_run_end_to_end_wires_helium_post_stitch_and_saves_crops(tmp_path,
     assert metrics["timing"]["calls"] == {
         "yolo_track": n_frames,
         "vballnet": n_frames,
-        "rtmpose": 0,
     }
+    assert "rtmpose" not in metrics["timing"]["ms_per_frame"]
     saved_prog = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
     assert saved_prog["timing_ms_per_frame"]["id_harvest"] >= 0.0
 
@@ -1779,21 +1779,28 @@ def test_clara_short_track_and_id_harvest_timing_enabled_and_disabled(tmp_path, 
 
     # Direct unit test of _format_timing_summary() schema & denominator.
     t_enabled = clara._format_timing_summary(
-        30, 0.03, 0.30, 0.15, 0.06, 0.60,
-        yolo_calls=30, vball_calls=30, rtmpose_calls=0,
+        30, 0.03, 0.30, 0.15, 0.60,
+        yolo_calls=30, vball_calls=30,
+        t_pose_cpu_s=0.06,
         t_id_harvest_s=0.15,
     )
     assert t_enabled["frames"] == 30
     assert t_enabled["ms_per_frame"]["id_harvest"] == 5.0
     assert t_enabled["total_ms"]["id_harvest"] == 150.0
-    assert t_enabled["calls"] == {"yolo_track": 30, "vballnet": 30, "rtmpose": 0}
+    assert t_enabled["ms_per_frame"]["pose_cpu"] == 2.0
+    assert t_enabled["total_ms"]["pose_cpu"] == 60.0
+    assert t_enabled["calls"] == {"yolo_track": 30, "vballnet": 30}
+    assert "rtmpose" not in t_enabled["calls"]
+    assert "rtmpose" not in t_enabled["ms_per_frame"]
+    assert "rtmpose" not in t_enabled["total_ms"]
 
     t_default = clara._format_timing_summary(
-        10, 0.01, 0.10, 0.05, 0.0, 0.20,
-        yolo_calls=10, vball_calls=10, rtmpose_calls=0,
+        10, 0.01, 0.10, 0.05, 0.20,
+        yolo_calls=10, vball_calls=10,
     )
     assert t_default["ms_per_frame"]["id_harvest"] == 0.0
     assert t_default["total_ms"]["id_harvest"] == 0.0
+    assert t_default["ms_per_frame"]["pose_cpu"] == 0.0
 
     # Short 15-frame 30 fps video (gap=12 -> harvests frames 0 and 12 = 2 crops).
     n_frames = 15
@@ -1927,7 +1934,8 @@ def test_clara_short_track_and_id_harvest_timing_enabled_and_disabled(tmp_path, 
     for snap in timing_snapshots:
         assert "id_harvest" in snap["ms_per_frame"]
         assert "id_harvest" in snap["total_ms"]
-        assert set(snap["calls"].keys()) == {"yolo_track", "vballnet", "rtmpose"}
+        assert set(snap["calls"].keys()) == {"yolo_track", "vballnet"}
+        assert "rtmpose" not in snap["ms_per_frame"]
     saved_on = json.loads((out_on / "scouting_data.json").read_text(encoding="utf-8"))
     prog_on = json.loads((out_on / "progress.json").read_text(encoding="utf-8"))
     assert saved_on["timing"]["frames"] == n_frames

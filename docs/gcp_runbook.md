@@ -114,7 +114,7 @@ gcloud storage cp \
   "gs://${BUCKET}/modelos/"
 ```
 
-Si usas `rtmlib` offline o `panns_inference`, sube también `rtmpose-m_body7.zip` a `gs://${BUCKET}/modelos/` y el caché de PANNs a `gs://${BUCKET}/modelos/panns_data/`. Si ya tienes un `cal.json` de MIRA, súbelo a `gs://${BUCKET}/modelos/cal_<partido>.json` y pásalo en `EXTRA_ARGS`.
+Si usas `panns_inference`, sube el caché de PANNs a `gs://${BUCKET}/modelos/panns_data/`. Si ya tienes un `cal.json` de MIRA, súbelo a `gs://${BUCKET}/modelos/cal_<partido>.json` y pásalo en `EXTRA_ARGS`.
 
 ---
 
@@ -131,7 +131,7 @@ export SERVICE_ACCOUNT="clara-runner@${PROJECT_ID}.iam.gserviceaccount.com"
   "gdrive:Volley/20261010_174417.mp4" \
   300 \
   2100 \
-  "--calibration /mnt/scratch/modelos/cal_copa.json --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx --pose rtmlib --track-court"
+  "--calibration /mnt/scratch/modelos/cal_copa.json --ball-detector vballnet --vballnet-model /mnt/scratch/modelos/VballNetV1_seq9_grayscale_148_h288_w512.onnx --pose yolo --yolo-half --track-court"
 ```
 
 ### Caso B — Modo scouting rival sin calibración previa

@@ -37,9 +37,8 @@ ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /app
 
 COPY requirements-gcp.txt /app/requirements-gcp.txt
-# rtmlib declara `onnxruntime` (CPU) como dependencia y pisa a onnxruntime-gpu en
-# el mismo site-packages/onnxruntime/. Se desinstala el CPU y se reinstala GPU
-# sin deps, y luego verificamos en build-time (sin GPU de host en Cloud Build)
+# Asegurar que ningún paquete transitivo instale `onnxruntime` (CPU) sobre
+# `onnxruntime-gpu` en site-packages/onnxruntime/, y verificar en build-time
 # que CUDAExecutionProvider existe y las libs CUDA/cuDNN del contenedor resuelven.
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r /app/requirements-gcp.txt \

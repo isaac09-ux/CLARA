@@ -153,21 +153,22 @@ def test_cli_accepts_pose_yolo_and_person_model_default_is_none(tmp_path):
     assert args.pose == "yolo"
     assert args.person_model is None
 
-    # --pose rtmlib sigue intacto como fallback A/B
-    args_rtm = parser.parse_args([str(video), "--mode", "scouting", "--pose", "rtmlib"])
-    assert args_rtm.pose == "rtmlib"
-    assert args_rtm.person_model is None
-
-    with pytest.raises(SystemExit):
-        parser.parse_args([str(video), "--pose", "invalid_backend"])
+    # --pose rtmlib / rtmpose y --pose-mode fueron retirados del CLI
+    for bad_args in (
+        [str(video), "--mode", "scouting", "--pose", "rtmlib"],
+        [str(video), "--mode", "scouting", "--pose", "rtmpose"],
+        [str(video), "--mode", "scouting", "--pose-mode", "balanced"],
+        [str(video), "--pose", "invalid_backend"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad_args)
 
 
 def test_resolve_person_model_and_pose_task_validation(tmp_path, monkeypatch):
     clara = _import_clara_safe(monkeypatch)
 
-    # Sin override y sin env: --pose yolo -> yolo26x-pose.pt; rtmlib/none -> yolo26m.pt
+    # Sin override y sin env: --pose yolo -> yolo26x-pose.pt; none -> yolo26m.pt
     assert clara._resolve_person_model(None, "yolo", env={}, root_dir=tmp_path) == "yolo26x-pose.pt"
-    assert clara._resolve_person_model(None, "rtmlib", env={}, root_dir=tmp_path) == "yolo26m.pt"
     assert clara._resolve_person_model(None, "none", env={}, root_dir=tmp_path) == "yolo26m.pt"
 
     # Si CLARA_YOLO_MODEL es un detector no-pose, --pose yolo igual auto-defaultea a yolo26x-pose.pt
@@ -345,11 +346,9 @@ def test_pose_yolo_end_to_end_index_alignment_schema_analytics_and_provenance(tm
     clara = _import_clara_safe(monkeypatch)
 
     # Bloquear el paquete rtmlib para demostrar que --pose yolo tiene CERO
-    # dependencia de rtmlib / PoseEstimator / sesión ORT extra, incluso al
-    # calcular pose_stats y dibujar pose_sample.png.
+    # dependencia de rtmlib / sesión ORT extra, incluso al calcular pose_stats
+    # y dibujar pose_sample.png vía pose_utils.
     monkeypatch.setitem(sys.modules, "rtmlib", None)
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", None)
-    sys.modules.pop("pose_rtmlib", None)
 
     # Video sintético 1920x1080 (6 frames) + cal.json calibrado
     video = tmp_path / "match.mp4"
@@ -466,10 +465,6 @@ def test_pose_yolo_end_to_end_index_alignment_schema_analytics_and_provenance(tm
     monkeypatch.setattr(clara.device_utils, "describe", lambda: "NVIDIA L4 CUDA")
     monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda: "cuda")
     monkeypatch.setattr(clara.device_utils, "free_torch_memory", lambda: None)
-    monkeypatch.setattr(
-        clara.device_utils, "rtmlib_device_backend",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("rtmlib no debe inicializarse con --pose yolo")),
-    )
 
     out_dir = tmp_path / "out_yolo_pose"
     buf = io.StringIO()
@@ -513,7 +508,7 @@ def test_pose_yolo_end_to_end_index_alignment_schema_analytics_and_provenance(tm
     assert s40["avg"] == pytest.approx(0.88, abs=1e-5)
     assert s50["avg"] == pytest.approx(0.94, abs=1e-5)
 
-    # 5. pose_stats calculado con las fórmulas reales de pose_rtmlib (sin paquete rtmlib!)
+    # 5. pose_stats calculado con las fórmulas reales de pose_utils (sin rtmlib!)
     assert metrics["pose_stats"][40]["samples_with_pose"] == 6
     assert metrics["pose_stats"][40]["torso_lean_deg_avg"] == pytest.approx(10.0, abs=0.2)
     assert metrics["pose_stats"][40]["stance_width_px_avg"] == pytest.approx(30.0, abs=0.2)
@@ -532,19 +527,28 @@ def test_pose_yolo_end_to_end_index_alignment_schema_analytics_and_provenance(tm
     assert int(np.abs(pose_img.astype(int) - 24).sum()) > 10_000
     assert clara._format_topdown_pose_label(metrics) == "yolo (yolo26x-pose)"
     assert clara._format_topdown_pose_label({"pose_mode": "yolo"}) == "yolo"
-    assert clara._format_topdown_pose_label({"pose_mode": "rtmlib"}) == "rtmlib"
     assert clara._format_topdown_pose_label({"pose_mode": "none"}) == "none"
 
-    # 7. Banners, scouting_data.json, timing (rtmpose=0) y run_provenance
+    # 7. Banners, scouting_data.json, progress.json, timing (sin rtmpose, con pose_cpu) y run_provenance
     assert "│ Pose:  yolo (yolo26x-pose)" in stdout_text
     assert "│ Pose: 2 tracks con keypoints (yolo26x-pose)" in stdout_text
+    assert "rtmpose" not in stdout_text.lower()
+    assert "pose_cpu=" in stdout_text
 
     saved = json.loads((out_dir / "scouting_data.json").read_text(encoding="utf-8"))
+    saved_prog = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
     assert saved["pose_mode"] == "yolo"
     assert saved["pose_model"] == "yolo26x-pose"
-    assert saved["pose_quality"] is None
-    assert saved["timing"]["calls"] == {"yolo_track": 6, "vballnet": 6, "rtmpose": 0}
-    assert saved["timing"]["ms_per_frame"]["rtmpose"] == 0.0
+    assert "pose_quality" not in saved
+    assert saved["timing"]["calls"] == {"yolo_track": 6, "vballnet": 6}
+    assert "rtmpose" not in saved["timing"]["calls"]
+    assert "rtmpose" not in saved["timing"]["ms_per_frame"]
+    assert "rtmpose" not in saved["timing"]["total_ms"]
+    assert "rtmpose" not in saved_prog["timing_ms_per_frame"]
+    assert "rtmpose" not in saved_prog["timing"]["calls"]
+    assert saved["timing"]["ms_per_frame"]["pose_cpu"] >= 0.0
+    assert saved["timing"]["total_ms"]["pose_cpu"] >= 0.0
+    assert saved_prog["timing_ms_per_frame"]["pose_cpu"] >= 0.0
     assert saved["run_signature"]["params"]["pose_mode"] == "yolo"
     assert saved["run_signature"]["models"]["pose_yolo"]["path"] == "yolo26x-pose.pt"
 
@@ -584,8 +588,6 @@ def test_pose_yolo_handles_none_empty_and_missing_conf_keypoints_in_loop(tmp_pat
     """En el loop de frames, r.keypoints=None, vacío y conf=None no rompen el pipeline."""
     clara = _import_clara_safe(monkeypatch)
     monkeypatch.setitem(sys.modules, "rtmlib", None)
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", None)
-    sys.modules.pop("pose_rtmlib", None)
 
     video = tmp_path / "edge.mp4"
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (640, 360))
@@ -741,16 +743,16 @@ def test_pose_yolo_allows_separate_ball_model_and_lucia_forwarding(tmp_path, mon
     assert m["pose_mode"] == "yolo"
     assert m["ball_detector"] == "yolo"
 
-    # 3. Paridad exacta de esquema COCO-17 entre YOLO-pose y RTMPose + signature_params
+    # 3. Paridad exacta de esquema COCO-17 + signature_params
     kp = _make_coco17_skeleton(300.0, 200.0, lean_deg=12.0, stance_px=40.0)
     sc = np.full((17,), 0.85, dtype=np.float32)
     yolo_pose = clara._build_yolo_pose_entry(kp[None, :, :], sc[None, :], 0)
-    rtm_like = {
+    expected_pose = {
         "kp": kp.tolist(),
         "sc": sc.tolist(),
         "avg": float(sc.mean()),
     }
-    assert yolo_pose == rtm_like
+    assert yolo_pose == expected_pose
     assert isinstance(yolo_pose["avg"], float)
     assert all(isinstance(v, float) for v in yolo_pose["sc"])
     assert all(isinstance(c, float) for pt in yolo_pose["kp"] for c in pt)
@@ -758,8 +760,49 @@ def test_pose_yolo_allows_separate_ball_model_and_lucia_forwarding(tmp_path, mon
     base = dict(ball_detector="vballnet", vballnet_threshold=0.5, stride=5,
                 vballnet_stride=1, ball_conf=0.10, person_conf=0.4)
     assert "pose_mode" not in clara.signature_params(**base, pose_mode="none")
-    assert "pose_mode" not in clara.signature_params(**base, pose_mode="rtmlib")
     assert clara.signature_params(**base, pose_mode="yolo")["pose_mode"] == "yolo"
+
+
+def test_rtmlib_rtmpose_rejected_across_cli_parsers_run_and_timing(tmp_path, monkeypatch):
+    """Regresión: rtmlib/rtmpose está eliminado de CLIs, clara.run, device_utils y timing."""
+    import subprocess
+    clara = _import_clara_safe(monkeypatch)
+
+    # 1. Módulo legacy pose_rtmlib eliminado del repositorio
+    assert not (ROOT / "src" / "pose_rtmlib.py").exists()
+    assert (ROOT / "src" / "pose_utils.py").exists()
+
+    # 2. lucia_pipeline CLI rechaza --pose rtmlib / --pose rtmpose / --pose-mode
+    lp_parser = lucia_pipeline._build_argparser()
+    for bad in (["clip.mp4", "--pose", "rtmlib"],
+                ["clip.mp4", "--pose", "rtmpose"],
+                ["clip.mp4", "--pose-mode", "balanced"]):
+        with pytest.raises(SystemExit):
+            lp_parser.parse_args(bad)
+
+    # 3. src/clara.py CLI rechaza --pose rtmlib / --pose rtmpose / --pose-mode
+    for bad in (["--pose", "rtmlib"], ["--pose", "rtmpose"], ["--pose-mode", "balanced"]):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "src" / "clara.py"), "clip.mp4", *bad],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 2
+        assert "invalid choice" in proc.stderr or "unrecognized arguments" in proc.stderr
+
+    # 4. clara.run() e ingest_match() rechazan pose_mode='rtmlib' con ValueError
+    with pytest.raises(ValueError, match="pose_mode"):
+        clara.run("missing.mp4", None, output_dir=str(tmp_path / "out_rtm"), pose_mode="rtmlib")
+
+    # 5. _format_timing_summary() nunca emite 'rtmpose' y expone 'pose_cpu'
+    summary = clara._format_timing_summary(
+        10, 0.01, 0.12, 0.04, 0.02,
+        yolo_calls=10, vball_calls=10, t_pose_cpu_s=0.005, t_id_harvest_s=0.002,
+    )
+    for bucket in ("ms_per_frame", "total_ms", "calls"):
+        assert "rtmpose" not in summary[bucket]
+    assert summary["ms_per_frame"]["pose_cpu"] == 0.5
+    assert summary["total_ms"]["pose_cpu"] == 5.0
+    assert summary["calls"] == {"yolo_track": 10, "vballnet": 10}
 
 
 # ── 5. Dockerfile.base/gcp & startup_clara.sh pre-cache checks ───────────────

@@ -5,7 +5,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -61,7 +60,7 @@ def test_classify_detection_blocks_foreground_occluders_and_keeps_players(monkey
 
 
 def test_foreground_occluder_blocked_before_pose_in_clara_run(tmp_path, monkeypatch):
-    """Un espectador en borde inferior se rechaza ANTES de llamar RTMPose y nunca entra a tracks."""
+    """Un espectador en borde inferior se rechaza ANTES de armar pose/tracks y nunca entra a tracks."""
     clara = _import_clara_safe(monkeypatch)
     if "ultralytics" not in sys.modules:
         fake_u = types.ModuleType("ultralytics")
@@ -74,13 +73,15 @@ def test_foreground_occluder_blocked_before_pose_in_clara_run(tmp_path, monkeypa
         w.write(np.full((1080, 1920, 3), 200, dtype=np.uint8))
     w.release()
 
-    fake_pt = tmp_path / "yolo26x.pt"
+    fake_pt = tmp_path / "yolo26x-pose.pt"
     fake_pt.write_bytes(b"weights")
+    fake_vb = tmp_path / "VballNet.onnx"
+    fake_vb.write_bytes(b"vball")
 
     class _T:
         def __init__(self, a):
             self._a = np.asarray(a)
-        def int(self): return _T(self._a.astype(np.int64))
+        def int(self): return _T(self._a.astype(int))
         def cpu(self): return self
         def tolist(self): return self._a.tolist()
         def numpy(self): return self._a
@@ -92,56 +93,61 @@ def test_foreground_occluder_blocked_before_pose_in_clara_run(tmp_path, monkeypa
         conf = _T([0.95, 0.91])
         id = _T([1, 2])
 
+    class _Keypoints:
+        xy = _T([[[860.0, 980.0]] * 17, [[930.0, 460.0]] * 17])
+        conf = _T([[0.95] * 17, [0.90] * 17])
+        def __len__(self): return 2
+
     class _FakeYOLO:
+        task = "pose"
         def __init__(self, p): self.ckpt_path = str(p)
         def to(self, d): return self
-        def track(self, f, **kw): return [types.SimpleNamespace(boxes=_Boxes())]
+        def track(self, f, **kw): return [types.SimpleNamespace(boxes=_Boxes(), keypoints=_Keypoints())]
 
-    pose_seen_bboxes = []
+    class _FakeVball:
+        def __init__(self, model_path, threshold=0.5): pass
+        def update(self, frame, idx): return None
 
-    class _FakePose:
-        def __init__(self, **kw): pass
-        def estimate_batch(self, frame, bboxes):
-            pose_seen_bboxes.extend(bboxes)
-            return [{"keypoints": [[930.0, 460.0]] * 17, "scores": [0.9] * 17, "avg_score": 0.9}
-                    for _ in bboxes]
+    fake_vb_mod = types.ModuleType("ball_vballnet")
+    fake_vb_mod.VballNetPredictor = _FakeVball
+    monkeypatch.setitem(sys.modules, "ball_vballnet", fake_vb_mod)
 
-    fake_rtm = types.ModuleType("rtmlib")
-    fake_rtm.__version__ = "0.0.15"
-    monkeypatch.setitem(sys.modules, "rtmlib", fake_rtm)
-    fake_pr = types.ModuleType("pose_rtmlib")
-    fake_pr.PoseEstimator = _FakePose
-    fake_pr.torso_lean_angle = lambda kp, sc, min_score=0.5: -15.0
+    pose_seen_kps = []
+    fake_pr = types.ModuleType("pose_utils")
+    def _rec_lean(kp, sc, min_score=0.5):
+        pose_seen_kps.append(kp[0][1])
+        return -15.0
+    fake_pr.torso_lean_angle = _rec_lean
     fake_pr.stance_width = lambda kp, sc, min_score=0.5: 35.0
     fake_pr.knee_flexion = lambda kp, sc, side="left", min_score=0.5: 150.0
     fake_pr.draw_pose = lambda frame, kp, sc, **kw: frame
-    monkeypatch.setitem(sys.modules, "pose_rtmlib", fake_pr)
+    monkeypatch.setitem(sys.modules, "pose_utils", fake_pr)
 
     monkeypatch.setattr(clara, "YOLO", _FakeYOLO)
     monkeypatch.setattr(clara.device_utils, "require_acceleration", lambda *a, **kw: None)
     monkeypatch.setattr(clara.device_utils, "pick_torch_device", lambda *a, **kw: "cpu")
-    monkeypatch.setattr(clara.device_utils, "rtmlib_device_backend", lambda *a, **kw: ("cpu", "onnxruntime"))
     monkeypatch.setattr(clara.device_utils, "free_torch_memory", lambda: None)
 
     out_dir = tmp_path / "out"
     metrics = clara.run(
         str(video), None, output_dir=str(out_dir), stride=1,
         min_track_samples=3, person_model_path=str(fake_pt),
-        pose_mode="rtmlib", allow_uncalibrated=True, annotate=False,
+        ball_detector="vballnet", vballnet_model=str(fake_vb), vballnet_cache=False,
+        pose_mode="yolo", allow_uncalibrated=True, annotate=False,
     )
 
     assert metrics["rejected_detections"].get("fg_occluder_edge", 0) == 10
     assert [t["id"] for t in metrics["tracks"]] == [2]
-    # RTMPose nunca recibió el bbox del espectador (y2=1076)
-    assert len(pose_seen_bboxes) == 10
-    assert all(bb[3] < 700 for bb in pose_seen_bboxes)
+    # La analítica de pose nunca recibió keypoints del espectador (y=980)
+    assert len(pose_seen_kps) == 10
+    assert all(y < 700 for y in pose_seen_kps)
 
 
 # ── 2. Pose Stats & draw_pose Hygiene ────────────────────────────────────────
 
 def test_pose_stats_uses_abs_and_rejects_impossible_lean_spikes(monkeypatch):
     clara = _import_clara_safe(monkeypatch)
-    import pose_rtmlib as pr
+    import pose_utils as pr
 
     def _mk_sample(angle_deg, conf=0.85):
         # Construir hombros sobre caderas con ángulo exacto `angle_deg`
@@ -183,7 +189,7 @@ def test_pose_stats_uses_abs_and_rejects_impossible_lean_spikes(monkeypatch):
 
 
 def test_draw_pose_respects_min_score_and_scales_with_bbox_height():
-    import pose_rtmlib as pr
+    import pose_utils as pr
 
     kp = [[100.0, 100.0]] * 17
     kp[5], kp[6] = [90.0, 100.0], [110.0, 100.0]
