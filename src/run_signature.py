@@ -74,7 +74,7 @@ def build_run_signature(models=None, params=None, timestamp=None):
             model_sigs[name] = sig
     return {
         "timestamp": timestamp,
-        "git_commit": _git("rev-parse", "--short", "HEAD"),
+        "git_commit": _git("rev-parse", "--short", "HEAD") or os.environ.get("CLARA_GIT_SHA"),
         "git_dirty": _safe(lambda: bool(_git("status", "--porcelain"))),
         "git_branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
         "models": model_sigs,

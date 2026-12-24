@@ -39,6 +39,7 @@ Variables de entorno configurables:
   IMAGE_PROJECT   Proyecto de la imagen CUDA (default: ubuntu-os-accelerator-images)
   MACHINE_TYPE    Tipo de maquina G2 con L4 integrada (default: g2-standard-8)
   MAX_RUN_DURATION Duracion maxima de seguridad (default: 3h)
+  OUTPUT_SUFFIX   Sufijo opcional para separar resultados sin duplicar preproc/
   BENCHMARK_L4    Con 1 compara YOLO secuencial y agrupado sobre el mismo preproc, sin escribir en out/
   DEFAULT_EXTRA_ARGS Flags por defecto si se omite EXTRA_ARGS (default: scouting + --pose yolo --yolo-half + vballnet)
   SERVICE_ACCOUNT Email de Service Account de la VM (opcional; usa default si se omite)
@@ -80,6 +81,14 @@ STARTUP_GCS="gs://${BUCKET}/scripts/startup_clara.sh"
 SAFE_ID="$(printf '%s' "${MATCH_ID}" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-40)"
 VM_NAME="clara-${SAFE_ID}-$(date -u +'%m%d%H%M')"
 OUTPUT_PREFIX="out/${MATCH_ID}"
+if [[ -n "${OUTPUT_SUFFIX:-}" ]]; then
+  [[ "$OUTPUT_SUFFIX" =~ ^[a-zA-Z0-9_-]{1,100}$ && "${BENCHMARK_L4:-0}" != 1 ]] || {
+    echo "OUTPUT_SUFFIX inválido o incompatible con BENCHMARK_L4" >&2
+    exit 2
+  }
+  OUTPUT_PREFIX="out/${MATCH_ID}_${OUTPUT_SUFFIX}"
+  STARTUP_GCS="gs://${BUCKET}/${OUTPUT_PREFIX}/startup_clara.sh"
+fi
 if [[ "${BENCHMARK_L4:-0}" == 1 ]]; then
   OUTPUT_PREFIX="benchmarks/${VM_NAME}"
   STARTUP_GCS="gs://${BUCKET}/${OUTPUT_PREFIX}/startup_clara.sh"
@@ -105,7 +114,7 @@ GCLOUD_ARGS=(
   --boot-disk-size=100GB
   --boot-disk-type=pd-balanced
   --scopes=https://www.googleapis.com/auth/cloud-platform
-  --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}"
+  --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}|OUTPUT_SUFFIX=${OUTPUT_SUFFIX:-}"
 )
 
 if [[ -n "${SERVICE_ACCOUNT}" ]]; then

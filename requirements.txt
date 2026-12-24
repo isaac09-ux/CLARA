@@ -1,4 +1,5 @@
-ultralytics>=8.4.0   # >=8.4.0 incluye los modelos YOLO26 (yolo26m.pt)
+ultralytics>=8.4.254   # API nativa de Deep OC-SORT verificada con ReID y pose
+lap>=0.5.12            # asociación sin instalar dependencias durante el partido
 opencv-python>=4.8.0
 numpy>=1.26,<2   # sam3 exige numpy<2; supervision/torch/scipy/cv2 funcionan en 1.26
 
