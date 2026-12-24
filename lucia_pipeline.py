@@ -5,7 +5,7 @@ lucia_pipeline.py — Orquestador principal CLARA → LUCIA.
 Flujo completo:
   1. Pre-procesamiento de video (escalado de >4K a 4K) vía video_preprocessor
   2. Calibración de cancha (auto o manual)
-  3. Detección YOLO26m/x + ByteTrack tracking (+ pose single-pass opcional con --pose yolo)
+  3. Detección YOLO26m/x + seguimiento ByteTrack o Deep OC-SORT (+ pose single-pass opcional con --pose yolo)
   4. Pose estimation (YOLO-pose o RTMPose) + VballNet detección de balón
   5. Scouting cognitivo (juez VLM opcional)
 
@@ -34,6 +34,7 @@ from video_preprocessor import prepare_for_clara, get_video_info
 
 # ── Módulos internos de CLARA ─────────────────────────────────────────────────
 import device_utils
+import player_tracking
 
 # Configurar logging con el mismo formato que el resto del proyecto
 logging.basicConfig(
@@ -479,6 +480,8 @@ def ingest_match(
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
     mode: str = "normal",
+    player_tracker: str = "bytetrack",
+    reid_model: str | None = None,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -538,6 +541,7 @@ def ingest_match(
         raise ValueError(
             f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'rtmlib', 'yolo', 'rfdetr')."
         )
+    player_tracking.validate_tracker(player_tracker, eff_pose_mode, reid_model)
     if eff_pose_mode == "rfdetr" or ball_detector == "rfdetr":
         from rfdetr_backend import validate_options
         validate_options(eff_pose_mode, eff_person_model, imgsz_override,
@@ -651,6 +655,8 @@ def ingest_match(
             ball_conf,
             min_track_samples=min_track_samples,
             person_model_path=eff_person_model,
+            player_tracker=player_tracker,
+            reid_model=reid_model,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
             ball_imgsz=ball_imgsz,
@@ -915,6 +921,7 @@ Ejemplos:
         "--trt-cache-dir", default=None,
         help="Directorio de caché para engines TensorRT (default: $CLARA_TRT_CACHE_DIR o junto al peso .pt)."
     )
+    player_tracking.add_tracker_args(p)
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
@@ -964,6 +971,8 @@ def main() -> None:
             court_seg_model=args.court_seg_model,
             court_sam=args.court_sam,
             person_model_path=args.person_model,
+            player_tracker=args.player_tracker,
+            reid_model=args.reid_model,
             ball_detector=args.ball_detector,
             ball_model_path=args.ball_model,
             ball_imgsz=args.ball_imgsz,

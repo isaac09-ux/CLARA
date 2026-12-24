@@ -1,0 +1,17 @@
+# Cámara fija. deepocsort_runtime.yaml sustituye los tiempos según el FPS del video.
+tracker_type: deepocsort
+track_high_thresh: 0.20   # Conservar observaciones débiles de defensas en el suelo.
+track_low_thresh: 0.10
+new_track_thresh: 0.50    # Una observación débil nunca abre un ID.
+track_buffer: 30          # 0.50 s a 60 fps. El OCR resuelve ausencias más largas.
+match_thresh: 0.72        # Costo máximo de asociación.
+fuse_score: true
+delta_t: 3                # Dirección en los últimos 50 ms a 60 fps.
+inertia: 0.22
+use_byte: false
+gmc_method: none
+with_reid: true
+model: yolo26x-cls.pt     # Descriptor de apariencia separado de YOLO26x-pose.
+proximity_thresh: 0.45    # El aspecto solo ayuda a cajas próximas.
+appearance_thresh: 0.93   # Umbral de Ultralytics sobre distancia coseno / 2.
+alpha_fixed_emb: 0.95

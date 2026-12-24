@@ -61,6 +61,7 @@ from collections import defaultdict, Counter, deque
 from ultralytics import YOLO
 
 import device_utils
+import player_tracking
 import court_constants
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
@@ -1930,7 +1931,7 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      pose_stride=1, pose_mode=None, yolo_group_size=1,
                      yolo_trt=False, vballnet_pred_step=1,
                      rfdetr_imgsz=None,
-                     ball_imgsz=None, ball_classes=None):
+                     ball_imgsz=None, ball_classes=None, player_tracker="bytetrack"):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1939,6 +1940,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
          "vballnet_threshold": vballnet_threshold,
          "stride": stride, "vballnet_stride": vballnet_stride,
          "ball_conf": ball_conf, "person_conf": person_conf}
+    if player_tracker != "bytetrack":
+        p["player_tracker"] = player_tracker
     if min_track_samples != 15:
         p["min_track_samples"] = min_track_samples
     if yolo_half:
@@ -2816,8 +2819,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         yolo_trt=False, trt_cache_dir=None,
         vballnet_pred_step=1,
         ball_imgsz=None,
-        ball_classes=None):
+        ball_classes=None,
+        player_tracker="bytetrack", reid_model=None):
 
+    player_tracking.validate_tracker(player_tracker, pose_mode, reid_model)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     if isinstance(vballnet_pred_step, bool) or int(vballnet_pred_step) not in (1, 3):
@@ -3038,6 +3043,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
               "Las duraciones pueden quedar desfasadas.")
         fps = 30.0
 
+    tracker_check = None
+    tracker_label = "ByteTrack"
+    if player_tracker == "deepocsort":
+        tracker_label = "Deep OC-SORT"
+        tracker_arg, deep_cfg = player_tracking.deepocsort_config(out, fps, reid_model)
+        tracker_check = player_tracking.DeepOCSortCheck(deep_cfg)
+        print(f"[Deep OC-SORT] track_buffer={deep_cfg['track_buffer']} (0.50s @ {fps:.1f}fps) "
+              f"delta_t={deep_cfg['delta_t']} match_thresh={deep_cfg['match_thresh']} "
+              f"ReID={Path(deep_cfg['model']).name} GMC={deep_cfg['gmc_method']}")
+
     rf_pose = pose_mode == "rfdetr"
     _person_weights = person_model_path if rf_pose else _resolve_person_model(person_model_path, pose_mode)
     _person_model_label = "RF-DETR Keypoint Preview" if rf_pose else Path(str(_person_weights)).stem
@@ -3226,32 +3241,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     classes_to_track = [0] if (ball_detector != "yolo" or ball_model_path) else [0, 32]
 
-    tracker_cfg = Path(__file__).parent / "bytetrack_clara.yaml"
-    if identifier is not None:
-        _tracker_buffer_s = 0.75
-        _tracker_match_thresh = 0.75
-    else:
-        _tracker_buffer_s = 1.5
-        _tracker_match_thresh = None
-    tracker_arg = build_runtime_tracker_cfg(
-        tracker_cfg, out, fps,
-        buffer_s=_tracker_buffer_s,
-        match_thresh=_tracker_match_thresh,
-    )
-    try:
-        _eff_bt = (
-            yaml.safe_load(Path(tracker_arg).read_text(encoding="utf-8"))
-            if Path(tracker_arg).is_file() else {}
+    if player_tracker == "bytetrack":
+        tracker_cfg = Path(__file__).parent / "bytetrack_clara.yaml"
+        if identifier is not None:
+            _tracker_buffer_s = 0.75
+            _tracker_match_thresh = 0.75
+        else:
+            _tracker_buffer_s = 1.5
+            _tracker_match_thresh = None
+        tracker_arg = build_runtime_tracker_cfg(
+            tracker_cfg, out, fps,
+            buffer_s=_tracker_buffer_s,
+            match_thresh=_tracker_match_thresh,
         )
-    except Exception:
-        _eff_bt = {}
-    print(f"[ByteTrack] track_buffer={_eff_bt.get('track_buffer')} "
-          f"(buffer_s={_tracker_buffer_s} @ {fps:.1f}fps) · "
-          f"match_thresh={_eff_bt.get('match_thresh')} · "
-          f"mode={'ocr' if identifier is not None else 'default'}")
+        try:
+            _eff_bt = (
+                yaml.safe_load(Path(tracker_arg).read_text(encoding="utf-8"))
+                if Path(tracker_arg).is_file() else {}
+            )
+        except Exception:
+            _eff_bt = {}
+        print(f"[ByteTrack] track_buffer={_eff_bt.get('track_buffer')} "
+              f"(buffer_s={_tracker_buffer_s} @ {fps:.1f}fps) · "
+              f"match_thresh={_eff_bt.get('match_thresh')} · "
+              f"mode={'ocr' if identifier is not None else 'default'}")
 
-    if rf_pose:
-        person_model.start_tracker(_eff_bt)
+        if rf_pose:
+            person_model.start_tracker(_eff_bt)
 
     # Optimización Fase 2: Cargar y validar modelo dedicado de balón antes del loop.
     ball_model = None
@@ -3424,11 +3440,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             engine=(Path(str(_active_engine_path)).name if _eff_yolo_trt and _active_engine_path else None))
         import ultralytics
         registro.modelo(
-            "tracking", nombre="ByteTrack (ultralytics)",
+            "tracking", nombre=f"{tracker_label} (ultralytics)",
             version=getattr(ultralytics, "__version__", None),
             config=Path(tracker_arg).name,
             config_sha256=(sha256_archivo(tracker_arg)
-                           if Path(tracker_arg).is_file() else None))
+                           if Path(tracker_arg).is_file() else None),
+            **({"reid_model": Path(deep_cfg["model"]).name,
+                "reid_sha256": sha256_archivo(deep_cfg["model"]),
+                "track_buffer": deep_cfg["track_buffer"], "delta_t": deep_cfg["delta_t"]}
+               if tracker_check else {}))
 
         if ball_detector == "vballnet":
             registro.modelo(
@@ -3577,6 +3597,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 images if yolo_group_size > 1 else images[0],
                 persist=True, tracker=tracker_arg, **_yolo_kw,
             )
+            if tracker_check:
+                tracker_check.observe(person_model.predictor, len(images))
         return _res, (time.perf_counter() - _t0)
 
     def _run_rf_ball_timed(img, fidx):
@@ -3628,12 +3650,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "area": det.get("area"), "peak": det.get("peak"),
         })
 
-    # ── Invariante de ByteTrack: frames CONSECUTIVOS ──────────────────────
-    # El Kalman interno de ByteTrack asocia detecciones por IoU asumiendo que ve
+    # ── Invariante del tracker: frames CONSECUTIVOS ──────────────────────
+    # El Kalman del tracker asocia detecciones por IoU asumiendo que ve
     # TODOS los frames del video, en orden. Si alguien reintroduce un salto
     # (vid_stride, o un `continue` que decime frames ANTES de person_model.track),
     # la jugadora se desplaza ~stride veces más en píxeles entre dos frames vistos,
-    # el costo puede superar match_thresh y ByteTrack le inventa un ID nuevo →
+    # el costo puede superar match_thresh y el tracker le asigna un ID nuevo →
     # tracks fragmentados. Lo peor: ocurre EN SILENCIO. Este contador convierte
     # cualquier salto futuro en un fallo ruidoso al consumir los resultados.
     _prev_tracked_idx = -1
@@ -3712,7 +3734,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
             if frame_idx != _prev_tracked_idx + 1:
                 raise RuntimeError(
-                    f"ByteTrack recibió frames NO consecutivos ({_prev_tracked_idx} → {frame_idx})"
+                    f"{tracker_label} recibió frames NO consecutivos ({_prev_tracked_idx} → {frame_idx})"
                 )
             _prev_tracked_idx = frame_idx
             _frames_read += 1
@@ -4757,6 +4779,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         ("ball_rfdetr" if rf_ball is not None else "ball_yolo"): ball_model_path,
         "calibration": calibration_path,
     }
+    if tracker_check:
+        _sig_models["player_reid"] = deep_cfg["model"]
+        _sig_models["player_tracker_config"] = tracker_arg
     if rf_pose:
         _sig_models["pose_rfdetr"] = person_model.ckpt_path
     elif pose_mode == "yolo":
@@ -4787,7 +4812,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 rfdetr_imgsz=eff_imgsz if rf_pose else None,
                 vballnet_pred_step=vballnet_pred_step,
                 ball_imgsz=ball_imgsz,
-                ball_classes=ball_classes)),
+                ball_classes=ball_classes, player_tracker=player_tracker)),
         "video": Path(video_path).name,
         "total_frames": int(total_frames),
         "duration_s": round(total_frames / fps, 1),
@@ -4862,6 +4887,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "ocr_resolve_stats": (dict(identifier.last_resolve_stats) if identifier else None),
         "ocr_stitch_candidates": ocr_stitch_candidates,
         "raw_tracks": n_tracks_before_stitch,
+        "player_tracker": player_tracker,
+        "reid_verified": tracker_check.verified if tracker_check else None,
         "tracking_continuity": {
             "enabled": crossings is not None,
             "fragments_before_stitch": fragments_before_stitch,
@@ -5219,6 +5246,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "elapsed_ms": _elapsed_s * 1000,
             "fps_bucle": round(_loop_fps, 2),
             "annotation_s": _annotation_s,
+            "player_tracker": player_tracker,
+            "reid_verified": tracker_check.verified if tracker_check else None,
             "yolo_group_size": yolo_group_size,
             "yolo_cuda_graph": getattr(predictor, "graph", None) is not None,
             "yolo_device": None if rf_pose else str(getattr(predictor, "device", yolo_device)),
@@ -7125,6 +7154,7 @@ if __name__ == "__main__":
                         "el tracking SIEMPRE procesa todos los frames)")
     p.add_argument("--person-conf", type=float, default=0.4,
                    help="Confianza mínima de detección de jugadoras (default 0.4)")
+    player_tracking.add_tracker_args(p)
     p.add_argument("--person-model",
                    default=None,
                    help="Pesos RF-DETR Keypoint (.pth, opcional) o YOLO de jugadoras "
@@ -7372,6 +7402,7 @@ if __name__ == "__main__":
             a.person_conf, a.ball_conf,
             min_track_samples=a.min_track_samples,
             person_model_path=a.person_model,
+            player_tracker=a.player_tracker, reid_model=a.reid_model,
             ball_detector=a.ball_detector,
             ball_model_path=a.ball_model,
             ball_imgsz=a.ball_imgsz,

@@ -48,6 +48,10 @@ BENCHMARK_L4="$(meta_attr BENCHMARK_L4)"
 
 VM_NAME="$(meta instance/name)"
 OUTPUT_PREFIX="out/${MATCH_ID}"
+OUTPUT_SUFFIX="$(meta_attr OUTPUT_SUFFIX)"
+if [[ -n "$OUTPUT_SUFFIX" ]]; then
+  OUTPUT_PREFIX="out/${MATCH_ID}_${OUTPUT_SUFFIX}"
+fi
 RUNNER=/app/lucia_pipeline.py
 if [[ "${BENCHMARK_L4}" == 1 ]]; then
   OUTPUT_PREFIX="benchmarks/${VM_NAME}"
