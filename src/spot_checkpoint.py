@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import copy
 import hashlib
 import json
+import re
 import sys
 import time
 import zlib
@@ -19,6 +20,16 @@ import numpy as np
 
 class CheckpointError(RuntimeError):
     """Fallar explícitamente antes de mezclar ejecuciones o perder evidencia."""
+
+
+def image_identity(env):
+    commit = env.get("CLARA_GIT_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit != env.get("CLARA_CHECKPOINT_REVISION"):
+        raise CheckpointError("El commit de la imagen no corresponde al lanzamiento en GCS")
+    image_id = env.get("CLARA_CHECKPOINT_IMAGE_ID", "")
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+        raise CheckpointError("Falta el ID de la imagen Docker de seguimiento")
+    return {"commit": commit, "image": image_id}
 
 
 def _encode(value):

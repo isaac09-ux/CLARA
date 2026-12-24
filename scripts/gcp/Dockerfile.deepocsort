@@ -11,8 +11,9 @@ COPY src/player_tracking.py src/deepocsort_clara.yaml /app/src/
 COPY scripts/gcp/check_deepocsort.py /app/scripts/gcp/
 RUN python /app/scripts/gcp/check_deepocsort.py
 
-ARG CLARA_GIT_SHA
-ENV CLARA_GIT_SHA=${CLARA_GIT_SHA}
+# Un ENV CLARA_GIT_SHA heredado de la base tendría precedencia sobre un ARG homónimo.
+ARG CLARA_TRACKING_REVISION
+ENV CLARA_GIT_SHA=${CLARA_TRACKING_REVISION}
 RUN python -c "import os, re; assert re.fullmatch('[a-f0-9]{40}', os.environ['CLARA_GIT_SHA'])"
 COPY src/ /app/src/
 COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/

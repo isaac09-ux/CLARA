@@ -285,8 +285,16 @@ SPOT_CHECKPOINT="$(meta_attr SPOT_CHECKPOINT)"
 if [[ "$SPOT_CHECKPOINT" == 1 ]]; then
   [[ -n "$OUTPUT_SUFFIX" && "$BENCHMARK_L4" != 1 ]] || exit 2
   CHECKPOINT_URI="gs://${BUCKET}/checkpoints/${MATCH_ID}_${OUTPUT_SUFFIX}"
-  DOCKER_BASE_ARGS+=(-e "CLARA_CHECKPOINT_URI=$CHECKPOINT_URI")
-  log "Checkpoint de inferencia: $CHECKPOINT_URI"
+  # Vincular la recuperación a los bytes de la imagen, aunque se haya reasignado el tag.
+  IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_URI")"
+  [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 2
+  LAUNCH_INFO="$(gcloud storage cat "$CHECKPOINT_URI/launch.txt")"
+  EXPECTED_SHA="${LAUNCH_INFO%% *}"
+  [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 2
+  DOCKER_BASE_ARGS+=(-e "CLARA_CHECKPOINT_URI=$CHECKPOINT_URI" -e "CLARA_CHECKPOINT_IMAGE_ID=$IMAGE_ID"
+                     -e "CLARA_CHECKPOINT_REVISION=$EXPECTED_SHA")
+  log "Checkpoint de inferencia: $CHECKPOINT_URI · imagen=$IMAGE_ID"
+  IMAGE_URI="$IMAGE_ID"
 fi
 
 if [[ -n "${GEMINI_API_KEY}" ]]; then
