@@ -65,6 +65,8 @@ import weakref
 import cv2
 import numpy as np
 
+from spot_checkpoint import CheckpointError
+
 # Default Vertex AI configuration (Paid Tier ONLY — never Free Tier).
 DEFAULT_ID_MODEL = "gemini-helium"
 DEFAULT_GCP_LOCATION = "global"
@@ -1993,6 +1995,7 @@ class JerseyIdentifier:
         self._client = client
         self._client_lock = threading.Lock()
         self._call_fn = call_fn
+        self.checkpoint = None
         self._candidates: dict[int, list[CropCandidate]] = {}
         self._fragment_last_frame: dict[int, int] = {}
         self._next_eligible_frame: dict[int, int] = {}
@@ -2301,6 +2304,21 @@ class JerseyIdentifier:
         with self._stats_lock:
             self.last_resolve_stats[key] = int(self.last_resolve_stats.get(key, 0)) + delta
 
+    def _ocr_pass(self, tid, crops, stage, budget):
+        journal = self.checkpoint
+        if journal is not None:
+            key = journal.ocr_key(tid, self.model, crops, stage, budget)
+            response = journal.cached(key)
+            if response is not None:
+                self._bump_resolve_stat("checkpoint_hits")
+                return _normalize_helium_payload(response, crops)
+        self._bump_resolve_stat("requests")
+        response = self._call_helium(crops, stage, budget)
+        parsed = _normalize_helium_payload(response, crops)
+        if journal is not None:
+            journal.save_response(key, response)
+        return parsed
+
     def _resolve_single_track(
         self,
         tid: int,
@@ -2344,10 +2362,10 @@ class JerseyIdentifier:
 
             final_crops = pass1_crops
             pass_used = 1
-            self._bump_resolve_stat("requests")
             try:
-                raw1 = self._call_helium(pass1_crops, 1, self.pass1_thinking_budget)
-                parsed = _normalize_helium_payload(raw1, pass1_crops)
+                parsed = self._ocr_pass(tid, pass1_crops, 1, self.pass1_thinking_budget)
+            except CheckpointError:
+                raise
             except Exception as exc:
                 self._bump_resolve_stat("failures")
                 msg = str(exc)
@@ -2412,12 +2430,12 @@ class JerseyIdentifier:
                     ).strip(" |")
                 else:
                     self._bump_resolve_stat("escalations")
-                    self._bump_resolve_stat("requests")
                     try:
-                        raw2 = self._call_helium(pass2_crops, 2, self.pass2_thinking_budget)
-                        parsed = _normalize_helium_payload(raw2, pass2_crops)
+                        parsed = self._ocr_pass(tid, pass2_crops, 2, self.pass2_thinking_budget)
                         final_crops = pass2_crops
                         pass_used = 2
+                    except CheckpointError:
+                        raise
                     except Exception as exc:
                         self._bump_resolve_stat("failures")
                         msg = str(exc)

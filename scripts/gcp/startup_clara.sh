@@ -281,6 +281,14 @@ DOCKER_BASE_ARGS=(
   -e "YOLO_CONFIG_DIR=${SCRATCH}/cache/ultralytics"
 )
 
+SPOT_CHECKPOINT="$(meta_attr SPOT_CHECKPOINT)"
+if [[ "$SPOT_CHECKPOINT" == 1 ]]; then
+  [[ -n "$OUTPUT_SUFFIX" && "$BENCHMARK_L4" != 1 ]] || exit 2
+  CHECKPOINT_URI="gs://${BUCKET}/checkpoints/${MATCH_ID}_${OUTPUT_SUFFIX}"
+  DOCKER_BASE_ARGS+=(-e "CLARA_CHECKPOINT_URI=$CHECKPOINT_URI")
+  log "Checkpoint de inferencia: $CHECKPOINT_URI"
+fi
+
 if [[ -n "${GEMINI_API_KEY}" ]]; then
   DOCKER_BASE_ARGS+=(-e "GEMINI_API_KEY=${GEMINI_API_KEY}")
 fi
@@ -416,5 +424,10 @@ log "Subiendo resultados a gs://${BUCKET}/${OUTPUT_PREFIX}/..."
 gcloud storage rsync -r "${OUT_LOCAL}/" "gs://${BUCKET}/${OUTPUT_PREFIX}/" --quiet
 if [[ "${rc}" != 0 ]]; then
   exit "${rc}"
+fi
+if [[ "$SPOT_CHECKPOINT" == 1 ]]; then
+  # Solo una sincronización completa puede publicar la marca de éxito.
+  test -s "$OUT_LOCAL/scouting_data.json" && test -s "$OUT_LOCAL/raw_tracks.json" || exit 8
+  printf '%s\n' "$VM_NAME" | gcloud storage cp - "gs://${BUCKET}/${OUTPUT_PREFIX}/_SUCCESS" --quiet
 fi
 log "Corrida completada con exito para ${MATCH_ID}."
