@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Guardado continuo en GCS. El reintento con otra L4 es opcional y acotado.
 set -euo pipefail
-tracker="${1:-deepocsort}"
+tracker="${1:-bytetrack}"
 mode="${2:-fresh}"
 if [[ ! "$tracker" =~ ^(deepocsort|bytetrack)$ ]] ||
    ! { [[ $# -le 1 ]] || [[ $# == 2 && "$mode" == --retry-once ]] ||
@@ -71,7 +71,7 @@ args=(
   --pose yolo --person-model yolo26x-pose.pt --yolo-half --yolo-trt --player-tracker "$tracker"
   --ball-detector vballnet --vballnet-model "/mnt/scratch/modelos/$model"
   --vballnet-stride 1 --vballnet-pred-step 1 --vballnet-threshold 0.5 --no-vballnet-cache
-  --calibration "/mnt/scratch/modelos/$cal" --identify --id-model gemini-helium
+  --calibration "/mnt/scratch/modelos/$cal" --identify --human-review --id-model gemini-helium
   --save-ocr-crops --gcp-project "$PROJECT_ID" --id-max-workers 12
 )
 if [[ "$tracker" == deepocsort ]]; then

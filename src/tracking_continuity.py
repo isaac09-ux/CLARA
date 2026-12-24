@@ -168,15 +168,41 @@ def visual_gaps(samples, fps):
     """Visual estimates only, between nearby observations of one raw fragment."""
     for a, b in zip(samples, samples[1:]):
         gap = b["frame"] - a["frame"]
-        if not 1 < gap <= round(.20 * fps):
+        if gap <= 1:
             continue
         if a.get("_fragment") != b.get("_fragment"):
             continue
         p, q = a.get("bbox"), b.get("bbox")
         if not p or not q:
             continue
+        floor = all(bb[2] - bb[0] >= 1.15 * (bb[3] - bb[1]) > 0 for bb in (p, q))
+        if gap > round((.4 if floor else .2) * fps):
+            continue
         scale = max(p[2]-p[0], p[3]-p[1])
         if max(abs(x-y) for x, y in zip(p, q)) > .65 * scale:
             continue
         for i in range(1, gap):
             yield a["frame"] + i, [x + (y-x) * i / gap for x, y in zip(p, q)]
+
+
+def supported_floor_pose(xy, scores, index, box):
+    """Extra support for a faint, measured horizontal torso on an existing ID."""
+    if (xy is None or scores is None or index < 0
+            or index >= min(len(xy), len(scores))):
+        return False
+    points, conf = xy[index], scores[index]
+    if min(len(points), len(conf)) < 13:
+        return False
+    x1, y1, x2, y2 = box
+    width, height = x2 - x1, y2 - y1
+    if width < 1.15 * height or min(width, height) <= 0:
+        return False
+    for shoulder, hip in ((5, 11), (6, 12)):
+        if not all(conf[j] >= .5 and x1 <= points[j][0] <= x2 and y1 <= points[j][1] <= y2
+                   for j in (shoulder, hip)):
+            continue
+        dx = abs(points[shoulder][0] - points[hip][0])
+        dy = abs(points[shoulder][1] - points[hip][1])
+        if dx >= .18 * width and dx > dy:
+            return True
+    return False

@@ -440,6 +440,9 @@ def _check_contact_evidence(touches, data):
         reason = None
         if t.get("is_interpolated"):
             reason = "estimated_ball"
+        elif data.get("human_review") and (identity.get("number") is None
+                                           or identity.get("needs_review")):
+            reason = "unverified_identity"
         elif identity.get("mixed_identities"):
             reason = "mixed_identity"
         elif not any(lo <= t["frame"] <= hi for _, lo, hi in row.get("raw_spans", ())):

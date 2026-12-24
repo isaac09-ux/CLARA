@@ -253,7 +253,7 @@ def draw_ball(cv2, frame, point):
 
 
 def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
-                   dorsals=None):
+                   dorsals=None, previews=None):
     """Escribe un video anotado con supervision a partir de las detecciones que
     CLARA YA calculó (jugadoras con tracker_id + balón). CONECTA supervision al
     pipeline: usa sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink (API
@@ -291,6 +291,9 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
             box = sv.BoxAnnotator(thickness=2)
             lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
             cap = cv2.VideoCapture(str(video_path))
+            from concurrent.futures import ThreadPoolExecutor
+            writer = ThreadPoolExecutor(max_workers=1) if isinstance(sink_obj, _NvencVideoWriter) else None
+            pending = None
             count = 0
             try:
                 idx = 0
@@ -298,6 +301,8 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                     ok, frame = cap.read()
                     if not ok:
                         break
+                    if previews is not None and idx in previews.at:
+                        previews.capture(idx, frame, cv2)
                     items = players.get(idx, [])
                     if items:
                         xyxy = np.asarray([it[0] for it in items], float)
@@ -310,10 +315,21 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                         frame = lab.annotate(frame, det, labels=labels)
                     if idx in ball:
                         draw_ball(cv2, frame, ball[idx])
-                    sink_obj.write_frame(frame)
+                    if writer is None:
+                        sink_obj.write_frame(frame)
+                    else:
+                        # VideoCapture.read returns a fresh array per frame. Bound
+                        # the pipe to one previous frame and propagate write errors.
+                        if pending is not None:
+                            pending.result()
+                        pending = writer.submit(sink_obj.write_frame, frame)
                     idx += 1
                     count += 1
+                if pending is not None:
+                    pending.result()
             finally:
+                if writer is not None:
+                    writer.shutdown(wait=True)
                 cap.release()
             return count
 

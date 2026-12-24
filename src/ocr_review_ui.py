@@ -549,6 +549,10 @@ def save_reviewed_scouting(
     primary_path = resolve_primary_scouting_path(base)
 
     scouting_data = json.loads(primary_path.read_text(encoding="utf-8"))
+    source = base / "scouting_data.json"
+    if (scouting_data.get("human_review") or (source.is_file() and source != primary_path
+            and json.loads(source.read_text(encoding="utf-8")).get("human_review"))):
+        raise ValueError("Usa revision.html y fragment_review.py para revisar por tramos.")
     roster = load_roster(roster_path) if roster_path is not None else {}
     updated = apply_human_reviews(scouting_data, decisions, roster=roster)
 

@@ -481,6 +481,7 @@ def ingest_match(
     mode: str = "normal",
     player_tracker: str = "bytetrack",
     reid_model: str | None = None,
+    human_review: bool = False,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -672,7 +673,7 @@ def ingest_match(
             court_sam=court_sam,
             vit=vit,
             vit_model=vit_model,
-            identify=identify,
+            identify=identify, human_review=human_review,
             roster_path=roster_path,
             id_model=id_model,
             gcp_project=gcp_project,
@@ -866,6 +867,8 @@ Ejemplos:
     # ── Apariencia / Identificación ───────────────────────────────────────
     p.add_argument("--vit", action="store_true", help="Embeddings de apariencia (ViT).")
     p.add_argument("--vit-model", default="google/siglip-base-patch16-224")
+    p.add_argument("--human-review", action="store_true",
+                   help="Con --identify, separar tramos dudosos y generar revision.html")
     p.add_argument("--identify", action="store_true",
                    help="Identificar números de jersey post-stitch con Vertex AI Gemini Helium.")
     p.add_argument("--id-model", default="gemini-helium",
@@ -980,7 +983,7 @@ def main() -> None:
             pose_stride=args.pose_stride,
             vit=args.vit,
             vit_model=args.vit_model,
-            identify=args.identify,
+            identify=args.identify, human_review=args.human_review,
             roster_path=args.roster,
             id_model=args.id_model,
             gcp_project=args.gcp_project,
