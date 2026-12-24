@@ -1591,6 +1591,9 @@ def confirmed_dorsal(ident):
     """A visible jersey label needs exact evidence, not a second choice."""
     if not ident:
         return None
+    if (ident.get("source") == "human" and ident.get("review_status") == "verified"
+            and not ident.get("mixed_identities") and not ident.get("needs_review")):
+        return _parse_jersey_int(ident.get("number"))
     ok, _, num = _is_fragment_eligible_for_identity_merge(ident, None)
     return num if ok else None
 
@@ -2608,7 +2611,8 @@ class JerseyIdentifier:
                                 crops_dir_path,
                                 out_root_path,
                             ): tid
-                            for tid in tids_sorted
+                            # Start the longest queues first without changing the OCR budget.
+                            for tid in sorted(tids_sorted, key=lambda t: -len(merged_by_tid[t]))
                         }
                         for fut in as_completed(fut_to_tid):
                             tid = fut_to_tid[fut]

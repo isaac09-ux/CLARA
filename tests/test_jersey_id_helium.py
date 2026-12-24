@@ -2763,8 +2763,9 @@ def test_stitch_tracks_by_identity_scopes_overlaps_90s_gap_provenance_and_review
     assert saved["ocr_stitch_candidates"][0]["side"] == "A"
 
 
+@pytest.mark.parametrize("human_review", [False, True])
 def test_clara_run_v8_end_to_end_conservative_stitch_and_post_ocr_merge_without_jump(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, human_review
 ):
     """End-to-end calibrated clara.run() with --identify: pre-OCR conservative
     stitch keeps a 1.33 s gap separate, OCR resolves both fragments to #44 on
@@ -2927,11 +2928,16 @@ def test_clara_run_v8_end_to_end_conservative_stitch_and_post_ocr_merge_without_
         person_model_path=str(pose_pt), person_imgsz=640,
         pose_mode="yolo",
         ball_detector="vballnet", vballnet_model=str(vball_onnx), vballnet_cache=False,
-        identify=True, id_model="gemini-helium",
+        identify=True, human_review=human_review, id_model="gemini-helium",
         gcp_project="test-proj", gcp_location="global",
         save_ocr_crops=True,
         annotate=False, save_diagnostic=False,
     )
+
+    assert (out_dir / "revision.html").exists() == human_review
+    if human_review:
+        assert metrics["human_review"]["pending_ids"] == []
+        assert metrics["roster_detected"][0]["number"] == 44
 
     # Pre-OCR conservative stitch kept the 1.33s gap separate (2 tracks -> 1 after identity merge).
     assert metrics["id_max_workers"] == 12

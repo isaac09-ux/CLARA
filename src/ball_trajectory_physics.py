@@ -476,7 +476,41 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
     return keep
 
 
-def gate_v4c_points(points_px, frames, *, fps, stride, frame_width):
+def _detours(pts, fr, keep, fps, width):
+    """One or two measurements that jump away and return to a supported flight."""
+    idx = np.flatnonzero(keep)
+    if len(idx) < 5 or fps <= 0 or width <= 0:
+        return []
+    p, t = pts[idx], fr[idx]
+    steps = np.linalg.norm(np.diff(p, axis=0), axis=1)
+    dt = np.diff(t)
+    result = []
+    for i in np.flatnonzero(steps > .15 * width) + 1:
+        if i < 2:
+            continue
+        for n in (1, 2):
+            j = i + n
+            if j + 1 >= len(t):
+                break
+            if (steps[j - 1] <= .15 * width or (n == 2 and steps[i] > .04 * width)
+                    or not np.all(dt[i-2:j+1] > 0)
+                    or max(dt[i-1], dt[j-1]) > .12 * fps
+                    or max(dt[i-2], dt[j]) > .05 * fps
+                    or t[j] - t[i-1] > .25 * fps
+                    or max(steps[i-2], steps[j]) > .045 * width
+                    or np.linalg.norm(p[j] - p[i-1]) > .10 * width):
+                continue
+            # Fast travel is plausible at a contact. Reject only when BOTH
+            # outer legs contradict the excursion, even with localization noise.
+            left = p[i-1] + (p[i-1] - p[i-2]) * dt[i-1] / dt[i-2]
+            right = p[j] + (p[j] - p[j+1]) * dt[j-1] / dt[j]
+            if min(np.linalg.norm(left - p[i]), np.linalg.norm(right - p[j-1])) > .12 * width:
+                result.extend(idx[i:j])
+                break
+    return sorted(set(result))
+
+
+def gate_v4c_points(points_px, frames, *, fps, stride, frame_width, detours=None):
     """Preserve sharp contacts when BOTH flight legs predict the same vertex."""
     pts = np.asarray(points_px, dtype=float)
     fr = np.asarray(frames, dtype=float)
@@ -503,6 +537,11 @@ def gate_v4c_points(points_px, frames, *, fps, stride, frame_width):
         if (np.linalg.norm(predicted_left - pts[i]) <= tolerance
                 and np.linalg.norm(predicted_right - pts[i]) <= tolerance):
             keep[i] = True
+    dropped = _detours(pts, fr, keep, fps, frame_width)
+    if dropped:
+        keep[dropped] = False
+        if detours is not None:
+            detours.extend(int(fr[j]) for j in dropped)
     return keep
 
 

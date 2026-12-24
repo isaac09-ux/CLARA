@@ -1933,7 +1933,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      pose_stride=1, pose_mode=None, yolo_group_size=1,
                      yolo_trt=False, vballnet_pred_step=1,
                      rfdetr_imgsz=None,
-                     ball_imgsz=None, ball_classes=None, player_tracker="bytetrack"):
+                     ball_imgsz=None, ball_classes=None, player_tracker="bytetrack",
+                     human_review=False):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1942,6 +1943,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
          "vballnet_threshold": vballnet_threshold,
          "stride": stride, "vballnet_stride": vballnet_stride,
          "ball_conf": ball_conf, "person_conf": person_conf}
+    if human_review:
+        p["human_review"] = 1
     if player_tracker != "bytetrack":
         p["player_tracker"] = player_tracker
     if min_track_samples != 15:
@@ -2829,8 +2832,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_pred_step=1,
         ball_imgsz=None,
         ball_classes=None,
-        player_tracker="bytetrack", reid_model=None):
+        player_tracker="bytetrack", reid_model=None, human_review=False):
 
+    if human_review and not identify:
+        raise ValueError("--human-review requiere --identify")
     player_tracking.validate_tracker(player_tracker, pose_mode, reid_model)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -3199,6 +3204,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                   f"{'roster contexto' if roster_path else 'open-set 1-99'} · "
                   f"workers={identifier.max_workers})")
         except Exception as e:
+            if human_review:
+                raise
             print(f"⚠ Identificación no disponible ({e}). Continúo sin nombres.")
             identifier = None
     # Mapa de cosido {tid_fusionado: superviviente} para plegar los votos de
@@ -3537,7 +3544,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             vballnet_threshold=vballnet_threshold, track_court=track_court,
             fg_filter=fg_filter, use_roi=use_roi, roi_margin=roi_margin_m,
             physics=ball_physics_gate, roster=sha256_archivo(roster_path) if roster_path else None,
-            project=gcp_project, location=gcp_location,
+            project=gcp_project, location=gcp_location, human_review=human_review,
             args_sha256=hashlib.sha256(json.dumps(sys.argv[1:]).encode()).hexdigest(),
         )
         journal = Journal(Bucket(checkpoint_uri), contract, total_frames,
@@ -3934,7 +3941,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         if tid is None:
                             continue
                         dive = conf < person_conf
-                        if dive and not (crossings and conf >= max(.20, person_conf * .5)
+                        floor_conf = max(.20, person_conf * .5)
+                        if dive and human_review and conf < floor_conf and conf >= .12:
+                            from tracking_continuity import supported_floor_pose
+                            if supported_floor_pose(yolo_kp_xy, yolo_kp_conf, i, box):
+                                floor_conf = .12
+                        if dive and not (crossings and conf >= floor_conf
                                          and dive_continuation(raw_tracks.get(tid), box,
                                                                actual_frame, fps, stride)):
                             continue
@@ -4186,6 +4198,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # ─── Filtro local de residuales polinomiales en espacio de imagen ANTES del Kalman ───
     # Los detectores de cajas pueden emitir varios candidatos por instante.
     # V1 conserva el filtro histórico. V4c usa el tiempo de video real.
+    _ball_detours = []
     _ball_raw_count = len(ball_detections)
     _ball_raw_unique_frames = len({int(d["frame"]) for d in ball_detections})
     _ball_gate_enabled = bool(ball_physics_gate)
@@ -4193,7 +4206,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _ball_gate_method = "local_poly2_image_index_mad" if _ball_gate_enabled else "disabled"
     _is_v4c = str((_vball_meta_block or {}).get("contract") or "").lower().startswith("v4c")
     if _is_v4c and _ball_gate_enabled:
-        _ball_gate_method = "v4c_poly2_image_time_mad"
+        _ball_gate_method = "v4c_poly2_image_time_mad_detour_v2"
     _ball_gate_rejections = {}
     if _box_gate:
         from ball_trajectory_physics import gate_box_candidates
@@ -4215,7 +4228,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             from ball_trajectory_physics import gate_v4c_points
             _keep = gate_v4c_points(
                 _pts, [d["frame"] for d in ball_detections],
-                fps=fps, stride=vballnet_stride, frame_width=W)
+                fps=fps, stride=vballnet_stride, frame_width=W, detours=_ball_detours)
         else:
             _keep = gate_outliers(_pts)
         _ndrop = int((~_keep).sum())
@@ -4461,6 +4474,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             ocr_stitch_candidates = []
         finally:
             identifier.close()
+
+        if human_review:
+            import fragment_review
+            from jersey_id import confirmed_dorsal
+            _original_ocr = identities
+            filtered, identities, _tracks_meta, _review_sources = fragment_review.partition(
+                filtered, identities, _tracks_meta, origins, fps, stride,
+                court_w if calibrated else None, _stitch_net_y, confirmed_dorsal)
+            physical_filtered = dict(filtered)
+            teams = {i: teams[t] for i, t in _review_sources.items() if t in teams}
+            track_emb = {i: track_emb[t] for i, t in _review_sources.items() if t in track_emb}
 
         # Post-OCR identity merging (determinista, sin inventar movimiento).
         if identities and filtered:
@@ -4814,7 +4838,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 rfdetr_imgsz=eff_imgsz if rf_pose else None,
                 vballnet_pred_step=vballnet_pred_step,
                 ball_imgsz=ball_imgsz,
-                ball_classes=ball_classes, player_tracker=player_tracker)),
+                ball_classes=ball_classes, player_tracker=player_tracker,
+                human_review=human_review)),
         "video": Path(video_path).name,
         "total_frames": int(total_frames),
         "duration_s": round(total_frames / fps, 1),
@@ -4846,6 +4871,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "vballnet": _vball_meta_block,
         "ball_yolo": _ball_yolo_meta_block,
         "ball_metrics": {
+            "detour_frames": _ball_detours,
             "raw_detections": int(_ball_raw_count),
             "raw_unique_frames": int(_ball_raw_unique_frames),
             "physics_gate_enabled": bool(_ball_gate_enabled),
@@ -5072,6 +5098,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             sides_by_tid={t["id"]: t.get("side") for t in metrics["tracks"]},
         )
 
+    previews = None
+    if human_review:
+        cases = fragment_review.review_cases(metrics["tracks"], filtered)
+        metrics["human_review"] = {
+            "version": fragment_review.VERSION, "cases": cases,
+            "pending_ids": [c["id"] for c in cases if c["pending"]],
+            "sources": _review_sources, "original_ocr": _original_ocr,
+        }
+        previews = fragment_review.Previews(cases, filtered)
+        print(f"[revisión] {len(metrics['human_review']['pending_ids'])} tramos pendientes")
+
     # Muestras frame a frame de cada track (court coords). touch_machine.py las
     # usa para atribuir cada toque del balón a la jugadora más cercana; sólo
     # necesita frame + court_x/court_y, así que el resto del sample se omite.
@@ -5220,7 +5257,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             dorsals = {tid: confirmed_dorsal(identities.get(tid)) for tid in filtered}
         detections_adapter.annotate_video(
             video_path, filtered, ball_track, str(out / "annotated.mp4"),
-            dorsals=dorsals)
+            dorsals=dorsals, **({"previews": previews} if human_review else {}))
     else:
         print("[supervision] video anotado omitido (--no-annotate)")
     _annotation_s = time.perf_counter() - _t0_annotate if annotate else 0.0
@@ -5238,7 +5275,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_counters=_vball_timing_counters,
         ball_yolo_timing=_ball_yolo_timing,
     )
-    if (birdseye or annotate) and not _compact_scouting:
+    if human_review:
+        metrics["timing"]["annotation_s"] = round(_annotation_s, 3)
+        with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
+            json.dump(metrics, f, separators=(",", ":"))
+        fragment_review.write_review(out, metrics, previews.images)
+    elif (birdseye or annotate) and not _compact_scouting:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             json.dump(metrics, f, indent=2)
     _elapsed_s = time.perf_counter() - _prog_t0
@@ -7222,6 +7264,8 @@ if __name__ == "__main__":
                    help="Desempaca y guarda keypoints en CPU 1 de cada N muestras procesadas "
                         "(default 1 = todas). Mantiene YOLO tracking y VballNet "
                         "a tasa completa.")
+    p.add_argument("--human-review", action="store_true",
+                   help="Con --identify, separar tramos dudosos y generar revision.html")
     p.add_argument("--identify", action="store_true",
                    help="Identifica jugadoras post-stitch por número de jersey "
                         "(1-99) con Vertex AI Gemini Helium (paid tier). Cero "
@@ -7412,6 +7456,7 @@ if __name__ == "__main__":
             min_track_samples=a.min_track_samples,
             person_model_path=a.person_model,
             player_tracker=a.player_tracker, reid_model=a.reid_model,
+            human_review=a.human_review,
             ball_detector=a.ball_detector,
             ball_model_path=a.ball_model,
             ball_imgsz=a.ball_imgsz,
