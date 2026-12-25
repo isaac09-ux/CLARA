@@ -2,126 +2,430 @@
 <html lang="es">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; media-src blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; media-src blob: data:">
 <title>CLARA · Revisión de dorsales</title>
 <style>
-*{box-sizing:border-box}body{background:#101820;color:#f4f6fa;margin:0 auto;padding:22px;max-width:1200px;font:16px/1.45 system-ui,sans-serif}
-header,section,nav,.flex{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header,nav{justify-content:space-between}
-h1{font-size:20px;letter-spacing:.06em}h2{margin:8px 0;font-size:24px}strong,small{color:#63e2c0}
-section,aside{background:#1c2835;border-radius:12px;padding:16px;margin:10px 0}
-button,input,select,label{font:inherit;max-width:100%;padding:8px 12px;color:inherit;background:#273a4c;border:1px solid #61778d;border-radius:8px}
-input[type=file]{font-size:14px}input[type=number]{width:95px}button{cursor:pointer}button:hover{border-color:white}
-button:disabled{opacity:.45;cursor:default}.primary{background:#65e4c0;color:#0b2422;font-weight:650}
-#strip{display:flex;gap:8px;flex-wrap:wrap}figure{margin:0;max-width:31%}img{max-width:100%;height:215px;object-fit:contain}
-figcaption{font-size:14px;text-align:center}video{width:100%;max-height:52vh;background:#0e141b}
-#message{color:#ffc87a;min-height:24px}p{margin:7px 0}small{display:block;font-size:14px}
-#why{color:#ffc87a}details{margin-top:18px}summary{cursor:pointer}progress{accent-color:#65e4c0}
+*{box-sizing:border-box}body{margin:0 auto;padding:18px;max-width:1240px;background:#101720;color:#f3f6fa;font:15px/1.45 system-ui,sans-serif;color-scheme:dark}
+header,nav,.row,.tools{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+header,nav,.spread{justify-content:space-between}header{padding-bottom:12px;border-bottom:1px solid #324355}
+h1,h2,p{margin:4px 0}h1{font-size:19px;letter-spacing:.06em}h2{font-size:23px}small,.sub{color:#b2c4d6;font-size:14px}
+b,output,#message{color:#75edcf}#warning,#error,.warn{color:#ffd18a}
+section,.part{background:#192634;border-radius:12px;padding:14px;margin:10px 0}
+button,input,select,.file{font:inherit;max-width:100%;padding:8px 12px;color:inherit;background:#25394c;border:1px solid #536d85;border-radius:8px}
+button,select,.file,summary{cursor:pointer}button:hover,.file:hover{border-color:#8cfae1}button:disabled{opacity:.48;cursor:default}
+:focus-visible{outline:3px solid #83b9ff;outline-offset:2px}.primary{color:#092922;background:#70e5c3;border-color:transparent;font-weight:680}
+input[type=number]{width:95px}input[type=checkbox]{accent-color:#65e4c0;vertical-align:middle;width:18px;height:18px}
+input[type=range],progress{accent-color:#65e4c0;flex:1;min-width:125px;width:100%;padding:0}progress{max-width:240px;height:13px}
+nav{margin:12px 0}#pick{flex:1;min-width:185px;max-width:410px}details{margin:10px 0}
+#evidence{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px;margin:12px 0;align-items:center}
+#screen{position:relative;overflow:hidden;margin:auto;width:100%;background:#080e15;border-radius:8px}
+#box{position:absolute;border:2px solid #50ffd2;box-shadow:0 0 0 1px #052d25;pointer-events:none}
+video{width:100%;display:block}#strip{display:flex;align-items:start;overflow-x:auto;gap:7px;padding-bottom:5px}
+.shot{flex:0 0 auto;padding:2px;background:#111c28;font-size:13px}.shot img{display:block;height:clamp(135px,16vw,226px);margin-bottom:3px}
+.shot.active{border-color:#65e4c0}.tools{margin-top:8px}.tools button{padding:6px 10px}
+#parts{display:grid;gap:8px}.part{margin:0;padding:10px;background:#223548}.part.active{box-shadow:inset 3px 0 #65e4c0}
+.part label{display:block;margin-top:8px}.part select{background:#152536}#conflicts{color:#ffd18a}
+#why{margin:6px 0}#reads{overflow-wrap:anywhere}.action{margin-top:12px}#error{font-weight:600}
+[hidden]{display:none!important}code{overflow-wrap:anywhere}summary{color:#c0e1ff}
+@media(max-width:820px){body{padding:12px}#evidence{grid-template-columns:1fr}h2{font-size:20px}button,input,select,.file{padding:8px}.shot img{height:175px}}
 </style>
-<header><h1>CLARA / DORSALES</h1><span id="videoName"></span>
-<button id="save" class="primary">Descargar decisiones</button></header>
-<div class="flex"><progress id="bar"></progress><span id="score"></span></div>
-<p>Comprueba la camiseta en varias imágenes. Si hay dos jugadoras en el mismo tramo, deja el dorsal sin identificar.</p>
-<nav><button id="prev">← Anterior</button><select id="pick" aria-label="Tramo"></select><button id="next">Siguiente →</button><button id="pending">Ir a pendiente</button></nav>
-<main id="panel">
-<h2 id="title"></h2><strong id="why"></strong>
-<p id="reads"></p><div id="strip"></div>
+<header>
+<div><h1>CLARA <b>/</b> DORSALES</h1><small id="videoName"></small></div>
+<div class="row">
+<button id="loadButton">Cargar decisiones</button><input hidden type="file" id="load" accept=".json">
+<button id="save" class="primary">Descargar decisiones</button>
+</div>
+</header>
 <section>
+<div class="row spread"><div class="row"><progress id="bar" aria-label="Casos prioritarios resueltos"></progress><strong id="score"></strong></div><small id="backup"></small></div>
+<p id="impact"></p><div id="conflicts" role="alert"></div>
+<details><summary>¿Para qué sirven mis decisiones?</summary>
+<p>Cada muestra es una posición medida de una jugadora en un cuadro. Confirmar asigna el dorsal. Sin identificar conserva la posición sin dorsal. No es jugadora retira esas muestras de la copia.</p>
+<p id="roster"></p>
+<p>Descarga decisiones.json para continuar en otro equipo o crear la copia revisada. Se conservan el original, el video y los indicadores automáticos. El modelo no se entrena al guardar.</p>
+<button id="csv">Descargar resumen por tramo · CSV</button>
+<p class="sub" id="note"></p>
+</details>
+</section>
+<nav><button id="prev">← Anterior</button><select id="pick" aria-label="Tramo"></select><button id="next">Siguiente →</button><button id="pending">Próximo pendiente</button></nav>
+<main id="panel">
+<div class="row spread"><h2 id="title"></h2><b id="message" role="status"></b></div>
+<p id="why"></p><p class="sub" id="reads"></p>
+<div id="evidence">
+<div id="player" hidden>
+<div id="screen"><video muted playsinline id="video" preload="metadata"></video><div id="box" hidden></div></div>
+<div class="tools"><button id="play">Reproducir</button><button id="back">−1 cuadro</button><button id="forward">+1 cuadro</button>
+<select id="speed" aria-label="Velocidad"><option value=".25">¼×</option><option value=".5" selected>½×</option><option value="1">1×</option></select><span id="status" class="sub"></span></div>
+</div>
+<div><div id="strip"></div><small id="tip"></small></div>
+</div>
+<div class="row"><button id="start">Inicio</button><input type="range" id="timeline" step="1" aria-label="Cuadro para revisar"><button id="end">Fin</button></div>
+<div class="tools">
+<label>Cuadro <input id="frame" type="number" step="1"></label><output id="time"></output>
+<button id="cut">Dividir aquí</button><button id="gap" hidden></button>
+<button id="videoButton">Abrir video completo</button><input type="file" accept="video/*" id="videoFile" hidden>
+</div>
+<p class="sub" id="warning"></p>
+<section>
+<div id="single">
+<div class="row">
 <input type="number" min="1" max="99" id="number" placeholder="N.º" aria-label="Dorsal verificado">
 <button id="confirm" class="primary">Confirmar dorsal</button>
 <button id="unknown">Sin identificar</button><button id="exclude">No es jugadora</button>
-<button id="undo">Deshacer decisión</button>
+</div>
+<p id="overrideRow" hidden><label><input id="override" type="checkbox"> Verifiqué que es la misma jugadora durante todo el tramo, aunque el OCR leyó varios números.</label></p>
+</div>
+<div id="multiple" hidden>
+<p>Cada parte empieza en el cuadro marcado. Revisa todos los dorsales antes de guardar.</p>
+<div id="parts"></div><div class="row action"><button id="apply" class="primary">Guardar partes</button><button id="reset">Quitar cortes</button></div>
+</div>
+<div class="row spread action"><span role="alert" id="error"></span><button id="undo">Deshacer decisión de este tramo</button></div>
 </section>
-<p id="message" role="status"></p>
-<aside><div class="flex">Video local opcional <input type="file" accept="video/*" id="videoFile"></div>
-<p>Usa el mismo video completo, sin recortar. El tiempo se calcula con los FPS de la corrida. Comprueba el encuadre antes de decidir.</p>
-<div id="player" hidden><video controls muted playsinline id="video"></video>
-<div class="flex"><button id="jump">Inicio del tramo</button><button id="back">−1 cuadro</button>
-<button id="forward">+1 cuadro</button><button id="end">Fin del tramo</button><span id="time"></span></div></div>
-</aside></main>
-<details><summary>Guardar y retomar la revisión</summary>
-<p>Descarga decisiones.json antes de cerrar. Para continuar, abre el mismo HTML y carga tus decisiones aquí. Todo funciona en tu navegador.</p>
-<input type="file" accept=".json" id="load">
-<p>Para crear la copia revisada usa el archivo original de la corrida y ejecuta <code>python3 src/fragment_review.py CARPETA decisiones.json</code>. El video y los totales originales se conservan.</p></details>
+<details><summary>Guardar, retomar y aplicar</summary>
+<p>Descarga tus decisiones antes de cerrar. Carga el JSON en este mismo revisor para continuar. El respaldo del navegador depende de su configuración. Las imágenes y decisiones se quedan en tu equipo.</p>
+<p>Usa el archivo scouting_data.json original de esta revisión. Colócalo junto a decisiones.json y ejecuta desde el repositorio actualizado de CLARA.</p>
+<code>python3 src/fragment_review.py CARPETA CARPETA/decisiones.json</code>
+<p>Se genera scouting_data.reviewed.json. Un dorsal simultáneo en dos pistas del mismo lado se debe resolver antes de aplicar.</p></details>
+</main>
+<!-- Plantilla sin datos. El exportador solo rellena este bloque en la copia privada. -->
+<script type="application/json" id="review-data">/*PAYLOAD*/</script>
 <script>
-const data=/*PAYLOAD*/;
+const data=JSON.parse(document.getElementById("review-data").textContent);
 const $=id=>document.getElementById(id), cases=data.cases, decisions=new Map(), video=$("video");
-const reasons={mixed:"Mezcla sin separación segura. Solo admite abstención o exclusión.",switch:"Cambio probable de dorsal. Verifica el tramo por separado.",unsupported:"Tramo corto sin lectura exacta propia.",unread:"Sin lectura local que confirme el dorsal.",side_change:"El lado de la cancha cambió.",weak:"Evidencia insuficiente.",conflict:"Lecturas en conflicto.",sideline:"Persona casi inmóvil fuera de la línea lateral.",control:"Control de una identificación automática."};
-let index=0,url,dirty=false;
-$("videoName").textContent=data.video+" · "+data.fps+" fps";
+const byId=new Map(cases.map(c=>[c.id,c])), key="CLARA-review-"+data.digest;
+const reasons={
+  mixed:"Hay lecturas distintas. Sigue a la jugadora y comprueba si hay un cambio o un error de lectura.",
+  inherited:"La alerta procede de la pista original. Puedes confirmar este tramo por separado.",
+  switch:"Posible cambio de jugadora. Verifica esta parte por separado.",
+  unsupported:"Tramo corto sin lectura exacta propia.",
+  unread:"Sin lectura local que confirme el dorsal.",
+  side_change:"El lado de la cancha cambió.",
+  weak:"Poca evidencia. Comprueba la camiseta.",
+  conflict:"Hay lecturas distintas. Comprueba la continuidad.",
+  sideline:"Persona casi inmóvil junto a la línea. Comprueba si participa.",
+  control:"Control opcional de una identificación automática."
+};
 const stamp=f=>(f/data.fps).toFixed(2)+" s";
-function seek(f){if(video.readyState){video.pause();video.currentTime=(Math.max(0,Math.min(data.total-1,f))+.15)/data.fps}}
-function show(i){
-  if(!cases.length){$("panel").hidden=true;$("score").textContent="Sin tramos individuales para revisar";return}
-  index=(i+cases.length)%cases.length;
-  const c=cases[index], d=decisions.get(c.id);
-  $("pick").replaceChildren(...cases.map((a,j)=>new Option((decisions.has(a.id)?"✓ ":a.pending?"• ":"")+"T"+a.id+" · "+stamp(a.start),j)));
-  $("pick").value=index;
-  const count=cases.filter(a=>a.pending&&!decisions.has(a.id)).length;
-  $("bar").max=cases.length;$("bar").value=decisions.size;
-  $("score").textContent=count+" pendientes · "+decisions.size+" decisiones · "+cases.length+" tramos revisables";
-  $("title").textContent="T"+c.id+" · "+(c.side||"Lado desconocido")+" · "+stamp(c.start)+" – "+stamp(c.end)+" · "+c.n+" muestras";
-  $("why").textContent=reasons[c.reason]||c.reason;
-  $("reads").textContent="Propuesta "+(c.number?"#"+c.number:"sin dorsal")+" · Lecturas "+(c.reads.map(([f,n])=>"#"+n+" en F"+f).join(", ")||"ninguna");
-  $("strip").replaceChildren();
-  const imgs=data.images[c.id]||{};
-  for(const [f,src] of Object.entries(imgs)){
-    const fig=document.createElement("figure"), img=new Image(), cap=document.createElement("figcaption");
-    img.src="data:image/jpeg;base64,"+src;img.alt="Recorte del cuadro "+f;
-    cap.textContent="F"+f+" · "+stamp(+f);fig.append(img,cap);fig.onclick=()=>seek(+f);$("strip").append(fig)
+const current=()=>cases[index], values=(c,p)=>new Set(c.reads.filter(([f])=>f>=p.start&&f<=p.end).map(([,n])=>n));
+const spans=(c,d)=>d.action==="split"?d.parts:[{...d,start:c.start,end:c.end}];
+const label=p=>p.action==="confirm"?"#"+p.number:p.action==="exclude"?"No es jugadora":"Sin identificar";
+const describe=(c,d)=>spans(c,d).map(label).join(" → ");
+const snapshot=()=>({version:data.version,digest:data.digest,changes:[...decisions.values()]});
+let index=0, frame=0, draft=[], editing=false, dirty=false, fullVideo="", clip=null, offset=0;
+$("videoName").textContent=data.video+" · "+data.fps+" fps";
+$("note").textContent=data.note;
+function validate(c,d){
+  if(!c||!d||!Number.isInteger(d.id))throw Error("Tramo desconocido.");
+  if(d.action==="split"&&(!Array.isArray(d.parts)||d.parts.length<2||d.number!=null))throw Error("División incompleta.");
+  if(d.action!=="split"&&"parts" in d)throw Error("División inválida.");
+  let i=0;
+  for(const p of spans(c,d)){
+    if(!Number.isInteger(p.start)||!Number.isInteger(p.end)||p.start!==c.frames[i]||p.end<p.start||!c.frames.includes(p.end))throw Error("El corte deja muestras sin cubrir.");
+    i=c.frames.indexOf(p.end)+1;
+    if("override" in p&&typeof p.override!=="boolean")throw Error("Verificación inválida.");
+    if(p.action==="confirm"){
+      if(!Number.isInteger(p.number)||p.number<1||p.number>99)throw Error("Introduce un dorsal entero de 1 a 99.");
+      if(values(c,p).size>1&&p.override!==true)throw Error("Marca la casilla si comprobaste la continuidad. Si cambia de jugadora, divide el tramo.");
+    }else if(!["unknown","exclude"].includes(p.action)||p.number!=null||p.override)throw Error("Elige una decisión válida para cada parte.");
   }
-  if(!Object.keys(imgs).length)$("strip").textContent="Sin recortes. Revisa el video local antes de decidir.";
-  $("number").value=d?.number||"";$("confirm").disabled=c.reason==="mixed";
-  $("undo").disabled=!d;
-  $("message").textContent=d?("Decisión actual · "+(d.action==="confirm"?"#"+d.number:d.action==="unknown"?"Sin identificar":"Excluir de jugadoras")):"Sin decisión humana";
-  seek(c.start)
+  if(i!==c.frames.length)throw Error("Faltan muestras al final del tramo.");
 }
-function decide(action){
-  const c=cases[index], n=Number($("number").value);
-  if(action==="confirm"&&(!Number.isInteger(n)||n<1||n>99||c.reason==="mixed")){
-    $("message").textContent="Escribe el dorsal que viste, del 1 al 99.";return
+function conflicts(){
+  const occupied=new Map();
+  function mark(c,n,f){
+    const id=(c.scope||c.side||"?")+"/"+n+"/"+f, other=occupied.get(id);
+    if(other!==undefined&&other!==c.id&&(decisions.has(other)||decisions.has(c.id)))
+      return "El #"+n+" coincide en T"+other+" y T"+c.id+" en F"+f+". Revisa el cruce antes de aplicar.";
+    occupied.set(id,c.id);
   }
-  if(action==="undo")decisions.delete(c.id);
-  else decisions.set(c.id,{id:c.id,action,number:action==="confirm"?n:null});
-  dirty=true;show(index)
-}
-for(const name of ["confirm","unknown","exclude","undo"])$(name).onclick=()=>decide(name);
-$("prev").onclick=()=>show(index-1);$("next").onclick=()=>show(index+1);$("pick").onchange=e=>show(+e.target.value);
-$("pending").onclick=()=>{for(let i=1;i<=cases.length;i++){const j=(i+index)%cases.length;if(cases[j].pending&&!decisions.has(cases[j].id))return show(j)}};
-$("videoFile").onchange=e=>{
-  if(!e.target.files[0])return;
-  if(url)URL.revokeObjectURL(url);
-  url=URL.createObjectURL(e.target.files[0]);video.src=url;
-};
-video.onloadedmetadata=()=>{
-  if(Math.abs(video.duration-data.total/data.fps)>.5){$("player").hidden=true;video.removeAttribute("src");alert("El video tiene otra duración.");return}
-  $("player").hidden=false;seek(cases[index].start)
-};
-video.ontimeupdate=()=>{$("time").textContent="≈ F"+Math.floor(video.currentTime*data.fps)};
-$("jump").onclick=()=>seek(cases[index].start);$("end").onclick=()=>seek(cases[index].end);
-$("back").onclick=()=>seek(Math.floor(video.currentTime*data.fps)-1);
-$("forward").onclick=()=>seek(Math.floor(video.currentTime*data.fps)+1);
-$("save").onclick=()=>{
-  if(!decisions.size)return alert("Todavía no has tomado decisiones.");
-  const value={version:data.version,digest:data.digest,changes:Array.from(decisions.values())};
-  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(value)],{type:"application/json"}));a.download="decisiones.json";a.click();dirty=false;setTimeout(()=>URL.revokeObjectURL(a.href),3000)
-};
-$("load").onchange=async e=>{
-  try{
-    const v=JSON.parse(await e.target.files[0].text());
-    if(v.digest!==data.digest||v.version!==data.version||!Array.isArray(v.changes))throw Error();
-    const seen=new Set();
-    for(const d of v.changes){
-      const c=cases.find(c=>c.id===d.id);
-      if(!c||seen.has(d.id)||!["confirm","unknown","exclude"].includes(d.action))throw Error();
-      if(d.action==="confirm"&&(c.reason==="mixed"||!Number.isInteger(d.number)||d.number<1||d.number>99))throw Error();
-      seen.add(d.id)
+  for(const c of data.fixed)if(!decisions.has(c.id))for(const f of c.frames)mark(c,c.number,f);
+  for(const d of decisions.values()){
+    const c=byId.get(d.id);
+    for(const p of spans(c,d))if(p.action==="confirm")for(const f of c.frames)if(f>=p.start&&f<=p.end){
+      const err=mark(c,p.number,f);if(err)return err;
     }
-    if(dirty&&!window.confirm("¿Reemplazar decisiones sin guardar?"))return;
-    decisions.clear();for(const d of v.changes)decisions.set(d.id,d);
-    dirty=false;show(index)
-  }catch{alert("Archivo inválido o de otra corrida.")}
+  }
+  return "";
+}
+function summary(){
+  const needed=cases.filter(c=>c.pending), done=needed.filter(c=>decisions.has(c.id)).length;
+  $("bar").max=needed.length||1;$("bar").value=done;
+  $("score").textContent=(needed.length-done)+" pendientes · "+decisions.size+" decisiones · "+(cases.length-needed.length)+" controles opcionales";
+  $("pending").disabled=done===needed.length;
+  const totals={confirm:0,unknown:0,exclude:0}, roster=new Map();
+  for(const d of decisions.values()){
+    const c=byId.get(d.id);
+    for(const p of spans(c,d)){
+      const n=c.frames.indexOf(p.end)-c.frames.indexOf(p.start)+1;
+      totals[p.action]+=n;
+      if(p.action==="confirm"){
+        const k=(c.side||"?")+" #"+p.number;
+        roster.set(k,(roster.get(k)||0)+n);
+      }
+    }
+  }
+  $("impact").textContent="Tus muestras · "+totals.confirm+" con dorsal verificado · "+totals.unknown+" sin identificar · "+totals.exclude+" excluidas";
+  $("roster").textContent=Array.from(roster,([k,v])=>k+" · "+v+" muestras").join("   /   ");
+  $("conflicts").textContent=conflicts();
+  $("pick").replaceChildren(...cases.map((c,i)=>new Option((decisions.has(c.id)?"✓ ":c.pending?"• ":"")+"T"+c.id+" · "+stamp(c.start)+(decisions.has(c.id)?" · "+describe(c,decisions.get(c.id)):""),i)));
+  $("pick").value=index;
+}
+function persist(){
+  try{localStorage.setItem(key,JSON.stringify(snapshot()));$("backup").textContent="Respaldo local · descarga al terminar"}
+  catch{$("backup").textContent="Descarga tus decisiones antes de cerrar"}
+}
+function updateFrame(f){
+  const c=current();
+  frame=Math.min(c.end,Math.max(c.start,Math.round(f)));
+  $("frame").value=$("timeline").value=frame;
+  const measured=c.frames.includes(frame), next=c.frames.find(v=>v>=frame);
+  $("time").textContent=stamp(frame)+(measured?"":" · sin medición");
+  $("cut").disabled=next===c.start||draft.some(p=>p.start===next);
+  $("cut").textContent=measured?"Dividir aquí":"Dividir en F"+next;
+  const rect=clip?clip.rects?.[frame]:fullVideo&&c.rects?.[frame];
+  $("box").hidden=!rect;
+  if(rect)["left","top","width","height"].forEach((k,i)=>$("box").style[k]=rect[i]+"%");
+  for(const el of $("strip").children)el.classList.toggle("active",Number(el.dataset.frame)===frame);
+  for(const [i,el] of [...$("parts").children].entries())el.classList.toggle("active",draft[i]?.start<=frame&&draft[i]?.end>=frame);
+}
+function seek(f){
+  video.pause();updateFrame(f);
+  if(!$("player").hidden&&video.readyState)video.currentTime=(frame-offset+.1)/data.fps;
+}
+video.onended=()=>updateFrame(current().end);
+function sync(t){
+  if(video.paused||!cases.length)return;
+  const f=Math.floor(t*data.fps+.001)+offset;
+  if(f>current().end){seek(current().end);return}
+  updateFrame(f);
+}
+function tick(_,meta){
+  if(video.paused)return;
+  sync(meta.mediaTime);
+  if(!video.paused)callback=video.requestVideoFrameCallback(tick);
+}
+let callback;
+video.onplay=()=>{
+  $("play").textContent="Pausa";
+  if(video.requestVideoFrameCallback)callback=video.requestVideoFrameCallback(tick);
 };
-window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=""}};
-show(0)
+video.onpause=()=>{
+  $("play").textContent="Reproducir";
+  if(callback!=null&&video.cancelVideoFrameCallback)video.cancelVideoFrameCallback(callback);
+  callback=null;
+};
+video.ontimeupdate=()=>{if(!video.requestVideoFrameCallback)sync(video.currentTime)};
+$("play").onclick=()=>{
+  if(!video.paused){video.pause();return}
+  if(frame===current().end)seek(current().start);
+  video.playbackRate=Number($("speed").value);video.play().catch(()=>{$("warning").textContent="No se pudo reproducir. Abre el video original."});
+};
+$("speed").onchange=()=>video.playbackRate=Number($("speed").value);
+$("back").onclick=()=>seek(frame-1);$("forward").onclick=()=>seek(frame+1);
+$("start").onclick=()=>seek(current().start);$("end").onclick=()=>seek(current().end);
+$("timeline").oninput=e=>seek(Number(e.target.value));$("frame").onchange=e=>seek(Number(e.target.value));
+$("gap").onclick=()=>seek(current().gap[1]);
+function media(c){
+  video.pause();
+  clip=fullVideo?null:data.clips[c.id];
+  offset=clip?c.start:0;
+  $("player").hidden=!(clip||fullVideo);
+  $("evidence").style.gridTemplateColumns=$("player").hidden?"1fr":"";
+  $("status").textContent=(clip||Object.keys(c.rects).length)?"Caja verde · medición":"Video completo";
+  $("warning").textContent=c.gap?"Hay un hueco entre F"+c.gap[0]+" y F"+c.gap[1]+". Comprueba si continúa la misma jugadora.":"El corte empieza en el cuadro elegido. Si dudas, conserva las muestras sin identificar.";
+  $("gap").hidden=!c.gap;
+  if(c.gap)$("gap").textContent="Ver hueco · F"+c.gap[1];
+  $("timeline").min=$("frame").min=c.start;
+  $("timeline").max=$("frame").max=c.end;
+  updateFrame(c.start);
+  video.onloadedmetadata=()=>{
+    $("screen").style.maxWidth=video.videoHeight?(52*video.videoWidth/video.videoHeight)+"vh":"100%";
+    const wrongSize=data.size&&(video.videoWidth!==data.size[0]||video.videoHeight!==data.size[1]);
+    if(fullVideo&&(wrongSize||Math.abs(video.duration-data.total/data.fps)>1)){
+      $("warning").textContent="El tamaño o la duración no coincide. Abre el video original.";
+      video.pause();$("player").hidden=true;$("evidence").style.gridTemplateColumns="1fr";return;
+    }
+    seek(frame);
+  };
+  video.onerror=()=>{$("warning").textContent="No se pudo leer el video. Verifica el formato o usa los recortes."};
+  if(clip)video.src="data:video/mp4;base64,"+clip.src;
+  else if(fullVideo){if(video.src!==fullVideo)video.src=fullVideo;else if(video.readyState)video.onloadedmetadata()}
+  else{video.removeAttribute("src");video.load()}
+  $("videoButton").textContent=fullVideo?"Quitar video completo":"Abrir video completo";
+  $("strip").replaceChildren();
+  for(const [f,img] of Object.entries(data.images[c.id]||{})){
+    const button=document.createElement("button"),pic=new Image();
+    pic.src="data:image/jpeg;base64,"+img;pic.alt="F"+f;
+    button.className="shot";button.dataset.frame=f;button.onclick=()=>seek(Number(f));
+    button.append(pic,"F"+f+" · "+stamp(f));$("strip").append(button);
+  }
+  $("tip").textContent=$("player").hidden?"Abre el video original para ver los cuadros intermedios.":clip?"Pulsa un recorte para ir a ese cuadro. Sigue la camiseta dentro de la caja verde.":"Verifica que el video corresponda al mismo partido y encuadre.";
+}
+$("videoButton").onclick=()=>{
+  if(fullVideo){URL.revokeObjectURL(fullVideo);fullVideo="";media(current())}
+  else $("videoFile").click();
+};
+$("videoFile").onchange=e=>{
+  const file=e.target.files[0];if(!file)return;
+  fullVideo=URL.createObjectURL(file);e.target.value="";media(current());
+};
+function renderParts(){
+  const c=current();
+  $("parts").replaceChildren();
+  $("single").hidden=draft.length>1;$("multiple").hidden=draft.length<2;
+  $("overrideRow").hidden=values(c,c).size<2;
+  if(draft.length<2)return;
+  for(const [i,p] of draft.entries()){
+    const row=document.createElement("div"),tools=document.createElement("div");
+    row.className="part";tools.className="row";row.append(tools);
+    const jump=document.createElement("button");
+    jump.textContent="F"+p.start+" – F"+p.end;
+    jump.onclick=()=>seek(p.start);tools.append(jump);
+    const sel=document.createElement("select"),num=document.createElement("input");
+    sel.setAttribute("aria-label","Decisión de la parte "+(i+1));
+    for(const [value,text] of [["","Elige una acción"],["confirm","Confirmar dorsal"],["unknown","Sin identificar"],["exclude","No es jugadora"]])sel.append(new Option(text,value));
+    sel.value=p.action;num.type="number";num.min=1;num.max=99;num.placeholder="N.º";
+    num.setAttribute("aria-label","Dorsal de la parte "+(i+1));num.value=p.number||"";
+    num.hidden=p.action!=="confirm";
+    tools.append(sel,num);
+    const check=document.createElement("input"),line=document.createElement("label");
+    check.type="checkbox";check.checked=!!p.override;
+    line.append(check," Verifiqué que las lecturas distintas corresponden a la misma jugadora en esta parte.");
+    line.hidden=values(c,p).size<2||p.action!=="confirm";row.append(line);
+    const reads=c.reads.filter(([f])=>f>=p.start&&f<=p.end).map(([f,n])=>"#"+n+" en F"+f);
+    const hint=document.createElement("small");hint.textContent=reads.join(" · ")||"Sin lectura propia";tools.append(hint);
+    sel.onchange=()=>{
+      editing=true;p.action=sel.value;num.hidden=p.action!=="confirm";num.value="";p.number=null;
+      line.hidden=values(c,p).size<2||p.action!=="confirm";check.checked=p.override=false;
+      if(!num.hidden)num.focus();
+    };
+    num.oninput=()=>{p.number=Number(num.value);editing=true};
+    check.onchange=()=>{p.override=check.checked;editing=true};
+    if(i>0){
+      const remove=document.createElement("button");remove.textContent="Quitar este corte";
+      remove.onclick=()=>{
+        draft.splice(i-1,2,blank(draft[i-1].start,p.end));editing=true;
+        $("override").checked=false;$("number").value="";renderParts();updateFrame(frame);
+      };
+      tools.append(remove);
+    }
+    $("parts").append(row);
+  }
+}
+const blank=(start,end)=>({start,end,action:"",number:null});
+$("cut").onclick=()=>{
+  const c=current(),f=c.frames.find(x=>x>=frame),i=draft.findIndex(p=>p.start<f&&p.end>=f);
+  if(i<0)return;
+  const part=draft[i],last=c.frames[c.frames.indexOf(f)-1];
+  draft.splice(i,1,blank(part.start,last),blank(f,part.end));
+  editing=true;$("error").textContent="";renderParts();seek(f);
+};
+$("reset").onclick=()=>{
+  draft=[blank(current().start,current().end)];editing=true;$("override").checked=false;
+  $("number").value="";renderParts();updateFrame(frame);
+};
+function editor(){
+  const c=current(),d=decisions.get(c.id);
+  editing=false;$("error").textContent="";
+  $("message").textContent=d?"Guardado · "+describe(c,d):c.pending?"Pendiente":"Control opcional";
+  $("undo").disabled=!d;
+  $("number").value=d?.number||"";
+  $("override").checked=d?.override===true;
+  draft=d?.action==="split"?d.parts.map(p=>({...p})):[blank(c.start,c.end)];
+  renderParts();updateFrame(frame);
+}
+function canLeave(){
+  return !editing||window.confirm("Tienes cambios sin confirmar en este tramo. ¿Descartarlos?");
+}
+function show(i){
+  if(!cases.length){document.querySelector("nav").hidden=true;$("panel").hidden=true;$("score").textContent="Sin tramos individuales para revisar";return}
+  if(!canLeave()){$("pick").value=index;return}
+  index=(i+cases.length)%cases.length;
+  const c=current();
+  $("title").textContent="T"+c.id+" · "+(c.side?"Lado "+c.side:"Sin lado")+" · "+stamp(c.start)+" – "+stamp(c.end)+" · "+c.n+" muestras";
+  $("why").textContent=reasons[c.reason]||c.reason;
+  $("reads").textContent=(c.number?"Propuesta #"+c.number:"Sin propuesta")+" · "+(c.reads.map(([f,n])=>"#"+n+" en F"+f).join(", ")||"Sin lecturas locales");
+  summary();media(c);editor();
+}
+function commit(d){
+  video.pause();
+  try{validate(current(),d)}catch(e){$("error").textContent=e.message;return}
+  decisions.set(d.id,d);dirty=true;persist();summary();editor();
+}
+$("number").oninput=$("override").onchange=()=>editing=true;
+$("confirm").onclick=()=>commit({id:current().id,action:"confirm",number:Number($("number").value),override:$("override").checked});
+$("number").onkeydown=e=>{if(e.key==="Enter")$("confirm").click()};
+$("unknown").onclick=()=>commit({id:current().id,action:"unknown",number:null});
+$("exclude").onclick=()=>commit({id:current().id,action:"exclude",number:null});
+$("apply").onclick=()=>commit({id:current().id,action:"split",parts:draft.map(p=>({...p}))});
+$("undo").onclick=()=>{decisions.delete(current().id);dirty=true;persist();summary();editor()};
+$("prev").onclick=()=>show(index-1);$("next").onclick=()=>show(index+1);
+$("pick").onchange=e=>show(Number(e.target.value));
+function nextPending(from){
+  for(let j=0;j<cases.length;j++){
+    const i=(from+j)%cases.length,c=cases[i];
+    if(c.pending&&!decisions.has(c.id))return i;
+  }
+  return 0;
+}
+$("pending").onclick=()=>show(nextPending(index+1));
+function download(filename,content,mime){
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob([content],{type:mime}));link.download=filename;
+  document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),2000);
+}
+function ready(){
+  if(editing){$("error").textContent="Guarda tu decisión actual antes de descargar.";$("error").scrollIntoView();return false}
+  if(!decisions.size){$("backup").textContent="Aún no hay decisiones para descargar.";return false}
+  return true;
+}
+$("save").onclick=()=>{
+  if(!ready())return;
+  download("decisiones.json",JSON.stringify(snapshot(),null,2),"application/json");
+  dirty=false;$("backup").textContent="Comprueba decisiones.json en Descargas";
+};
+$("csv").onclick=()=>{
+  if(!ready())return;
+  const lines=["pista,lado,desde_f,hasta_f,muestras,accion,dorsal,lecturas_ocr,continuidad_verificada"];
+  for(const c of cases)if(decisions.has(c.id))for(const p of spans(c,decisions.get(c.id))){
+    const count=c.frames.indexOf(p.end)-c.frames.indexOf(p.start)+1;
+    lines.push([c.id,["A","B"].includes(c.side)?c.side:"",p.start,p.end,count,p.action,p.number||"",[...values(c,p)].join("|"),p.override?1:0].join(","));
+  }
+  download("resumen_dorsales.csv",lines.join("\r\n"),"text/csv;charset=utf-8");
+};
+function readChanges(v){
+  if(v.digest!==data.digest||v.version!==data.version||!Array.isArray(v.changes))throw Error("El archivo no corresponde a esta corrida.");
+  const result=new Map();
+  for(const d of v.changes){
+    if(result.has(d.id))throw Error("Hay decisiones repetidas.");
+    validate(byId.get(d.id),d);result.set(d.id,d);
+  }
+  return result;
+}
+$("loadButton").onclick=()=>$("load").click();
+$("load").onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  e.target.value="";
+  try{
+    const incoming=readChanges(JSON.parse(await file.text()));
+    if(!incoming.size)throw Error("El archivo no contiene decisiones.");
+    if(!canLeave())return;
+    const overlap=[...incoming.keys()].filter(id=>decisions.has(id)).length;
+    if(overlap&&!window.confirm("Hay "+overlap+" tramos en común. ¿Usar las decisiones del archivo para estos tramos? Se conservarán las demás."))return;
+    editing=false;dirty=dirty||decisions.size>overlap;
+    for(const [id,d] of incoming)decisions.set(id,d);
+    persist();show(nextPending(0));$("backup").textContent=incoming.size+" decisiones importadas";
+  }catch(err){window.alert("No se importó el archivo. "+err.message)}
+};
+window.onbeforeunload=e=>{if(dirty||editing){e.preventDefault();e.returnValue=""}};
+try{
+  const cached=localStorage.getItem(key);
+  if(cached){
+    const previous=readChanges(JSON.parse(cached));
+    for(const [id,d] of previous)decisions.set(id,d);
+    $("backup").textContent=previous.size+" decisiones recuperadas en este navegador";
+  }
+}catch{$("backup").textContent="Usa Descargar decisiones para guardar tu avance"}
+show(nextPending(0));
 </script>
 </html>

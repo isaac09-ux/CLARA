@@ -129,6 +129,8 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
                     entries.append(item)
             local = readings(entries)
             values = sorted({n for _, n in local})
+            if reason == "mixed" and len(values) <= 1:
+                reason = "inherited"
             num = ident.get("number")
             votes = sum(n == num for _, n in local)
             current = dict(ident, per_image=entries, confirmed_frames=votes,
@@ -145,7 +147,9 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
             if reason or votes < 2 or confirmed(ident) is None or confirmed(current) is None:
                 proposal = values[0] if len(values) == 1 else num
                 current.update(proposed_number=proposal, number=None, name=None,
-                               mixed_identities=bool(ident.get("mixed_identities") or reason == "switch"),
+                               parent_mixed=bool(ident.get("mixed_identities")),
+                               mixed_identities=bool(len(values) > 1 and (
+                                   ident.get("mixed_identities") or reason in ("mixed", "switch"))),
                                needs_review=True, auto_merge_eligible=False,
                                review_reason=reason or "weak", review_status="pending")
             new[id_], ids[id_], metadata[id_], source[id_] = part, current, info, tid
@@ -171,6 +175,19 @@ def review_cases(rows, tracks):
                                        c["start"], c["id"]))
 
 
+def _gap(frames, reads, stride):
+    """Offer an inspection point only. A gap alone does not establish a switch."""
+    gaps = []
+    for (a, n), (b, m) in zip(reads, reads[1:]):
+        if n != m:
+            gaps.extend((y - x, x, y) for x, y in zip(frames, frames[1:])
+                        if a <= x < y <= b and y - x > stride)
+    gaps.sort(reverse=True)
+    if gaps and (len(gaps) == 1 or gaps[0][0] > gaps[1][0]):
+        return gaps[0][1:]
+    return None
+
+
 class Previews:
     """Collect small JPEGs in the existing decode pass, with a fixed memory cap."""
     def __init__(self, cases, tracks):
@@ -181,6 +198,9 @@ class Previews:
             ss = tracks[tid]
             reads = [f for f, n in case["reads"]]
             picks = {reads[0], reads[-1]} if reads else set()
+            if len({n for _, n in case["reads"]}) > 1:
+                picks.update(_gap([s["frame"] for s in ss], case["reads"], 1) or ())
+                picks.update(reads[1:3])
             for idx in (len(ss) // 2, len(ss) // 5, len(ss) * 4 // 5):
                 if len(picks) < 3:
                     picks.add(ss[idx]["frame"])
@@ -203,13 +223,55 @@ class Previews:
                 self.images[tid][frame] = base64.b64encode(buf).decode("ascii")
 
 
-def write_review(out, metrics, images):
+def _scope(row):
+    ident = row.get("identity") or {}
+    if ident.get("scope_stable") and ident.get("identity_scope"):
+        return ident["identity_scope"]
+    return "side:" + str(row["side"]) if row.get("side") else "unknown"
+
+
+def _rectangles(samples, size):
+    """Percent coordinates for the local full video. Never extrapolate a lost box."""
+    if not size or min(size) <= 0:
+        return {}
+    w, h = size
+    rectangles = {}
+    for sample in samples:
+        if sample.get("bbox") is None:
+            continue
+        x, y, right, bottom = map(float, sample["bbox"])
+        if right > x and bottom > y:
+            rectangles[sample["frame"]] = [
+                round(100 * value, 3) for value in
+                (x / w, y / h, (right - x) / w, (bottom - y) / h)]
+    return rectangles
+
+
+def write_review(out, metrics, images, clips=None, *, tracks=None):
     src = out / "scouting_data.json"
     review = metrics["human_review"]
+    samples = {g["id"]: [s["frame"] for s in g["samples"]] for g in metrics["track_samples"]}
+    scopes = {t["id"]: _scope(t) for t in metrics["tracks"]}
+    size = metrics.get("frame_size_px")
+    cases = []
+    for c in review["cases"]:
+        frames = samples[c["id"]]
+        reason = c["reason"]
+        if reason == "mixed" and len({n for f, n in c["reads"]}) <= 1:
+            reason = "inherited"  # Support existing exports without changing their digest.
+        boxes = _rectangles(tracks[c["id"]], size) if tracks is not None else {}
+        cases.append(dict(c, reason=reason, frames=frames, scope=scopes[c["id"]], rects=boxes,
+                          gap=_gap(frames, c["reads"], metrics.get("stride", 1))))
+    fixed = [dict(id=t["id"], scope=scopes[t["id"]], frames=samples[t["id"]],
+                  number=t["identity"]["number"])
+             for t in metrics["tracks"] if (t.get("identity") or {}).get("number")]
     payload = dict(version=VERSION, digest=hashlib.sha256(src.read_bytes()).hexdigest(),
                    video=metrics["video"], fps=metrics["fps"], total=metrics["total_frames"],
-                   cases=review["cases"], images=images)
+                   cases=cases, images=images, clips=clips or {}, fixed=fixed,
+                   note=metrics.get("demo", ""), size=size)
     template = Path(__file__).with_name("revision.html").read_text(encoding="utf-8")
+    if template.count('id="review-data">/*PAYLOAD*/</script>') != 1:
+        raise ValueError("La plantilla de revisión no está vacía o está incompleta.")
     encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False).replace("<", r"\u003c")
     (out / "revision.html").write_text(template.replace("/*PAYLOAD*/", encoded), encoding="utf-8")
 
@@ -241,64 +303,157 @@ def _roster(tracks):
     return [groups[k] for k in sorted(groups)]
 
 
+def _parts(decision, frames, case):
+    """Validate a complete partition by observed samples, including across gaps."""
+    split = decision.get("action") == "split"
+    parts = decision.get("parts") if split else [decision]
+    if (not frames or frames != sorted(set(frames)) or not isinstance(parts, list)
+            or (split and (not 2 <= len(parts) <= len(frames) or decision.get("number") is not None))
+            or (not split and "parts" in decision)):
+        raise ValueError("División inválida.")
+    index = {f: i for i, f in enumerate(frames)}
+    offset = 0
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError("Parte inválida.")
+        start = part.get("start") if split else frames[0]
+        end = part.get("end") if split else frames[-1]
+        if (type(start) is not int or type(end) is not int or index.get(start) != offset
+                or end not in index or end < start):
+            raise ValueError("El corte debe cubrir cada muestra una sola vez y en orden.")
+        number, action = part.get("number"), part.get("action")
+        override = part.get("override", False)
+        if type(override) is not bool:
+            raise ValueError("Validación de identidad inválida.")
+        if action == "confirm":
+            if type(number) is not int or not 1 <= number <= 99:
+                raise ValueError("Dorsal fuera de 1–99.")
+            if len({n for f, n in case["reads"] if start <= f <= end}) > 1 and not override:
+                raise ValueError("Hay lecturas distintas. Verifica la continuidad o divide el tramo.")
+        elif action not in ("unknown", "exclude") or number is not None or override:
+            raise ValueError("Decisión inválida.")
+        nxt = index[end] + 1
+        yield offset, nxt, dict(start=start, end=end, action=action, number=number,
+                                override=override)
+        offset = nxt
+    if offset != len(frames):
+        raise ValueError("Faltan muestras al final de la división.")
+
+
+def _clip_row(row, samples, fps, stride):
+    """Only transfer evidence belonging to this slice. Drop whole-track estimates."""
+    first, last = samples[0]["frame"], samples[-1]["frame"]
+    spans = [[r, max(a, first), min(b, last)] for r, a, b in row.get("raw_spans", [])
+             if a <= last and b >= first]
+    segments = []
+    for sample in samples:
+        f = sample["frame"]
+        if not segments or f - segments[-1][1] > stride:
+            segments.append([f, f])
+        else:
+            segments[-1][1] = f
+    row.update(samples=len(samples), raw_spans=spans, segments=segments,
+               seconds_tracked=round(sum(b-a for a, b in segments) / fps, 1),
+               overall_span_s=round((last-first) / fps, 1))
+    for key in ("reliability", "distance_m", "avg_speed_m_per_s", "dominant_zone",
+                "zone_profile_pct", "avg_court_pos_m", "avg_img_pos_px", "pose_stats",
+                "appearance_embedding"):
+        if key in row:
+            row[key] = None
+
+
 def adjudicate(raw, decisions):
     """Each decision is bound to the exact bytes downloaded from this run."""
     data = json.loads(raw)
     review = data["human_review"]
     digest = hashlib.sha256(raw).hexdigest()
-    if (decisions.get("version") != VERSION or review.get("version") != VERSION
+    if (not isinstance(decisions, dict) or type(decisions.get("version")) is not int
+            or decisions.get("version") != VERSION or review.get("version") != VERSION
             or decisions.get("digest") != digest or review.get("applied_at")):
         raise ValueError("La revisión no corresponde a este archivo original.")
     cases = {c["id"]: c for c in review["cases"]}
     rows = {t["id"]: t for t in data["tracks"]}
-    changed, excluded = {}, set()
+    groups = {g["id"]: g for g in data["track_samples"]}
+    reserved = set(rows) | {r for t in rows.values() for r, _, _ in t.get("raw_spans", [])}
+    reserved.update(i for t in rows.values() for i in t.get("source_track_ids", []))
+    reserved.update(int(i) for i in review.get("sources", {}))
+    reserved.update(int(i) for i in data.get("identity_merge_aliases", {}))
+    next_id = max(reserved, default=0) + 1
+    changed, excluded, touched = {}, set(), set()
     if not isinstance(decisions.get("changes"), list) or not decisions["changes"]:
         raise ValueError("Faltan decisiones.")
+    counts = dict(verified=0, unknown=0, excluded=0)
     for decision in decisions["changes"]:
-        tid, action = decision["id"], decision["action"]
+        if not isinstance(decision, dict):
+            raise ValueError("Decisión inválida.")
+        tid, action = decision.get("id"), decision.get("action")
         if type(tid) is not int or tid not in cases or tid in changed:
             raise ValueError("Tramo ajeno o repetido.")
-        ident = rows[tid]["identity"] or {}
-        number = decision.get("number")
-        if action == "confirm":
-            if type(number) is not int or not 1 <= number <= 99:
-                raise ValueError("Dorsal fuera de 1–99.")
-            if cases[tid]["reason"] == "mixed":
-                raise ValueError(f"T{tid} sigue mezclado, no se puede asignar un dorsal global.")
-        elif action not in ("unknown", "exclude") or number is not None:
-            raise ValueError("Decisión inválida.")
-        if action == "exclude":
-            excluded.add(tid)
-        changed[tid] = dict(id=tid, action=action, number=number, original=ident)
-        # Keep the prediction intact in the audit history. A manual decision
-        # is not a new observation, a perfect OCR score or a new merge permit.
-        rows[tid]["identity"] = dict(
-            number=number, name=f"#{number}" if number else None, source="human",
-            review_status="verified" if number else "unknown", needs_review=False,
-            weight=0., confidence=0., votes=0, confirmed_frames=0, auto_merge_eligible=False,
-            identity_scope=ident.get("identity_scope"), scope_stable=ident.get("scope_stable"),
-            mixed_identities=bool(not number and ident.get("mixed_identities")),
-            per_image=ident.get("per_image", []))
+        parent = rows[tid]
+        original = parent.get("identity") or {}
+        samples = groups[tid]["samples"]
+        parts = list(_parts(decision, [s["frame"] for s in samples], cases[tid]))
+        audit = dict(id=tid, action=action, number=decision.get("number"), original=original,
+                     parts=[])
+        changed[tid] = audit
+        if action == "split":
+            data.get("pose_stats", {}).pop(str(tid), None)
+        for k, (a, b, part) in enumerate(parts):
+            current = tid if k == 0 else next_id
+            if k:
+                next_id += 1
+            touched.add(current)
+            subset = samples[a:b]
+            number = part["number"]
+            audit["parts"].append(dict(part, id=current, samples=len(subset)))
+            if part["action"] == "exclude":
+                excluded.add(current)
+                counts["excluded"] += len(subset)
+                rows.pop(current, None)
+                groups.pop(current, None)
+                data.get("pose_stats", {}).pop(str(current), None)
+                continue
+            status = "verified" if number else "unknown"
+            counts[status] += len(subset)
+            frames = {s["frame"] for s in subset}
+            entries = []
+            for i, item in enumerate(original.get("per_image") or []):
+                if item.get("frame") in frames:
+                    entry = dict(item)
+                    entry.setdefault("source_idx", entry.get("idx", i))
+                    entry.setdefault("source_track_id", tid)
+                    entry["idx"] = len(entries)
+                    entries.append(entry)
+            ident = dict(number=number, name=f"#{number}" if number else None, source="human",
+                         review_status=status, needs_review=False, weight=0., confidence=0.,
+                         votes=0, confirmed_frames=0, auto_merge_eligible=False,
+                         identity_scope=original.get("identity_scope"),
+                         scope_stable=original.get("scope_stable"),
+                         mixed_identities=bool(not number and original.get("mixed_identities")),
+                         per_image=entries)
+            row = dict(parent, id=current, identity=ident)
+            if action == "split":
+                row["review_parent_id"] = tid
+                _clip_row(row, subset, data["fps"], data.get("stride", 1))
+            rows[current] = row
+            groups[current] = dict(id=current, samples=subset)
+            if k and str(tid) in review.get("sources", {}):
+                review["sources"][str(current)] = review["sources"][str(tid)]
+    data["tracks"] = list(rows.values())
+    data["track_samples"] = list(groups.values())
     occupied = defaultdict(dict)
     for group in data["track_samples"]:
         tid = group["id"]
         ident = rows[tid].get("identity") or {}
         if ident.get("number") is None or tid in excluded:
             continue
-        scope = ident.get("identity_scope") if ident.get("scope_stable") else None
-        if not scope:
-            scope = rows[tid].get("side") or "unknown"
-        used = occupied[scope, ident["number"]]
+        used = occupied[_scope(rows[tid]), ident["number"]]
         for sample in group["samples"]:
             frame = sample["frame"]
             other = used.setdefault(frame, tid)
-            if other != tid and (other in changed or tid in changed):
+            if other != tid and (other in touched or tid in touched):
                 raise ValueError(f"El dorsal #{ident['number']} coincide en T{tid} y T{other}, "
                                  f"frame {frame}. Corrige el conflicto antes de guardar.")
-    data["tracks"] = [r for r in data["tracks"] if r["id"] not in excluded]
-    data["track_samples"] = [s for s in data["track_samples"] if s["id"] not in excluded]
-    for tid in excluded:
-        data.get("pose_stats", {}).pop(str(tid), None)
     data["filtered_tracks"] = len(data["tracks"])
     data["roster_detected"] = _roster(data["tracks"])
     data["ocr_stitch_candidates"] = [
@@ -307,7 +462,7 @@ def adjudicate(raw, decisions):
     review.update(applied_at=datetime.now(timezone.utc).isoformat(), original_sha256=digest,
                   changes=list(changed.values()), excluded_ids=sorted(excluded),
                   pending_ids=sorted(i for i, c in cases.items() if c["pending"] and i not in changed),
-                  aggregates_source="original_run")
+                  reviewed_samples=counts, aggregates_source="original_run")
     return data
 
 
