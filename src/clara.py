@@ -5440,7 +5440,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         metrics["timing"]["annotation_s"] = round(_annotation_s, 3)
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             json.dump(metrics, f, separators=(",", ":"))
-        fragment_review.write_review(out, metrics, previews.images)
+        fragment_review.write_review(out, metrics, previews.images, tracks=filtered)
     elif (birdseye or annotate) and not _compact_scouting:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             json.dump(metrics, f, indent=2)

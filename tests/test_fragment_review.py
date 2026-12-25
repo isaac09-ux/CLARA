@@ -158,3 +158,113 @@ def test_low_confidence_floor_pose_and_visual_gap_limits():
     assert len(list(visual_gaps([a, b], 60))) == 21
     assert not list(visual_gaps([a, dict(b, frame=25)], 60))
     assert not list(visual_gaps([a, dict(b, _fragment=4)], 60))
+
+
+def _old_case(tmp_path, frames, reads):
+    """Represent a mixed parent in an older, byte-bound review bundle."""
+    data, _, d = payload(tmp_path)
+    row = data["tracks"][1]
+    row.update(raw_spans=[[85, frames[0], frames[-1]]], distance_m=21, pose_stats={"jumps": 5})
+    row["identity"].update(mixed_identities=True, review_reason="mixed", per_image=[
+        dict(frame=f, reading=n, legible=True, source_track_id=85, source_idx=i)
+        for i, (f, n) in enumerate(reads)])
+    data["track_samples"][1]["samples"] = [dict(frame=f) for f in frames]
+    case = next(c for c in data["human_review"]["cases"] if c["id"] == 41)
+    case.update(reason="mixed", start=frames[0], end=frames[-1], n=len(frames), reads=reads)
+    raw = json.dumps(data).encode()
+    (tmp_path / "scouting_data.json").write_bytes(raw)
+    d.update(digest=hashlib.sha256(raw).hexdigest())
+    return data, raw, d
+
+
+@pytest.mark.parametrize("number,reads", [(3, [(870, 3), (894, 3)]), (19, [(870, 19)])])
+def test_mixed_parent_never_locks_a_consistent_fragment(tmp_path, number, reads):
+    data, raw, d = _old_case(tmp_path, range(870, 910), reads)
+    review.write_review(tmp_path, data, {})
+    html = (tmp_path / "revision.html").read_text(encoding="utf-8")
+    assert '"reason": "inherited"' in html and d["digest"] in html
+    d["changes"][0]["number"] = number
+    result = review.adjudicate(raw, d)
+    assert jersey_id.confirmed_dorsal(result["tracks"][1]["identity"]) == number
+    assert result["human_review"]["reviewed_samples"]["verified"] == 40
+    assert result["human_review"]["changes"][0]["original"]["mixed_identities"]
+    assert (tmp_path / "scouting_data.json").read_bytes() == raw
+    _, ids, _, _ = split(points(870, 910), reads, None, True)
+    assert ids[1]["parent_mixed"] and not ids[1]["mixed_identities"]
+    assert ids[1]["needs_review"] and not ids[1]["auto_merge_eligible"]
+    assert jersey_id.confirmed_dorsal(ids[1]) is None
+
+
+def test_disagreeing_readings_require_continuity_or_slicing(tmp_path):
+    _, raw, d = _old_case(tmp_path, range(78, 175), [(78, 16), (150, 15)])
+    change = d["changes"][0]
+    change["number"] = 16
+    for bad in (False, 1, "yes"):
+        change["override"] = bad
+        with pytest.raises(ValueError):
+            review.adjudicate(raw, d)
+    change["override"] = True
+    result = review.adjudicate(raw, d)
+    assert result["human_review"]["changes"][0]["parts"][0]["override"] is True
+    assert result["tracks"][1]["identity"]["votes"] == 0
+    assert review._gap(list(range(78, 175)), [(78, 16), (150, 15)], 1) is None
+
+
+def test_split_intervals_keep_local_samples_and_evidence(tmp_path):
+    frames, reads = [5341, 5342, 5363, 5364], [(5341, 2), (5364, 8)]
+    _, raw, d = _old_case(tmp_path, frames, reads)
+    assert review._gap(frames, reads, 1) == (5342, 5363)
+    parts = [dict(start=5341, end=5342, action="confirm", number=2),
+             dict(start=5363, end=5364, action="confirm", number=8)]
+    d["changes"] = [dict(id=41, action="split", parts=parts)]
+    out = review.adjudicate(raw, d)
+    left, right = out["tracks"][1:]
+    assert left["id"] == 41 and right["id"] > 85
+    assert [left["raw_spans"], right["raw_spans"]] == [[[85, 5341, 5342]], [[85, 5363, 5364]]]
+    assert [s["frame"] for g in out["track_samples"][1:] for s in g["samples"]] == frames
+    for row, (f, n) in zip((left, right), reads):
+        assert row["samples"] == 2 and row["pose_stats"] is None and row["distance_m"] is None
+        assert [e["frame"] for e in row["identity"]["per_image"]] == [f]
+        assert jersey_id.confirmed_dorsal(row["identity"]) == n
+    assert {r["number"] for r in out["roster_detected"]} == {2, 8}
+    assert "41" not in out["pose_stats"]
+    assert out["human_review"]["pending_ids"] == []
+    for k, v in (("start", 5342), ("start", 5351), ("start", 5364), ("end", 5363)):
+        broken = dict(parts[1], **{k: v})
+        with pytest.raises(ValueError):
+            review.adjudicate(raw, dict(d, changes=[dict(id=41, action="split",
+                                                         parts=[parts[0], broken])]))
+    parts[0] = dict(start=5341, end=5342, action="exclude")
+    parts[1] = dict(start=5363, end=5364, action="unknown")
+    result = review.adjudicate(raw, d)
+    assert result["human_review"]["reviewed_samples"] == dict(verified=0, excluded=2, unknown=2)
+    assert result["tracks"][1]["identity"]["review_status"] == "unknown"
+    assert [s["frame"] for s in result["track_samples"][1]["samples"]] == [5363, 5364]
+
+
+def test_duplicate_dorsal_in_second_interval_rejected_only_on_same_side(tmp_path):
+    data, raw, d = _old_case(tmp_path, [10, 11, 12, 13], [(12, 2)])
+    d["changes"] = [dict(id=41, action="split", parts=[
+        dict(start=10, end=11, action="unknown"),
+        dict(start=12, end=13, action="confirm", number=2)])]
+    with pytest.raises(ValueError, match="coincide"):
+        review.adjudicate(raw, d)
+    data["tracks"][1]["side"] = "B"
+    data["tracks"][1]["identity"]["identity_scope"] = "side:B"
+    raw = json.dumps(data).encode()
+    d["digest"] = hashlib.sha256(raw).hexdigest()
+    assert len(review.adjudicate(raw, d)["roster_detected"]) == 2
+
+
+def test_full_video_geometry_is_exported_only_on_measured_frames(tmp_path):
+    data, raw, d = payload(tmp_path)
+    data["frame_size_px"] = [100, 200]
+    tracks = {g["id"]: g["samples"] for g in data["track_samples"]}
+    review.write_review(tmp_path, data, {}, tracks=tracks)
+    html = (tmp_path / "revision.html").read_text(encoding="utf-8")
+    contents, _ = json.JSONDecoder().raw_decode(html.split('id="review-data">', 1)[1])
+    case = next(c for c in contents["cases"] if c["id"] == 41)
+    assert case["rects"]["41"] == [5., 5., 40., 25.]
+    assert "40" not in case["rects"] and contents["size"] == [100, 200]
+    assert d["digest"] == hashlib.sha256(raw).hexdigest() == contents["digest"]
+    assert not review._rectangles([dict(frame=9, bbox=None)], [100, 200])
