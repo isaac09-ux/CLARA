@@ -25,6 +25,7 @@ import supervision as sv
 
 
 _NVENC_PROBE_CACHE: dict[str, bool] = {}
+_LIBX264_PROBE_CACHE: dict[str, bool] = {}
 # Límites hardware de H.264 NVENC (generaciones modernas soportan 146..4096 × 50..4096;
 # yuv420p requiere dimensiones pares).
 _NVENC_MIN_W, _NVENC_MAX_W = 146, 4096
@@ -73,6 +74,38 @@ def _nvenc_supports_resolution(width: int, height: int) -> bool:
         and (width % 2 == 0)
         and (height % 2 == 0)
     )
+
+
+def _probe_libx264_available(ffmpeg_bin: str | None = None) -> tuple[bool, str | None]:
+    """Verifica con un micro-encode de 1 cuadro que `ffmpeg` soporta `libx264`."""
+    bin_path = ffmpeg_bin or shutil.which("ffmpeg")
+    if not bin_path:
+        return False, None
+    cached = _LIBX264_PROBE_CACHE.get(bin_path)
+    if cached is not None:
+        return cached, (bin_path if cached else None)
+
+    cmd = [
+        bin_path, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", "64x64", "-r", "30", "-i", "-",
+        "-frames:v", "1",
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            input=bytes(64 * 64 * 3),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        ok = (res.returncode == 0)
+    except Exception:
+        ok = False
+    _LIBX264_PROBE_CACHE[bin_path] = ok
+    return ok, (bin_path if ok else None)
 
 
 class _NvencVideoWriter:
@@ -207,6 +240,30 @@ class _NvencVideoWriter:
         return False
 
 
+class _Libx264VideoWriter(_NvencVideoWriter):
+    """Escritor de video multi-hilo por pipe a `ffmpeg` usando `libx264 -preset veryfast` (TPU/CPU)."""
+
+    def _build_cmd(self) -> list[str]:
+        vf_args: list[str] = []
+        if (self.width % 2 != 0) or (self.height % 2 != 0):
+            vf_args = ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+        return [
+            self.ffmpeg_bin, "-y", "-hide_banner", "-nostats", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{self.width}x{self.height}",
+            "-r", f"{self.fps:.6f}",
+            "-i", "-",
+            "-an",
+            *vf_args,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-threads", "0",
+            "-pix_fmt", "yuv420p",
+            self.out_path,
+        ]
+
+
 def players_to_sv(boxes_xyxy, confidences=None, class_ids=None):
     """YOLO26m player boxes -> sv.Detections."""
     xyxy = np.asarray(boxes_xyxy, float).reshape(-1, 4)
@@ -253,7 +310,7 @@ def draw_ball(cv2, frame, point):
 
 
 def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
-                   dorsals=None, previews=None):
+                   dorsals=None, previews=None, video_encoder=None):
     """Escribe un video anotado con supervision a partir de las detecciones que
     CLARA YA calculó (jugadoras con tracker_id + balón). CONECTA supervision al
     pipeline: usa sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink (API
@@ -333,24 +390,41 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                 cap.release()
             return count
 
-        nvenc_ok, ffmpeg_bin = (
-            _probe_nvenc_available()
-            if _nvenc_supports_resolution(width, height)
-            else (False, None)
-        )
-        if nvenc_ok and ffmpeg_bin is not None:
-            try:
-                with _NvencVideoWriter(out_path, width, height, fps, ffmpeg_bin) as sink:
-                    n = _render_into_sink(sink)
-                print(f"[supervision] video anotado (h264_nvenc): {out_path} ({n} frames)")
-                return str(out_path)
-            except Exception as nv_err:
-                print(f"⚠ anotación h264_nvenc falló ({nv_err}); cayendo a sv.VideoSink")
+        want_libx264 = (str(video_encoder or "").strip().lower() == "libx264")
+        if want_libx264:
+            x264_ok, ffmpeg_bin = _probe_libx264_available()
+            if x264_ok and ffmpeg_bin is not None:
                 try:
-                    if os.path.exists(out_path):
-                        os.remove(out_path)
-                except OSError:
-                    pass
+                    with _Libx264VideoWriter(out_path, width, height, fps, ffmpeg_bin) as sink:
+                        n = _render_into_sink(sink)
+                    print(f"[supervision] video anotado (libx264): {out_path} ({n} frames)")
+                    return str(out_path)
+                except Exception as x264_err:
+                    print(f"⚠ anotación libx264 falló ({x264_err}); cayendo a sv.VideoSink")
+                    try:
+                        if os.path.exists(out_path):
+                            os.remove(out_path)
+                    except OSError:
+                        pass
+        else:
+            nvenc_ok, ffmpeg_bin = (
+                _probe_nvenc_available()
+                if _nvenc_supports_resolution(width, height)
+                else (False, None)
+            )
+            if nvenc_ok and ffmpeg_bin is not None:
+                try:
+                    with _NvencVideoWriter(out_path, width, height, fps, ffmpeg_bin) as sink:
+                        n = _render_into_sink(sink)
+                    print(f"[supervision] video anotado (h264_nvenc): {out_path} ({n} frames)")
+                    return str(out_path)
+                except Exception as nv_err:
+                    print(f"⚠ anotación h264_nvenc falló ({nv_err}); cayendo a sv.VideoSink")
+                    try:
+                        if os.path.exists(out_path):
+                            os.remove(out_path)
+                    except OSError:
+                        pass
 
         with sv.VideoSink(str(out_path), info) as sink:
             n = _render_into_sink(sink)
@@ -381,7 +455,6 @@ def detections_to_court(det, H, ppm):
 
 if __name__ == "__main__":
     # Self-test: round-trip players/ball a sv.Detections + proyección métrica.
-    import cv2
     boxes = [[100, 100, 140, 200], [300, 120, 350, 240]]
     det = players_to_sv(boxes, confidences=[0.9, 0.8])
     assert len(det) == 2 and det.confidence.shape == (2,), "players_to_sv mal"

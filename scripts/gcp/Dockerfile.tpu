@@ -1,0 +1,91 @@
+# Imagen aislada de CLARA para Google Cloud TPU VMs (v5e / v5p / v6e Trillium).
+# NO modifica ni reemplaza Dockerfile.base ni Dockerfile.gcp (CUDA 13.2 + TensorRT).
+#
+# Incluye:
+#   - Ubuntu 24.04 (Python 3.12) + ffmpeg (libx264) + libsndfile1 + libgomp1
+#   - PyTorch CPU + PyTorch/XLA (`torch_xla[tpu]` + `libtpu`) listo para PJRT TPU
+#   - ONNX Runtime CPU multi-hilo para VBallNetV4c asíncrono en vCPUs del host TPU
+#   - yolo26x-pose.pt pre-horneado en /app/yolo26x-pose.pt
+FROM ubuntu:24.04
+
+ARG TORCH_VERSION=2.6.0
+ARG TORCHVISION_VERSION=0.21.0
+ARG TORCH_XLA_VERSION=2.6.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PJRT_DEVICE=TPU \
+    OMP_WAIT_POLICY=PASSIVE
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-venv \
+        python3-pip \
+        ffmpeg \
+        libsndfile1 \
+        libgomp1 \
+        libglib2.0-0 \
+        libsm6 \
+        libxext6 \
+        libxrender1 \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /app
+
+# 1. Instalar PyTorch CPU + torch_xla[tpu] (sin CUDA/TensorRT ni nvidia-cudnn)
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+    && pip install --no-cache-dir \
+        -f https://storage.googleapis.com/libtpu-releases/index.html \
+        -f https://storage.googleapis.com/libtpu-wheels/index.html \
+        "torch_xla[tpu]~=${TORCH_XLA_VERSION}"
+
+# 2. Dependencias de aplicación CLARA + ONNX Runtime CPU para VBallNetV4c paralelo
+RUN pip install --no-cache-dir \
+        "ultralytics>=8.4.254" \
+        "lap>=0.5.12" \
+        "opencv-python-headless>=4.8.0" \
+        "numpy>=1.26,<2" \
+        "onnxruntime>=1.19.0" \
+        "pillow>=10.0.0" \
+        "scipy>=1.10.0" \
+        "supervision>=0.29" \
+        "transformers>=5.1.0" \
+        "sentencepiece>=0.1.99" \
+        "umap-learn>=0.5.4" \
+        "scikit-learn>=1.3.0" \
+        "google-genai>=1.0.0" \
+        "panns-inference>=0.1.0" \
+        "librosa>=0.10.0" \
+        "soundfile>=0.12.0"
+
+# 3. Pre-hornear yolo26x-pose.pt en /app para no depender de descargas en Spot TPU VMs
+RUN YOLO_CONFIG_DIR=/tmp/ultralytics_cfg python -c "from pathlib import Path; from ultralytics import YOLO; \
+m = YOLO('/app/yolo26x-pose.pt'); \
+p = Path('/app/yolo26x-pose.pt'); \
+assert p.is_file() and p.stat().st_size > 1_000_000, f'yolo26x-pose.pt faltante o corrupto: {p}'; \
+task = getattr(m, 'task', None); \
+assert task == 'pose', f'Task inesperado para yolo26x-pose.pt: {task}'"
+
+RUN mkdir -p /app/models /app/modelos /root/panns_data
+
+ARG CLARA_GIT_SHA=unknown
+ENV CLARA_GIT_SHA=${CLARA_GIT_SHA}
+
+COPY src/ /app/src/
+COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/
+COPY scripts/ /app/scripts/
+
+# 4. Gate de build-time (sin chip TPU físico en Cloud Build): paquetes + ORT CPU + libx264 + pesos
+RUN YOLO_CONFIG_DIR=/tmp/ultralytics_cfg python /app/scripts/gcp/check_tpu_stack.py --build-only
+
+ENTRYPOINT ["python", "src/clara.py"]

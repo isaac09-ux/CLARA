@@ -58,6 +58,16 @@ import os
 import platform
 import sys
 
+from accelerator import (  # noqa: F401
+    RuntimeProfile,
+    VALID_ACCELERATORS,
+    detect_runtime_profile,
+    detect_tpu_environment_signal,
+    recommended_ort_cpu_parallel_threads,
+    resolve_requested_accelerator,
+    sync_device,
+)
+
 
 def enable_utf8_stdout():
     """Fuerza utf-8 en stdout/stderr (best-effort, nunca lanza).
@@ -337,7 +347,7 @@ def torch_accelerators():
     return avail
 
 
-def setup_runtime_env():
+def setup_runtime_env(runtime_profile=None):
     """
     Configura variables de entorno para acotar los hilos de las librerías de
     álgebra lineal (BLAS/MKL/OMP) y que no colisionen con nuestro ThreadPool.
@@ -346,6 +356,8 @@ def setup_runtime_env():
     - Si hay GPU CUDA activa, aplica higiene anti-oversubscription por defecto
       (OMP_NUM_THREADS=4, OMP_WAIT_POLICY=PASSIVE, OPENBLAS/MKL=1) respetando
       valores previos del entorno (p.ej. Dockerfile.gcp) vía setdefault.
+    - En Cloud TPU, acota OMP/BLAS para convivir con `ort_cpu_parallel` (VballNet)
+      y el worker de compilación/alimentación XLA sin spin-wait.
     - En equipos sin CUDA, usa la mitad de los hilos lógicos (piso 2) vía
       setdefault para no pisar overrides explícitos del usuario.
     """
@@ -357,13 +369,24 @@ def setup_runtime_env():
             os.environ[var] = explicit
         return
 
-    if "cuda" in torch_accelerators():
+    accel_kind = getattr(runtime_profile, "accelerator", None)
+    if accel_kind == "cuda" or (accel_kind is None and "cuda" in torch_accelerators()):
         os.environ.setdefault("OMP_NUM_THREADS", "4")
         os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         os.environ.setdefault("MKL_NUM_THREADS", "1")
         os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
         os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+        return
+
+    if accel_kind == "tpu":
+        intra, _ = recommended_ort_cpu_parallel_threads()
+        os.environ.setdefault("OMP_NUM_THREADS", str(intra))
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+        os.environ.setdefault("MKL_NUM_THREADS", "2")
+        os.environ.setdefault("NUMEXPR_NUM_THREADS", "2")
+        os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "2")
         return
 
     import multiprocessing
@@ -433,22 +456,31 @@ def onnx_providers(prefer=None):
     return (providers, options)
 
 
-def build_ort_session_options(ort_mod=None, cuda_active=False):
-    """Construye ort.SessionOptions sin busy-wait spinning para sesiones CUDA.
+def build_ort_session_options(ort_mod=None, cuda_active=False, *,
+                              parallel_cpu=False, intra_threads=None,
+                              inter_threads=None):
+    """Construye ort.SessionOptions sin busy-wait spinning para sesiones CUDA o TPU host CPU.
 
     Con sesiones ORT (VballNet) más PyTorch/OpenCV en
     un ThreadPoolExecutor, el default de ORT (hilos = todos los vCPUs y
     allow_spinning=1) provoca ~54% kernel CPU (%sy) por contención de futex/spin.
+    En TPU (`parallel_cpu=True`), usa un pool paralelo acotado (4–8 hilos por defecto)
+    sin spin-wait para correr VBallNetV4c en paralelo con `yolo26x-pose` en TPU.
     """
     ort = ort_mod if ort_mod is not None else _ort()
-    if ort is None or not cuda_active:
+    if ort is None or not (cuda_active or parallel_cpu):
         return None
     so_cls = getattr(ort, "SessionOptions", None)
     if not callable(so_cls):
         return None
     so = so_cls()
-    so.intra_op_num_threads = 2
-    so.inter_op_num_threads = 1
+    if parallel_cpu:
+        rec_intra, rec_inter = recommended_ort_cpu_parallel_threads()
+        so.intra_op_num_threads = int(rec_intra if intra_threads is None else intra_threads)
+        so.inter_op_num_threads = int(rec_inter if inter_threads is None else inter_threads)
+    else:
+        so.intra_op_num_threads = int(2 if intra_threads is None else intra_threads)
+        so.inter_op_num_threads = int(1 if inter_threads is None else inter_threads)
     exec_mode = getattr(ort, "ExecutionMode", None)
     if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
         so.execution_mode = exec_mode.ORT_SEQUENTIAL
@@ -459,9 +491,13 @@ def build_ort_session_options(ort_mod=None, cuda_active=False):
     return so
 
 
-def make_ort_session(model_path, prefer=None, sess_options=None):
+def make_ort_session(model_path, prefer=None, sess_options=None, *,
+                     vballnet_backend=None):
     """Crea un InferenceSession repartido iGPU+CPU, con fallback a CPU.
 
+    Si `vballnet_backend` es `"ort_cpu_parallel"` (perfil Cloud TPU) o `"ort_cpu"`
+    (`--accelerator cpu`), fija `CPUExecutionProvider` explícitamente (con hilos
+    paralelos afinados sin busy-wait en `ort_cpu_parallel`).
     Si el EP de la iGPU está listado pero falla al inicializar (driver/dll que
     falta, modelo no soportado), reintenta en CPU en vez de reventar.
     En CUDA configura SessionOptions sin busy-wait spinning si no se pasaron.
@@ -475,11 +511,22 @@ def make_ort_session(model_path, prefer=None, sess_options=None):
             preload()
         except Exception:
             pass
-    providers, options = onnx_providers(prefer)
-    eff_sess_options = (
-        sess_options if sess_options is not None
-        else build_ort_session_options(ort, cuda_active=("CUDAExecutionProvider" in providers))
-    )
+    if vballnet_backend in ("ort_cpu_parallel", "ort_cpu"):
+        providers, options = ([_CPU_EP], None)
+        eff_sess_options = (
+            sess_options if sess_options is not None
+            else build_ort_session_options(
+                ort,
+                cuda_active=False,
+                parallel_cpu=(vballnet_backend == "ort_cpu_parallel"),
+            )
+        )
+    else:
+        providers, options = onnx_providers(prefer)
+        eff_sess_options = (
+            sess_options if sess_options is not None
+            else build_ort_session_options(ort, cuda_active=("CUDAExecutionProvider" in providers))
+        )
     try:
         sess = ort.InferenceSession(
             str(model_path), sess_options=eff_sess_options,
@@ -844,15 +891,37 @@ def _gpu_hint_lines(plan):
     return out
 
 
-def require_acceleration(prefer=None):
-    """Garantiza el reparto iGPU+CPU cuando se FUERZA la GPU.
+def require_acceleration(prefer=None, *, runtime_profile=None,
+                         explicit_cpu_allowed=False):
+    """Garantiza el reparto acelerador+CPU cuando se FUERZA la aceleración.
 
-    Si `prefer` exige GPU (gpu/cuda/openvino/dml/...) y NINGÚN motor alcanza una,
-    lanza NoAcceleratorError con qué instalar para el hardware detectado, en vez
-    de dejar que todo corra en CPU en silencio. Para 'auto'/'cpu' no hace nada.
-    Devuelve el plan si todo bien (útil para encadenar).
+    - Si `runtime_profile` resolvió a `"tpu"` o `"cuda"` o `"mps"`, la aceleración
+      está activa y devuelve el plan enriquecido sin abortar (las Cloud TPU VMs
+      tienen host Intel Xeon sin GPU ni EP CUDA, y TPU es el acelerador primario).
+    - Si el usuario pidió explícitamente `--accelerator cpu` (`explicit_cpu_allowed=True`),
+      permite ejecución CPU explícita.
+    - En caso contrario conserva intacta la política histórica de `device_utils`.
     """
     plan = acceleration_plan(prefer)
+    if runtime_profile is not None:
+        if runtime_profile.accelerator in ("cuda", "tpu", "mps"):
+            plan = dict(
+                plan,
+                any_gpu=True,
+                accelerator=runtime_profile.accelerator,
+                tpu_runtime=runtime_profile.tpu_runtime,
+                torch_device=str(runtime_profile.torch_device),
+                torch_on_gpu=True,
+            )
+            return plan
+        if explicit_cpu_allowed and runtime_profile.accelerator == "cpu":
+            plan = dict(
+                plan,
+                accelerator="cpu",
+                tpu_runtime=None,
+                torch_device="cpu",
+            )
+            return plan
     if not plan["force"] or plan["any_gpu"]:
         return plan
     # Ningún motor alcanzó una GPU. EXCEPCIÓN AMD: una CPU AMD es objetivo válido
@@ -888,8 +957,22 @@ def require_acceleration(prefer=None):
 # ============================================================
 #  Reporte legible (para el banner de arranque)
 # ============================================================
-def describe(prefer=None):
+def describe(prefer=None, *, runtime_profile=None):
     """Texto multilínea de qué se eligió para cada motor. Para logging."""
+    if runtime_profile is not None and runtime_profile.accelerator == "tpu":
+        cpu = detect_cpu()
+        cpu_brand = cpu.get("brand") or cpu.get("vendor") or "?"
+        intra, _ = recommended_ort_cpu_parallel_threads()
+        return "\n".join([
+            f"Google Cloud TPU ({runtime_profile.device_name}) + Host vCPUs:",
+            f"  PyTorch (YOLO-pose): {runtime_profile.torch_device} "
+            f"[{runtime_profile.tpu_runtime}, {runtime_profile.precision}, "
+            f"static batch={runtime_profile.yolo_batch_size}]",
+            f"  ONNX (VballNet):     CPUExecutionProvider "
+            f"({runtime_profile.vballnet_backend}, {intra} intra-op threads)",
+            f"  Video Encoder:       {runtime_profile.video_encoder}",
+            f"  CPU (tracking/post): {cpu_brand}",
+        ])
     plan = acceleration_plan(prefer)
     torch_note = "" if plan["torch_installed"] else "   [torch no instalado]"
     ort_note = "" if plan["onnx_installed"] else "   [onnxruntime no instalado]"

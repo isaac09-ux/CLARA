@@ -654,6 +654,7 @@ class VballNetPredictor:
         file_sha256=None,
         file_bytes=None,
         verbose=True,
+        vballnet_backend=None,
     ):
         """Predictor de VballNet para procesamiento frame a frame (V1 y V4c).
 
@@ -669,7 +670,13 @@ class VballNetPredictor:
         self.pred_step = validate_pred_step(pred_step)
         self.input_stride = max(1, int(input_stride))
         self.model_path = Path(str(model_path))
-        self.session = device_utils.make_ort_session(model_path, prefer=device)
+        self.vballnet_backend = vballnet_backend
+        if vballnet_backend is not None:
+            self.session = device_utils.make_ort_session(
+                model_path, prefer=device, vballnet_backend=vballnet_backend
+            )
+        else:
+            self.session = device_utils.make_ort_session(model_path, prefer=device)
         self.model_spec = inspect_vballnet_model(
             self.session,
             model_path,
@@ -723,16 +730,20 @@ class VballNetPredictor:
         return meta
 
     def warmup(self):
-        """Calienta la sesión CUDA sin avanzar el anillo ni los contadores del video."""
+        """Calienta la sesión ORT (CUDA o pool paralelo CPU de TPU) sin avanzar el anillo."""
         get_providers = getattr(self.session, "get_providers", None)
-        if get_providers is None or "CUDAExecutionProvider" not in get_providers():
+        providers_now = list(get_providers()) if callable(get_providers) else []
+        is_cuda = "CUDAExecutionProvider" in providers_now
+        is_tpu_cpu_parallel = getattr(self, "vballnet_backend", None) == "ort_cpu_parallel"
+        if not (is_cuda or is_tpu_cpu_parallel):
             return False
         dummy = np.zeros((1, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
-        for _ in range(2):
+        n_runs = 2 if is_cuda else 1
+        for _ in range(n_runs):
             self.session.run(None, {self.input_name: dummy})
-            # ORT puede reintentar el primer run en CPU sin propagar el error.
-            self.providers = list(get_providers())
-            if "CUDAExecutionProvider" not in self.providers:
+            if callable(get_providers):
+                self.providers = list(get_providers())
+            if is_cuda and "CUDAExecutionProvider" not in self.providers:
                 raise RuntimeError(f"ORT desactivó CUDA durante el warmup. Activo: {self.providers}")
         return True
 

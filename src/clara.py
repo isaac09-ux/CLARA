@@ -54,11 +54,13 @@ import queue
 import threading
 import yaml
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace as _dc_replace
 from numbers import Real
 from pathlib import Path
 from collections import defaultdict, Counter, deque
 from ultralytics import YOLO
 
+import accelerator as accelerator_mod
 import device_utils
 import player_tracking
 from spot_checkpoint import Bucket, CheckpointError, Journal, image_identity
@@ -2453,12 +2455,21 @@ def _yolo_track_extra_kwargs(enabled, is_trt_engine=False, cfg_mod=None):
 
 
 def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
-                yolo_kwargs, is_trt):
-    """Prepara ambos modelos en sus hilos de inferencia, sin solapar la captura CUDA."""
+                yolo_kwargs, is_trt, *, runtime_profile=None):
+    """Prepara ambos modelos en sus hilos de inferencia, sin solapar la captura CUDA/XLA."""
     start = time.perf_counter()
     ready = []
     errors = []
-    if str(yolo_kwargs["device"]).startswith("cuda") and hasattr(person_model, "predict"):
+    is_tpu = getattr(runtime_profile, "accelerator", None) == "tpu"
+    if is_tpu and hasattr(person_model, "warmup"):
+        try:
+            if yolo_worker.submit(person_model.warmup, frame_shape).result():
+                ready.append(
+                    f"YOLO TPU ({runtime_profile.precision}, B={runtime_profile.yolo_batch_size})"
+                )
+        except Exception as exc:
+            errors.append(f"YOLO TPU: {exc}")
+    elif str(yolo_kwargs["device"]).startswith("cuda") and hasattr(person_model, "predict"):
         try:
             from yolo_pipeline import warmup_yolo
             if yolo_worker.submit(warmup_yolo, person_model, frame_shape,
@@ -2469,11 +2480,12 @@ def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
     if hasattr(vballnet, "warmup"):
         try:
             if ball_worker.submit(vballnet.warmup).result():
-                ready.append("VballNet CUDA")
+                ready.append("VballNet CPU-parallel" if is_tpu else "VballNet CUDA")
         except Exception as exc:
             errors.append(f"VballNet: {exc}")
     if ready or errors:
-        status = "⚠ preparación incompleta" if errors else "GPU listo"
+        accel_label = "TPU listo" if is_tpu else "GPU listo"
+        status = "⚠ preparación incompleta" if errors else accel_label
         details = " + ".join(ready + errors)
         print(f"[warmup] {status} en {time.perf_counter() - start:.1f}s ({details})", flush=True)
 
@@ -2783,6 +2795,60 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
     return summary
 
 
+def _resolve_clara_runtime_profile(
+    accelerator,
+    *,
+    yolo_half,
+    yolo_trt,
+    yolo_group_size,
+    tpu_batch_size,
+    tpu_fp32,
+):
+    """Resuelve `RuntimeProfile` preservando stubs de tests CUDA en hosts CPU."""
+    eff_req = device_utils.resolve_requested_accelerator(accelerator)
+    if eff_req == "auto":
+        try:
+            picked = str(device_utils.pick_torch_device())
+        except Exception:
+            picked = "cpu"
+        if picked.startswith("cuda"):
+            gpu_name = "NVIDIA CUDA GPU"
+            try:
+                import torch
+                name = torch.cuda.get_device_name(_parse_cuda_device_index(picked))
+                if name:
+                    gpu_name = str(name)
+            except Exception:
+                pass
+            has_trt = _tensorrt_importable()
+            use_trt = bool(yolo_trt and (yolo_half or yolo_trt) and has_trt)
+            return device_utils.RuntimeProfile(
+                accelerator="cuda",
+                tpu_runtime=None,
+                torch_device=picked,
+                precision="fp16" if (yolo_half or use_trt) else "fp32",
+                use_tensorrt=use_trt,
+                yolo_batch_size=max(1, int(yolo_group_size)),
+                vballnet_backend="ort_cuda",
+                video_encoder=(
+                    "h264_nvenc"
+                    if accelerator_mod.probe_nvenc_available()
+                    else "libx264"
+                ),
+                device_name=gpu_name,
+            ), eff_req
+
+    profile = device_utils.detect_runtime_profile(
+        eff_req,
+        yolo_half=bool(yolo_half or yolo_trt),
+        yolo_trt=bool(yolo_trt),
+        yolo_group_size=int(yolo_group_size),
+        tpu_batch_size=int(tpu_batch_size),
+        tpu_fp32=bool(tpu_fp32),
+    )
+    return profile, eff_req
+
+
 # ============================================================
 #  PIPELINE PRINCIPAL
 # ============================================================
@@ -2832,10 +2898,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_pred_step=1,
         ball_imgsz=None,
         ball_classes=None,
-        player_tracker="bytetrack", reid_model=None, human_review=False):
+        player_tracker="bytetrack", reid_model=None, human_review=False,
+        accelerator="auto", tpu_batch_size=8, tpu_fp32=False, tpu_compile=True):
 
     if human_review and not identify:
         raise ValueError("--human-review requiere --identify")
+    if isinstance(tpu_batch_size, bool) or not (1 <= int(tpu_batch_size) <= 64):
+        raise ValueError("tpu_batch_size debe estar entre 1 y 64")
+    tpu_batch_size = int(tpu_batch_size)
     player_tracking.validate_tracker(player_tracker, pose_mode, reid_model)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -2859,6 +2929,27 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         raise ValueError(
             f"pose_mode inválido: {pose_mode!r} (válidos: 'none', 'yolo', 'rfdetr')"
         )
+    runtime_profile, _eff_requested_accel = _resolve_clara_runtime_profile(
+        accelerator,
+        yolo_half=yolo_half,
+        yolo_trt=yolo_trt,
+        yolo_group_size=yolo_group_size,
+        tpu_batch_size=tpu_batch_size,
+        tpu_fp32=tpu_fp32,
+    )
+    if runtime_profile.accelerator == "tpu":
+        # En Cloud TPU se desactivan TensorRT y FP16 sin avisos espurios de CUDA
+        # (la precisión nativa en TPU es bf16, o fp32 con --tpu-fp32).
+        yolo_trt = False
+        yolo_half = False
+        if player_tracker == "deepocsort":
+            raise ValueError(
+                "--player-tracker deepocsort no está soportado en Cloud TPU; "
+                "usa --player-tracker bytetrack."
+            )
+    elif _eff_requested_accel == "cpu":
+        yolo_trt = False
+        yolo_half = False
     if pose_mode == "rfdetr" or ball_detector == "rfdetr":
         from rfdetr_backend import validate_options
         validate_options(pose_mode, person_model_path, person_imgsz,
@@ -3089,18 +3180,34 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     print(f"│ Stride: {stride}")
     print("└──────────────────────────────────────────\n")
 
-    # Reparto GPU integrada + CPU: detecta el acelerador (el que sea) y lo
-    # usa para la inferencia; la CPU corre el resto del pipeline y los ops
-    # que la iGPU no soporta. Ver device_utils.py.
-    print(device_utils.describe() + "\n")
-    # El reparto iGPU+CPU es OBLIGATORIO: si NINGÚN motor alcanza una GPU, no
-    # seguimos en CPU a escondidas — abortamos con qué instalar para tu hardware.
-    # Falla rápido, antes de cargar modelos o abrir el video.
-    device_utils.require_acceleration()
-    yolo_device = device_utils.pick_torch_device()
-    # Configura variables de entorno y topes de hilos ANTES de instanciar
-    # modelos PyTorch / sesiones ONNX Runtime para evitar contención %sy.
-    device_utils.setup_runtime_env()
+    # Reparto acelerador + CPU: detecta CUDA, Cloud TPU (TorchTPU / torch_xla)
+    # o CPU explícita y mantiene intacta la ruta rápida NVIDIA L4/Blackwell.
+    if runtime_profile.accelerator == "tpu" or _eff_requested_accel != "auto":
+        try:
+            print(device_utils.describe(runtime_profile=runtime_profile) + "\n")
+        except TypeError:
+            print(device_utils.describe() + "\n")
+        try:
+            device_utils.require_acceleration(
+                runtime_profile=runtime_profile,
+                explicit_cpu_allowed=(_eff_requested_accel == "cpu"),
+            )
+        except TypeError:
+            device_utils.require_acceleration()
+        yolo_device = (
+            str(runtime_profile.torch_device)
+            if runtime_profile.accelerator != "tpu"
+            else "cpu"
+        )
+        try:
+            device_utils.setup_runtime_env(runtime_profile)
+        except TypeError:
+            device_utils.setup_runtime_env()
+    else:
+        print(device_utils.describe() + "\n")
+        device_utils.require_acceleration()
+        yolo_device = device_utils.pick_torch_device()
+        device_utils.setup_runtime_env()
 
     # RESOLUCIÓN de detección. El default de YOLO (640) downscalea frames anchos
     # y PIERDE a las jugadoras chicas del fondo (vista frontal/lejana): a 640 se
@@ -3111,8 +3218,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Detector de personas: yolo26m (medium) por defecto; en GPU se puede subir
     # a yolo26x, o con --pose yolo a yolo26x-pose (detección + tracking + pose
-    # COCO-17 en una sola pasada CUDA, sin sesión ORT extra). Con --yolo-trt
-    # carga o exporta un .engine FP16 cacheado con fallback seguro a .pt FP16.
+    # COCO-17 en una sola pasada CUDA, sin sesión ORT extra). En Cloud TPU usa
+    # TPUYoloPoseAdapter con forma estática [B, 3, H, W] en bf16.
     if (pose_mode == "yolo"
             and not _is_pose_model_name(_person_weights)
             and not Path(str(_person_weights)).is_file()):
@@ -3120,11 +3227,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             f"--pose yolo requiere un modelo YOLO-pose (ej. {DEFAULT_POSE_MODEL}), "
             f"pero se recibió '{_person_weights}' (no existe localmente ni incluye '-pose')."
         )
+    tpu_pose = (runtime_profile.accelerator == "tpu" and pose_mode == "yolo")
     if rf_pose:
         from rfdetr_backend import RFDetrPose
         eff_imgsz = person_imgsz or 576
         person_model = RFDetrPose(_person_weights, eff_imgsz, yolo_device)
         _eff_yolo_trt, _active_engine_path = False, None
+    elif tpu_pose:
+        from yolo_pipeline import TPUYoloPoseAdapter
+        person_model = TPUYoloPoseAdapter(
+            _person_weights,
+            runtime_profile,
+            imgsz=eff_imgsz,
+            classes=[0],
+            tpu_compile=bool(tpu_compile),
+            yolo_cls=YOLO,
+        )
+        _eff_yolo_trt, _active_engine_path = False, None
+        print(
+            f"[TPU YOLO] {Path(str(_person_weights)).name} activo en {runtime_profile.torch_device} "
+            f"({runtime_profile.tpu_runtime}, precision={runtime_profile.precision}, "
+            f"batch={runtime_profile.yolo_batch_size}, compiled={person_model.compiled})"
+        )
     else:
         person_model, yolo_device, _eff_yolo_trt, _active_engine_path = (
             _load_person_model_with_optional_trt(
@@ -3140,6 +3264,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     _apply_cuda_thread_caps(yolo_device)
     _eff_yolo_half = bool((yolo_half or _eff_yolo_trt) and str(yolo_device).startswith("cuda"))
+    if runtime_profile.accelerator == "cuda":
+        runtime_profile = _dc_replace(
+            runtime_profile,
+            precision=("fp16" if _eff_yolo_half else "fp32"),
+            use_tensorrt=bool(_eff_yolo_trt),
+        )
     if yolo_half and not _eff_yolo_half:
         print(f"⚠ --yolo-half ignorado: device activo es '{yolo_device}' (requiere CUDA).")
     elif _eff_yolo_trt:
@@ -3267,7 +3397,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
               f"match_thresh={_eff_bt.get('match_thresh')} · "
               f"mode={'ocr' if identifier is not None else 'default'}")
 
-        if rf_pose:
+        if rf_pose or tpu_pose:
             person_model.start_tracker(_eff_bt)
 
     # Optimización Fase 2: Cargar y validar modelo dedicado de balón antes del loop.
@@ -3361,32 +3491,24 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
         else:
             from ball_vballnet import VballNetPredictor
-            if vballnet_pred_step != 1:
-                vballnet_predictor = VballNetPredictor(
-                    vballnet_model,
-                    threshold=vballnet_threshold,
-                    pred_step=vballnet_pred_step,
-                    input_stride=vballnet_stride,
-                    file_sha256=_vball_model_sha256,
-                    file_bytes=_vball_model_bytes,
-                )
-            else:
-                # Compatible con stubs de test antiguos cuyo __init__(self, model_path, threshold=0.5)
-                # no acepta parámetros nuevos; el VballNetPredictor real recibe todos los metadatos.
-                _vb_params = inspect.signature(VballNetPredictor.__init__).parameters
-                _vb_has_kw = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _vb_params.values()
-                )
-                _vb_kw = {"threshold": vballnet_threshold}
-                if _vb_has_kw or "pred_step" in _vb_params:
-                    _vb_kw["pred_step"] = vballnet_pred_step
-                if _vb_has_kw or "input_stride" in _vb_params:
-                    _vb_kw["input_stride"] = vballnet_stride
-                if _vb_has_kw or "file_sha256" in _vb_params:
-                    _vb_kw["file_sha256"] = _vball_model_sha256
-                if _vb_has_kw or "file_bytes" in _vb_params:
-                    _vb_kw["file_bytes"] = _vball_model_bytes
-                vballnet_predictor = VballNetPredictor(vballnet_model, **_vb_kw)
+            _vb_params = inspect.signature(VballNetPredictor.__init__).parameters
+            _vb_has_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _vb_params.values()
+            )
+            _vb_kw = {"threshold": vballnet_threshold}
+            if _vb_has_kw or "pred_step" in _vb_params:
+                _vb_kw["pred_step"] = vballnet_pred_step
+            if _vb_has_kw or "input_stride" in _vb_params:
+                _vb_kw["input_stride"] = vballnet_stride
+            if _vb_has_kw or "file_sha256" in _vb_params:
+                _vb_kw["file_sha256"] = _vball_model_sha256
+            if _vb_has_kw or "file_bytes" in _vb_params:
+                _vb_kw["file_bytes"] = _vball_model_bytes
+            if (runtime_profile.accelerator == "tpu" or _eff_requested_accel == "cpu") and (
+                _vb_has_kw or "vballnet_backend" in _vb_params
+            ):
+                _vb_kw["vballnet_backend"] = runtime_profile.vballnet_backend
+            vballnet_predictor = VballNetPredictor(vballnet_model, **_vb_kw)
             print(
                 f"[VballNet] Iniciando predictor para fusión en tiempo real "
                 f"(stride={vballnet_stride}, pred_step={vballnet_pred_step})..."
@@ -3431,6 +3553,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if rf_pose:
             rf_identity = person_model.identity()
             registro.modelo("deteccion", **rf_identity, threshold=min(person_conf, ball_conf))
+        elif tpu_pose:
+            registro.modelo("deteccion", nombre=_yolo_name,
+                            checkpoint=Path(str(_yolo_ckpt)).name,
+                            checkpoint_sha256=sha256_archivo(_yolo_ckpt),
+                            batch_size=runtime_profile.yolo_batch_size,
+                            precision=runtime_profile.precision,
+                            backend=runtime_profile.tpu_runtime)
         else:
             registro.modelo("deteccion", nombre=_yolo_name,
                             checkpoint=Path(str(_yolo_ckpt)).name,
@@ -3488,6 +3617,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
         if rf_pose:
             registro.modelo("pose", **rf_identity, stride=pose_stride, schema="COCO-17")
+        elif tpu_pose:
+            registro.modelo("pose", nombre=f"YOLO-pose ({_yolo_name})",
+                            checkpoint=Path(str(_yolo_ckpt)).name,
+                            checkpoint_sha256=sha256_archivo(_yolo_ckpt),
+                            version=getattr(ultralytics, "__version__", None),
+                            precision=runtime_profile.precision,
+                            backend=runtime_profile.tpu_runtime,
+                            batch_size=runtime_profile.yolo_batch_size,
+                            stride=(pose_stride if pose_stride > 1 else None))
         elif pose_mode == "yolo":
             registro.modelo("pose", nombre=f"YOLO-pose ({_yolo_name})",
                             checkpoint=Path(str(_yolo_ckpt)).name,
@@ -3590,7 +3728,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         device=yolo_device, imgsz=eff_imgsz, verbose=False,
         **_yolo_track_extra_kwargs(_eff_yolo_half, is_trt_engine=_eff_yolo_trt),
     )
-    if yolo_group_size > 1:
+    _eff_loop_batch_size = (
+        runtime_profile.yolo_batch_size if tpu_pose else yolo_group_size
+    )
+    if yolo_group_size > 1 and not tpu_pose:
         from yolo_pipeline import SequentialPosePredictor
         _yolo_kw["predictor"] = SequentialPosePredictor
         print(f"[YOLO] Grupos de {yolo_group_size} frames consecutivos, batch de red = 1")
@@ -3599,6 +3740,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _t0 = time.perf_counter()
         if rf_pose:
             _res = [person_model.track_frame(images[0], _yolo_kw["conf"])]
+        elif tpu_pose:
+            _res = person_model.track_batch(images, _yolo_kw["conf"])
         else:
             _res = person_model.track(
                 images if yolo_group_size > 1 else images[0],
@@ -3682,8 +3825,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             yolo_worker.submit(person_model.warmup, (Hf, W, 3)).result()
         if rf_ball is not None:
             ball_worker.submit(rf_ball.warmup, (Hf, W, 3)).result()
-        _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet_predictor,
-                    (Hf, W, 3), _yolo_kw, _eff_yolo_trt)
+        if tpu_pose:
+            _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet_predictor,
+                        (Hf, W, 3), _yolo_kw, _eff_yolo_trt,
+                        runtime_profile=runtime_profile)
+        else:
+            _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet_predictor,
+                        (Hf, W, 3), _yolo_kw, _eff_yolo_trt)
         _prog_t0 = time.perf_counter()
 
     def _replay():
@@ -3696,12 +3844,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _t_decode_s = journal.prior_timing["decode"]
         return journal.resume_at
 
+    _accel_telemetry = runtime_profile.to_telemetry_dict()
+
     def _publish_progress(_done):
         if journal and _done <= journal.resume_at:
             return
         nonlocal _prog_last_json, _prog_last_print
         # El coste del primer grupo ya se pagó entero al recibir su primer cuadro.
-        if _done < min(yolo_group_size, total_frames):
+        if _done < min(_eff_loop_batch_size, total_frames):
             return
         _now = time.perf_counter()
         if (_now - _prog_last_json >= 2.0) or _done == total_frames:
@@ -3724,6 +3874,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     "fps_efectivo": round(_fps_ef, 2),
                     "eta_s": _eta_s,
                     "elapsed_s": int(_now - _prog_t0),
+                    **_accel_telemetry,
                     "timing_ms_per_frame": _live_timing["ms_per_frame"]}))
             except OSError:
                 pass  # el progreso nunca debe tumbar el análisis
@@ -3745,7 +3896,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if rf_ball is not None:
         ball_step = _run_rf_ball_timed
     inference = _ordered_inference(
-        reader, total_frames, yolo_group_size, _run_yolo_timed,
+        reader, total_frames, _eff_loop_batch_size, _run_yolo_timed,
         ball_step, stride if rf_ball is not None else vballnet_stride,
         prepare=_prepare_inference,
         flush_ball=_flush_cb, replay=_replay if journal else None,
@@ -4905,6 +5056,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         },
         "yolo_half": _eff_yolo_half,
         "yolo_trt": _eff_yolo_trt,
+        **_accel_telemetry,
         "pose_mode": pose_mode,
         "identify": bool(identifier),
         "id_model": (identifier.model if identifier else None),
@@ -5255,9 +5407,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if identifier is not None:
             from jersey_id import confirmed_dorsal
             dorsals = {tid: confirmed_dorsal(identities.get(tid)) for tid in filtered}
+        _ann_kw = {"previews": previews} if human_review else {}
+        if runtime_profile.accelerator == "tpu" or _eff_requested_accel == "cpu":
+            _ann_kw["video_encoder"] = runtime_profile.video_encoder
         detections_adapter.annotate_video(
             video_path, filtered, ball_track, str(out / "annotated.mp4"),
-            dorsals=dorsals, **({"previews": previews} if human_review else {}))
+            dorsals=dorsals, **_ann_kw)
     else:
         print("[supervision] video anotado omitido (--no-annotate)")
     _annotation_s = time.perf_counter() - _t0_annotate if annotate else 0.0
@@ -5303,13 +5458,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "elapsed_ms": _elapsed_s * 1000,
             "fps_bucle": round(_loop_fps, 2),
             "annotation_s": _annotation_s,
+            **_accel_telemetry,
             "player_tracker": player_tracker,
             "reid_verified": tracker_check.verified if tracker_check else None,
-            "yolo_group_size": yolo_group_size,
+            "yolo_group_size": _eff_loop_batch_size,
             "yolo_cuda_graph": getattr(predictor, "graph", None) is not None,
-            "yolo_device": None if rf_pose else str(getattr(predictor, "device", yolo_device)),
+            "yolo_device": (
+                None if rf_pose
+                else str(runtime_profile.torch_device if tpu_pose else getattr(predictor, "device", yolo_device))
+            ),
             **({"rfdetr_device": person_model.device, "rfdetr_imgsz": eff_imgsz} if rf_pose else {}),
-            "yolo_fp16": (True if _eff_yolo_trt else getattr(getattr(predictor, "model", None), "fp16", None)),
+            "yolo_fp16": (
+                False if tpu_pose
+                else (True if _eff_yolo_trt else getattr(getattr(predictor, "model", None), "fp16", None))
+            ),
             "yolo_trt": _eff_yolo_trt,
             "vballnet_providers": vball_session.get_providers() if vball_session else [],
             "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
@@ -7375,15 +7537,30 @@ if __name__ == "__main__":
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
+    p.add_argument("--accelerator", choices=["auto", "cuda", "tpu", "cpu"], default="auto",
+                   help="Acelerador de cómputo: auto (default: CUDA > Cloud TPU > CPU; "
+                        "también lee $CLARA_ACCELERATOR), cuda (NVIDIA TensorRT/FP16/NVENC), "
+                        "tpu (Cloud TPU TorchTPU / PyTorch-XLA bf16 por lotes estáticos) o cpu.")
+    p.add_argument("--tpu-batch-size", type=int, default=8,
+                   help="Tamaño de lote estático [B, 3, H, W] para yolo26x-pose en Cloud TPU "
+                        "(default: 8; rellena el lote final y rebana sin recompilar XLA).")
+    p.add_argument("--tpu-fp32", action="store_true",
+                   help="Usa FP32 en Cloud TPU en lugar de la precisión nativa bfloat16.")
+    p.add_argument("--no-tpu-compile", action="store_true",
+                   help="Desactiva torch.compile(backend='openxla') en Cloud TPU.")
     a = p.parse_args()
-    # El reparto iGPU+CPU es OBLIGATORIO. Si se pidió correr SOLO en CPU
-    # (--no-gpu / --device cpu / CLARA_DEVICE=cpu), aborta con un mensaje claro
-    # ANTES de cargar nada: CLARA no arranca en solo-CPU.
+    # Si el usuario pidió explícitamente --accelerator cpu (o CLARA_ACCELERATOR=cpu),
+    # omitir el bloqueo histórico de --device; en caso contrario mantener reject_cpu_only.
     try:
-        device_utils.reject_cpu_only("cpu" if a.no_gpu else a.device)
-    except device_utils.CpuOnlyForbiddenError as e:
-        print(f"\n{e}")
-        raise SystemExit(2)
+        _cli_req_accel = device_utils.resolve_requested_accelerator(a.accelerator)
+    except ValueError as e:
+        p.error(str(e))
+    if _cli_req_accel != "cpu":
+        try:
+            device_utils.reject_cpu_only("cpu" if a.no_gpu else a.device)
+        except device_utils.CpuOnlyForbiddenError as e:
+            print(f"\n{e}")
+            raise SystemExit(2)
     # Diagnóstico de dispositivo: no necesita video ni calibración. Imprime el
     # reparto iGPU+CPU FIJO (y qué instalar si la iGPU no se usa) y sale.
     if a.device_check:
@@ -7500,9 +7677,14 @@ if __name__ == "__main__":
             yolo_half=bool(a.yolo_half or (a.yolo_half is None and a.yolo_trt is True)),
             yolo_group_size=a.yolo_group_size,
             yolo_trt=bool(a.yolo_trt) if a.yolo_trt is not None else False,
-            trt_cache_dir=a.trt_cache_dir)
-    except device_utils.NoAcceleratorError as e:
-        # Reparto iGPU+CPU obligatorio pero sin GPU utilizable: mensaje accionable
-        # (qué instalar) y salida no-cero, en vez de un traceback.
+            trt_cache_dir=a.trt_cache_dir,
+            accelerator=a.accelerator,
+            tpu_batch_size=a.tpu_batch_size,
+            tpu_fp32=a.tpu_fp32,
+            tpu_compile=not a.no_tpu_compile)
+    except (device_utils.NoAcceleratorError, RuntimeError) as e:
+        if isinstance(e, RuntimeError) and not isinstance(e, device_utils.NoAcceleratorError):
+            if "accelerator" not in str(e).lower() and "tpu" not in str(e).lower():
+                raise
         print(f"\n{e}")
         raise SystemExit(2)
