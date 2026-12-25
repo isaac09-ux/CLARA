@@ -231,12 +231,12 @@ log "Verificando stack Cloud TPU dentro del contenedor..."
 docker run "${DOCKER_TPU_ARGS[@]}" --entrypoint python "${IMAGE_URI}" \
   /app/scripts/gcp/check_tpu_stack.py
 
-log "Ejecutando LUCIA/CLARA en Cloud TPU (--accelerator auto --tpu-batch-size ${TPU_BATCH_SIZE})..."
+log "Ejecutando LUCIA/CLARA en Cloud TPU (--accelerator tpu --tpu-batch-size ${TPU_BATCH_SIZE})..."
 # shellcheck disable=SC2086
 docker run "${DOCKER_TPU_ARGS[@]}" --entrypoint python "${IMAGE_URI}" \
   /app/lucia_pipeline.py "${PREPROC_LOCAL}" \
   --skip-preprocess \
-  --accelerator auto \
+  --accelerator tpu \
   --tpu-batch-size "${TPU_BATCH_SIZE}" \
   --out "${SCRATCH}/out/${MATCH_ID}" \
   ${EXTRA_ARGS}

@@ -16,6 +16,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PJRT_DEVICE=TPU \
+    CLARA_ACCELERATOR=tpu \
     OMP_WAIT_POLICY=PASSIVE
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

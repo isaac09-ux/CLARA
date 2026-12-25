@@ -2804,13 +2804,20 @@ def _resolve_clara_runtime_profile(
     tpu_batch_size,
     tpu_fp32,
 ):
-    """Resuelve `RuntimeProfile` preservando stubs de tests CUDA en hosts CPU."""
-    eff_req = device_utils.resolve_requested_accelerator(accelerator)
-    if eff_req == "auto":
-        try:
-            picked = str(device_utils.pick_torch_device())
-        except Exception:
-            picked = "cpu"
+    """Resuelve `RuntimeProfile` explícito (sin modo `auto`) preservando tests unitarios existentes."""
+    raw_arg = "" if accelerator is None else str(accelerator).strip().lower()
+    raw_env = str(os.environ.get("CLARA_ACCELERATOR", "") or "").strip().lower()
+    explicit_selected = bool(raw_arg or raw_env)
+    # Valida y rechaza explícitamente 'auto'
+    eff_req = device_utils.resolve_requested_accelerator(accelerator, default="cuda")
+
+    try:
+        picked = str(device_utils.pick_torch_device())
+    except Exception:
+        picked = "cpu"
+
+    if not explicit_selected:
+        # Ruta por defecto (NVIDIA / device_utils) cuando no se pasó --accelerator ni CLARA_ACCELERATOR
         if picked.startswith("cuda"):
             gpu_name = "NVIDIA CUDA GPU"
             try:
@@ -2836,7 +2843,37 @@ def _resolve_clara_runtime_profile(
                     else "libx264"
                 ),
                 device_name=gpu_name,
-            ), eff_req
+            ), "default_nvidia"
+        return device_utils.detect_runtime_profile(
+            "cpu", yolo_group_size=int(yolo_group_size)
+        ), "default_nvidia"
+
+    if eff_req == "cuda" and picked.startswith("cuda"):
+        gpu_name = "NVIDIA CUDA GPU"
+        try:
+            import torch
+            name = torch.cuda.get_device_name(_parse_cuda_device_index(picked))
+            if name:
+                gpu_name = str(name)
+        except Exception:
+            pass
+        has_trt = _tensorrt_importable()
+        use_trt = bool(yolo_trt and (yolo_half or yolo_trt) and has_trt)
+        return device_utils.RuntimeProfile(
+            accelerator="cuda",
+            tpu_runtime=None,
+            torch_device=picked,
+            precision="fp16" if (yolo_half or use_trt) else "fp32",
+            use_tensorrt=use_trt,
+            yolo_batch_size=max(1, int(yolo_group_size)),
+            vballnet_backend="ort_cuda",
+            video_encoder=(
+                "h264_nvenc"
+                if accelerator_mod.probe_nvenc_available()
+                else "libx264"
+            ),
+            device_name=gpu_name,
+        ), eff_req
 
     profile = device_utils.detect_runtime_profile(
         eff_req,
@@ -2899,7 +2936,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         ball_imgsz=None,
         ball_classes=None,
         player_tracker="bytetrack", reid_model=None, human_review=False,
-        accelerator="auto", tpu_batch_size=8, tpu_fp32=False, tpu_compile=True):
+        accelerator=None, tpu_batch_size=8, tpu_fp32=False, tpu_compile=True,
+        hybrid_sync_uri=None, hybrid_wait_timeout=3600.0):
 
     if human_review and not identify:
         raise ValueError("--human-review requiere --identify")
@@ -2942,9 +2980,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # (la precisión nativa en TPU es bf16, o fp32 con --tpu-fp32).
         yolo_trt = False
         yolo_half = False
-    elif _eff_requested_accel == "cpu":
-        yolo_trt = False
-        yolo_half = False
+    _hybrid_tpu_nvidia_active = bool(
+        hybrid_sync_uri is not None and str(hybrid_sync_uri).strip()
+    )
+    if _hybrid_tpu_nvidia_active:
+        if runtime_profile.accelerator != "tpu":
+            raise ValueError(
+                "--hybrid-sync-uri requiere --accelerator tpu en el worker TPU "
+                "(el worker NVIDIA corre con src/hybrid_coordinator.py nvidia-worker)."
+            )
+        if ball_detector != "vballnet":
+            raise ValueError(
+                "--hybrid-sync-uri (modo híbrido TPU + NVIDIA) requiere --ball-detector vballnet."
+            )
+        if annotate:
+            runtime_profile = _dc_replace(runtime_profile, video_encoder="h264_nvenc")
     if pose_mode == "rfdetr" or ball_detector == "rfdetr":
         from rfdetr_backend import validate_options
         validate_options(pose_mode, person_model_path, person_imgsz,
@@ -2955,6 +3005,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "'sports ball'). Usa --ball-detector vballnet (con --vballnet-model) o pasa "
             "un detector de balón separado con --ball-model <ruta .pt>."
         )
+
+    if _eff_requested_accel == "cpu":
+        yolo_trt = False
+        yolo_half = False
 
     # Auto-calibracion: si se pasa court_model (keypoints) y/o court_seg_model
     # (segmentacion pre-entrenada, sin entrenar), intentar calibrar solo.
@@ -3177,7 +3231,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Reparto acelerador + CPU: detecta CUDA, Cloud TPU (TorchTPU / torch_xla)
     # o CPU explícita y mantiene intacta la ruta rápida NVIDIA L4/Blackwell.
-    if runtime_profile.accelerator == "tpu" or _eff_requested_accel != "auto":
+    if runtime_profile.accelerator == "tpu" or _eff_requested_accel != "default_nvidia":
         try:
             print(device_utils.describe(runtime_profile=runtime_profile) + "\n")
         except TypeError:
@@ -3294,13 +3348,29 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     vit_embedder = None
     if vit:
         try:
-            vit_dev = device_utils.pick_torch_device()
+            vit_dev = (
+                runtime_profile.torch_device
+                if runtime_profile.accelerator == "tpu"
+                else device_utils.pick_torch_device()
+            )
             if "siglip" in vit_model.lower():
                 from team_classifier import SiglipEmbedder
-                vit_embedder = SiglipEmbedder(model_name=vit_model, device=vit_dev)
+                try:
+                    vit_embedder = SiglipEmbedder(model_name=vit_model, device=vit_dev)
+                except Exception:
+                    if runtime_profile.accelerator == "tpu":
+                        vit_embedder = SiglipEmbedder(model_name=vit_model, device="cpu")
+                    else:
+                        raise
             else:
                 from vit_processor import ViTEmbedder
-                vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev)
+                try:
+                    vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev)
+                except Exception:
+                    if runtime_profile.accelerator == "tpu":
+                        vit_embedder = ViTEmbedder(model_name=vit_model, device="cpu")
+                    else:
+                        raise
         except ImportError as e:
             print(f"⚠ ViT no disponible ({e}). pip install transformers")
             vit = False
@@ -3466,7 +3536,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _vball_cache_model_meta = None
     _vball_cache_eligible = None
     _vball_cache_admitted = None
-    if ball_detector == "vballnet":
+    _hybrid_vball_wait_s = None
+    if ball_detector == "vballnet" and _hybrid_tpu_nvidia_active:
+        print(
+            f"[Hybrid TPU+NVIDIA] VBallNet descargado en paralelo al worker NVIDIA L4 "
+            f"(sync={hybrid_sync_uri}) — TPU ejecuta 100% yolo26x-pose (0 forwards balón en TPU/CPU)"
+        )
+    elif ball_detector == "vballnet":
         _cached_entry = None
         if vballnet_cache:
             _cached_entry = _load_vballnet_cache(
@@ -4227,6 +4303,31 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
 
+    if _hybrid_tpu_nvidia_active and ball_detector == "vballnet":
+        import hybrid_coordinator
+        _hyb_entry = hybrid_coordinator.await_and_load_hybrid_vballnet_cache(
+            hybrid_sync_uri,
+            local_staging_dir=out / ".hybrid_staging",
+            video_path=video_path,
+            vballnet_model=vballnet_model,
+            threshold=vballnet_threshold,
+            stride=vballnet_stride,
+            pred_step=vballnet_pred_step,
+            expected_frames=total_frames,
+            video_sha256=_video_sha256,
+            video_bytes=_video_bytes,
+            model_sha256=_vball_model_sha256,
+            model_bytes=_vball_model_bytes,
+            timeout_s=float(hybrid_wait_timeout),
+        )
+        _vball_cache_hit = True
+        _vball_cache_model_meta = _hyb_entry.get("model_meta")
+        _vball_cache_eligible = _hyb_entry.get("eligible_frames")
+        _vball_cache_admitted = _hyb_entry.get("admitted_frames")
+        _hybrid_vball_wait_s = _hyb_entry.get("hybrid_wait_s")
+        for _hdet in (_hyb_entry.get("detections") or ()):
+            _append_vball_detection(_hdet, record_raw=False)
+
     # Contadores exactos de VballNet (separados de timing["calls"] por compatibilidad)
     if ball_detector == "vballnet":
         _vball_admitted_frames = (
@@ -4302,7 +4403,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             _vb_raw_meta["output_dtype"] = getattr(_outs[0], "type", None)
         elif _vball_cache_hit and isinstance(_vball_cache_model_meta, dict):
             _vb_raw_meta = dict(_vball_cache_model_meta)
-            _vb_providers = []  # En cache HIT no se abrió sesión de inferencia
+            _vb_providers = (
+                list(_vb_raw_meta.get("providers") or [])
+                if _hybrid_tpu_nvidia_active
+                else []
+            )
         _vball_meta_block = {
             "model_name": Path(str(vballnet_model)).name,
             "model_sha256": _vball_model_sha256,
@@ -5063,6 +5168,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "yolo_half": _eff_yolo_half,
         "yolo_trt": _eff_yolo_trt,
         **_accel_telemetry,
+        **(
+            {
+                "hybrid_mode": "tpu_pose+nvidia_vball_nvenc",
+                "hybrid_vballnet_wait_s": _hybrid_vball_wait_s,
+            }
+            if _hybrid_tpu_nvidia_active
+            else {}
+        ),
         "pose_mode": pose_mode,
         "identify": bool(identifier),
         "id_model": (identifier.model if identifier else None),
@@ -5407,7 +5520,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # puede ver). annotate_video es defensiva: si supervision falla, el análisis no
     # se ve afectado. Con --no-annotate se omite (útil en partidos 40min @ 60fps).
     _t0_annotate = time.perf_counter()
-    if annotate:
+    if _hybrid_tpu_nvidia_active:
+        import hybrid_coordinator
+        dorsals = None
+        if identifier is not None:
+            from jersey_id import confirmed_dorsal
+            dorsals = {tid: confirmed_dorsal(identities.get(tid)) for tid in filtered}
+        _render_manifest = hybrid_coordinator.build_render_manifest(
+            video_sha256=_video_sha256,
+            video_bytes=_video_bytes,
+            total_frames=total_frames,
+            annotate_requested=bool(annotate),
+            filtered_tracks=filtered,
+            ball_track=ball_track,
+            dorsals=dorsals,
+        )
+        hybrid_coordinator.publish_render_manifest(hybrid_sync_uri, _render_manifest)
+        if human_review and previews.at:
+            _cap_hr = cv2.VideoCapture(str(video_path))
+            try:
+                for _f_hr in sorted(previews.at):
+                    _cap_hr.set(cv2.CAP_PROP_POS_FRAMES, int(_f_hr))
+                    _ok_hr, _frm_hr = _cap_hr.read()
+                    if _ok_hr:
+                        previews.capture(int(_f_hr), _frm_hr, cv2)
+            finally:
+                _cap_hr.release()
+    elif annotate:
         import detections_adapter
         dorsals = None
         if identifier is not None:
@@ -5465,6 +5604,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "fps_bucle": round(_loop_fps, 2),
             "annotation_s": _annotation_s,
             **_accel_telemetry,
+            **(
+                {
+                    "hybrid_mode": "tpu_pose+nvidia_vball_nvenc",
+                    "hybrid_vballnet_wait_s": _hybrid_vball_wait_s,
+                }
+                if _hybrid_tpu_nvidia_active
+                else {}
+            ),
             "player_tracker": player_tracker,
             "reid_verified": tracker_check.verified if tracker_check else None,
             "yolo_group_size": _eff_loop_batch_size,
@@ -5479,7 +5626,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 else (True if _eff_yolo_trt else getattr(getattr(predictor, "model", None), "fp16", None))
             ),
             "yolo_trt": _eff_yolo_trt,
-            "vballnet_providers": vball_session.get_providers() if vball_session else [],
+            "vballnet_providers": (
+                list((_vball_meta_block or {}).get("providers") or [])
+                if _hybrid_tpu_nvidia_active
+                else (vball_session.get_providers() if vball_session else [])
+            ),
             "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
             "vballnet_raw_sha256": _vball_hash,
             "vballnet_pred_step": (int(vballnet_pred_step) if ball_detector == "vballnet" else None),
@@ -7543,10 +7694,9 @@ if __name__ == "__main__":
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
-    p.add_argument("--accelerator", choices=["auto", "cuda", "tpu", "cpu"], default="auto",
-                   help="Acelerador de cómputo: auto (default: CUDA > Cloud TPU > CPU; "
-                        "también lee $CLARA_ACCELERATOR), cuda (NVIDIA TensorRT/FP16/NVENC), "
-                        "tpu (Cloud TPU TorchTPU / PyTorch-XLA bf16 por lotes estáticos) o cpu.")
+    p.add_argument("--accelerator", choices=["cuda", "nvidia", "tpu", "cpu"], default=None,
+                   help="Acelerador explícito (sin modo auto): nvidia/cuda (GPU NVIDIA TensorRT/FP16/NVENC, "
+                        "default), tpu (Cloud TPU TorchTPU / PyTorch-XLA bf16 por lotes estáticos) o cpu.")
     p.add_argument("--tpu-batch-size", type=int, default=8,
                    help="Tamaño de lote estático [B, 3, H, W] para yolo26x-pose en Cloud TPU "
                         "(default: 8; rellena el lote final y rebana sin recompilar XLA).")
@@ -7554,14 +7704,22 @@ if __name__ == "__main__":
                    help="Usa FP32 en Cloud TPU en lugar de la precisión nativa bfloat16.")
     p.add_argument("--no-tpu-compile", action="store_true",
                    help="Desactiva torch.compile(backend='openxla') en Cloud TPU.")
+    p.add_argument("--hybrid-sync-uri", default=None,
+                   help="Activa corrida híbrida en paralelo TPU + NVIDIA L4 usando esta carpeta o URI "
+                        "gs://.../.hybrid para recibir VBallNetV4c (CUDA) y delegar annotated.mp4 a NVENC.")
+    p.add_argument("--hybrid-wait-timeout", type=float, default=3600.0,
+                   help="Segundos máximos tras el bucle TPU esperando vballnet_cache.json del worker NVIDIA.")
     a = p.parse_args()
-    # Si el usuario pidió explícitamente --accelerator cpu (o CLARA_ACCELERATOR=cpu),
-    # omitir el bloqueo histórico de --device; en caso contrario mantener reject_cpu_only.
+    # Validar acelerador explícito (rechazando cualquier 'auto' en CLARA_ACCELERATOR)
     try:
-        _cli_req_accel = device_utils.resolve_requested_accelerator(a.accelerator)
+        _cli_req_accel = device_utils.resolve_requested_accelerator(a.accelerator, default="cuda")
     except ValueError as e:
         p.error(str(e))
-    if _cli_req_accel != "cpu":
+    _explicit_cpu = (
+        (a.accelerator is not None and str(a.accelerator).strip().lower() == "cpu")
+        or str(os.environ.get("CLARA_ACCELERATOR", "")).strip().lower() == "cpu"
+    )
+    if not _explicit_cpu:
         try:
             device_utils.reject_cpu_only("cpu" if a.no_gpu else a.device)
         except device_utils.CpuOnlyForbiddenError as e:
@@ -7687,7 +7845,9 @@ if __name__ == "__main__":
             accelerator=a.accelerator,
             tpu_batch_size=a.tpu_batch_size,
             tpu_fp32=a.tpu_fp32,
-            tpu_compile=not a.no_tpu_compile)
+            tpu_compile=not a.no_tpu_compile,
+            hybrid_sync_uri=a.hybrid_sync_uri,
+            hybrid_wait_timeout=a.hybrid_wait_timeout)
     except (device_utils.NoAcceleratorError, RuntimeError) as e:
         if isinstance(e, RuntimeError) and not isinstance(e, device_utils.NoAcceleratorError):
             if "accelerator" not in str(e).lower() and "tpu" not in str(e).lower():

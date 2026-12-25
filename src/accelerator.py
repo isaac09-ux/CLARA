@@ -23,7 +23,8 @@ from typing import Any
 import urllib.request
 
 
-VALID_ACCELERATORS = ("auto", "cuda", "tpu", "mps", "cpu")
+VALID_ACCELERATORS = ("cuda", "nvidia", "tpu", "mps", "cpu")
+_ACCELERATOR_ALIASES = {"nvidia": "cuda"}
 VALID_VBALLNET_TPU_BACKENDS = ("ort_cpu_parallel", "tpu_xla", "ort_cpu")
 
 _TPU_ENV_SIGNAL_KEYS = (
@@ -86,37 +87,45 @@ def _get_ort():
 
 
 def resolve_requested_accelerator(
-    requested: str | None = "auto",
+    requested: str | None = None,
     *,
     env: dict[str, str] | None = None,
+    default: str = "cuda",
 ) -> str:
-    """Resolve effective accelerator request from explicit flag and `CLARA_ACCELERATOR`.
+    """Resolve explicit accelerator target (`cuda`/`nvidia`, `tpu`, `mps`, `cpu`).
 
-    Precedence:
-      1. Explicit non-`"auto"` `requested` argument (`cuda`, `tpu`, `mps`, `cpu`).
-      2. `CLARA_ACCELERATOR` environment variable if set and non-`"auto"`.
-      3. `"auto"`.
+    `auto` mode is intentionally forbidden: callers must select the target platform
+    explicitly via `--accelerator {nvidia,cuda,tpu,cpu}` or `CLARA_ACCELERATOR`
+    (defaulting deterministically to `default='cuda'` when unset).
     """
     env_map = os.environ if env is None else env
     raw_req = "" if requested is None else str(requested).strip().lower()
     raw_env = str(env_map.get("CLARA_ACCELERATOR", "") or "").strip().lower()
 
+    if raw_req == "auto" or raw_env == "auto":
+        raise ValueError(
+            "El modo 'auto' no está permitido: especifica explícitamente "
+            "--accelerator nvidia (o cuda), --accelerator tpu o --accelerator cpu."
+        )
     if raw_req and raw_req not in VALID_ACCELERATORS:
         raise ValueError(
             f"Acelerador inválido: {requested!r} "
-            f"(válidos: {', '.join(VALID_ACCELERATORS)})"
+            f"(válidos: {', '.join(VALID_ACCELERATORS)}; 'auto' deshabilitado)"
         )
     if raw_env and raw_env not in VALID_ACCELERATORS:
         raise ValueError(
             f"CLARA_ACCELERATOR inválido: {raw_env!r} "
-            f"(válidos: {', '.join(VALID_ACCELERATORS)})"
+            f"(válidos: {', '.join(VALID_ACCELERATORS)}; 'auto' deshabilitado)"
         )
 
-    if raw_req and raw_req != "auto":
-        return raw_req
-    if raw_env and raw_env != "auto":
-        return raw_env
-    return "auto"
+    if raw_req:
+        return _ACCELERATOR_ALIASES.get(raw_req, raw_req)
+    if raw_env:
+        return _ACCELERATOR_ALIASES.get(raw_env, raw_env)
+    norm_def = str(default or "cuda").strip().lower()
+    if norm_def == "auto" or norm_def not in VALID_ACCELERATORS:
+        raise ValueError(f"Default de acelerador inválido: {default!r}")
+    return _ACCELERATOR_ALIASES.get(norm_def, norm_def)
 
 
 def _probe_gce_tpu_accelerator_type(timeout_s: float = 0.25) -> str | None:
@@ -398,7 +407,7 @@ def _make_torch_device(torch_mod, spec: str) -> Any:
 
 
 def detect_runtime_profile(
-    requested: str | None = "auto",
+    requested: str | None = None,
     *,
     yolo_half: bool = True,
     yolo_trt: bool = True,
@@ -412,19 +421,12 @@ def detect_runtime_profile(
     env: dict[str, str] | None = None,
     probe_metadata: bool | None = None,
 ) -> RuntimeProfile:
-    """Resolve unified `RuntimeProfile` across CUDA, Cloud TPU, MPS, and CPU.
+    """Resolve explicit `RuntimeProfile` for NVIDIA CUDA (`cuda`/`nvidia`), Cloud TPU (`tpu`), or `cpu`.
 
-    Priority in `auto` mode:
-      1. NVIDIA CUDA (`torch.cuda.is_available()`)
-      2. Google Cloud TPU:
-         a) Native TorchTPU (`torch.tpu`)
-         b) PyTorch/XLA (`torch_xla`), lazily imported ONLY when TPU hardware/env
-            signals exist (`PJRT_DEVICE=TPU`, `TPU_NAME`, `/dev/accel*`, `/dev/vfio/*`,
-            or GCE metadata `accelerator-type`).
-      3. Apple MPS (`torch.backends.mps.is_available()`)
-      4. CPU
+    No `auto` guessing: resolves strictly to the requested accelerator (or `CLARA_ACCELERATOR`,
+    defaulting to NVIDIA `cuda` when omitted).
     """
-    eff_req = resolve_requested_accelerator(requested, env=env)
+    eff_req = resolve_requested_accelerator(requested, env=env, default="cuda")
     if isinstance(tpu_batch_size, bool) or int(tpu_batch_size) < 1:
         raise ValueError(f"tpu_batch_size debe ser >= 1 (recibido: {tpu_batch_size!r})")
     if vballnet_tpu_backend not in VALID_VBALLNET_TPU_BACKENDS:
@@ -435,7 +437,7 @@ def detect_runtime_profile(
 
     torch_mod = _get_torch()
 
-    # ── 1. Explicit CPU override ──────────────────────────────────────────
+    # ── 1. Explicit CPU ───────────────────────────────────────────────────
     if eff_req == "cpu":
         return RuntimeProfile(
             accelerator="cpu",
@@ -449,18 +451,17 @@ def detect_runtime_profile(
             device_name=_cpu_device_name(),
         )
 
-    # ── 2. NVIDIA CUDA ────────────────────────────────────────────────────
-    cuda_ok = False
-    if torch_mod is not None:
-        try:
-            cuda_ok = bool(torch_mod.cuda.is_available())
-        except Exception:
-            cuda_ok = False
-
-    if eff_req == "cuda" or (eff_req == "auto" and cuda_ok):
+    # ── 2. Explicit NVIDIA CUDA (`cuda` / `nvidia`) ───────────────────────
+    if eff_req == "cuda":
+        cuda_ok = False
+        if torch_mod is not None:
+            try:
+                cuda_ok = bool(torch_mod.cuda.is_available())
+            except Exception:
+                cuda_ok = False
         if not cuda_ok:
             raise RuntimeError(
-                "Se solicitó --accelerator cuda (o CLARA_ACCELERATOR=cuda), "
+                "Se seleccionó acelerador NVIDIA (--accelerator nvidia/cuda), "
                 "pero torch.cuda.is_available() es False. Verifica drivers NVIDIA y PyTorch CUDA."
             )
         gpu_name = "NVIDIA CUDA GPU"
@@ -489,13 +490,11 @@ def detect_runtime_profile(
             device_name=gpu_name,
         )
 
-    # ── 3. Google Cloud TPU (TorchTPU -> torch_xla) ───────────────────────
-    if eff_req in ("tpu", "auto"):
-        forced_tpu = (eff_req == "tpu")
+    # ── 3. Explicit Google Cloud TPU (`tpu`: TorchTPU -> torch_xla) ───────
+    if eff_req == "tpu":
         tpu_signal = detect_tpu_environment_signal(env=env, probe_metadata=probe_metadata)
 
-        # 3a. Native TorchTPU first
-        torchtpu_hit = _probe_torchtpu(torch_mod, tpu_signal, forced=forced_tpu)
+        torchtpu_hit = _probe_torchtpu(torch_mod, tpu_signal, forced=True)
         if torchtpu_hit is not None:
             tpu_dev, tpu_name = torchtpu_hit
             return RuntimeProfile(
@@ -510,8 +509,7 @@ def detect_runtime_profile(
                 device_name=tpu_name,
             )
 
-        # 3b. PyTorch/XLA (`torch_xla`), guarded by TPU signal when auto
-        xla_hit = _probe_torch_xla(tpu_signal, forced=forced_tpu)
+        xla_hit = _probe_torch_xla(tpu_signal, forced=True)
         if xla_hit is not None:
             xla_dev, tpu_name = xla_hit
             return RuntimeProfile(
@@ -526,24 +524,22 @@ def detect_runtime_profile(
                 device_name=tpu_name,
             )
 
-        if forced_tpu:
-            raise RuntimeError(
-                "Se solicitó --accelerator tpu (o CLARA_ACCELERATOR=tpu), pero no hay "
-                "ningún runtime TPU utilizable (ni TorchTPU nativo ni torch_xla con "
-                "dispositivo TPU activo). Instala torch_xla[tpu] / TorchTPU y verifica "
-                "PJRT_DEVICE=TPU o los dispositivos /dev/accel* · /dev/vfio/*."
-            )
+        raise RuntimeError(
+            "Se solicitó --accelerator tpu (o CLARA_ACCELERATOR=tpu), pero no hay "
+            "ningún runtime TPU utilizable (ni TorchTPU nativo ni torch_xla con "
+            "dispositivo TPU activo). Instala torch_xla[tpu] / TorchTPU y verifica "
+            "PJRT_DEVICE=TPU o los dispositivos /dev/accel* · /dev/vfio/*."
+        )
 
-    # ── 4. Apple MPS ──────────────────────────────────────────────────────
-    mps_ok = False
-    if torch_mod is not None:
-        try:
-            mps_ns = getattr(torch_mod.backends, "mps", None)
-            mps_ok = bool(mps_ns is not None and mps_ns.is_available())
-        except Exception:
-            mps_ok = False
-
-    if eff_req == "mps" or (eff_req == "auto" and mps_ok):
+    # ── 4. Explicit Apple MPS ─────────────────────────────────────────────
+    if eff_req == "mps":
+        mps_ok = False
+        if torch_mod is not None:
+            try:
+                mps_ns = getattr(torch_mod.backends, "mps", None)
+                mps_ok = bool(mps_ns is not None and mps_ns.is_available())
+            except Exception:
+                mps_ok = False
         if not mps_ok:
             raise RuntimeError(
                 "Se solicitó --accelerator mps, pero torch.backends.mps.is_available() es False."
@@ -560,18 +556,7 @@ def detect_runtime_profile(
             device_name="Apple Silicon GPU (MPS)",
         )
 
-    # ── 5. CPU fallback ───────────────────────────────────────────────────
-    return RuntimeProfile(
-        accelerator="cpu",
-        tpu_runtime=None,
-        torch_device=_make_torch_device(torch_mod, "cpu"),
-        precision="fp32",
-        use_tensorrt=False,
-        yolo_batch_size=max(1, int(yolo_group_size)),
-        vballnet_backend="ort_cpu",
-        video_encoder="libx264",
-        device_name=_cpu_device_name(),
-    )
+    raise ValueError(f"Acelerador no soportado: {eff_req!r}")
 
 
 def sync_device(profile: RuntimeProfile | None) -> None:

@@ -482,10 +482,12 @@ def ingest_match(
     player_tracker: str = "bytetrack",
     reid_model: str | None = None,
     human_review: bool = False,
-    accelerator: str = "auto",
+    accelerator: str | None = None,
     tpu_batch_size: int = 8,
     tpu_fp32: bool = False,
     tpu_compile: bool = True,
+    hybrid_sync_uri: str | None = None,
+    hybrid_wait_timeout: float = 3600.0,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -520,16 +522,21 @@ def ingest_match(
     video_path = Path(video_path)
     start_ts = time.time()
 
-    eff_req_accel = device_utils.resolve_requested_accelerator(accelerator)
+    raw_arg = "" if accelerator is None else str(accelerator).strip().lower()
+    raw_env = str(sys.modules["os"].environ.get("CLARA_ACCELERATOR", "") or "").strip().lower()
+    explicit_accel = bool(raw_arg or raw_env)
+    eff_req_accel = device_utils.resolve_requested_accelerator(accelerator, default="cuda")
     if isinstance(tpu_batch_size, bool) or not (1 <= int(tpu_batch_size) <= 64):
         raise ValueError("tpu_batch_size debe estar entre 1 y 64")
     tpu_batch_size = int(tpu_batch_size)
 
     tpu_active_now = False
-    if eff_req_accel == "auto" and _cuda_acceleration_active():
-        cuda_active_now = True
+    if not explicit_accel:
+        cuda_active_now = _cuda_acceleration_active()
     elif eff_req_accel == "cpu":
         cuda_active_now = False
+    elif eff_req_accel == "cuda" and _cuda_acceleration_active():
+        cuda_active_now = True
     else:
         resolved_prof = device_utils.detect_runtime_profile(
             eff_req_accel,
@@ -546,11 +553,11 @@ def ingest_match(
             person_model_path=person_model_path,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
-            yolo_half=(False if (tpu_active_now or eff_req_accel == "cpu") else yolo_half),
+            yolo_half=(False if (tpu_active_now or (explicit_accel and eff_req_accel == "cpu")) else yolo_half),
             cuda_active=(cuda_active_now or tpu_active_now),
         )
     )
-    if tpu_active_now or eff_req_accel == "cpu":
+    if tpu_active_now or (explicit_accel and eff_req_accel == "cpu"):
         eff_yolo_half = False
         eff_yolo_trt = False
     else:
@@ -736,6 +743,8 @@ def ingest_match(
             tpu_batch_size=tpu_batch_size,
             tpu_fp32=tpu_fp32,
             tpu_compile=tpu_compile,
+            hybrid_sync_uri=hybrid_sync_uri,
+            hybrid_wait_timeout=hybrid_wait_timeout,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -966,11 +975,11 @@ Ejemplos:
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
 
-    # ── Dispositivo / Acelerador ──────────────────────────────────────────
+    # ── Dispositivo / Acelerador (explícito, sin modo auto) ───────────────
     p.add_argument(
-        "--accelerator", choices=["auto", "cuda", "tpu", "cpu"], default="auto",
-        help="Acelerador de cómputo: auto (default: CUDA > Cloud TPU > CPU; lee $CLARA_ACCELERATOR), "
-             "cuda (NVIDIA TensorRT/FP16/NVENC), tpu (Cloud TPU TorchTPU / PyTorch-XLA bf16 estático) o cpu."
+        "--accelerator", choices=["cuda", "nvidia", "tpu", "cpu"], default=None,
+        help="Acelerador explícito (sin auto): nvidia/cuda (GPU NVIDIA TensorRT/FP16/NVENC, default), "
+             "tpu (Cloud TPU TorchTPU / PyTorch-XLA bf16 estático) o cpu."
     )
     p.add_argument(
         "--tpu-batch-size", type=int, default=8,
@@ -983,6 +992,14 @@ Ejemplos:
     p.add_argument(
         "--no-tpu-compile", action="store_true",
         help="Desactiva torch.compile(backend='openxla') en Cloud TPU."
+    )
+    p.add_argument(
+        "--hybrid-sync-uri", default=None,
+        help="Carpeta o URI gs://.../.hybrid para corrida híbrida paralela Cloud TPU + NVIDIA L4."
+    )
+    p.add_argument(
+        "--hybrid-wait-timeout", type=float, default=3600.0,
+        help="Segundos máximos esperando vballnet_cache.json del worker NVIDIA en modo híbrido."
     )
     p.add_argument("--device", default=None,
                    help="Dispositivo de inferencia legado (por defecto autodetección GPU+CPU).")
@@ -1006,12 +1023,17 @@ def main() -> None:
     # ── Validar calibración ───────────────────────────────────────────────
     _validate_calibration_input(args, mode=args.mode)
 
-    # ── Reparto acelerador+CPU (respetando override explícito --accelerator cpu) ──
+    # ── Reparto acelerador+CPU (rechazando auto y respetando --accelerator cpu) ──
+    import os as _os
     try:
-        _cli_req_accel = device_utils.resolve_requested_accelerator(args.accelerator)
+        device_utils.resolve_requested_accelerator(args.accelerator, default="cuda")
     except ValueError as e:
         parser.error(str(e))
-    if _cli_req_accel != "cpu":
+    _explicit_cpu = (
+        (args.accelerator is not None and str(args.accelerator).strip().lower() == "cpu")
+        or str(_os.environ.get("CLARA_ACCELERATOR", "")).strip().lower() == "cpu"
+    )
+    if not _explicit_cpu:
         try:
             device_utils.reject_cpu_only("cpu" if args.no_gpu else args.device)
         except device_utils.CpuOnlyForbiddenError as e:
@@ -1073,6 +1095,8 @@ def main() -> None:
             tpu_batch_size=args.tpu_batch_size,
             tpu_fp32=args.tpu_fp32,
             tpu_compile=not args.no_tpu_compile,
+            hybrid_sync_uri=args.hybrid_sync_uri,
+            hybrid_wait_timeout=args.hybrid_wait_timeout,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")

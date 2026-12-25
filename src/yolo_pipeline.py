@@ -283,14 +283,132 @@ def _available_dynamo_backends() -> set[str]:
     return set()
 
 
-class _TPUStaticForwardWrapper(torch.nn.Module):
-    """Descarta mapas auxiliares de entrenamiento dentro del grafo para DCE en XLA."""
+def compute_letterbox_geometry(
+    orig_hw: tuple[int, int],
+    net_hw: tuple[int, int],
+) -> dict[str, float | int]:
+    """Geometría exacta de Ultralytics `LetterBox(auto=False)` + `scale_boxes`/`scale_coords`."""
+    h0, w0 = int(orig_hw[0]), int(orig_hw[1])
+    hn, wn = int(net_hw[0]), int(net_hw[1])
+    gain = min(float(hn) / float(h0), float(wn) / float(w0))
+    unpad_h = max(1, int(round(h0 * gain)))
+    unpad_w = max(1, int(round(w0 * gain)))
+    dh = (hn - unpad_h) / 2.0
+    dw = (wn - unpad_w) / 2.0
+    pad_top = int(round(dh - 0.1))
+    pad_bottom = hn - unpad_h - pad_top
+    pad_left = int(round(dw - 0.1))
+    pad_right = wn - unpad_w - pad_left
+    # Ultralytics scale_boxes / scale_coords usa round((net - orig * gain)/2 - 0.1)
+    unscale_pad_x = float(round((wn - w0 * gain) / 2.0 - 0.1))
+    unscale_pad_y = float(round((hn - h0 * gain) / 2.0 - 0.1))
+    return {
+        "orig_h": h0,
+        "orig_w": w0,
+        "net_h": hn,
+        "net_w": wn,
+        "gain": gain,
+        "unpad_h": unpad_h,
+        "unpad_w": unpad_w,
+        "pad_left": pad_left,
+        "pad_right": pad_right,
+        "pad_top": pad_top,
+        "pad_bottom": pad_bottom,
+        "unscale_pad_x": unscale_pad_x,
+        "unscale_pad_y": unscale_pad_y,
+    }
 
-    def __init__(self, module: torch.nn.Module):
+
+class _TPUStaticForwardWrapper(torch.nn.Module):
+    """Grafo estático fusionado en TPU: preprocesado LetterBox + YOLO26x-pose + reescalado.
+
+    Ejecuta dentro del chip TPU (en un único ejecutable XLA HLO sin formas dinámicas):
+      1. Conversión vectorizada `BGR uint8 [B, H0, W0, 3]` -> `RGB bf16/fp32 [B, 3, H0, W0]` en [0, 1].
+      2. Resize bilinear `F.interpolate` + `F.pad(114/255)` a forma fija `[B, 3, H_net, W_net]`.
+      3. Forward pass estático de `yolo26x-pose` descartando mapas auxiliares (`DCE`).
+      4. Reescalado vectorizado de cajas y 17 keypoints COCO de `(H_net, W_net)` a `(H0, W0)`
+         en modelos `end2end`, liberando a la CPU del host de `cv2.resize` y `scale_coords`.
+    """
+
+    def __init__(
+        self,
+        module: torch.nn.Module,
+        *,
+        dtype: torch.dtype,
+        end2end: bool,
+        num_keypoints: int,
+    ):
         super().__init__()
         self.module = module
+        self.dtype = dtype
+        self.end2end = bool(end2end)
+        self.num_keypoints = int(num_keypoints)
+        self._geom: dict[str, float | int] | None = None
+
+    def bind_geometry(self, orig_hw: tuple[int, int], net_hw: tuple[int, int]) -> None:
+        self._geom = compute_letterbox_geometry(orig_hw, net_hw)
+
+    def _unscale_end2end_predictions(self, y: torch.Tensor) -> torch.Tensor:
+        if (
+            not self.end2end
+            or self._geom is None
+            or y.ndim != 3
+            or y.shape[-1] < 6
+        ):
+            return y
+        g = self._geom
+        inv_gain = 1.0 / float(g["gain"])
+        pad_x = float(g["unscale_pad_x"])
+        pad_y = float(g["unscale_pad_y"])
+        w0 = float(g["orig_w"])
+        h0 = float(g["orig_h"])
+
+        yf = y.to(dtype=torch.float32)
+        x1 = ((yf[..., 0:1] - pad_x) * inv_gain).clamp(0.0, w0)
+        y1 = ((yf[..., 1:2] - pad_y) * inv_gain).clamp(0.0, h0)
+        x2 = ((yf[..., 2:3] - pad_x) * inv_gain).clamp(0.0, w0)
+        y2 = ((yf[..., 3:4] - pad_y) * inv_gain).clamp(0.0, h0)
+        meta = yf[..., 4:6]
+
+        kpt_cols = self.num_keypoints * 3
+        if yf.shape[-1] >= 6 + kpt_cols and self.num_keypoints > 0:
+            raw_k = yf[..., 6:6 + kpt_cols].reshape(yf.shape[0], yf.shape[1], self.num_keypoints, 3)
+            kx = ((raw_k[..., 0:1] - pad_x) * inv_gain).clamp(0.0, w0)
+            ky = ((raw_k[..., 1:2] - pad_y) * inv_gain).clamp(0.0, h0)
+            kc = raw_k[..., 2:3]
+            vis_mask = ((raw_k[..., 0:1] != 0.0) | (raw_k[..., 1:2] != 0.0)).to(dtype=torch.float32)
+            scaled_k = torch.cat([kx * vis_mask, ky * vis_mask, kc], dim=-1).reshape(
+                yf.shape[0], yf.shape[1], kpt_cols
+            )
+            tail = yf[..., 6 + kpt_cols:]
+            return torch.cat([x1, y1, x2, y2, meta, scaled_k, tail], dim=-1)
+
+        return torch.cat([x1, y1, x2, y2, meta, yf[..., 6:]], dim=-1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Si recibe frames crudos BGR uint8 [B, H0, W0, 3], ejecuta LetterBox en TPU
+        if x.dtype == torch.uint8 and x.ndim == 4 and x.shape[-1] == 3 and self._geom is not None:
+            g = self._geom
+            t = x.permute(0, 3, 1, 2).flip(1).to(dtype=self.dtype) * (1.0 / 255.0)
+            uh, uw = int(g["unpad_h"]), int(g["unpad_w"])
+            if (t.shape[2], t.shape[3]) != (uh, uw):
+                t = torch.nn.functional.interpolate(
+                    t, size=(uh, uw), mode="bilinear", align_corners=False
+                )
+            pl, pr, pt, pb = (
+                int(g["pad_left"]),
+                int(g["pad_right"]),
+                int(g["pad_top"]),
+                int(g["pad_bottom"]),
+            )
+            if (pl, pr, pt, pb) != (0, 0, 0, 0):
+                t = torch.nn.functional.pad(
+                    t, (pl, pr, pt, pb), mode="constant", value=114.0 / 255.0
+                )
+            out = _prediction(self.module(t))
+            return self._unscale_end2end_predictions(out)
+
+        # Fallback: tensor ya preprocesado [B, 3, H_net, W_net]
         return _prediction(self.module(x))
 
 
@@ -411,7 +529,12 @@ class TPUYoloPoseAdapter:
         )
         raw_mod = raw_mod.to(device=self.device, dtype=self.dtype)
         self.raw_module = raw_mod
-        self._eager_forward = _TPUStaticForwardWrapper(raw_mod)
+        self._eager_forward = _TPUStaticForwardWrapper(
+            raw_mod,
+            dtype=self.dtype,
+            end2end=self.end2end,
+            num_keypoints=int(self.kpt_shape[0]),
+        )
         self._forward_fn = self._eager_forward
         self.compiled = False
         self.compile_backend = None
@@ -441,9 +564,12 @@ class TPUYoloPoseAdapter:
 
         self.tracker = None
         self.predictor = None
+        self.orig_hw: tuple[int, int] | None = None
         self.static_hw: tuple[int, int] | None = None
         self._letterbox: LetterBox | None = None
+        self._host_raw_bgr: np.ndarray | None = None
         self._host_batch_bgr: np.ndarray | None = None
+        self.tpu_preprocess_offloaded = True
         self.warmed_up = False
         self.forward_calls = 0
         self.last_forward_shape: tuple[int, int, int, int] | None = None
@@ -463,13 +589,19 @@ class TPUYoloPoseAdapter:
     def _ensure_static_buffers(self, frame_hw: tuple[int, int]) -> tuple[int, int]:
         h0, w0 = int(frame_hw[0]), int(frame_hw[1])
         if self.static_hw is None:
+            self.orig_hw = (h0, w0)
             self.static_hw = compute_static_letterbox_hw(
                 (h0, w0), self.imgsz, stride=self.max_stride
             )
+            self._eager_forward.bind_geometry(self.orig_hw, self.static_hw)
             self._letterbox = LetterBox(
                 self.static_hw,
                 auto=False,
                 stride=self.max_stride,
+            )
+            self._host_raw_bgr = np.zeros(
+                (self.batch_size, h0, w0, 3),
+                dtype=np.uint8,
             )
             self._host_batch_bgr = np.zeros(
                 (self.batch_size, self.static_hw[0], self.static_hw[1], 3),
@@ -477,17 +609,17 @@ class TPUYoloPoseAdapter:
             )
         return self.static_hw
 
-    def _execute_static_forward(self, batch_tensor: torch.Tensor) -> torch.Tensor:
-        expected = (
-            self.batch_size,
-            3,
-            self.static_hw[0],
-            self.static_hw[1],
+    def _execute_static_forward(self, batch_tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        assert self.static_hw is not None and self.orig_hw is not None
+        expected_nchw = (self.batch_size, 3, self.static_hw[0], self.static_hw[1])
+        expected_raw = (self.batch_size, self.orig_hw[0], self.orig_hw[1], 3)
+        is_raw_tpu_offload = (
+            batch_tensor.dtype == torch.uint8 and tuple(batch_tensor.shape) == expected_raw
         )
-        if tuple(batch_tensor.shape) != expected:
+        if not is_raw_tpu_offload and tuple(batch_tensor.shape) != expected_nchw:
             raise RuntimeError(
                 f"Invariante de forma estática TPU violada: recibido {tuple(batch_tensor.shape)}, "
-                f"esperado {expected}."
+                f"esperado {expected_raw} (uint8) o {expected_nchw}."
             )
         with torch.no_grad():
             if self.compiled:
@@ -508,19 +640,21 @@ class TPUYoloPoseAdapter:
             accelerator.sync_device(self.runtime_profile)
             preds_cpu = out.detach().to(device="cpu", dtype=torch.float32)
         self.forward_calls += 1
-        self.last_forward_shape = expected
-        return preds_cpu
+        self.last_forward_shape = expected_nchw
+        coords_scaled_on_tpu = bool(is_raw_tpu_offload and self.end2end)
+        return preds_cpu, coords_scaled_on_tpu
 
     def warmup(self, frame_shape: tuple[int, int, int]) -> bool:
-        """Pre-compila el grafo XLA/TorchTPU UNA sola vez con `[B, 3, H_net, W_net]` antes del loop."""
-        net_h, net_w = self._ensure_static_buffers((frame_shape[0], frame_shape[1]))
-        dummy = torch.zeros(
-            (self.batch_size, 3, net_h, net_w),
-            dtype=self.dtype,
+        """Pre-compila el grafo fusionado TPU (LetterBox + YOLO26x-pose + Unscale) UNA sola vez."""
+        self._ensure_static_buffers((frame_shape[0], frame_shape[1]))
+        assert self.orig_hw is not None
+        dummy_raw = torch.zeros(
+            (self.batch_size, self.orig_hw[0], self.orig_hw[1], 3),
+            dtype=torch.uint8,
             device=self.device,
         )
         saved_calls = self.forward_calls
-        _ = self._execute_static_forward(dummy)
+        _ = self._execute_static_forward(dummy_raw)
         self.forward_calls = saved_calls
         self.warmed_up = True
         return True
@@ -530,25 +664,35 @@ class TPUYoloPoseAdapter:
         if not (1 <= n <= self.batch_size):
             raise ValueError(f"Tamaño de sub-lote inválido: {n} (B={self.batch_size})")
         self._ensure_static_buffers(chunk[0].shape[:2])
-        assert self._host_batch_bgr is not None and self._letterbox is not None
+        assert self.orig_hw is not None
 
+        # Ruta rápida descargada a TPU: copia uint8 cruda [B, H0, W0, 3] sin cv2.resize en CPU
+        if self.tpu_preprocess_offloaded and all(
+            f.shape[:2] == self.orig_hw and f.dtype == np.uint8 for f in chunk
+        ):
+            assert self._host_raw_bgr is not None
+            for idx, frame in enumerate(chunk):
+                self._host_raw_bgr[idx] = frame
+            if n < self.batch_size:
+                self._host_raw_bgr[n:] = 0
+            return torch.from_numpy(self._host_raw_bgr).to(device=self.device, non_blocking=True)
+
+        # Fallback seguro si algún cuadro tuviese resolución heterogénea
+        assert self._host_batch_bgr is not None and self._letterbox is not None
         for idx, frame in enumerate(chunk):
             self._host_batch_bgr[idx] = self._letterbox(image=frame)
         if n < self.batch_size:
-            # Relleno con ceros hasta B para mantener forma estática exacta [B, 3, H_net, W_net]
             self._host_batch_bgr[n:] = 0
-
-        # Vectorizado BGR uint8 [B, H, W, 3] -> RGB normalizado [B, 3, H, W]
         host_t = torch.from_numpy(self._host_batch_bgr).permute(0, 3, 1, 2).flip(1).contiguous()
-        dev_t = host_t.to(device=self.device, dtype=self.dtype)
-        dev_t = dev_t * (1.0 / 255.0)
-        return dev_t
+        return host_t.to(device=self.device, dtype=self.dtype) * (1.0 / 255.0)
 
     def _postprocess_and_track_chunk(
         self,
         valid_preds_cpu: torch.Tensor,
         chunk: list[np.ndarray],
         conf: float,
+        *,
+        coords_scaled_on_tpu: bool = False,
     ) -> list[Results]:
         assert self.static_hw is not None
         nms_list = nms.non_max_suppression(
@@ -585,12 +729,17 @@ class TPUYoloPoseAdapter:
                 continue
 
             pred = pred.clone()
-            pred[:, :4] = ops.scale_boxes(self.static_hw, pred[:, :4], orig_img.shape)
+            if not coords_scaled_on_tpu:
+                pred[:, :4] = ops.scale_boxes(self.static_hw, pred[:, :4], orig_img.shape)
             boxes_6 = pred[:, :6]
 
             if pred.shape[1] >= 6 + num_kpt_vals:
                 raw_kpts = pred[:, 6:6 + num_kpt_vals].view(len(pred), *self.kpt_shape)
-                scaled_kpts = ops.scale_coords(self.static_hw, raw_kpts.clone(), orig_img.shape)
+                scaled_kpts = (
+                    raw_kpts.clone()
+                    if coords_scaled_on_tpu
+                    else ops.scale_coords(self.static_hw, raw_kpts.clone(), orig_img.shape)
+                )
             else:
                 scaled_kpts = torch.zeros((len(pred), *self.kpt_shape), dtype=torch.float32)
 
@@ -631,9 +780,14 @@ class TPUYoloPoseAdapter:
             chunk = list(frames[start:start + self.batch_size])
             n_valid = len(chunk)
             batch_tensor = self._preprocess_chunk_fixed_shape(chunk)
-            preds_cpu_full = self._execute_static_forward(batch_tensor)
+            preds_cpu_full, coords_scaled = self._execute_static_forward(batch_tensor)
             valid_preds_cpu = preds_cpu_full[:n_valid]
-            chunk_results = self._postprocess_and_track_chunk(valid_preds_cpu, chunk, conf)
+            chunk_results = self._postprocess_and_track_chunk(
+                valid_preds_cpu,
+                chunk,
+                conf,
+                coords_scaled_on_tpu=coords_scaled,
+            )
             all_results.extend(chunk_results)
 
         return all_results
