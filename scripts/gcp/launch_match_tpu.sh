@@ -136,12 +136,29 @@ TPU_BATCH_SIZE="$(meta_attr TPU_BATCH_SIZE)"
 TPU_NAME_META="$(meta_attr TPU_NAME)"
 VM_ZONE_FULL="$(meta instance/zone)"
 TPU_ZONE="${VM_ZONE_FULL##*/}"
+XLA_CACHE_LOCAL="${SCRATCH}/modelos/xla_cache"
+XLA_CACHE_SYNCED=0
+
+sync_xla_cache_to_gcs() {
+  if [[ "${XLA_CACHE_SYNCED}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -n "${BUCKET}" && -d "${XLA_CACHE_LOCAL}" ]] && [[ -n "$(ls -A "${XLA_CACHE_LOCAL}" 2>/dev/null || true)" ]]; then
+    log "Sincronizando caché de compilación XLA ${XLA_CACHE_LOCAL} -> gs://${BUCKET}/modelos/xla_cache/..."
+    if gcloud storage rsync "${XLA_CACHE_LOCAL}" "gs://${BUCKET}/modelos/xla_cache" --recursive --quiet; then
+      XLA_CACHE_SYNCED=1
+    else
+      log "AVISO: no se pudo sincronizar xla_cache a GCS."
+    fi
+  fi
+}
 
 cleanup() {
   local rc=$?
   set +e
-  log "Finalizando corrida TPU (exit=${rc}). Limpiando secretos y subiendo log..."
+  log "Finalizando corrida TPU (exit=${rc}). Limpiando secretos, sincronizando caché XLA y subiendo log..."
   rm -rf "${SECRETS_DIR}"
+  sync_xla_cache_to_gcs || true
   if [[ -n "${BUCKET}" && -n "${OUTPUT_PREFIX}" && -f "${LOG_FILE}" ]]; then
     gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/${OUTPUT_PREFIX}/logs/run.log" --quiet || true
   fi
@@ -153,7 +170,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "${SCRATCH}/raw" "${SCRATCH}/preproc" "${SCRATCH}/out/${MATCH_ID}" "${SCRATCH}/modelos" "${SCRATCH}/tmp"
+mkdir -p "${SCRATCH}/raw" "${SCRATCH}/preproc" "${SCRATCH}/out/${MATCH_ID}" "${SCRATCH}/modelos" "${XLA_CACHE_LOCAL}" "${SCRATCH}/tmp"
 chmod 0777 "${SCRATCH}"
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -205,6 +222,7 @@ DOCKER_TPU_ARGS=(
   --net=host
   -e PJRT_DEVICE=TPU
   -e TPU_ACCELERATOR_TYPE="${TPU_TYPE}"
+  -e CLARA_XLA_CACHE_DIR="${XLA_CACHE_LOCAL}"
   -e YOLO_CONFIG_DIR=/tmp/ultralytics_cfg
   -v "${SCRATCH}:${SCRATCH}"
 )
@@ -224,6 +242,7 @@ docker run "${DOCKER_TPU_ARGS[@]}" --entrypoint python "${IMAGE_URI}" \
   ${EXTRA_ARGS}
 
 log "Subiendo resultados a gs://${BUCKET}/${OUTPUT_PREFIX}/..."
+sync_xla_cache_to_gcs || true
 gcloud storage rsync "${SCRATCH}/out/${MATCH_ID}" "gs://${BUCKET}/${OUTPUT_PREFIX}" --recursive --quiet
 log "Corrida Cloud TPU completada con éxito."
 STARTUP_EOF

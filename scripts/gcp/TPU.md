@@ -9,8 +9,8 @@ Este despliegue es **100% aislado** de la ruta de producción NVIDIA L4 (`Docker
   2. Si no hay CUDA y existen señales de hardware/entorno TPU (`PJRT_DEVICE=TPU`, `TPU_NAME`, `/dev/accel*`, `/dev/vfio/*` con PCI Google `0x1ae0`, o metadato GCE `accelerator-type`) → perfil **Cloud TPU** (`torchtpu` o `torch_xla`).
   3. En caso contrario → fallback a `mps` o `cpu`.
 - **Reparto MXU (TPU) + vCPUs del Host**:
-  - **TPU (`bfloat16`, formas estáticas `[B, 3, H, W]`, `B=8` por defecto)**: corre `yolo26x-pose.pt` fusionado (`TPUYoloPoseAdapter`), pre-calentando el grafo XLA una sola vez antes del bucle y rellenando con ceros el lote final (`< B`) para garantizar **cero recompilaciones** durante todo el partido.
-  - **Host vCPUs (paralelo asíncrono)**: mientras la TPU ejecuta cada lote de 8 cuadros de `yolo26x-pose`, `VBallNetV4c` (<1 MB) corre en paralelo sobre `CPUExecutionProvider` (`ort_cpu_parallel`, hilos afinados sin spin-wait), seguido en CPU por `BYTETracker`, desempacado COCO-17, cosecha de dorsales y codificación de video multi-hilo con `ffmpeg libx264 -preset veryfast`.
+  - **TPU (`bfloat16`, formas estáticas `[B, 3, H, W]`, `B=8` por defecto)**: corre `yolo26x-pose.pt` fusionado (`TPUYoloPoseAdapter`), pre-calentando el grafo XLA una sola vez antes del bucle, reutilizando el **caché persistente de compilación XLA** (`gs://${BUCKET}/modelos/xla_cache/`, análogo a los `.engine` TensorRT en L4) para arrancar en ~1–2 s en corridas Spot subsecuentes, y rellenando con ceros el lote final (`< B`) para garantizar **cero recompilaciones** durante todo el partido.
+  - **Host vCPUs (paralelo asíncrono)**: mientras la TPU ejecuta cada lote de 8 cuadros de `yolo26x-pose`, `VBallNetV4c` (<1 MB) corre en paralelo sobre `CPUExecutionProvider` (`ort_cpu_parallel`, hilos afinados sin spin-wait), seguido en CPU por `BYTETracker` o `Deep OC-SORT` (`--player-tracker {bytetrack,deepocsort}` con `/app/yolo26x-cls.pt` pre-horneado), desempacado COCO-17, cosecha de dorsales y codificación de video multi-hilo con `ffmpeg libx264 -preset veryfast`.
 
 ## 1. Construir imagen Docker TPU
 

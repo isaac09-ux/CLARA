@@ -198,8 +198,52 @@ class _IndexedBoxes(Boxes):
         return subset
 
 
-def _build_indexed_bytetrack(tracker_cfg: dict):
-    """Instancia BYTETracker preservando correspondencia exacta 1:1 caja <-> keypoints COCO-17."""
+def _build_indexed_tracker(tracker_cfg: dict):
+    """Instancia BYTETracker o DeepOCSORT preservando correspondencia exacta 1:1 caja <-> pose COCO-17."""
+    cfg = dict(tracker_cfg or {})
+    tracker_type = str(cfg.get("tracker_type", "bytetrack") or "bytetrack").strip().lower()
+
+    if tracker_type == "deepocsort":
+        try:
+            from ultralytics.trackers.deep_oc_sort import DeepOCSORT
+        except ImportError as exc:
+            raise RuntimeError(
+                "Deep OC-SORT no disponible en esta versión de ultralytics "
+                "(requiere ultralytics>=8.4.254)."
+            ) from exc
+
+        class IndexedDeepOCSORT(DeepOCSORT):
+            def init_track(self, results, *args, **kwargs):
+                detections = super().init_track(results, *args, **kwargs)
+                indices = getattr(results, "indices", None)
+                if indices is not None:
+                    if len(detections) != len(indices):
+                        raise ValueError("Deep OC-SORT descartó detecciones sin informar índices")
+                    for detection, idx_val in zip(detections, indices):
+                        detection.idx = int(idx_val)
+                return detections
+
+        cfg.setdefault("track_high_thresh", 0.20)
+        cfg.setdefault("track_low_thresh", 0.10)
+        cfg.setdefault("new_track_thresh", 0.50)
+        cfg.setdefault("track_buffer", 30)
+        cfg.setdefault("match_thresh", 0.72)
+        cfg.setdefault("fuse_score", True)
+        cfg.setdefault("delta_t", 3)
+        cfg.setdefault("inertia", 0.22)
+        cfg.setdefault("use_byte", False)
+        cfg.setdefault("gmc_method", "none")
+        cfg.setdefault("with_reid", True)
+        cfg.setdefault("proximity_thresh", 0.45)
+        cfg.setdefault("appearance_thresh", 0.93)
+        cfg.setdefault("alpha_fixed_emb", 0.95)
+        return IndexedDeepOCSORT(args=SimpleNamespace(**cfg))
+
+    if tracker_type != "bytetrack":
+        raise ValueError(
+            f"TPUYoloPoseAdapter soporta 'bytetrack' o 'deepocsort'; recibido tracker_type={tracker_type!r}."
+        )
+
     from ultralytics.trackers.byte_tracker import BYTETracker
 
     class IndexedByteTracker(BYTETracker):
@@ -213,7 +257,6 @@ def _build_indexed_bytetrack(tracker_cfg: dict):
                     detection.idx = int(idx_val)
             return detections
 
-    cfg = dict(tracker_cfg or {})
     cfg.setdefault("tracker_type", "bytetrack")
     cfg.setdefault("track_high_thresh", 0.25)
     cfg.setdefault("track_low_thresh", 0.1)
@@ -222,6 +265,22 @@ def _build_indexed_bytetrack(tracker_cfg: dict):
     cfg.setdefault("match_thresh", 0.8)
     cfg.setdefault("fuse_score", True)
     return IndexedByteTracker(args=SimpleNamespace(**cfg))
+
+
+def _available_dynamo_backends() -> set[str]:
+    try:
+        dynamo = getattr(torch, "_dynamo", None)
+        list_fn = getattr(dynamo, "list_backends", None)
+        if callable(list_fn):
+            return {str(b).lower() for b in list_fn(exclude_tags=())}
+    except TypeError:
+        try:
+            return {str(b).lower() for b in torch._dynamo.list_backends()}
+        except Exception:
+            return set()
+    except Exception:
+        return set()
+    return set()
 
 
 class _TPUStaticForwardWrapper(torch.nn.Module):
@@ -258,6 +317,7 @@ class TPUYoloPoseAdapter:
         iou: float = 0.7,
         max_det: int = 300,
         tpu_compile: bool = True,
+        xla_cache_dir: str | Path | None = None,
         yolo_cls=None,
     ):
         if yolo_cls is None:
@@ -346,6 +406,9 @@ class TPUYoloPoseAdapter:
             max_st = int(raw_stride or 32)
         self.max_stride = max(32, max_st)
 
+        self.xla_cache_dir = accelerator.configure_tpu_persistent_cache(
+            runtime_profile, xla_cache_dir
+        )
         raw_mod = raw_mod.to(device=self.device, dtype=self.dtype)
         self.raw_module = raw_mod
         self._eager_forward = _TPUStaticForwardWrapper(raw_mod)
@@ -354,11 +417,11 @@ class TPUYoloPoseAdapter:
         self.compile_backend = None
 
         if tpu_compile and callable(getattr(torch, "compile", None)):
-            preferred_backends = (
-                ("openxla",)
-                if runtime_profile.tpu_runtime == "torch_xla"
-                else (None, "openxla")
-            )
+            known_backends = _available_dynamo_backends()
+            if runtime_profile.tpu_runtime == "torch_xla":
+                preferred_backends = ("openxla",) if (not known_backends or "openxla" in known_backends) else ()
+            else:
+                preferred_backends = (None, "openxla") if (not known_backends or "openxla" in known_backends) else (None,)
             for backend_name in preferred_backends:
                 try:
                     if backend_name is None:
@@ -371,16 +434,13 @@ class TPUYoloPoseAdapter:
                         self.compile_backend = backend_name
                     self.compiled = True
                     break
-                except Exception as comp_err:
-                    print(
-                        f"⚠ [TPU YOLO] torch.compile(backend={backend_name!r}) no disponible "
-                        f"({comp_err}); usando ejecución XLA directa."
-                    )
+                except Exception:
                     self._forward_fn = self._eager_forward
                     self.compiled = False
                     self.compile_backend = None
 
         self.tracker = None
+        self.predictor = None
         self.static_hw: tuple[int, int] | None = None
         self._letterbox: LetterBox | None = None
         self._host_batch_bgr: np.ndarray | None = None
@@ -390,13 +450,14 @@ class TPUYoloPoseAdapter:
         self._frame_seq = 0
 
     def start_tracker(self, tracker_cfg: dict) -> None:
-        """Inicializa el `BYTETracker` persistente en CPU para toda la corrida."""
-        tracker_type = str((tracker_cfg or {}).get("tracker_type", "bytetrack")).lower()
-        if tracker_type != "bytetrack":
-            raise ValueError(
-                f"TPUYoloPoseAdapter soporta ByteTrack en CPU; recibido tracker_type={tracker_type!r}."
-            )
-        self.tracker = _build_indexed_bytetrack(tracker_cfg)
+        """Inicializa el tracker persistente en CPU (`BYTETracker` o `DeepOCSORT`) para toda la corrida."""
+        self.tracker = _build_indexed_tracker(tracker_cfg)
+        self.predictor = SimpleNamespace(
+            trackers=[self.tracker],
+            device=self.device,
+            model=SimpleNamespace(fp16=False),
+            graph=None,
+        )
         self._frame_seq = 0
 
     def _ensure_static_buffers(self, frame_hw: tuple[int, int]) -> tuple[int, int]:

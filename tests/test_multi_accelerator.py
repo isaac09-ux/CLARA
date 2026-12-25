@@ -682,11 +682,13 @@ def test_gcp_tpu_scaffolding_and_live_stack_check(monkeypatch):
     assert "onnxruntime" in dockerfile_tpu
     assert "ffmpeg" in dockerfile_tpu
     assert "yolo26x-pose.pt" in dockerfile_tpu
+    assert "yolo26x-cls.pt" in dockerfile_tpu
     assert "check_tpu_stack.py --build-only" in dockerfile_tpu
 
     assert "gcloud" in launch_tpu and "compute tpus tpu-vm create" in launch_tpu
     assert "TPU_TYPE" in launch_tpu and "TPU_ZONE" in launch_tpu and "BUCKET" in launch_tpu
     assert "--accelerator auto" in launch_tpu
+    assert "CLARA_XLA_CACHE_DIR" in launch_tpu and "sync_xla_cache_to_gcs" in launch_tpu
     assert "v6e-1" in launch_tpu and "v5litepod-1" in tpu_doc
 
     # Verify check_tpu_live_runtime() runs static bf16 matmul + sync + ORT + libx264 check
@@ -714,3 +716,85 @@ def test_gcp_tpu_scaffolding_and_live_stack_check(monkeypatch):
     assert "CPUExecutionProvider" in report["ort_providers"]
     assert report["matmul_max_err"] == 0.0
     assert synced == ["tpu"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  7. Deep OC-SORT on TPU + Persistent XLA Compilation Cache
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_tpu_deepocsort_reid_verification_and_persistent_xla_cache(tmp_path, monkeypatch):
+    import player_tracking
+    from ultralytics.trackers import deep_oc_sort
+
+    # 1. Persistent XLA compilation cache configures XLA_PERSISTENT_CACHE_PATH idempotently
+    monkeypatch.setattr(accelerator, "_initialized_xla_cache_dir", None)
+    init_calls = []
+    fake_xla = types.ModuleType("torch_xla")
+    fake_xla_rt = types.ModuleType("torch_xla.runtime")
+    fake_xla_rt.initialize_cache = lambda path, readonly=False: init_calls.append((path, readonly))
+    fake_xla.runtime = fake_xla_rt
+    monkeypatch.setitem(sys.modules, "torch_xla", fake_xla)
+    monkeypatch.setitem(sys.modules, "torch_xla.runtime", fake_xla_rt)
+
+    xla_cache = tmp_path / "xla_cache"
+    tpu_profile = accelerator.RuntimeProfile(
+        accelerator="tpu",
+        tpu_runtime="torch_xla",
+        torch_device=torch.device("cpu"),
+        precision="bf16",
+        use_tensorrt=False,
+        yolo_batch_size=4,
+        vballnet_backend="ort_cpu_parallel",
+        video_encoder="libx264",
+        device_name="Cloud TPU (v6e-1)",
+    )
+    resolved_cache = accelerator.configure_tpu_persistent_cache(tpu_profile, xla_cache)
+    assert resolved_cache == str(xla_cache.resolve())
+    assert xla_cache.is_dir()
+    assert accelerator.os.environ["XLA_PERSISTENT_CACHE_PATH"] == str(xla_cache.resolve())
+    # Second call in same process is idempotent (never calls initialize_cache twice)
+    assert accelerator.configure_tpu_persistent_cache(tpu_profile, xla_cache) == resolved_cache
+    assert init_calls == [(str(xla_cache.resolve()), False)]
+
+    # 2. Deep OC-SORT + DeepOCSortCheck works natively on TPUYoloPoseAdapter
+    class _FakeReIDEncoder:
+        device = "cpu"
+
+        def __call__(self, img, dets):
+            return [np.array([1.0, 0.0], dtype=np.float32) for _ in range(len(dets))]
+
+    reid_pt = tmp_path / "yolo26x-cls.pt"
+    reid_pt.write_bytes(b"reid-weights-stub")
+    _, deep_cfg = player_tracking.deepocsort_config(tmp_path, 30.0, reid_pt)
+    deep_check = player_tracking.DeepOCSortCheck(deep_cfg)
+    monkeypatch.setattr(deep_oc_sort, "build_encoder", lambda *a, **kw: _FakeReIDEncoder())
+    monkeypatch.setattr(accelerator, "sync_device", lambda prof: None)
+
+    raw_net = _FakeYoloPoseModule()
+
+    class _FakeYoloContainer:
+        def __init__(self, weights_path):
+            self.task = "pose"
+            self.names = {0: "person"}
+            self.model = raw_net
+
+    adapter = TPUYoloPoseAdapter(
+        "yolo26x-pose.pt",
+        tpu_profile,
+        imgsz=640,
+        tpu_compile=False,
+        xla_cache_dir=xla_cache,
+        yolo_cls=_FakeYoloContainer,
+    )
+    adapter.start_tracker(deep_cfg)
+
+    frames_3 = [np.full((360, 640, 3), 60 + i * 20, dtype=np.uint8) for i in range(3)]
+    res = adapter.track_batch(frames_3, conf=0.25)
+    deep_check.observe(adapter.predictor, len(frames_3))
+    assert deep_check.verified is True
+    assert len(res) == 3
+    for i, r in enumerate(res):
+        assert r.orig_img is frames_3[i]
+        assert r.boxes.id is not None
+        assert tuple(r.keypoints.xy.shape) == (1, 17, 2)
+

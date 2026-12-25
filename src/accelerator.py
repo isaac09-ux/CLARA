@@ -42,6 +42,7 @@ _GCE_TPU_METADATA_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/attributes/accelerator-type"
 )
 _gce_tpu_type_cache: tuple[bool, str | None] | None = None
+_initialized_xla_cache_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -611,6 +612,61 @@ def sync_device(profile: RuntimeProfile | None) -> None:
         if callable(mark_step):
             mark_step()
         return
+
+
+def configure_tpu_persistent_cache(
+    profile: RuntimeProfile | None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Configure persistent XLA compilation cache on disk so Spot TPU runs skip cold recompiles.
+
+    Resolves directory from `cache_dir` -> `$CLARA_XLA_CACHE_DIR` -> `$XLA_PERSISTENT_CACHE_PATH`.
+    Sets `XLA_PERSISTENT_CACHE_PATH` and invokes `torch_xla.runtime.initialize_cache` once per
+    process (idempotent; `torch_xla` raises if initialized twice with different paths).
+    """
+    global _initialized_xla_cache_dir
+    if profile is None or profile.accelerator != "tpu":
+        return None
+
+    env_map = os.environ if env is None else env
+    raw_dir = (
+        str(cache_dir).strip()
+        if cache_dir is not None and str(cache_dir).strip()
+        else str(
+            env_map.get("CLARA_XLA_CACHE_DIR")
+            or env_map.get("XLA_PERSISTENT_CACHE_PATH")
+            or ""
+        ).strip()
+    )
+    if not raw_dir:
+        return None
+
+    resolved = os.path.abspath(raw_dir)
+    try:
+        os.makedirs(resolved, exist_ok=True)
+    except OSError:
+        return None
+
+    os.environ["XLA_PERSISTENT_CACHE_PATH"] = resolved
+    if _initialized_xla_cache_dir is not None:
+        return _initialized_xla_cache_dir
+
+    if profile.tpu_runtime == "torch_xla":
+        try:
+            import torch_xla  # type: ignore[import]
+            rt_mod = getattr(torch_xla, "runtime", None)
+            if rt_mod is None:
+                import torch_xla.runtime as rt_mod  # type: ignore[import]
+            init_fn = getattr(rt_mod, "initialize_cache", None)
+            if callable(init_fn):
+                init_fn(resolved, readonly=False)
+        except Exception:
+            pass
+
+    _initialized_xla_cache_dir = resolved
+    return resolved
 
 
 def recommended_ort_cpu_parallel_threads(env: dict[str, str] | None = None) -> tuple[int, int]:

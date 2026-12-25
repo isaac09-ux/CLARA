@@ -2942,11 +2942,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # (la precisión nativa en TPU es bf16, o fp32 con --tpu-fp32).
         yolo_trt = False
         yolo_half = False
-        if player_tracker == "deepocsort":
-            raise ValueError(
-                "--player-tracker deepocsort no está soportado en Cloud TPU; "
-                "usa --player-tracker bytetrack."
-            )
     elif _eff_requested_accel == "cpu":
         yolo_trt = False
         yolo_half = False
@@ -3235,19 +3230,26 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _eff_yolo_trt, _active_engine_path = False, None
     elif tpu_pose:
         from yolo_pipeline import TPUYoloPoseAdapter
+        _default_xla_cache = (
+            Path(str(trt_cache_dir)) / "xla_cache"
+            if trt_cache_dir is not None and str(trt_cache_dir).strip()
+            else None
+        )
         person_model = TPUYoloPoseAdapter(
             _person_weights,
             runtime_profile,
             imgsz=eff_imgsz,
             classes=[0],
             tpu_compile=bool(tpu_compile),
+            xla_cache_dir=_default_xla_cache,
             yolo_cls=YOLO,
         )
         _eff_yolo_trt, _active_engine_path = False, None
+        _cache_tag = f", xla_cache={person_model.xla_cache_dir}" if person_model.xla_cache_dir else ""
         print(
             f"[TPU YOLO] {Path(str(_person_weights)).name} activo en {runtime_profile.torch_device} "
             f"({runtime_profile.tpu_runtime}, precision={runtime_profile.precision}, "
-            f"batch={runtime_profile.yolo_batch_size}, compiled={person_model.compiled})"
+            f"batch={runtime_profile.yolo_batch_size}, compiled={person_model.compiled}{_cache_tag})"
         )
     else:
         person_model, yolo_device, _eff_yolo_trt, _active_engine_path = (
@@ -3399,6 +3401,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
         if rf_pose or tpu_pose:
             person_model.start_tracker(_eff_bt)
+    elif tpu_pose and player_tracker == "deepocsort":
+        person_model.start_tracker(deep_cfg)
 
     # Optimización Fase 2: Cargar y validar modelo dedicado de balón antes del loop.
     ball_model = None
@@ -3742,6 +3746,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _res = [person_model.track_frame(images[0], _yolo_kw["conf"])]
         elif tpu_pose:
             _res = person_model.track_batch(images, _yolo_kw["conf"])
+            if tracker_check:
+                tracker_check.observe(person_model.predictor, len(images))
         else:
             _res = person_model.track(
                 images if yolo_group_size > 1 else images[0],

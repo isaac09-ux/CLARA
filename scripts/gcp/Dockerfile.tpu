@@ -68,13 +68,16 @@ RUN pip install --no-cache-dir \
         "librosa>=0.10.0" \
         "soundfile>=0.12.0"
 
-# 3. Pre-hornear yolo26x-pose.pt en /app para no depender de descargas en Spot TPU VMs
+# 3. Pre-hornear yolo26x-pose.pt y yolo26x-cls.pt (ReID Deep OC-SORT) en /app
 RUN YOLO_CONFIG_DIR=/tmp/ultralytics_cfg python -c "from pathlib import Path; from ultralytics import YOLO; \
 m = YOLO('/app/yolo26x-pose.pt'); \
 p = Path('/app/yolo26x-pose.pt'); \
 assert p.is_file() and p.stat().st_size > 1_000_000, f'yolo26x-pose.pt faltante o corrupto: {p}'; \
-task = getattr(m, 'task', None); \
-assert task == 'pose', f'Task inesperado para yolo26x-pose.pt: {task}'"
+assert getattr(m, 'task', None) == 'pose'; \
+c = YOLO('/app/yolo26x-cls.pt'); \
+cp = Path('/app/yolo26x-cls.pt'); \
+assert cp.is_file() and cp.stat().st_size > 1_000_000, f'yolo26x-cls.pt faltante o corrupto: {cp}'; \
+assert getattr(c, 'task', None) == 'classify'"
 
 RUN mkdir -p /app/models /app/modelos /root/panns_data
 

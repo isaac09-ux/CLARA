@@ -61,6 +61,7 @@ import sys
 from accelerator import (  # noqa: F401
     RuntimeProfile,
     VALID_ACCELERATORS,
+    configure_tpu_persistent_cache,
     detect_runtime_profile,
     detect_tpu_environment_signal,
     recommended_ort_cpu_parallel_threads,
