@@ -11,6 +11,7 @@ Desde la raíz de esta rama en Cloud Shell, ejecuta una de estas opciones con `b
 | `--comprobar` | Añade la revisión del tipo y la versión de TPU. Es la opción predeterminada. |
 | `--ejecutar` | Compara TPU v6e-1 para pose y L4 para balón y video contra la misma L4 ejecutando todo. En ambos usa 16 workers y lectura anticipada. |
 | `--con-deep` | Añade Deep OC-SORT con ReID en CPU y sin otro render. Sólo permite comparar bucle y dorsales de este pase adicional. |
+| `--diagnosticar UUID` | Consulta el registro de un build de los últimos siete días. Usa el UUID de Cloud Build, distinto del identificador de la prueba. No lanza máquinas ni repite la construcción. |
 | `--recoger ID` | Vuelve a generar el reporte de una prueba terminada. |
 
 Las comprobaciones leen objetos del bucket y no crean máquinas. Las ejecuciones consumen recursos de Cloud Build, máquinas Spot, Vertex AI, almacenamiento y transferencia. Cada prueba ejecuta OCR dos veces y Deep añade una tercera. La comprobación de orden TPU repite la pose en serie sin consultas OCR. Exige igualdad de los tracks crudos entre las dos ejecuciones TPU o entre los dos pases L4 en modo local.
@@ -24,6 +25,8 @@ La TPU procesa el siguiente lote de ocho imágenes mientras la CPU asocia el ant
 Para comprobar dorsales, deja el ZIP original en `~/CLARA_TPU_L4_H17.zip` o exporta `CLARA_REFERENCIA` con la ruta al ZIP o a su CSV. Se comprueba la huella del CSV en Cloud Shell. Las 2,269 posiciones son una muestra de referencia, no una etiqueta de todas las jugadoras. El emparejamiento exige mejor IoU mutuo de al menos 0.60 y margen de 0.10. Sin ese archivo sólo hay medición de rendimiento y consistencia. Se puede añadir después con `--recoger ID`.
 
 ## Recuperación y costos
+
+Si falla la construcción, H17 muestra la imagen afectada y consulta sus últimos 100 mensajes en Cloud Logging. Conserva la salida en `~/CLARA_pruebas/ID/build-tpu.log` o `build-l4.log`. Si faltan permisos para consultar los registros, abre el enlace que imprime el lanzador.
 
 Mantén Cloud Shell abierto. El lanzador muestra el ID y el prefijo del bucket. El resumen se guarda en `~/CLARA_pruebas/ID/resumen.json` y se genera `~/ID.zip`. Los MP4 quedan en `videos/` dentro del prefijo de la prueba. Mantén privados los archivos del partido.
 

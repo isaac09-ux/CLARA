@@ -17,13 +17,15 @@ MODEL_SHA=8eea11cc5c881fa008ec55b0f5732ab79f2e0e1833d7f586e680f3aaa98e4b8c
 DEEP=0
 MODE=${1:---comprobar}
 die() { echo "ERROR $*" >&2; exit 1; }
+source "$DIR/cloud_build.sh"
 case "$MODE" in
+ --diagnosticar) h17_build_log "${2:?Indica el UUID de Cloud Build}"; exit ;;
  --ejecutar|--comprobar|--con-deep|--solo-l4|--comprobar-l4)
     if [[ $MODE == --con-deep ]]; then DEEP=1; fi
     if [[ $MODE == --solo-l4 || $MODE == --comprobar-l4 ]]; then SOLO=1; fi
     JOB="hyb-$(date -u +%y%m%d%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(4))')" ;;
  --recoger) JOB=${2:?Indica el identificador de la prueba}; [[ $JOB =~ ^hyb-[0-9]{12}-[0-9a-f]{8}$ ]] || die "Nombre inválido" ;;
- *) die "Usa --comprobar, --comprobar-l4, --solo-l4, --ejecutar, --con-deep o --recoger JOB" ;;
+ *) die "Usa --comprobar, --comprobar-l4, --solo-l4, --ejecutar, --con-deep, --diagnosticar UUID o --recoger JOB" ;;
 esac
 ROOT="$BUCKET/out/smoke_20261010_$JOB"
 OUT="$HOME/CLARA_pruebas/$JOB"
@@ -145,7 +147,7 @@ build() {
   if [[ $img =~ ^sha256:[a-f0-9]{64}$ ]]; then
     echo "Imagen existente para la misma versión del ensayo. $tag $img"
   else
-    gcloud builds submit "$CTX" --config="$CTX/cloudbuild.yaml" --timeout=30m \
+    h17_submit_build "$role" "$CTX" --config="$CTX/cloudbuild.yaml" --timeout=30m \
     --substitutions="_REGION=us-central1,_REPO=clara-repo,_TAG=$tag,_DOCKERFILE=scripts/gcp/Dockerfile.$kind,_BASE_TAG=base-cu13,_GIT_SHA=$SHA"
     img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)')
   fi

@@ -89,3 +89,41 @@ def test_render_prefetch_preserves_frames(monkeypatch, tmp_path, enabled):
     assert written == list(range(17))
     assert len(reads) == 18 and len(set(reads)) == 1
     assert (main not in reads) == enabled
+
+
+@pytest.mark.parametrize("scenario,expected", [("ok", 0), ("docker", 17), ("denied", 17), ("preflight", 9)])
+def test_submit_build_preserves_error_and_scopes_logs(tmp_path, scenario, expected):
+    import subprocess
+
+    # A shell function replaces gcloud. No credentials, project or network.
+    result = subprocess.run(["bash", "-c", r"""
+set -euo pipefail
+OUT=$1
+PROJECT=test
+source "$2"
+scenario=$3
+gcloud() {
+    if [[ $1 == builds ]]; then
+        [[ $scenario != preflight ]] || return 9
+        echo 'Created [https://cloudbuild.googleapis.com/v1/projects/test/locations/global/builds/12345678-90ab-cdef-0000-123456789abc].' >&2
+        [[ $scenario == ok ]] || return 17
+    else
+        echo "QUERY $*" >&2
+        [[ $scenario != denied ]] || return 4
+        echo '[{"textPayload":"Build failed"},{"textPayload":"Traceback\noriginal error"}]'
+    fi
+}
+h17_submit_build tpu context
+echo "proceed"
+""", "test", str(tmp_path), str(ROOT / "scripts/gcp/h17/cloud_build.sh"), scenario],
+        capture_output=True, text=True)
+    assert result.returncode == expected
+    assert ("proceed" in result.stdout) == (expected == 0)
+    logs = (tmp_path / "build-tpu.log").read_text()
+    if scenario in ("docker", "denied"):
+        assert 'resource.labels.build_id="12345678-90ab-cdef-0000-123456789abc"' in logs
+        assert "--project=test" in logs
+    else:
+        assert "QUERY" not in logs
+    if scenario == "docker":
+        assert "Traceback\noriginal error\nBuild failed" in logs
