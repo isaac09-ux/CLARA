@@ -237,6 +237,7 @@ def _build_indexed_tracker(tracker_cfg: dict):
         cfg.setdefault("proximity_thresh", 0.45)
         cfg.setdefault("appearance_thresh", 0.93)
         cfg.setdefault("alpha_fixed_emb", 0.95)
+        cfg["device"] = "cpu"
         return IndexedDeepOCSORT(args=SimpleNamespace(**cfg))
 
     if tracker_type != "bytetrack":

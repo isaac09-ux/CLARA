@@ -357,7 +357,7 @@ class AsyncFrameReader:
 
 
 def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride,
-                       *, prepare=None, flush_ball=None, replay=None):
+                       *, prepare=None, flush_ball=None, replay=None, finish_track=None):
     """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
 
     El consumidor recibe cuadros en orden. El grupo siguiente se puede inferir
@@ -365,6 +365,10 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
     Si `flush_ball` se provee, se ejecuta en el MISMO worker de balón solo tras
     completar todos los cuadros sin error (nunca en corridas parciales/fallidas).
     """
+    # Experimental hybrid benchmark. The local ball executor is unused when
+    # V4c runs on the L4. Keep association serialized even if pose is ahead.
+    if finish_track is not None and any(fn is not None for fn in (detect_ball, flush_ball, replay)):
+        raise ValueError("La asociación separada necesita el worker de balón libre")
     pending = deque()
     with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
         if prepare is not None:
@@ -383,7 +387,9 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
                     frames.append(frame)
                 decode_s = time.perf_counter() - t0
                 tracked = yolo.submit(track, frames)
-                if start == 0 and group_size > 1:
+                if finish_track is not None:
+                    tracked = ball.submit(finish_track, frames, tracked)
+                elif start == 0 and group_size > 1:
                     # Durante la captura CUDA no se permite otra inferencia en paralelo.
                     tracked.result()
                 balls = [
@@ -3816,6 +3822,51 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _yolo_kw["predictor"] = SequentialPosePredictor
         print(f"[YOLO] Grupos de {yolo_group_size} frames consecutivos, batch de red = 1")
 
+    _h17 = os.getenv("CLARA_H17_BENCH") == "1"
+    _experiment = os.getenv("CLARA_HYBRID_TRIAL", "") if _h17 else ""
+    _split = _experiment == "parallel"
+    _pose_s = _assoc_s = _overlap_s = _last_assoc_begin = _last_assoc_end = 0.0
+    _ocr_s = _warm_s = 0.0
+    if _experiment:
+        if _experiment not in ("serial", "parallel") or not (
+            tpu_pose and _hybrid_tpu_nvidia_active and _eff_loop_batch_size > 1
+            and identifier is not None and not human_review and journal is None
+            and (_experiment != "serial" or not annotate)
+        ):
+            raise ValueError("Condiciones inválidas para el ensayo híbrido")
+
+    def _predict_tpu(images):
+        if not 0 < len(images) <= person_model.batch_size:
+            raise RuntimeError("Tamaño de lote inesperado")
+        begin = time.perf_counter()
+        batch = person_model._preprocess_chunk_fixed_shape(images)
+        preds, scaled = person_model._execute_static_forward(batch)
+        # _execute_static_forward materializes the result on CPU before
+        # the next call may reuse its input buffer. Never share XLA tensors.
+        if preds.device.type != "cpu" or len(preds) != person_model.batch_size:
+            raise RuntimeError("Salida de pose sin materializar o lote incompleto")
+        return preds[:len(images)], scaled, begin, time.perf_counter()
+
+    def _associate_tpu(images, pose_result):
+        nonlocal _pose_s, _assoc_s, _overlap_s, _last_assoc_begin, _last_assoc_end
+        preds, scaled, begin, end = pose_result
+        t = time.perf_counter()
+        results = person_model._postprocess_and_track_chunk(
+            preds, images, _yolo_kw["conf"], coords_scaled_on_tpu=scaled,
+        )
+        if tracker_check:
+            tracker_check.observe(person_model.predictor, len(images))
+        finish = time.perf_counter()
+        _pose_s += end - begin
+        _assoc_s += finish - t
+        _overlap_s += max(0.0, min(end, _last_assoc_end) - max(begin, _last_assoc_begin))
+        _last_assoc_begin, _last_assoc_end = t, finish
+        # Sum of work for compatibility with timing.yolo_track, not wall time.
+        return results, (end - begin) + (finish - t)
+
+    def _consume_tpu(images, pending_pose):
+        return _associate_tpu(images, pending_pose.result())
+
     def _run_yolo_timed(images):
         _t0 = time.perf_counter()
         if rf_pose:
@@ -3902,7 +3953,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _prog_last_json = _prog_last_print = float("-inf")
 
     def _prepare_inference(yolo_worker, ball_worker):
-        nonlocal _prog_t0
+        nonlocal _prog_t0, _warm_s
+        warm_start = time.perf_counter()
         if rf_pose:
             yolo_worker.submit(person_model.warmup, (Hf, W, 3)).result()
         if rf_ball is not None:
@@ -3915,6 +3967,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet_predictor,
                         (Hf, W, 3), _yolo_kw, _eff_yolo_trt)
         _prog_t0 = time.perf_counter()
+        _warm_s = _prog_t0 - warm_start
+        if _experiment and not person_model.warmed_up:
+            raise RuntimeError("Falló el calentamiento TPU")
 
     def _replay():
         nonlocal _prog_t0, _t_yolo_s, _t_vball_s, _t_decode_s
@@ -3978,9 +4033,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if rf_ball is not None:
         ball_step = _run_rf_ball_timed
     inference = _ordered_inference(
-        reader, total_frames, _eff_loop_batch_size, _run_yolo_timed,
+        reader, total_frames, _eff_loop_batch_size, _predict_tpu if _split else _run_yolo_timed,
         ball_step, stride if rf_ball is not None else vballnet_stride,
-        prepare=_prepare_inference,
+        prepare=_prepare_inference, finish_track=_consume_tpu if _split else None,
         flush_ball=_flush_cb, replay=_replay if journal else None,
     )
     try:
@@ -4548,6 +4603,28 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
     _write_raw_tracks(out / "raw_tracks.json", raw_tracks)
+    if _experiment:
+        if _frames_read != total_frames or person_model._frame_seq != total_frames:
+            raise RuntimeError("Orden o número de cuadros incorrecto")
+        _check = {
+            "mode": _experiment, "frames": _frames_read, "loop_s": _loop_s,
+            "batch": _eff_loop_batch_size, "forwards": person_model.forward_calls,
+            "warm_s": _warm_s, "compiled": person_model.compiled,
+            "backend": person_model.compile_backend, "precision": runtime_profile.precision,
+            "video": _video_sha256, "vball": _vball_hash,
+            "tracker": player_tracker, "runtime": runtime_profile.tpu_runtime,
+            "tracks": hashlib.sha256((out / "raw_tracks.json").read_bytes()).hexdigest(),
+            "pose_transfer_s": _pose_s if _split else None,
+            "association_s": _assoc_s if _split else None,
+            "overlap_s": _overlap_s if _split else None,
+        }
+        (out / "perfil.json").write_text(json.dumps(_check), encoding="utf-8")
+        if _experiment == "serial":
+            # Independent parity check only. Do not resolve numbers, mark the
+            # clip done, or publish the partial output as scouting data.
+            identifier.close()
+            print("[CONTROL] Tracks crudos listos. Fin del control sin consultas OCR.")
+            raise SystemExit(0)
     origins = {tid: tid for tid in raw_tracks}
     partitions = {}
     disputed = 0
@@ -4716,6 +4793,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 "frames": {int(s["frame"]) for s in samples},
             }
         try:
+            _ocr_start = time.perf_counter()
             identities, ocr_stitch_candidates = identifier.resolve(
                 aliases=stitch_aliases,
                 tracks_meta=_tracks_meta,
@@ -4723,6 +4801,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 out_root=out,
                 fps=float(fps),
             )
+            _ocr_s = time.perf_counter() - _ocr_start
             _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
             _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
             print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
@@ -5520,7 +5599,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # puede ver). annotate_video es defensiva: si supervision falla, el análisis no
     # se ve afectado. Con --no-annotate se omite (útil en partidos 40min @ 60fps).
     _t0_annotate = time.perf_counter()
-    if _hybrid_tpu_nvidia_active:
+    if _experiment and not annotate:
+        pass  # El pase opcional de Deep reutiliza el balón sin pedir otro render.
+    elif _hybrid_tpu_nvidia_active:
         import hybrid_coordinator
         dorsals = None
         if identifier is not None:
@@ -5602,6 +5683,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "elapsed_s": int(_elapsed_s),
             "elapsed_ms": _elapsed_s * 1000,
             "fps_bucle": round(_loop_fps, 2),
+            **({"bench_warm_s": _warm_s, "bench_ocr_s": _ocr_s, "bench_loop_s": _loop_s,
+                "bench_prefetch": os.environ.get("CLARA_NVENC_PREFETCH") == "1"}
+               if _h17 else {}),
             "annotation_s": _annotation_s,
             **_accel_telemetry,
             **(

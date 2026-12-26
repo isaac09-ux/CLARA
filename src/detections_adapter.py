@@ -350,14 +350,22 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
             cap = cv2.VideoCapture(str(video_path))
             from concurrent.futures import ThreadPoolExecutor
             writer = ThreadPoolExecutor(max_workers=1) if isinstance(sink_obj, _NvencVideoWriter) else None
+            # During H17 only, let one dedicated decoder read frame N+1 while
+            # supervision draws N and NVENC drains N-1. Keep one pending read.
+            prefetch = (writer is not None and not isinstance(sink_obj, _Libx264VideoWriter)
+                        and os.getenv("CLARA_NVENC_PREFETCH") == "1")
+            decoder = ThreadPoolExecutor(max_workers=1) if prefetch else None
             pending = None
             count = 0
             try:
                 idx = 0
+                ahead = decoder.submit(cap.read) if decoder else None
                 while True:
-                    ok, frame = cap.read()
+                    ok, frame = ahead.result() if ahead is not None else cap.read()
                     if not ok:
                         break
+                    if decoder is not None:
+                        ahead = decoder.submit(cap.read)
                     if previews is not None and idx in previews.at:
                         previews.capture(idx, frame, cv2)
                     items = players.get(idx, [])
@@ -385,6 +393,8 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                 if pending is not None:
                     pending.result()
             finally:
+                if decoder is not None:
+                    decoder.shutdown(wait=True)
                 if writer is not None:
                     writer.shutdown(wait=True)
                 cap.release()

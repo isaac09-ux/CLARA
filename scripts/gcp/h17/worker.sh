@@ -1,0 +1,170 @@
+# Cuerpo para ambos hosts. El lanzador antepone constantes con printf %q.
+set -Eeuo pipefail
+export CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_DISABLE_PROMPTS=1
+S=/mnt/scratch
+LOG="/var/log/$JOB-$ROLE.log"
+exec >>"$LOG" 2>&1
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+upload() { gcloud storage cp --quiet "$1" "$ROOT/$2"; }
+signal_job() { date -u +%s > "$S/$1"; upload "$S/$1" "estado/$1"; }
+finish() {
+  local status=$?
+  trap - EXIT
+  set +e
+  if [[ -n ${copier:-} ]]; then kill "$copier" 2>/dev/null || true; fi
+  log "Fin $ROLE, salida $status"
+  upload "$LOG" "logs/$ROLE.log"
+  if ((status == 0)); then signal_job "$ROLE.ok"; else signal_job "$ROLE.error"; fi
+  exit "$status"
+}
+mkdir -p "$S/sync" "$S/out" "$S/engines" "$S/xla"
+trap finish EXIT
+log "Preparando $ROLE en $JOB"
+command -v gcloud
+if [[ $ROLE == tpu ]]; then
+  # Respaldo si Cloud Shell pierde la sesión. Sin cambios de permisos.
+  systemd-run --unit="limite-$JOB" --on-active=35m "$(command -v gcloud)" compute tpus tpu-vm delete \
+    "$JOB-tpu" --zone="$TZONE" --project="$PROJECT" --quiet
+  if ! command -v docker >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq docker.io
+  fi
+  systemctl start docker
+else
+  nvidia-smi
+  # GPU_DOCKER_SETUP
+fi
+gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+docker pull "$IMAGE"
+for obj in clip.mp4 cal.json "$MODEL" SHA256SUMS; do
+  gcloud storage cp --quiet "$ROOT/input/$obj" "$S/$obj"
+done
+(cd "$S" && sha256sum -c SHA256SUMS)
+base=(--rm --net=host -v "$S:$S" -e "GOOGLE_CLOUD_PROJECT=$PROJECT" -e "YOLO_CONFIG_DIR=/tmp/yolo" -e PYTHONUNBUFFERED=1 -e CLARA_H17_BENCH=1 -e CLARA_NVENC_PREFETCH)
+if [[ $ROLE == tpu ]]; then
+  base+=(--privileged -e CLARA_HYBRID_TRIAL -e "XLA_PERSISTENT_CACHE_PATH=$S/xla" -e PJRT_DEVICE=TPU -e CLARA_ACCELERATOR=tpu -e TPU_ACCELERATOR_TYPE=v6e-1 -e "CLARA_XLA_CACHE_DIR=$S/xla")
+else
+  base+=(--gpus all -e CLARA_ACCELERATOR=nvidia -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video)
+fi
+run_py() { docker run "${base[@]}" --entrypoint python "$IMAGE" "$@"; }
+if [[ $ROLE == tpu ]]; then
+  run_py /app/scripts/gcp/check_tpu_stack.py
+else
+  run_py -c "import shutil; assert shutil.which('ffprobe'), 'Falta ffprobe en la imagen L4'"
+  gcloud storage cp --quiet "$BUCKET/modelos/engines/yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine" \
+    "$S/engines/"
+fi
+run_py -c 'import hashlib;print(hashlib.sha256(open("/app/yolo26x-pose.pt","rb").read()).hexdigest())' > "$S/pose.txt"
+upload "$S/pose.txt" "estado/$ROLE.pose"
+signal_job "$ROLE.listo"
+esperar() {
+  local inicio=$SECONDS
+  until gcloud storage cp --quiet "$ROOT/$1" "$2.part" 2>/dev/null; do
+    (( SECONDS - inicio < 720 )) || return 1
+    sleep 4
+  done
+  mv "$2.part" "$2"
+}
+esperar estado/inicio "$S/inicio"
+ball=(--vballnet-model "$S/$MODEL" --vballnet-threshold 0.5 --vballnet-stride 1 --vballnet-pred-step 1)
+# Comprobar el MP4 fuera del tiempo de inferencia. No aceptar fallback a CPU.
+check_video() {
+  local file=$1 name=$2
+  test -s "$file"
+  grep -Fq "video anotado (h264_nvenc): $file (1800 frames)" "$LOG"
+  run_py -c '
+import json, subprocess, sys
+from fractions import Fraction
+s = json.loads(subprocess.check_output([
+    "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+    "-show_entries", "stream=width,height,avg_frame_rate,nb_read_packets,codec_name",
+    "-of", "json", sys.argv[1]]))["streams"][0]
+if not (int(s["nb_read_packets"]) == 1800 and Fraction(s["avg_frame_rate"]) == 60
+        and (s["width"], s["height"], s["codec_name"]) == (1920, 1080, "h264")):
+    raise ValueError(s)
+print(json.dumps(s))' "$file" > "$S/$name.video.json"
+  upload "$S/$name.video.json" "$name/video.json"
+  upload "$file" "videos/$name.mp4"
+}
+trial() {
+  local name=$1 tracker=$2
+  shift 2
+  local dir="$S/out/$name" start workers=16 mode=""
+  local -a items=(progress.json scouting_data.json raw_tracks.json wall_s.txt inicio.txt)
+  export CLARA_NVENC_PREFETCH=1
+  if [[ $name == l4_base ]]; then workers=12; export CLARA_NVENC_PREFETCH=0; fi
+  if [[ $ROLE == tpu ]]; then
+    mode=parallel
+    items+=(perfil.json)
+    if [[ $name == serie ]]; then
+      mode=serial
+      items=(perfil.json)
+    fi
+  fi
+  mkdir -p "$dir"
+  log "Ejecutando $name con $workers workers"
+  start=$(date +%s.%N)
+  echo "$start" > "$dir/inicio.txt"
+  CLARA_HYBRID_TRIAL="$mode" run_py /app/lucia_pipeline.py "$S/clip.mp4" --skip-preprocess --out "$dir" --mode scouting \
+    --stride 1 --imgsz 1280 --min-track-samples 60 --pose yolo --person-model /app/yolo26x-pose.pt \
+    --player-tracker "$tracker" --ball-detector vballnet "${ball[@]}" --calibration "$S/cal.json" \
+    --identify --save-ocr-crops --id-model gemini-helium --gcp-project "$PROJECT" --id-max-workers "$workers" "$@"
+  python3 -c 'import sys,time;print(round(time.time()-float(sys.argv[1]),3))' "$start" > "$dir/wall_s.txt"
+  if [[ $name == hibrido_byte ]]; then
+    upload "$S/sync/render_manifest.json" sync/render_manifest.json
+  elif [[ $ROLE == l4 ]]; then
+    grep -Fq "[TRT] Cache HIT:" "$LOG"
+    if grep -Fq "[TRT] Cache MISS:" "$LOG"; then log "Motor TRT reconstruido, medición inválida"; return 1; fi
+    check_video "$dir/annotated.mp4" "$name"
+  fi
+  for item in "${items[@]}"; do
+    test -s "$dir/$item"
+    upload "$dir/$item" "$name/$item"
+  done
+  upload "$LOG" "logs/$ROLE.log"
+  signal_job "$name.fin"
+}
+# Publicar la caché durante la espera del render, sin bloquear el contenedor.
+bridge() {
+  local start=$SECONDS
+  until [[ -s "$S/sync/vballnet_cache.json" ]]; do
+    (( SECONDS - start < 600 )) || return 1
+    sleep 1
+  done
+  upload "$S/sync/vballnet_cache.json" sync/vballnet_cache.json
+  esperar sync/render_manifest.json "$S/sync/render_manifest.json"
+}
+if [[ $ROLE == l4 ]]; then
+  flags=(--accelerator cuda --yolo-half --yolo-trt --trt-cache-dir "$S/engines" --no-vballnet-cache)
+  if (( SOLO )); then
+    trial l4_base bytetrack "${flags[@]}"
+  else
+    export CLARA_NVENC_PREFETCH=1
+    bridge &
+    copier=$!
+    date +%s.%N > "$S/start_gpu.txt"
+    run_py /app/src/hybrid_coordinator.py nvidia-worker "$S/clip.mp4" "${ball[@]}" \
+      --sync-uri "$S/sync" --out "$S/out/ball" --wait-timeout 780
+    date +%s.%N > "$S/end_gpu.txt"
+    wait "$copier"
+    unset copier
+    upload "$S/start_gpu.txt" start_gpu.txt
+    upload "$S/end_gpu.txt" end_gpu.txt
+    upload "$S/sync/nvidia_worker_done.json" nvidia_worker_done.json
+    check_video "$S/out/ball/annotated.mp4" hibrido_byte
+  fi
+  trial l4_byte bytetrack "${flags[@]}"
+else
+  esperar sync/vballnet_cache.json "$S/sync/vballnet_cache.json" &
+  copier=$!
+  flags=(--accelerator tpu --tpu-batch-size 8 --hybrid-sync-uri "$S/sync" --hybrid-wait-timeout 720)
+  trial hibrido_byte bytetrack "${flags[@]}"
+  wait "$copier"
+  unset copier
+  trial serie bytetrack "${flags[@]}" --no-annotate
+  if [[ $DEEP == 1 ]]; then
+    esperar estado/l4_byte.fin "$S/control"
+    trial hibrido_deep deepocsort "${flags[@]}" --no-annotate --reid-model /app/yolo26x-cls.pt
+  fi
+fi

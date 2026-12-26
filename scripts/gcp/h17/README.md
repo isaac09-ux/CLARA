@@ -1,0 +1,32 @@
+# H17 · FPS efectivos de CLARA
+
+El ensayo usa los primeros 1,800 cuadros de `smoke_20261010` a 60 FPS con ByteTrack, YOLO26x-pose a 1280, VBallNet V4c con paso 1, OCR Helium y video anotado por NVENC. Las opciones del ensayo se aplican en sus contenedores. El flujo habitual conserva sus valores.
+
+Desde la raíz de esta rama en Cloud Shell, ejecuta una de estas opciones con `bash scripts/gcp/h17/lanzar.sh` seguido de la opción.
+
+| Opción | Alcance |
+|---|---|
+| `--comprobar-l4` | Verifica archivos, motor TensorRT y servicios para la prueba L4. |
+| `--solo-l4` | En una sola L4 Spot, compara el control de 12 workers con 16 y lectura anticipada del siguiente cuadro durante el render. Mide el conjunto de ambos cambios y muestra los tiempos por fase. |
+| `--comprobar` | Añade la revisión del tipo y la versión de TPU. Es la opción predeterminada. |
+| `--ejecutar` | Compara TPU v6e-1 para pose y L4 para balón y video contra la misma L4 ejecutando todo. En ambos usa 16 workers y lectura anticipada. |
+| `--con-deep` | Añade Deep OC-SORT con ReID en CPU y sin otro render. Sólo permite comparar bucle y dorsales de este pase adicional. |
+| `--recoger ID` | Vuelve a generar el reporte de una prueba terminada. |
+
+Las comprobaciones leen objetos del bucket y no crean máquinas. Las ejecuciones consumen recursos de Cloud Build, máquinas Spot, Vertex AI, almacenamiento y transferencia. Cada prueba ejecuta OCR dos veces y Deep añade una tercera. La comprobación de orden TPU repite la pose en serie sin consultas OCR. Exige igualdad de los tracks crudos entre las dos ejecuciones TPU o entre los dos pases L4 en modo local.
+
+## Cómo leer el resultado
+
+Los FPS efectivos se calculan desde el arranque del primer proceso de análisis hasta el término del último, incluidos calentamiento, inferencia, OCR, intercambio entre hosts y finalización del MP4. La comparación híbrida presupone relojes sincronizados. Se reporta aparte la preparación de imágenes y máquinas. La verificación del MP4 y su posterior subida a GCS quedan fuera. El informe comprueba 1,800 paquetes H.264, 1920×1080 a 60 FPS y la ruta NVENC en ambos videos.
+
+La TPU procesa el siguiente lote de ocho imágenes mientras la CPU asocia el anterior. El tiempo de las etapas puede solaparse. El control en serie se ejecuta después y puede encontrar compilaciones en caché. Compara el tiempo total y revisa los avisos, el número de consultas, los límites de servicio, las detecciones de balón y la calidad antes de decidir. El mínimo del bucle es 21 FPS y el objetivo 24 o más. Repite en el clip largo antes de generalizar el resultado de 30 segundos.
+
+Para comprobar dorsales, deja el ZIP original en `~/CLARA_TPU_L4_H17.zip` o exporta `CLARA_REFERENCIA` con la ruta al ZIP o a su CSV. Se comprueba la huella del CSV en Cloud Shell. Las 2,269 posiciones son una muestra de referencia, no una etiqueta de todas las jugadoras. El emparejamiento exige mejor IoU mutuo de al menos 0.60 y margen de 0.10. Sin ese archivo sólo hay medición de rendimiento y consistencia. Se puede añadir después con `--recoger ID`.
+
+## Recuperación y costos
+
+Mantén Cloud Shell abierto. El lanzador muestra el ID y el prefijo del bucket. El resumen se guarda en `~/CLARA_pruebas/ID/resumen.json` y se genera `~/ID.zip`. Los MP4 quedan en `videos/` dentro del prefijo de la prueba. Mantén privados los archivos del partido.
+
+El controlador intenta eliminar cada máquina al terminar y también ante un error. La L4 tiene un límite de 30 minutos. En la TPU se programa además un intento de borrado a los 35 minutos sujeto al arranque del sistema y a los permisos de la cuenta. Si se pierde la sesión, comprueba si quedan máquinas de la prueba y usa `bash ~/CLARA_pruebas/ID/limpiar.sh` sustituyendo ID por el identificador impreso. Una interrupción Spot invalida el ensayo. Las imágenes y los objetos quedan en el proyecto.
+
+Implementado por OpenAI Codex.
