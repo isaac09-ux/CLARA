@@ -29,13 +29,18 @@ source "$DIR/regiones.sh"
 source "$DIR/precarga.sh"
 source "$DIR/imagenes.sh"
 case "$MODE" in
+ --estado|--recuperar-precarga)
+    source "$DIR/estado.sh"
+    export CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_DISABLE_PROMPTS=1
+    if [[ $MODE == --estado ]]; then h17_estado "${2:-}"; else h17_recuperar_precarga "${2:-}"; fi
+    exit ;;
  --diagnosticar) h17_build_log "${2:?Indica el UUID de Cloud Build}"; exit ;;
  --precargar|--ejecutar|--comprobar|--con-deep|--solo-l4|--comprobar-l4)
     if [[ $MODE == --con-deep || ( $MODE == --precargar && ${2:-} == --con-deep ) ]]; then DEEP=1; fi
     if [[ $MODE == --solo-l4 || $MODE == --comprobar-l4 ]]; then SOLO=1; fi
     JOB="hyb-$(date -u +%y%m%d%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(4))')" ;;
  --recoger|--reanudar) JOB=${2:?Indica el identificador de la prueba}; [[ $JOB =~ ^hyb-[0-9]{12}-[0-9a-f]{8}$ ]] || die "Nombre inválido" ;;
- *) die "Usa --precargar, --comprobar, --comprobar-l4, --solo-l4, --ejecutar, --con-deep, --diagnosticar UUID o --recoger/--reanudar JOB" ;;
+ *) die "Usa --estado [ID], --recuperar-precarga UUID, --precargar, --comprobar, --comprobar-l4, --solo-l4, --ejecutar, --con-deep, --diagnosticar UUID o --recoger/--reanudar JOB" ;;
 esac
 RUN=$JOB
 ROOT="$BUCKET/out/smoke_20261010_$JOB"

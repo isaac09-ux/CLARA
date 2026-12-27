@@ -505,6 +505,7 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
         return result
 
     git("init", "-q")
+    (launch.parent / "estado.sh").unlink()
     original = commit()
     base = "sha256:" + "3".zfill(64)
     key = hashlib.sha256((original + base).encode() + b"".join(
@@ -513,6 +514,7 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     env.update(EXPECTED_TAG="prueba-h17-" + key, MISSING_TAG="absent")
     launch.write_text(launch.read_text() + "\n# launcher only\n")
     (launch.parent / "arranque.py").write_text("# host update\n")
+    (launch.parent / "estado.sh").write_text("# host diagnostics\n")
     current = commit()
     result = run("--ejecutar")
     assert result.returncode == 0, result.stdout
@@ -537,3 +539,77 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     assert "cambió" in run("--reanudar", plan["job"]).stdout
     env["H17_IMAGENES"] = original
     assert "difiere" in run("--ejecutar").stdout
+
+
+@pytest.mark.parametrize("scenario", [
+    "wait", "ready", "failed", "another", "no_log", "denied", "pending", "failed_import",
+    "status", "worker_logs", "tpu",
+])
+def test_h17_disconnected_shell(tmp_path, scenario):
+    script, env = launcher(tmp_path, scenario)
+    job = "hyb-260101010101-1234abcd"
+    uid = "00000000-1111-2222-3333-444444444444"
+    role, size = ("tpu", "16") if scenario == "tpu" else ("l4", "48")
+    project = "gen-lang-client-0253000117"
+    bucket = "gs://clara-scouting-" + project
+    folder = f"{bucket}/h17-temporal/{job}/{role}"
+    local = tmp_path / "CLARA_pruebas" / job
+    local.mkdir(parents=True)
+    (local.parent / "hyb-260101010102-aaaaaaaa").mkdir()
+    if scenario != "no_log":
+        (local / f"build-cache-{role}.log").write_text(f"Created [https://test/builds/{uid}].\n")
+    if scenario == "worker_logs":
+        (local / "prueba.json").write_text("{}")
+    env.update(UID_TEST=uid, ROLE_TEST=role, FOLDER=folder, SIZE_TEST=size, DIGEST="a" * 64,
+               ROOT_TEST=f"{bucket}/out/smoke_20261010_{job}")
+    (tmp_path / "gcloud").write_text(r"""#!/bin/bash
+set -eu
+echo "$*" >> "$HOME/calls"
+case "$*" in
+  'builds describe '*)
+    [[ $3 == "$UID_TEST" ]] || exit 19
+    if [[ $SCENARIO == status ]]; then echo WORKING; exit; fi
+    state=SUCCESS
+    if [[ $SCENARIO == failed ]]; then state=FAILURE; fi
+    if [[ $SCENARIO == another ]]; then FOLDER="$FOLDER/../l4"; fi
+    if [[ $SCENARIO == wait && ! -e $HOME/working ]]; then touch "$HOME/working"; state=WORKING; fi
+    printf '{"status":"%s","substitutions":{"_DIR":"%s","_IMAGE":"%s","_SIZE":"%s"}}\n' \
+      "$state" "$FOLDER" "us-central1-docker.pkg.dev/$CLOUDSDK_CORE_PROJECT/clara-repo/clara@sha256:$DIGEST" "$SIZE_TEST" ;;
+  'logging read '*) echo '[{"textPayload":"Pull complete"}]' ;;
+  'compute images list '*)
+    case "$SCENARIO" in
+      ready) echo READY;; denied) exit 12;; pending) echo PENDING;;
+    esac ;;
+  'storage ls '*'intentos/**')
+    for suffix in 1/reserva 1/logs/l4.log 10/reserva 10/logs/l4.parcial.log 10/logs/l4.log 10/logs/tpu.parcial.log 10/estado/tpu.listo; do
+      echo "$ROOT_TEST/intentos/$suffix"
+    done ;;
+  'storage ls '*'fases/*') echo "$ROOT_TEST/fases/plan";;
+  'storage cat '*) echo "content $3";;
+  'storage ls '*) [[ $3 == "$FOLDER/runtime.tar.gz" ]];;
+  'compute images create '*)
+    [[ $4 == "clara-h17-$ROLE_TEST-${DIGEST:0:40}" && $* == *"--source-uri=$FOLDER/runtime.tar.gz"* ]] || exit 17
+    if [[ $SCENARIO == failed_import ]]; then exit 5; fi ;;
+  'compute images describe '*) echo READY ;;
+  'storage rm '*) [[ $* == "storage rm --quiet $FOLDER/runtime.tar.gz" ]];;
+  *) exit 99 ;;
+esac
+""")
+    readonly = scenario in ("status", "worker_logs")
+    args = ["--estado"] if readonly else ["--recuperar-precarga", uid]
+    result = subprocess.run(["bash", str(script), *args], env=env, timeout=6,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    calls = (tmp_path / "calls").read_text()
+    assert all(c.startswith(("builds describe ", "logging read ", "compute images ", "storage ls ",
+                             "storage cat ", "storage rm ")) for c in calls.splitlines())
+    assert (result.returncode == 0) == (readonly or scenario in ("wait", "tpu", "ready")), result.stdout
+    assert ("compute images create " in calls) == (scenario in ("wait", "tpu", "failed_import"))
+    assert ("storage rm " in calls) == (scenario in ("wait", "tpu"))
+    if scenario == "wait":
+        assert "WORKING" in result.stdout and calls.count("builds describe ") == 2
+    if scenario == "status":
+        assert job in result.stdout and uid in result.stdout and "Pull complete" in result.stdout
+    if scenario == "worker_logs":
+        assert "Intento 10" in result.stdout and "tpu.listo" in result.stdout
+        assert "10/logs/l4.log" in calls and "10/logs/tpu.parcial.log" in calls
+        assert "1/logs/l4.log" not in calls and "l4.parcial.log" not in calls

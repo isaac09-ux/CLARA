@@ -11,7 +11,7 @@ h17_compatible() {
     lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore \
     ':(exclude)scripts/gcp/h17/arranque.py' ':(exclude)scripts/gcp/h17/lanzar.sh' \
     ':(exclude)scripts/gcp/h17/imagenes.sh' ':(exclude)scripts/gcp/h17/README.md' \
-    ':(exclude)scripts/gcp/h17/worker.sh'
+    ':(exclude)scripts/gcp/h17/estado.sh' ':(exclude)scripts/gcp/h17/worker.sh'
 }
 
 h17_huella() {

@@ -11,6 +11,8 @@ Desde la raíz de esta rama en Cloud Shell, ejecuta una de estas opciones con `b
 | `--comprobar` | Añade la revisión del tipo y la versión de TPU. Es la opción predeterminada. |
 | `--ejecutar` | Compara TPU v6e-1 para pose y L4 para balón y video contra la misma L4 ejecutando todo. En ambos usa 16 workers y lectura anticipada. |
 | `--con-deep` | Añade Deep OC-SORT con ReID en CPU y sin otro render. Sólo permite comparar bucle y dorsales de este pase adicional. |
+| `--estado [ID]` | Muestra el último build o los registros del último intento de esa prueba. Sin ID usa la actividad guardada en Cloud Shell. Sólo lectura. |
+| `--recuperar-precarga UUID` | Espera el build de caché indicado y, si terminó bien, importa la imagen de datos que falta. |
 | `--diagnosticar UUID` | Consulta el registro de un build de los últimos siete días. Usa el UUID de Cloud Build, distinto del identificador de la prueba. No lanza máquinas ni repite la construcción. |
 | `--precargar` | Construye y guarda las imágenes de datos del ensayo. Añade `--con-deep` para preparar también el clasificador de la variante Deep en la TPU. |
 | `--reanudar ID` | Continúa una prueba H17 que ya use el esquema de checkpoints con la revisión de sus imágenes originales. |
@@ -71,6 +73,22 @@ bash scripts/gcp/h17/lanzar.sh --reanudar ID
 ```
 
 Una reserva exclusiva en GCS evita dos intentos simultáneos. Si falta la confirmación de limpieza, se verifican las bajas en las zonas guardadas. Si la reserva anterior sigue activa, revisa los recursos antes de ejecutar `bash ~/CLARA_pruebas/ID/limpiar.sh`. Este comando elimina las máquinas de la prueba y su disco auxiliar de TPU. La L4 tiene un límite de 30 minutos y la TPU intenta borrarse a los 35 minutos si su arranque y permisos lo permiten. Si el supervisor desaparece, comprueba que no queden discos `ID-aN-cache` en la zona TPU. Las pruebas anteriores a este esquema carecen de los bloques necesarios.
+
+## Si se desconecta Cloud Shell durante la precarga
+
+```bash
+bash scripts/gcp/h17/lanzar.sh --estado
+```
+
+La consulta busca el registro más reciente de H17 en `~/CLARA_pruebas`. Omite las carpetas vacías. Si ya existe el plan de inferencia, muestra las fases y los registros finales o parciales del último intento. También acepta el identificador `hyb-...` para consultar otra vuelta.
+
+Cuando el lanzador se haya detenido durante `build-cache-l4.log` o `build-cache-tpu.log`, el build puede seguir en Google Cloud. El estado `SUCCESS` de ese build sólo confirma el empaquetado. Para importar el disco usa el UUID que muestra la consulta.
+
+```bash
+bash scripts/gcp/h17/lanzar.sh --recuperar-precarga UUID
+```
+
+El comando verifica el registro local del build, el proyecto, el rol, el tamaño, el directorio y la referencia exacta de la imagen. Espera hasta 45 minutos, sin volver a construir ni crear máquinas. Si la imagen ya está `READY`, sale sin modificarla. Una importación nueva consume almacenamiento. Elimina sólo el archivo temporal de esa importación cuando la imagen queda `READY`. Puedes repetir el comando si se corta la sesión. Para comprobar ambas precargas usa `H17_IMAGENES=COMMIT bash scripts/gcp/h17/lanzar.sh --comprobar` con la revisión que produjo las imágenes.
 
 ## Resultados y diagnóstico
 
