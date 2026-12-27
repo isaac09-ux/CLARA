@@ -20,14 +20,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CLARA_ACCELERATOR=tpu \
     OMP_WAIT_POLICY=PASSIVE
 
+# libpython3.12t64 provee libpython3.12.so.1.0, requerida por _XLAC y _XLAC_cuda_functions
+# (Ubuntu 24.04 con --no-install-recommends sólo instala el intérprete estático).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-venv \
         python3-pip \
+        libpython3.12t64 \
         ffmpeg \
         libsndfile1 \
         libgomp1 \
         libglib2.0-0 \
+        libgl1 \
         libsm6 \
         libxext6 \
         libxrender1 \

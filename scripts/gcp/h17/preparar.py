@@ -22,7 +22,8 @@ RUN echo 'ee88a0c71e9596cdfdbb71892725929cb4489b874d24fb581d20bffe79724386  /app
     && PYTHONPATH=/app/scripts/gcp:/app/src python -c "from check_deepocsort import check_encoder; from pathlib import Path; check_encoder(Path('/app/yolo26x-cls.pt'))"
 RUN python /app/lucia_pipeline.py --help >/dev/null\nRUN PYTHONPATH=/app/src python -c "import clara, yolo_pipeline, jersey_id, hybrid_coordinator"
 """
-content = content.replace("libglib2.0-0 ", "libglib2.0-0 libgl1 ")
+if "libgl1" not in content:
+    content = content.replace("libglib2.0-0 ", "libglib2.0-0 libgl1 ")
 check = "\nRUN echo '08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d  /app/yolo26x-pose.pt' | sha256sum -c -\n"
 docker.write_text(content + check)
 gpu = gcp / "Dockerfile.deepocsort"

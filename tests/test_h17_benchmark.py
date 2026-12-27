@@ -127,3 +127,35 @@ echo "proceed"
         assert "QUERY" not in logs
     if scenario == "docker":
         assert "Traceback\noriginal error\nBuild failed" in logs
+
+
+def test_tpu_dockerfile_provides_shared_libpython_and_prepares_cleanly(tmp_path):
+    import shutil
+    import subprocess
+
+    dockerfile = (ROOT / "scripts/gcp/Dockerfile.tpu").read_text(encoding="utf-8")
+    assert "libpython3.12t64" in dockerfile
+    assert "libgl1" in dockerfile
+    assert "PJRT_DEVICE=CPU" in dockerfile
+
+    ctx = tmp_path / "ctx"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (ctx / "scripts/gcp").mkdir(parents=True)
+    for rel in (
+        "cloudbuild.yaml",
+        "scripts/gcp/Dockerfile.tpu",
+        "scripts/gcp/Dockerfile.deepocsort",
+        "scripts/gcp/startup_clara.sh",
+    ):
+        shutil.copy2(ROOT / rel, ctx / rel)
+
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/gcp/h17/preparar.py"), str(ctx), str(dest)],
+        check=True,
+    )
+    prepared = (ctx / "scripts/gcp/Dockerfile.tpu").read_text(encoding="utf-8")
+    assert "libpython3.12t64" in prepared
+    assert prepared.count("libgl1") == 1
+    assert "ultralytics==8.4.254" in prepared
+    assert (dest / "worker.sh").is_file()
