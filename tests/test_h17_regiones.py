@@ -271,29 +271,145 @@ def test_measure_pull_stream_and_overlap(tmp_path, monkeypatch):
 
 
 def test_preload_uses_exact_config_id(tmp_path, monkeypatch):
-    import runpy
     import json
+    import runpy
 
     runtime = runpy.run_path(str(H17 / "arranque.py"))
-    expected = "sha256:" + "b" * 64
-    image = "host/role@sha256:" + "c" * 64
+    layers = ["sha256:" + "1" * 64, "sha256:" + "2" * 64]
+    cfg_payload = json.dumps({
+        "rootfs": {"type": "layers", "diff_ids": layers},
+        "config": {
+            "Env": ["PATH=/opt/venv/bin:/usr/bin", "CLARA_ACCELERATOR=tpu"],
+            "Entrypoint": ["python", "src/clara.py"],
+            "Cmd": None,
+            "WorkingDir": "/app",
+            "User": "",
+        },
+    }).encode("utf-8")
+    expected = "sha256:" + hashlib.sha256(cfg_payload).hexdigest()
+    manifest_digest = "sha256:" + "c" * 64
+    image = f"us-central1-docker.pkg.dev/proj/repo/clara@{manifest_digest}"
     (tmp_path / "digest").write_text(image)
     with pytest.raises(ValueError, match="otra imagen"):
         runtime["preload"]("other", tmp_path)
+
+    # 1. Classic Docker graphdriver: local .Id == config.digest (no blob fetch needed)
     calls = []
 
-    def inspect(cmd, **kwargs):
+    def inspect_classic(cmd, **kwargs):
         calls.append(cmd)
-        if "manifest" in cmd:
+        if cmd[:3] == ["docker", "manifest", "inspect"]:
             return json.dumps({"config": {"digest": expected}})
-        return expected if not fail else "sha256:" + "9" * 64
+        if cmd == ["docker", "image", "inspect", "clara-h17:offline"]:
+            return json.dumps([{"Id": expected}])
+        if cmd == ["docker", "image", "inspect", "--format={{.Id}}", expected]:
+            return expected
+        raise AssertionError(f"Comando inesperado: {cmd}")
 
-    monkeypatch.setattr(subprocess, "check_output", inspect)
+    monkeypatch.setattr(subprocess, "check_output", inspect_classic)
     monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
-    fail = False
     measured, actual = runtime["preload"](image, tmp_path)
     assert measured["descarga_s"] == 0 and measured["carga_local_s"] >= 0 and actual == expected
-    assert [c[1] for c in calls] == ["manifest", "load", "image"]
-    fail = True
+    assert [c[1] for c in calls] == ["manifest", "load", "image", "image"]
+
+    # 2. Docker 29+ containerd image store: .Id is a synthesized OCI index digest,
+    #    not config.digest. Verify via Registry V2 config blob (with 401 token exchange
+    #    and cross-host redirect stripping Authorization) + RootFS.Layers + Config.
+    oci_local_id = "sha256:" + "9" * 64
+    (tmp_path / "config.json").unlink(missing_ok=True)
+    local_doc = {
+        "Id": oci_local_id,
+        "RootFS": {"Type": "layers", "Layers": list(layers)},
+        "Config": {
+            "Env": ["PATH=/opt/venv/bin:/usr/bin", "CLARA_ACCELERATOR=tpu"],
+            "Entrypoint": ["python", "src/clara.py"],
+            "Cmd": None,
+            "WorkingDir": "/app",
+            "User": "",
+        },
+    }
+
+    def inspect_containerd(cmd, **kwargs):
+        if cmd[:3] == ["docker", "manifest", "inspect"]:
+            return json.dumps({"config": {"digest": expected}})
+        if cmd == ["docker", "image", "inspect", "clara-h17:offline"]:
+            return json.dumps([local_doc])
+        if cmd == ["docker", "image", "inspect", "--format={{.Id}}", oci_local_id]:
+            return oci_local_id
+        if cmd == ["gcloud", "auth", "print-access-token"]:
+            return "oauth-tok\n"
+        raise AssertionError(f"Comando inesperado: {cmd}")
+
+    import io
+    import urllib.error
+    import urllib.request
+
+    http_calls = []
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            url = req.full_url
+            auth = req.get_header("Authorization")
+            http_calls.append((url, auth))
+            if "/v2/token" in url:
+                assert auth.startswith("Basic ")
+                return FakeResp(json.dumps({"token": "reg-jwt"}).encode("utf-8"))
+            if auth == "Bearer oauth-tok":
+                hdrs = {"WWW-Authenticate": (
+                    'Bearer realm="https://us-central1-docker.pkg.dev/v2/token",'
+                    'service="us-central1-docker.pkg.dev",'
+                    'scope="repository:proj/repo/clara:pull"'
+                )}
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", hdrs, io.BytesIO(b""))
+            assert auth == "Bearer reg-jwt"
+            return FakeResp(cfg_payload)
+
+    monkeypatch.setattr(subprocess, "check_output", inspect_containerd)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: FakeOpener())
+    measured2, actual2 = runtime["preload"](image, tmp_path)
+    assert measured2["descarga_s"] == 0 and actual2 == oci_local_id
+    assert len(http_calls) == 3
+
+    # Verify cross-host redirect handler strips Authorization header (e.g. GAR -> GCS signed URL)
+    redirect_handler = runtime["_StripCrossHostAuth"]()
+    orig = urllib.request.Request(
+        "https://us-central1-docker.pkg.dev/v2/proj/repo/clara/blobs/" + expected,
+        headers={"Authorization": "Bearer reg-jwt"},
+    )
+    same_host = redirect_handler.redirect_request(
+        orig, None, 302, "Found", {}, "https://us-central1-docker.pkg.dev/other"
+    )
+    assert same_host.get_header("Authorization") == "Bearer reg-jwt"
+    cross_host = redirect_handler.redirect_request(
+        orig, None, 302, "Found", {}, "https://storage.googleapis.com/bucket/blob?X-Goog-Signature=abc"
+    )
+    assert cross_host.get_header("Authorization") is None
+
+    # 3. Tampered local layers or env must be rejected
+    local_doc["RootFS"]["Layers"] = ["sha256:" + "f" * 64]
     with pytest.raises(ValueError, match="no coincide"):
         runtime["preload"](image, tmp_path)
+
+    local_doc["RootFS"]["Layers"] = list(layers)
+    local_doc["Config"]["Env"] = ["PATH=/evil"]
+    with pytest.raises(ValueError, match="no coincide"):
+        runtime["preload"](image, tmp_path)
+
+    # 4. Fallback to clara-h17:offline if daemon rejects raw sha256 ID lookup
+    local_doc["Config"]["Env"] = ["PATH=/opt/venv/bin:/usr/bin", "CLARA_ACCELERATOR=tpu"]
+
+    def inspect_no_raw_id(cmd, **kwargs):
+        if cmd == ["docker", "image", "inspect", "--format={{.Id}}", oci_local_id]:
+            raise subprocess.CalledProcessError(1, cmd)
+        return inspect_containerd(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", inspect_no_raw_id)
+    _, actual_tag = runtime["preload"](image, tmp_path)
+    assert actual_tag == "clara-h17:offline"
