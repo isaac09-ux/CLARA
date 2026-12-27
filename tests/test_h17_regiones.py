@@ -413,3 +413,127 @@ def test_preload_uses_exact_config_id(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "check_output", inspect_no_raw_id)
     _, actual_tag = runtime["preload"](image, tmp_path)
     assert actual_tag == "clara-h17:offline"
+
+
+@pytest.mark.parametrize("layout", ["legacy", "oci"])
+def test_preload_verifies_archived_config_without_credentials(tmp_path, monkeypatch, layout):
+    import io
+    import json
+    import runpy
+    import tarfile
+    import urllib.request
+
+    rt = runpy.run_path(str(H17 / "arranque.py"))
+    image = "us-central1-docker.pkg.dev/p/r/image@sha256:" + "a" * 64
+    tag = rt["OFFLINE_TAG"]
+    layers = ["sha256:" + "b" * 64]
+    raw = json.dumps({"rootfs": {"type": "layers", "diff_ids": layers},
+                      "config": {"WorkingDir": "/app"}}).encode()
+    key = hashlib.sha256(raw).hexdigest()
+    local = {"Id": "sha256:" + "c" * 64, "Config": {"WorkingDir": "/app"},
+             "RootFS": {"Type": "layers", "Layers": layers}}
+    (tmp_path / "digest").write_text(image)
+    source = "blobs/sha256/" + key if layout == "oci" else key + ".json"
+    with tarfile.open(tmp_path / "runtime.tar", "w") as tar:
+        for name, data in [("other/layer.tar", b"layer"), (source, raw)]:
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+
+    def inspect(args, **kwargs):
+        if args[:3] == ["docker", "manifest", "inspect"]:
+            return json.dumps({"config": {"digest": "sha256:" + key}})
+        if args == ["docker", "image", "inspect", tag]:
+            return json.dumps([local])
+        if args == ["docker", "image", "inspect", "--format={{.Id}}", local["Id"]]:
+            return identity
+        raise AssertionError(args)
+
+    monkeypatch.setattr(subprocess, "run", lambda args, check: None)
+    monkeypatch.setattr(subprocess, "check_output", inspect)
+    identity = local["Id"]
+    report, executable = rt["preload"](image, tmp_path)
+    assert executable == identity and report["verificacion"] == "config_local"
+    identity = "sha256:" + "d" * 64
+    with pytest.raises(ValueError, match="contradictorio"):
+        rt["preload"](image, tmp_path)
+    local["Config"]["Volumes"] = {"/app": {}}
+    with pytest.raises(ValueError, match="Volumes"):
+        rt["preload"](image, tmp_path)
+    req = urllib.request.Request("https://host/v2/source", headers={"Authorization": "Bearer fake"})
+    with pytest.raises(ValueError, match="HTTPS"):
+        rt["_StripCrossHostAuth"]().redirect_request(req, None, 302, "Found", {}, "http://host/other")
+
+
+def test_launcher_update_reuses_only_compatible_images(tmp_path):
+    """Real Git history, simulated GCP and a legacy H17 cache key."""
+    import json
+
+    launch, env = launcher(tmp_path, "hot")
+    (tmp_path / "git").unlink()
+    repo = tmp_path / "repo"
+    for name in ("lucia_pipeline.py", "video_preprocessor.py", "match_report.py", ".dockerignore"):
+        (repo / name).touch()
+    for name in ("H17_IMAGENES", "RECONSTRUIR", "H17_PRECARGA", "GIT_DIR", "GIT_WORK_TREE"):
+        env.pop(name, None)
+    cli = tmp_path / "gcloud"
+    cli.write_text(FAKE.replace("'artifacts docker images describe'*)", """
+'artifacts docker images describe'*':prueba-h17-'*)
+  if [[ $* != *"$EXPECTED_TAG"* || $* == *"$MISSING_TAG"* ]]; then
+    echo NOT_FOUND >&2
+    exit 1
+  fi
+  printf 'sha256:%064d\\n' 3;;
+'artifacts docker images describe'*)"""))
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], env=env, text=True).strip()
+
+    def commit():
+        git("add", "-A")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
+        return git("rev-parse", "HEAD")
+
+    def run(mode, *args):
+        (tmp_path / "calls").write_text("")
+        result = subprocess.run(["bash", str(launch), mode, *args], env=env, timeout=20,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        calls = (tmp_path / "calls").read_text()
+        assert "builds submit" not in calls, result.stdout
+        if result.returncode or mode == "--comprobar":
+            assert " create " not in calls, result.stdout
+        return result
+
+    git("init", "-q")
+    original = commit()
+    base = "sha256:" + "3".zfill(64)
+    key = hashlib.sha256((original + base).encode() + b"".join(
+        (launch.parent / name).read_bytes() for name in ("preparar.py", "worker.sh", "lanzar.sh")
+    )).hexdigest()[:24]
+    env.update(EXPECTED_TAG="prueba-h17-" + key, MISSING_TAG="absent")
+    launch.write_text(launch.read_text() + "\n# launcher only\n")
+    (launch.parent / "arranque.py").write_text("# host update\n")
+    current = commit()
+    result = run("--ejecutar")
+    assert result.returncode == 0, result.stdout
+    plan = json.loads((tmp_path / "plan").read_text())
+    assert plan["git_base"] == original and plan["git_lanzador"] == current and plan["ensayo"] == key
+    env["H17_IMAGENES"] = original[:9]
+    result = run("--comprobar")
+    assert result.returncode == 0 and "usará la precarga" in result.stdout, result.stdout
+    env["MISSING_TAG"] = "-tpu"
+    assert run("--ejecutar").returncode != 0
+    env.update(MISSING_TAG="absent", SCENARIO="cold")
+    assert "Falta la precarga" in run("--ejecutar").stdout
+    env["SCENARIO"] = "hot"
+    result = run("--ejecutar")
+    assert result.returncode == 0, result.stdout
+    env.pop("H17_IMAGENES")
+    plan = json.loads((tmp_path / "plan").read_text())
+    result = run("--reanudar", plan["job"])
+    assert result.returncode == 0, result.stdout
+    (repo / "src/clara.py").write_text("# inference change")
+    commit()
+    assert "cambió" in run("--reanudar", plan["job"]).stdout
+    env["H17_IMAGENES"] = original
+    assert "difiere" in run("--ejecutar").stdout

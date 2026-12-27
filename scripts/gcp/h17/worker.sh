@@ -95,7 +95,7 @@ path.write_text(json.dumps(data))
 H17_ENTRADAS
 upload "$S/arranque.json" "$ATT/$ROLE.arranque.json"
 (cd "$S" && sha256sum -c SHA256SUMS)
-base=(--rm --net=host -v "$S:$S" -e "GOOGLE_CLOUD_PROJECT=$PROJECT" -e "YOLO_CONFIG_DIR=/tmp/yolo" -e PYTHONUNBUFFERED=1 -e CLARA_H17_BENCH=1 -e CLARA_NVENC_PREFETCH)
+base=(--rm --pull=never --net=host -v "$S:$S" -e "GOOGLE_CLOUD_PROJECT=$PROJECT" -e "YOLO_CONFIG_DIR=/tmp/yolo" -e PYTHONUNBUFFERED=1 -e CLARA_H17_BENCH=1 -e CLARA_NVENC_PREFETCH)
 base+=(-e "CLARA_CHECKPOINT_IMAGE_ID=${IMAGE##*@}" -e "CLARA_CHECKPOINT_REVISION=$SHA"
        -e CLARA_CHECKPOINT_URI -e CLARA_H17_BALL_URI)
 if [[ $ROLE == tpu ]]; then

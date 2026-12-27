@@ -14,7 +14,8 @@ CLAIMED=0
 PREV_TPU=""
 PREV_L4=""
 REPO="$(cd "$DIR/../../.." && pwd)"
-SHA=$(git -C "$REPO" rev-parse HEAD)
+LANZADOR=$(git -C "$REPO" rev-parse HEAD)
+SHA=$LANZADOR
 SOLO=0
 MODEL=VballNetV4c_seq9_grayscale_20260908_213829.onnx
 VIDEO_SHA=12bc6ce136ed77d5ec19e89c2cf12cde490e9093ce8b1d7f48e27dc733583740
@@ -26,6 +27,7 @@ source "$DIR/cloud_build.sh"
 source "$DIR/supervisar.sh"
 source "$DIR/regiones.sh"
 source "$DIR/precarga.sh"
+source "$DIR/imagenes.sh"
 case "$MODE" in
  --diagnosticar) h17_build_log "${2:?Indica el UUID de Cloud Build}"; exit ;;
  --precargar|--ejecutar|--comprobar|--con-deep|--solo-l4|--comprobar-l4)
@@ -114,6 +116,9 @@ trap 'exit 130' INT TERM HUP
 N=0
 if [[ $MODE == --reanudar ]]; then
   gcloud storage cp --quiet "$ROOT/prueba.json" "$TMP/original.json"
+  [[ -z ${H17_IMAGENES:-} ]] || die "--reanudar ya fija las imágenes originales"
+  SHA=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["git_base"])' "$TMP/original.json")
+  h17_compatible "$SHA" || die "El código del ensayo cambió desde $SHA. Recupera la versión original."
   python3 "$DIR/reanudar.py" "$TMP/original.json" "$RUN" "$SHA" "$REGISTRY" "$TMP"
   read -r SOLO DEEP clip_sha cal_sha FINGERPRINT < "$TMP/modo"
   gcloud storage ls "$ROOT/intentos/*/reserva" > "$TMP/reservas"
@@ -154,34 +159,35 @@ if (( !SOLO )); then
 fi
 h17_zonas l4 "${H17_L4_ZONES-us-west1-a,us-east1-c,us-central1-b,us-east4-a,us-central1-a}"
 GZONES=("${ZONAS[@]}")
-gcloud artifacts docker images describe "$REGISTRY:base-cu13" --format=json > "$TMP/base"
+if [[ $MODE != --reanudar ]]; then
+  BASE_DIGEST=$(gcloud artifacts docker images describe "$REGISTRY:base-cu13" --format='value(image_summary.digest)')
+  [[ $BASE_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]] || die "No se pudo verificar base-cu13"
+fi
 gcloud storage ls "$BUCKET/modelos/engines/yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine"
-git -C "$REPO" diff --quiet "$SHA" -- scripts/gcp/h17 || die "El lanzador tiene cambios sin confirmar"
-echo "Se usará $SHA. La copia de trabajo se conserva."
+git -C "$REPO" diff --quiet "$LANZADOR" -- scripts/gcp/h17 || die "El lanzador tiene cambios sin confirmar"
+echo "Lanzador $LANZADOR. La copia de trabajo se conserva."
 CTX="$TMP/context"
 mkdir -p "$CTX" "$TMP/input"
-git -C "$REPO" archive "$SHA" -- src scripts lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore | tar -x -C "$CTX"
+git -C "$REPO" archive "$LANZADOR" -- src scripts lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore | tar -x -C "$CTX"
 H17_BUILD_DEEP="$DEEP" python3 "$DIR/preparar.py" "$CTX" "$TMP"
 bash -n "$TMP/worker.sh"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$CTX/src/clara.py" "$CTX/src/yolo_pipeline.py" "$CTX/src/detections_adapter.py" "$DIR/"*.py
 python3 "$DIR/comprobar.py" "$CTX"
 
 build() {
-  local kind=$1 role=$2 tag="prueba-h17-$FINGERPRINT-$2" img=""
-  if [[ $role == tpu && $DEEP == 1 ]]; then tag+="-deep"; fi
-  if [[ ${RECONSTRUIR:-0} != 1 ]]; then
-    img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)' 2>/dev/null || true)
-  fi
-  if [[ $img =~ ^sha256:[a-f0-9]{64}$ ]]; then
-    echo "Imagen existente para la misma versión del ensayo. $tag $img"
-  else
-    h17_submit_build "$role" "$CTX" --config="$CTX/cloudbuild.yaml" --timeout=30m \
+  local kind=$1 role=$2 tag
+  tag=$(h17_tag "$FINGERPRINT" "$role")
+  if [[ -s $TMP/$role.image ]]; then return 0; fi
+  [[ -z ${H17_IMAGENES:-} && $SHA == "$LANZADOR" ]] || die "Falta la imagen fijada de $role"
+  if [[ ${RECONSTRUIR:-0} != 1 ]] && h17_buscar "$FINGERPRINT" "$role"; then return 0; fi
+  h17_submit_build "$role" "$CTX" --config="$CTX/cloudbuild.yaml" --timeout=30m \
     --substitutions="_REGION=us-central1,_REPO=clara-repo,_TAG=$tag,_DOCKERFILE=scripts/gcp/Dockerfile.$kind,_BASE_TAG=$BASE_DIGEST,_GIT_SHA=$SHA"
-    img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)')
-  fi
-  [[ $img =~ ^sha256:[a-f0-9]{64}$ ]] || die "Digest de imagen no verificado para $tag"
-  echo "$REGISTRY@$img" > "$TMP/$role.image"
+  h17_buscar "$FINGERPRINT" "$role" || die "Falta la imagen recién construida de $role"
 }
+if [[ $MODE != --reanudar && -n ${H17_IMAGENES:-} ]]; then
+  h17_seleccionar
+  h17_exigir_precargas
+fi
 if [[ $MODE != --reanudar && $MODE != --precargar ]]; then
 gcloud storage cp --quiet "$BUCKET/modelos/balon/$MODEL" "$TMP/input/$MODEL"
 gcloud storage cp --quiet "$BUCKET/modelos/smoke_20261010_cal.json" "$TMP/input/cal.json"
@@ -209,10 +215,8 @@ gcloud storage cp --quiet "$TMP/input/"* "$ROOT/input/"
 fi
 if [[ $MODE != --reanudar ]]; then
   echo "2/5  Preparando imágenes aisladas, sin tocar latest"
-  BASE_DIGEST=$(gcloud artifacts docker images describe "$REGISTRY:base-cu13" --format='value(image_summary.digest)')
-  [[ $BASE_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]] || die "No se pudo verificar base-cu13"
-  FINGERPRINT=$({ printf '%s' "$SHA" "$BASE_DIGEST"; cat "$DIR/preparar.py" "$DIR/worker.sh" "$DIR/lanzar.sh"; } | sha256sum | cut -c1-24)
   before_images=$SECONDS
+  if [[ -z ${H17_IMAGENES:-} ]]; then h17_seleccionar; fi
   if (( SOLO )); then
     : > "$TMP/tpu.image"
   else
@@ -226,8 +230,8 @@ if [[ $MODE != --reanudar ]]; then
     echo "Precargas listas. No se solicitaron aceleradores."
     exit 0
   fi
-  printf '{"job":"%s","git_base":"%s","variante":"h17_e2e","recovery":1,"ensayo":"%s","solo_l4":%s,"deep":%s,"clip_sha256":"%s","cal_sha256":"%s","tpu":"%s","l4":"%s"}\n' \
-    "$JOB" "$SHA" "$FINGERPRINT" "$SOLO" "$DEEP" "$clip_sha" "$cal_sha" "$(cat "$TMP/tpu.image")" "$(cat "$TMP/l4.image")" > "$OUT/prueba.json"
+  printf '{"job":"%s","git_base":"%s","git_lanzador":"%s","variante":"h17_e2e","recovery":1,"ensayo":"%s","solo_l4":%s,"deep":%s,"clip_sha256":"%s","cal_sha256":"%s","tpu":"%s","l4":"%s"}\n' \
+    "$JOB" "$SHA" "$LANZADOR" "$FINGERPRINT" "$SOLO" "$DEEP" "$clip_sha" "$cal_sha" "$(cat "$TMP/tpu.image")" "$(cat "$TMP/l4.image")" > "$OUT/prueba.json"
   gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/prueba.json"
   gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/fases/plan"
 else
@@ -236,8 +240,10 @@ else
   after_images=$SECONDS
 fi
 
-if (( !SOLO )); then h17_cache tpu; fi
-h17_cache l4
+if [[ -z ${H17_IMAGENES:-} ]]; then
+  if (( !SOLO )); then h17_cache tpu; fi
+  h17_cache l4
+fi
 for ((round=1; round<=MAX_ATTEMPTS; round++)); do
   N=$((N + 1))
   JOB="$RUN-a$N"
@@ -315,9 +321,9 @@ for ((round=1; round<=MAX_ATTEMPTS; round++)); do
         grep -Fxq '08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d' "$TMP/$role.pose" ||
           die "Pesos de pose no verificados en $role"
       done
-      printf '{"previos_s":%s,"imagenes_s":%s,"hosts_s":%s,"ensayo":"%s","intento":%s,"tpu_zone":"%s","l4_zone":"%s"}\n' \
+      printf '{"previos_s":%s,"imagenes_s":%s,"hosts_s":%s,"ensayo":"%s","intento":%s,"tpu_zone":"%s","l4_zone":"%s","git_lanzador":"%s","git_base":"%s"}\n' \
         "$before_images" "$((after_images-before_images))" "$((SECONDS-before_hosts))" "$FINGERPRINT" \
-        "$N" "$TZONE" "$GZONE" > "$TMP/preparacion.json"
+        "$N" "$TZONE" "$GZONE" "$LANZADOR" "$SHA" > "$TMP/preparacion.json"
       python3 - "$TMP" "$TPU" "$L4" <<'PYTHON'
 import json, sys, pathlib
 d = pathlib.Path(sys.argv[1])

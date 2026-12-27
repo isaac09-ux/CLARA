@@ -9,6 +9,7 @@ import re
 import struct
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
@@ -108,6 +109,8 @@ def pull(image):
 
 class _StripCrossHostAuth(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise ValueError("Redirección sin HTTPS al verificar la imagen")
         next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if next_req is not None:
             if urllib.parse.urlsplit(req.full_url).netloc != urllib.parse.urlsplit(next_req.full_url).netloc:
@@ -140,7 +143,7 @@ def _resolve_manifest(image):
 def _fetch_config_blob(image, expected_config):
     repo_ref = image.rpartition("@")[0]
     host, sep, repo = repo_ref.partition("/")
-    if not sep or not host or not repo:
+    if not sep or not re.fullmatch(r"[a-z0-9-]+-docker\.pkg\.dev", host) or not repo:
         raise ValueError("Referencia de imagen inválida")
     oauth_token = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True).strip()
     if not oauth_token:
@@ -187,6 +190,28 @@ def _fetch_config_blob(image, expected_config):
         return fetch(blob_url, f"Bearer {reg_token}")
 
 
+def _local_config(folder, digest):
+    # docker save usa tar sin comprimir. Saltar capas por seek, sin extraer
+    # archivos del disco ni copiar varios GiB para consultar un JSON.
+    sidecar = folder / "config.json"
+    if sidecar.is_file():
+        with sidecar.open("rb") as stream:
+            return stream.read(MAX_CONFIG_BYTES + 1)
+    archive = folder / "runtime.tar"
+    if not archive.is_file():
+        return None
+    key = digest.split(":", 1)[1]
+    with tarfile.open(archive, mode="r:") as tar:
+        for member in tar:
+            if member.name.removeprefix("./") not in (key + ".json", "blobs/sha256/" + key):
+                continue
+            if not member.isfile() or member.size > MAX_CONFIG_BYTES:
+                raise ValueError("Config de precarga inválido")
+            with tar.extractfile(member) as stream:
+                return stream.read(MAX_CONFIG_BYTES + 1)
+    return None
+
+
 def _verify_config_match(local, raw_config, expected_config):
     if "sha256:" + hashlib.sha256(raw_config).hexdigest() != expected_config:
         raise ValueError("El config descargado no coincide con el manifiesto")
@@ -206,6 +231,9 @@ def _verify_config_match(local, raw_config, expected_config):
     for list_key in ("Entrypoint", "Cmd", "Env"):
         if list(local_cfg.get(list_key) or []) != list(remote_cfg.get(list_key) or []):
             raise ValueError(f"La imagen local no coincide con Artifact Registry ({list_key})")
+    for key in ("Volumes", "Healthcheck"):
+        if (local_cfg.get(key) or {}) != (remote_cfg.get(key) or {}):
+            raise ValueError(f"La imagen local no coincide con Artifact Registry ({key})")
     for str_key in ("WorkingDir", "User"):
         if (local_cfg.get(str_key) or "") != (remote_cfg.get(str_key) or ""):
             raise ValueError(f"La imagen local no coincide con Artifact Registry ({str_key})")
@@ -229,21 +257,30 @@ def preload(image, folder):
     local_id = str(local.get("Id", "")).strip()
     if not DIGEST.fullmatch(local_id):
         raise ValueError("ID local inválido tras docker load")
+    verification = "id"
     if local_id not in (expected_config, manifest_digest):
-        local_cfg_path = folder / "config.json"
-        raw_config = local_cfg_path.read_bytes() if local_cfg_path.is_file() else _fetch_config_blob(
-            image, expected_config
-        )
+        raw_config = _local_config(folder, expected_config)
+        verification = "config_local"
+        if raw_config is None:
+            raw_config = _fetch_config_blob(image, expected_config)
+            verification = "config_registro"
         _verify_config_match(local, raw_config, expected_config)
     try:
         checked = subprocess.check_output(
             ["docker", "image", "inspect", "--format={{.Id}}", local_id], text=True
         ).strip()
-        executable = local_id if checked == local_id else OFFLINE_TAG
     except subprocess.CalledProcessError:
+        # Algunos motores sólo resuelven el nombre tras docker load.
+        current = json.loads(subprocess.check_output(["docker", "image", "inspect", OFFLINE_TAG]))
+        if len(current) != 1 or current[0].get("Id") != local_id:
+            raise ValueError("La etiqueta local cambió tras validar la imagen")
         executable = OFFLINE_TAG
+    else:
+        if checked != local_id:
+            raise ValueError("Docker devolvió un ID contradictorio para la precarga")
+        executable = local_id
     # Docker puede importar blobs comprimidos. No atribuir todo load a descompresión.
-    return dict(origen="disco", descarga_s=0.0, descompresion_s=None,
+    return dict(origen="disco", verificacion=verification, descarga_s=0.0, descompresion_s=None,
                 carga_local_s=round(elapsed, 3)), executable
 
 
