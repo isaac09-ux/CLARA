@@ -8,9 +8,10 @@
 #   - yolo26x-pose.pt pre-horneado en /app/yolo26x-pose.pt
 FROM ubuntu:24.04
 
-ARG TORCH_VERSION=2.6.0
-ARG TORCHVISION_VERSION=0.21.0
-ARG TORCH_XLA_VERSION=2.6.0
+# Ubuntu 24.04 usa CPython 3.12. XLA 2.6 carece de paquete para cp312.
+ARG TORCH_VERSION=2.8.0+cpu
+ARG TORCHVISION_VERSION=0.23.0+cpu
+ARG TORCH_XLA_VERSION=2.8.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -48,7 +49,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir \
         -f https://storage.googleapis.com/libtpu-releases/index.html \
         -f https://storage.googleapis.com/libtpu-wheels/index.html \
-        "torch_xla[tpu]~=${TORCH_XLA_VERSION}"
+        "torch_xla[tpu]==${TORCH_XLA_VERSION}"
 
 # 2. Dependencias de aplicación CLARA + ONNX Runtime CPU para VBallNetV4c paralelo
 RUN pip install --no-cache-dir \
@@ -68,6 +69,15 @@ RUN pip install --no-cache-dir \
         "panns-inference>=0.1.0" \
         "librosa>=0.10.0" \
         "soundfile>=0.12.0"
+
+# Comprobar el enlace nativo y ejecutar XLA sin chip en Cloud Build.
+# PJRT_DEVICE=CPU se aplica sólo a este proceso. El worker conserva TPU.
+RUN python -m pip check \
+    && PJRT_DEVICE=CPU python -c "import torch, torchvision, torch_xla; \
+from importlib.metadata import version; \
+print('torch', torch.__version__, 'torchvision', torchvision.__version__, 'torch_xla', torch_xla.__version__, 'libtpu', version('libtpu')); \
+assert torch.version.cuda is None; \
+assert (torch.arange(4, device=torch_xla.device()) + 1).cpu().tolist() == [1, 2, 3, 4]"
 
 # 3. Pre-hornear yolo26x-pose.pt y yolo26x-cls.pt (ReID Deep OC-SORT) en /app
 RUN YOLO_CONFIG_DIR=/tmp/ultralytics_cfg python -c "from pathlib import Path; from ultralytics import YOLO; \
