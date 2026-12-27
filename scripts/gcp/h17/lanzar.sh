@@ -18,6 +18,7 @@ DEEP=0
 MODE=${1:---comprobar}
 die() { echo "ERROR $*" >&2; exit 1; }
 source "$DIR/cloud_build.sh"
+source "$DIR/supervisar.sh"
 case "$MODE" in
  --diagnosticar) h17_build_log "${2:?Indica el UUID de Cloud Build}"; exit ;;
  --ejecutar|--comprobar|--con-deep|--solo-l4|--comprobar-l4)
@@ -69,7 +70,7 @@ TPU=0
 L4=0
 release() {
   if [[ $1 == tpu && $TPU == 1 ]]; then
-    gcloud compute tpus tpu-vm delete "$JOB-tpu" --zone="$TZONE" --quiet && TPU=0
+    h17_liberar_tpu
   elif [[ $1 == l4 && $L4 == 1 ]]; then
     gcloud compute instances delete "$JOB-l4" --zone="$GZONE" --quiet && L4=0
   fi
@@ -183,8 +184,14 @@ if (( SOLO )); then sed -i '2d' "$OUT/limpiar.sh"; fi
 echo "3/5  Solicitando recursos Spot. Si se corta la sesión revisa $OUT/limpiar.sh"
 before_hosts=$SECONDS
 if (( !SOLO )); then
+  {
+    echo '#!/usr/bin/env bash'
+    for key in JOB PROJECT ROOT; do printf '%s=%q\n' "$key" "${!key}"; done
+    cat "$DIR/apagado.sh"
+  } > "$TMP/apagado.sh"
+  bash -n "$TMP/apagado.sh"
   gcloud compute tpus tpu-vm create "$JOB-tpu" --zone="$TZONE" --accelerator-type=v6e-1 --version=v2-alpha-tpuv6e \
-    --spot "${opts[@]}" --metadata-from-file="startup-script=$TMP/tpu.sh"
+    --spot "${opts[@]}" --metadata-from-file="startup-script=$TMP/tpu.sh,shutdown-script=$TMP/apagado.sh"
   TPU=1
 fi
 deadline=$((SECONDS+1800))
@@ -211,6 +218,9 @@ while (( SECONDS < deadline )); do
     done
     die "Worker fallido. Logs en $ROOT/logs/"
   fi
+  if (( TPU )) && [[ $states == *"/tpu.apagado"* && $states != *"/tpu.ok"* ]]; then
+    die "TPU apagada antes de completar el ensayo. Revisa $ROOT/estado/tpu.apagado"
+  fi
   if (( !inicio )) && [[ $states == *"/l4.listo"* && ( $SOLO == 1 || $states == *"/tpu.listo"* ) ]]; then
     if (( !SOLO )); then
       for role in l4 tpu; do gcloud storage cp --quiet "$ROOT/estado/$role.pose" "$TMP/$role.pose"; done
@@ -227,12 +237,11 @@ while (( SECONDS < deadline )); do
   if (( L4 )) && [[ $states == *"/l4.ok"* ]]; then release l4 || die "No se pudo liberar L4"; fi
   if (( TPU )) && [[ $states == *"/tpu.ok"* ]]; then release tpu || die "No se pudo liberar TPU"; fi
   if (( !L4 && !TPU )); then break; fi
-  if (( SECONDS - last_msg >= 55 )); then
+  if (( SECONDS - last_msg >= 30 )); then
     printf 'En espera de resultados. Quedan hasta %s s de supervisión.\n' "$((deadline - SECONDS))"
     last_msg=$SECONDS
     if (( TPU )); then
-      state=$(gcloud compute tpus tpu-vm describe "$JOB-tpu" --zone="$TZONE" --format='value(state)' 2>/dev/null || true)
-      case $state in PREEMPTED|TERMINATED|STOPPED|FAILED) die "TPU $state";; esac
+      h17_comprobar_tpu || die "Ensayo interrumpido. Revisa $ROOT/logs/tpu.parcial.log"
     fi
     if (( L4 )); then
       nv=$(gcloud compute instances list --filter="name=$JOB-l4" --format='value(status)' 2>/dev/null || echo INCIERTO)

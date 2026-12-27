@@ -32,4 +32,20 @@ Mantén Cloud Shell abierto. El lanzador muestra el ID y el prefijo del bucket. 
 
 El controlador intenta eliminar cada máquina al terminar y también ante un error. La L4 tiene un límite de 30 minutos. En la TPU se programa además un intento de borrado a los 35 minutos sujeto al arranque del sistema y a los permisos de la cuenta. Si se pierde la sesión, comprueba si quedan máquinas de la prueba y usa `bash ~/CLARA_pruebas/ID/limpiar.sh` sustituyendo ID por el identificador impreso. Una interrupción Spot invalida el ensayo. Las imágenes y los objetos quedan en el proyecto.
 
+### Si desaparece la TPU
+
+El lanzador consulta la TPU aproximadamente cada 30 segundos. Ante `NOT_FOUND` comprueba también el listado de la zona. Si confirma que el nodo desapareció antes de `tpu.ok`, cancela el ensayo e intenta liberar la L4. Si falla la consulta por permisos o por red, conserva el recurso en la lista de pendientes de limpieza.
+
+Durante la prueba híbrida cada máquina intenta actualizar los últimos 64 KiB de su registro en `logs/tpu.parcial.log` o `logs/l4.parcial.log` cada 30 segundos. Al apagarse antes de terminar, la TPU intenta subir `estado/tpu.apagado` con la hora, el indicador `preempted` si está disponible y el final del registro. Si se corta la red, puede quedar sólo la copia periódica. Un valor `UNKNOWN` deja abierta la causa del apagado.
+
+Para consultar los registros desde otra pestaña, sustituye `ID` por el identificador completo de la prueba.
+
+```bash
+R="gs://clara-scouting-gen-lang-client-0253000117/out/smoke_20261010_ID"
+gcloud storage ls -l "$R/estado/*" "$R/logs/*"
+gcloud storage cat "$R/logs/tpu.parcial.log" | tail -25
+```
+
+La caché de balón puede sobrevivir a la interrupción. Por sí sola no permite regenerar el video anotado ni calcular los FPS efectivos de la prueba. El lanzador no reserva máquinas de reemplazo.
+
 Implementado por OpenAI Codex.

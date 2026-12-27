@@ -7,10 +7,26 @@ exec >>"$LOG" 2>&1
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 upload() { gcloud storage cp --quiet "$1" "$ROOT/$2"; }
 signal_job() { date -u +%s > "$S/$1"; upload "$S/$1" "estado/$1"; }
+# Una retirada Spot puede detener el host antes del trap EXIT. Mantener
+# una copia acotada e independiente del log final, fuera de la inferencia.
+partial_logs() {
+  local file="$S/$ROLE.parcial.log"
+  while kill -0 "$$" 2>/dev/null; do
+    if tail -c 65536 "$LOG" > "$file"; then
+      timeout -k 2s 12s gcloud storage cp --quiet "$file" "$ROOT/logs/$ROLE.parcial.log" \
+        >/dev/null 2>&1 || log "No se pudo actualizar el log parcial de $ROLE"
+    fi
+    sleep 30
+  done
+}
 finish() {
   local status=$?
   trap - EXIT
   set +e
+  if [[ -n ${logger_pid:-} ]]; then
+    kill "$logger_pid" 2>/dev/null
+    wait "$logger_pid" 2>/dev/null
+  fi
   if [[ -n ${copier:-} ]]; then kill "$copier" 2>/dev/null || true; fi
   log "Fin $ROLE, salida $status"
   upload "$LOG" "logs/$ROLE.log"
@@ -21,6 +37,10 @@ mkdir -p "$S/sync" "$S/out" "$S/engines" "$S/xla"
 trap finish EXIT
 log "Preparando $ROLE en $JOB"
 command -v gcloud
+if (( !SOLO )); then
+  partial_logs &
+  logger_pid=$!
+fi
 if [[ $ROLE == tpu ]]; then
   # Respaldo si Cloud Shell pierde la sesión. Sin cambios de permisos.
   systemd-run --unit="limite-$JOB" --on-active=35m "$(command -v gcloud)" compute tpus tpu-vm delete \
@@ -59,12 +79,17 @@ run_py -c 'import hashlib;print(hashlib.sha256(open("/app/yolo26x-pose.pt","rb")
 upload "$S/pose.txt" "estado/$ROLE.pose"
 signal_job "$ROLE.listo"
 esperar() {
-  local inicio=$SECONDS
-  until gcloud storage cp --quiet "$ROOT/$1" "$2.part" 2>/dev/null; do
-    (( SECONDS - inicio < 720 )) || return 1
+  local inicio=$SECONDS limite=${3:-720}
+  until gcloud storage cp --quiet "$ROOT/$1" "$2.part" 2>"$2.err"; do
+    if (( SECONDS - inicio >= limite )); then
+      log "Se agotó la espera de $1"
+      tail -5 "$2.err" >&2
+      return 1
+    fi
     sleep 4
   done
   mv "$2.part" "$2"
+  log "Recibido $1"
 }
 esperar estado/inicio "$S/inicio"
 ball=(--vballnet-model "$S/$MODEL" --vballnet-threshold 0.5 --vballnet-stride 1 --vballnet-pred-step 1)
@@ -133,7 +158,7 @@ bridge() {
     sleep 1
   done
   upload "$S/sync/vballnet_cache.json" sync/vballnet_cache.json
-  esperar sync/render_manifest.json "$S/sync/render_manifest.json"
+  esperar sync/render_manifest.json "$S/sync/render_manifest.json" 780
 }
 if [[ $ROLE == l4 ]]; then
   flags=(--accelerator cuda --yolo-half --yolo-trt --trt-cache-dir "$S/engines" --no-vballnet-cache)
