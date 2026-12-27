@@ -367,7 +367,7 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
     """
     # Experimental hybrid benchmark. The local ball executor is unused when
     # V4c runs on the L4. Keep association serialized even if pose is ahead.
-    if finish_track is not None and any(fn is not None for fn in (detect_ball, flush_ball, replay)):
+    if finish_track is not None and any(fn is not None for fn in (detect_ball, flush_ball)):
         raise ValueError("La asociación separada necesita el worker de balón libre")
     pending = deque()
     with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball:
@@ -3753,8 +3753,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     journal = None
     checkpoint_uri = os.environ.get("CLARA_CHECKPOINT_URI")
+    _pose_journal = bool(checkpoint_uri and tpu_pose and _hybrid_tpu_nvidia_active
+                         and os.getenv("CLARA_H17_BENCH") == "1"
+                         and os.getenv("CLARA_HYBRID_TRIAL") in ("parallel", "serial"))
     if checkpoint_uri:
-        if (pose_mode != "yolo" or ball_detector != "vballnet" or vballnet_predictor is None
+        if (pose_mode != "yolo" or ball_detector != "vballnet" or (vballnet_predictor is None and not _pose_journal)
                 or yolo_group_size != 1 or stride != 1 or vballnet_pred_step != 1
                 or vballnet_stride != 1 or vit or (identify and identifier is None)
                 or ultralytics.__version__ != "8.4.254"):
@@ -3771,8 +3774,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             project=gcp_project, location=gcp_location, human_review=human_review,
             args_sha256=hashlib.sha256(json.dumps(sys.argv[1:]).encode()).hexdigest(),
         )
-        journal = Journal(Bucket(checkpoint_uri), contract, total_frames,
-                          int(os.getenv("CLARA_CHECKPOINT_FRAMES", "300")))
+        block = int(os.getenv("CLARA_CHECKPOINT_FRAMES", "120" if _pose_journal else "300"))
+        if _pose_journal:
+            batch = runtime_profile.yolo_batch_size
+            if block % batch:
+                raise CheckpointError("El bloque debe ser múltiplo del lote TPU")
+            contract.update(batch=batch, trial=os.environ["CLARA_HYBRID_TRIAL"],
+                            ball_sha256=_vball_model_sha256, precision=runtime_profile.precision)
+        journal = Journal(Bucket(checkpoint_uri), contract, total_frames, block)
         if identifier is not None:
             identifier.checkpoint = journal
 
@@ -3830,10 +3839,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if _experiment:
         if _experiment not in ("serial", "parallel") or not (
             tpu_pose and _hybrid_tpu_nvidia_active and _eff_loop_batch_size > 1
-            and identifier is not None and not human_review and journal is None
+            and identifier is not None and not human_review and (journal is None or _pose_journal)
             and (_experiment != "serial" or not annotate)
         ):
             raise ValueError("Condiciones inválidas para el ensayo híbrido")
+
+    def _save_pose(results):
+        if _pose_journal:
+            journal.record_pose_batch(results, person_model, tracker_check, dict(
+                elapsed=time.perf_counter() - _prog_t0, yolo=_pose_s + _assoc_s,
+                vball=0.0, decode=0.0))
 
     def _predict_tpu(images):
         if not 0 < len(images) <= person_model.batch_size:
@@ -3861,6 +3876,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _assoc_s += finish - t
         _overlap_s += max(0.0, min(end, _last_assoc_end) - max(begin, _last_assoc_begin))
         _last_assoc_begin, _last_assoc_end = t, finish
+        _save_pose(results)
         # Sum of work for compatibility with timing.yolo_track, not wall time.
         return results, (end - begin) + (finish - t)
 
@@ -3875,6 +3891,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _res = person_model.track_batch(images, _yolo_kw["conf"])
             if tracker_check:
                 tracker_check.observe(person_model.predictor, len(images))
+            _save_pose(_res)
         else:
             _res = person_model.track(
                 images if yolo_group_size > 1 else images[0],
@@ -4049,7 +4066,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _t_decode_s += dt_dec
             _t_yolo_s += dt_yolo
             _replayed = journal is not None and frame_idx < journal.resume_at
-            _yolo_calls += int(group_start or _replayed)
+            _yolo_calls += int(group_start or (_replayed and not _pose_journal))
 
             # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
             # se desplaza poco entre frames — trackear cada 2do frame (reusando
@@ -4335,7 +4352,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if crossings is not None:
                 crossings.observe(actual_frame, valid_persons)
             samples_processed += 1
-            if journal is not None and not _replayed:
+            if journal is not None and not _pose_journal and not _replayed:
                 journal.record(frame_idx, r, dets_out, person_model.predictor.trackers[0],
                                tracker_check, dict(elapsed=time.perf_counter() - _prog_t0,
                                                    yolo=_t_yolo_s, vball=_t_vball_s, decode=_t_decode_s))
@@ -4609,6 +4626,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _check = {
             "mode": _experiment, "frames": _frames_read, "loop_s": _loop_s,
             "batch": _eff_loop_batch_size, "forwards": person_model.forward_calls,
+            "replayed_frames": journal.resume_at if journal else 0,
             "warm_s": _warm_s, "compiled": person_model.compiled,
             "backend": person_model.compile_backend, "precision": runtime_profile.precision,
             "video": _video_sha256, "vball": _vball_hash,
@@ -5527,7 +5545,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "previous_loop_s": round(journal.previous_s, 3),
             "block_frames": journal.block,
             "resume_signature": journal.signature,
-            "vballnet_replayed_forwards": max(0, journal.resume_at - 8),
+            "vballnet_replayed_forwards": 0 if _pose_journal else max(0, journal.resume_at - 8),
             "benchmark_eligible": not journal.resume_at,
         }
     _compact_scouting = sum(len(ss) for ss in filtered.values()) > 50_000

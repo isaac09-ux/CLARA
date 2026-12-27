@@ -6,14 +6,20 @@ LOG="/var/log/$JOB-$ROLE.log"
 exec >>"$LOG" 2>&1
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 upload() { gcloud storage cp --quiet "$1" "$ROOT/$2"; }
-signal_job() { date -u +%s > "$S/$1"; upload "$S/$1" "estado/$1"; }
+signal_job() {
+  local dst="$ATT/estado"
+  if [[ $1 == *.fin ]]; then dst=fases; fi
+  date -u +%s > "$S/$1"
+  upload "$S/$1" "$dst/$1"
+}
+complete() { [[ " $DONE " == *" $1.fin "* ]]; }
 # Una retirada Spot puede detener el host antes del trap EXIT. Mantener
 # una copia acotada e independiente del log final, fuera de la inferencia.
 partial_logs() {
   local file="$S/$ROLE.parcial.log"
   while kill -0 "$$" 2>/dev/null; do
     if tail -c 65536 "$LOG" > "$file"; then
-      timeout -k 2s 12s gcloud storage cp --quiet "$file" "$ROOT/logs/$ROLE.parcial.log" \
+      timeout -k 2s 12s gcloud storage cp --quiet "$file" "$ROOT/$ATT/logs/$ROLE.parcial.log" \
         >/dev/null 2>&1 || log "No se pudo actualizar el log parcial de $ROLE"
     fi
     sleep 30
@@ -29,7 +35,7 @@ finish() {
   fi
   if [[ -n ${copier:-} ]]; then kill "$copier" 2>/dev/null || true; fi
   log "Fin $ROLE, salida $status"
-  upload "$LOG" "logs/$ROLE.log"
+  upload "$LOG" "$ATT/logs/$ROLE.log"
   if ((status == 0)); then signal_job "$ROLE.ok"; else signal_job "$ROLE.error"; fi
   exit "$status"
 }
@@ -56,27 +62,55 @@ else
   # GPU_DOCKER_SETUP
 fi
 gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
-docker pull "$IMAGE"
+preload=""
+if [[ -n $CACHE ]]; then
+  preload=/mnt/h17
+  mkdir -p "$preload"
+  for ((i=0; i<30; i++)); do
+    if dev=$(blkid -L CLARA_H17); then break; fi
+    sleep 1
+  done
+  mount -t ext4 -o ro,noload,nosuid,nodev,noexec "${dev:?Falta el disco H17}" "$preload"
+fi
+python3 - "$IMAGE" "$S" "$preload" <<'H17_PYTHON'
+# H17_MEDIR
+H17_PYTHON
+runtime=$(cat "$S/ejecutable")
+if [[ -n $preload ]]; then umount "$preload"; fi
+inicio_entradas=$(python3 -c 'import time;print(time.monotonic())')
 for obj in clip.mp4 cal.json "$MODEL" SHA256SUMS; do
   gcloud storage cp --quiet "$ROOT/input/$obj" "$S/$obj"
 done
+if [[ $ROLE == l4 ]]; then
+  gcloud storage cp --quiet "$BUCKET/modelos/engines/yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine" \
+    "$S/engines/"
+fi
+python3 - "$S/arranque.json" "$inicio_entradas" <<'H17_ENTRADAS'
+import json, sys, time
+from pathlib import Path
+path = Path(sys.argv[1])
+data = json.loads(path.read_text())
+data["entradas_s"] = round(time.monotonic() - float(sys.argv[2]), 3)
+path.write_text(json.dumps(data))
+H17_ENTRADAS
+upload "$S/arranque.json" "$ATT/$ROLE.arranque.json"
 (cd "$S" && sha256sum -c SHA256SUMS)
 base=(--rm --net=host -v "$S:$S" -e "GOOGLE_CLOUD_PROJECT=$PROJECT" -e "YOLO_CONFIG_DIR=/tmp/yolo" -e PYTHONUNBUFFERED=1 -e CLARA_H17_BENCH=1 -e CLARA_NVENC_PREFETCH)
+base+=(-e "CLARA_CHECKPOINT_IMAGE_ID=${IMAGE##*@}" -e "CLARA_CHECKPOINT_REVISION=$SHA"
+       -e CLARA_CHECKPOINT_URI -e CLARA_H17_BALL_URI)
 if [[ $ROLE == tpu ]]; then
   base+=(--privileged -e CLARA_HYBRID_TRIAL -e "XLA_PERSISTENT_CACHE_PATH=$S/xla" -e PJRT_DEVICE=TPU -e CLARA_ACCELERATOR=tpu -e TPU_ACCELERATOR_TYPE=v6e-1 -e "CLARA_XLA_CACHE_DIR=$S/xla")
 else
   base+=(--gpus all -e CLARA_ACCELERATOR=nvidia -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video)
 fi
-run_py() { docker run "${base[@]}" --entrypoint python "$IMAGE" "$@"; }
+run_py() { docker run "${base[@]}" --entrypoint python "$runtime" "$@"; }
 if [[ $ROLE == tpu ]]; then
   run_py /app/scripts/gcp/check_tpu_stack.py
 else
   run_py -c "import shutil; assert shutil.which('ffprobe'), 'Falta ffprobe en la imagen L4'"
-  gcloud storage cp --quiet "$BUCKET/modelos/engines/yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine" \
-    "$S/engines/"
 fi
 run_py -c 'import hashlib;print(hashlib.sha256(open("/app/yolo26x-pose.pt","rb").read()).hexdigest())' > "$S/pose.txt"
-upload "$S/pose.txt" "estado/$ROLE.pose"
+upload "$S/pose.txt" "$ATT/estado/$ROLE.pose"
 signal_job "$ROLE.listo"
 esperar() {
   local inicio=$SECONDS limite=${3:-720}
@@ -91,7 +125,7 @@ esperar() {
   mv "$2.part" "$2"
   log "Recibido $1"
 }
-esperar estado/inicio "$S/inicio"
+esperar "$ATT/estado/inicio" "$S/inicio"
 ball=(--vballnet-model "$S/$MODEL" --vballnet-threshold 0.5 --vballnet-stride 1 --vballnet-pred-step 1)
 # Comprobar el MP4 fuera del tiempo de inferencia. No aceptar fallback a CPU.
 check_video() {
@@ -114,6 +148,7 @@ print(json.dumps(s))' "$file" > "$S/$name.video.json"
 }
 trial() {
   local name=$1 tracker=$2
+  if complete "$name"; then log "Fase recuperada $name"; return 0; fi
   shift 2
   local dir="$S/out/$name" start workers=16 mode=""
   local -a items=(progress.json scouting_data.json raw_tracks.json wall_s.txt inicio.txt)
@@ -131,13 +166,14 @@ trial() {
   log "Ejecutando $name con $workers workers"
   start=$(date +%s.%N)
   echo "$start" > "$dir/inicio.txt"
-  CLARA_HYBRID_TRIAL="$mode" run_py /app/lucia_pipeline.py "$S/clip.mp4" --skip-preprocess --out "$dir" --mode scouting \
+  CLARA_CHECKPOINT_URI="$ROOT/checkpoints/$name" CLARA_HYBRID_TRIAL="$mode" run_py /app/lucia_pipeline.py "$S/clip.mp4" --skip-preprocess --out "$dir" --mode scouting \
     --stride 1 --imgsz 1280 --min-track-samples 60 --pose yolo --person-model /app/yolo26x-pose.pt \
     --player-tracker "$tracker" --ball-detector vballnet "${ball[@]}" --calibration "$S/cal.json" \
     --identify --save-ocr-crops --id-model gemini-helium --gcp-project "$PROJECT" --id-max-workers "$workers" "$@"
   python3 -c 'import sys,time;print(round(time.time()-float(sys.argv[1]),3))' "$start" > "$dir/wall_s.txt"
   if [[ $name == hibrido_byte ]]; then
     upload "$S/sync/render_manifest.json" sync/render_manifest.json
+    signal_job render.listo
   elif [[ $ROLE == l4 ]]; then
     grep -Fq "[TRT] Cache HIT:" "$LOG"
     if grep -Fq "[TRT] Cache MISS:" "$LOG"; then log "Motor TRT reconstruido, medición inválida"; return 1; fi
@@ -147,7 +183,7 @@ trial() {
     test -s "$dir/$item"
     upload "$dir/$item" "$name/$item"
   done
-  upload "$LOG" "logs/$ROLE.log"
+  upload "$LOG" "$ATT/logs/$ROLE.log"
   signal_job "$name.fin"
 }
 # Publicar la caché durante la espera del render, sin bloquear el contenedor.
@@ -158,18 +194,21 @@ bridge() {
     sleep 1
   done
   upload "$S/sync/vballnet_cache.json" sync/vballnet_cache.json
+  if ! complete hibrido_byte; then
+    esperar "$ATT/estado/render.listo" "$S/render.listo" 780
+  fi
   esperar sync/render_manifest.json "$S/sync/render_manifest.json" 780
 }
 if [[ $ROLE == l4 ]]; then
   flags=(--accelerator cuda --yolo-half --yolo-trt --trt-cache-dir "$S/engines" --no-vballnet-cache)
   if (( SOLO )); then
     trial l4_base bytetrack "${flags[@]}"
-  else
+  elif ! complete nvenc; then
     export CLARA_NVENC_PREFETCH=1
     bridge &
     copier=$!
     date +%s.%N > "$S/start_gpu.txt"
-    run_py /app/src/hybrid_coordinator.py nvidia-worker "$S/clip.mp4" "${ball[@]}" \
+    CLARA_H17_BALL_URI="$ROOT/checkpoints/ball" run_py /app/src/hybrid_coordinator.py nvidia-worker "$S/clip.mp4" "${ball[@]}" \
       --sync-uri "$S/sync" --out "$S/out/ball" --wait-timeout 780
     date +%s.%N > "$S/end_gpu.txt"
     wait "$copier"
@@ -178,6 +217,9 @@ if [[ $ROLE == l4 ]]; then
     upload "$S/end_gpu.txt" end_gpu.txt
     upload "$S/sync/nvidia_worker_done.json" nvidia_worker_done.json
     check_video "$S/out/ball/annotated.mp4" hibrido_byte
+    # La salida que usó el render debe estar completa y comprometida en GCS.
+    esperar fases/hibrido_byte.fin "$S/hibrido.fin"
+    signal_job nvenc.fin
   fi
   trial l4_byte bytetrack "${flags[@]}"
 else
@@ -189,7 +231,7 @@ else
   unset copier
   trial serie bytetrack "${flags[@]}" --no-annotate
   if [[ $DEEP == 1 ]]; then
-    esperar estado/l4_byte.fin "$S/control"
+    esperar fases/l4_byte.fin "$S/control"
     trial hibrido_deep deepocsort "${flags[@]}" --no-annotate --reid-model /app/yolo26x-cls.pt
   fi
 fi

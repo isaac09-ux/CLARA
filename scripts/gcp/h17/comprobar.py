@@ -19,6 +19,7 @@ def scheduler(root):
     factory = ast.parse("""
 def stages(person_model):
     tracker_check = None
+    _save_pose = lambda results: None
     _yolo_kw = {"conf": .1}
     _pose_s = _assoc_s = _overlap_s = _last_assoc_begin = _last_assoc_end = 0.0
     return _predict_tpu, _consume_tpu

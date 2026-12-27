@@ -1,0 +1,31 @@
+# Imagen de datos ext4. No se incluye el disco de sistema ni la configuración de Docker.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        mkdir -p precarga
+        docker pull "${_IMAGE}"
+        docker tag "$$(docker image inspect --format '{{.Id}}' "${_IMAGE}")" clara-h17:offline
+        docker save -o precarga/runtime.tar clara-h17:offline
+        echo "${_IMAGE}" > precarga/digest
+  - name: ubuntu:24.04
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        set -o pipefail
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends e2fsprogs pigz
+        truncate -s "${_SIZE}G" disk.raw
+        mkfs.ext4 -q -F -m 0 -L CLARA_H17 -d precarga disk.raw
+        tar --format=oldgnu -Scf - disk.raw | pigz -1 > runtime.tar.gz
+artifacts:
+  objects:
+    location: '${_DIR}/'
+    paths: ['runtime.tar.gz']
+timeout: 2400s
+options:
+  diskSizeGb: '150'
+  logging: CLOUD_LOGGING_ONLY

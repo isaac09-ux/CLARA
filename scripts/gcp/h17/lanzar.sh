@@ -6,8 +6,13 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT=gen-lang-client-0253000117
 BUCKET="gs://clara-scouting-$PROJECT"
 REGISTRY="us-central1-docker.pkg.dev/$PROJECT/clara-repo/clara"
-TZONE=us-east1-d
-GZONE=us-west1-a
+TZONE=""
+GZONE=""
+MAX_ATTEMPTS=${H17_INTENTOS:-2}
+CREATING=""
+CLAIMED=0
+PREV_TPU=""
+PREV_L4=""
 REPO="$(cd "$DIR/../../.." && pwd)"
 SHA=$(git -C "$REPO" rev-parse HEAD)
 SOLO=0
@@ -19,15 +24,18 @@ MODE=${1:---comprobar}
 die() { echo "ERROR $*" >&2; exit 1; }
 source "$DIR/cloud_build.sh"
 source "$DIR/supervisar.sh"
+source "$DIR/regiones.sh"
+source "$DIR/precarga.sh"
 case "$MODE" in
  --diagnosticar) h17_build_log "${2:?Indica el UUID de Cloud Build}"; exit ;;
- --ejecutar|--comprobar|--con-deep|--solo-l4|--comprobar-l4)
-    if [[ $MODE == --con-deep ]]; then DEEP=1; fi
+ --precargar|--ejecutar|--comprobar|--con-deep|--solo-l4|--comprobar-l4)
+    if [[ $MODE == --con-deep || ( $MODE == --precargar && ${2:-} == --con-deep ) ]]; then DEEP=1; fi
     if [[ $MODE == --solo-l4 || $MODE == --comprobar-l4 ]]; then SOLO=1; fi
     JOB="hyb-$(date -u +%y%m%d%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(4))')" ;;
- --recoger) JOB=${2:?Indica el identificador de la prueba}; [[ $JOB =~ ^hyb-[0-9]{12}-[0-9a-f]{8}$ ]] || die "Nombre inválido" ;;
- *) die "Usa --comprobar, --comprobar-l4, --solo-l4, --ejecutar, --con-deep, --diagnosticar UUID o --recoger JOB" ;;
+ --recoger|--reanudar) JOB=${2:?Indica el identificador de la prueba}; [[ $JOB =~ ^hyb-[0-9]{12}-[0-9a-f]{8}$ ]] || die "Nombre inválido" ;;
+ *) die "Usa --precargar, --comprobar, --comprobar-l4, --solo-l4, --ejecutar, --con-deep, --diagnosticar UUID o --recoger/--reanudar JOB" ;;
 esac
+RUN=$JOB
 ROOT="$BUCKET/out/smoke_20261010_$JOB"
 OUT="$HOME/CLARA_pruebas/$JOB"
 echo "Prueba $JOB | $ROOT | $OUT"
@@ -65,32 +73,74 @@ recoger() {
   echo "Descarga con cloudshell download $HOME/$JOB.zip"
 }
 if [[ $MODE == --recoger ]]; then recoger; exit; fi
+[[ $MAX_ATTEMPTS =~ ^[1-3]$ ]] || die "H17_INTENTOS debe estar entre 1 y 3"
 TMP=$(mktemp -d)
 TPU=0
 L4=0
 release() {
   if [[ $1 == tpu && $TPU == 1 ]]; then
-    h17_liberar_tpu
+    h17_liberar_tpu || return 1
   elif [[ $1 == l4 && $L4 == 1 ]]; then
-    gcloud compute instances delete "$JOB-l4" --zone="$GZONE" --quiet && L4=0
+    h17_liberar_l4 || return 1
   fi
+  if [[ $1 == tpu && ! -e "$TMP/tpu.pending" ]]; then h17_quitar_disco || return 1; fi
+}
+free_attempt() {
+  [[ ! -e $TMP/disk.active && ! -e $TMP/disk.pending ]] || return 1
+  (( !L4 && !TPU && CLAIMED && ! ${#CREATING} )) || return 1
+  date -u +%s > "$TMP/libre"
+  gcloud storage cp --quiet "$TMP/libre" "$ROOT/$ATT/libre" || return 1
+  CLAIMED=0
 }
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
   set +e
+  h17_esperar_altas
   release l4
   release tpu
-  if (( L4 || TPU )); then
+  if (( L4 || TPU )) || [[ -n $CREATING || -e $TMP/disk.active || -e $TMP/disk.pending ]]; then
     echo "ATENCIÓN. No se confirmó la eliminación. Revisa $OUT/limpiar.sh" >&2
     rc=1
+  elif (( CLAIMED )); then
+    free_attempt || echo "No se pudo confirmar la liberación en GCS" >&2
   fi
   rm -rf -- "$TMP"
-  if ((rc)); then echo "Conserva este identificador para diagnóstico: $JOB" >&2; fi
+  if ((rc)); then echo "Conserva este identificador para diagnóstico: $RUN" >&2; fi
   exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+N=0
+if [[ $MODE == --reanudar ]]; then
+  gcloud storage cp --quiet "$ROOT/prueba.json" "$TMP/original.json"
+  python3 "$DIR/reanudar.py" "$TMP/original.json" "$RUN" "$SHA" "$REGISTRY" "$TMP"
+  read -r SOLO DEEP clip_sha cal_sha FINGERPRINT < "$TMP/modo"
+  gcloud storage ls "$ROOT/intentos/*/reserva" > "$TMP/reservas"
+  N=$(sed -nE 's|.*/intentos/([0-9]+)/reserva$|\1|p' "$TMP/reservas" | sort -n | tail -1)
+  [[ $N =~ ^[1-9][0-9]*$ ]] || die "No se identificó el intento anterior"
+  if gcloud storage cp --quiet "$ROOT/intentos/$N/zonas" "$TMP/zonas"; then
+    IFS=, read -r PREV_TPU PREV_L4 < "$TMP/zonas"
+  fi
+  if ! gcloud storage ls "$ROOT/intentos/$N/libre"; then
+    # Si murió el supervisor, el registro de zonas sólo existe después
+    # de completar ambas altas. No inferir bajas de fallos de API.
+    [[ -n $PREV_L4 || -n $PREV_TPU ]] || die "Faltan zonas o confirmación de limpieza"
+    JOB="$RUN-a$N"
+    TZONE=$PREV_TPU
+    GZONE=$PREV_L4
+    if [[ -n $TZONE ]]; then
+      h17_tpu_no_listada || die "La TPU anterior sigue presente o no se puede verificar"
+      disks=$(gcloud compute disks list --zones="$TZONE" --filter="name=$JOB-cache" --format='value(name)')
+      [[ -z $disks ]] || die "Revisa el disco en $OUT/limpiar.sh"
+    fi
+    if [[ -n $GZONE ]]; then
+      h17_l4_ausente || die "La L4 anterior sigue presente o no se puede verificar"
+    fi
+    JOB=$RUN
+  fi
+  cp "$TMP/original.json" "$OUT/prueba.json"
+fi
 echo "1/5  Verificando proyecto, zonas, modelos y versión"
 gcloud services list --enabled --format='value(config.name)' > "$TMP/apis"
 apis=(compute aiplatform cloudbuild artifactregistry)
@@ -99,12 +149,11 @@ for api in "${apis[@]}"; do
   grep -Fxq "$api.googleapis.com" "$TMP/apis" || die "Falta $api.googleapis.com en $PROJECT. No se activaron servicios."
 done
 if (( !SOLO )); then
-  gcloud compute tpus tpu-vm accelerator-types list --zone="$TZONE" --format=json > "$TMP/types"
-  gcloud compute tpus tpu-vm versions list --zone="$TZONE" --format=json > "$TMP/versions"
-  grep -Fq 'v6e-1"' "$TMP/types" || die "No aparece v6e-1 en $TZONE"
-  grep -Fq 'v2-alpha-tpuv6e"' "$TMP/versions" || die "Falta v2-alpha-tpuv6e en $TZONE"
+  h17_zonas tpu "${H17_TPU_ZONES-us-central1-b,us-east1-d,us-east5-a,us-east5-b}"
+  TZONES=("${ZONAS[@]}")
 fi
-gcloud compute machine-types describe g2-standard-8 --zone="$GZONE" --format='value(name)'
+h17_zonas l4 "${H17_L4_ZONES-us-west1-a,us-east1-c,us-central1-b,us-east4-a,us-central1-a}"
+GZONES=("${ZONAS[@]}")
 gcloud artifacts docker images describe "$REGISTRY:base-cu13" --format=json > "$TMP/base"
 gcloud storage ls "$BUCKET/modelos/engines/yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine"
 git -C "$REPO" diff --quiet "$SHA" -- scripts/gcp/h17 || die "El lanzador tiene cambios sin confirmar"
@@ -112,10 +161,28 @@ echo "Se usará $SHA. La copia de trabajo se conserva."
 CTX="$TMP/context"
 mkdir -p "$CTX" "$TMP/input"
 git -C "$REPO" archive "$SHA" -- src scripts lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore | tar -x -C "$CTX"
-python3 "$DIR/preparar.py" "$CTX" "$TMP"
+H17_BUILD_DEEP="$DEEP" python3 "$DIR/preparar.py" "$CTX" "$TMP"
 bash -n "$TMP/worker.sh"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$CTX/src/clara.py" "$CTX/src/yolo_pipeline.py" "$CTX/src/detections_adapter.py" "$DIR/"*.py
 python3 "$DIR/comprobar.py" "$CTX"
+
+build() {
+  local kind=$1 role=$2 tag="prueba-h17-$FINGERPRINT-$2" img=""
+  if [[ $role == tpu && $DEEP == 1 ]]; then tag+="-deep"; fi
+  if [[ ${RECONSTRUIR:-0} != 1 ]]; then
+    img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)' 2>/dev/null || true)
+  fi
+  if [[ $img =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "Imagen existente para la misma versión del ensayo. $tag $img"
+  else
+    h17_submit_build "$role" "$CTX" --config="$CTX/cloudbuild.yaml" --timeout=30m \
+    --substitutions="_REGION=us-central1,_REPO=clara-repo,_TAG=$tag,_DOCKERFILE=scripts/gcp/Dockerfile.$kind,_BASE_TAG=$BASE_DIGEST,_GIT_SHA=$SHA"
+    img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)')
+  fi
+  [[ $img =~ ^sha256:[a-f0-9]{64}$ ]] || die "Digest de imagen no verificado para $tag"
+  echo "$REGISTRY@$img" > "$TMP/$role.image"
+}
+if [[ $MODE != --reanudar && $MODE != --precargar ]]; then
 gcloud storage cp --quiet "$BUCKET/modelos/balon/$MODEL" "$TMP/input/$MODEL"
 gcloud storage cp --quiet "$BUCKET/modelos/smoke_20261010_cal.json" "$TMP/input/cal.json"
 echo "$MODEL_SHA  $TMP/input/$MODEL" | sha256sum -c -
@@ -138,119 +205,168 @@ cal_sha=$(awk 'NR==2{print $1}' "$TMP/input/SHA256SUMS")
 [[ $cal_sha == 5396baaf10ce98c481d886ed7100e04ff04c9d0eaeb8317ba26d8d7c67781ca6 ]] || die "La calibración ya no coincide con el control v13"
 echo "Comprobación local lista. La capacidad Spot y los permisos al ejecutar aún dependen de GCP."
 if [[ $MODE == --comprobar* ]]; then exit 0; fi
-echo "2/5  Preparando imágenes aisladas, sin tocar latest"
 gcloud storage cp --quiet "$TMP/input/"* "$ROOT/input/"
-build() {
-  local kind=$1 role=$2 tag="prueba-h17-$FINGERPRINT-$2" img=""
-  if [[ ${RECONSTRUIR:-0} != 1 ]]; then
-    img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)' 2>/dev/null || true)
-  fi
-  if [[ $img =~ ^sha256:[a-f0-9]{64}$ ]]; then
-    echo "Imagen existente para la misma versión del ensayo. $tag $img"
+fi
+if [[ $MODE != --reanudar ]]; then
+  echo "2/5  Preparando imágenes aisladas, sin tocar latest"
+  BASE_DIGEST=$(gcloud artifacts docker images describe "$REGISTRY:base-cu13" --format='value(image_summary.digest)')
+  [[ $BASE_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]] || die "No se pudo verificar base-cu13"
+  FINGERPRINT=$({ printf '%s' "$SHA" "$BASE_DIGEST"; cat "$DIR/preparar.py" "$DIR/worker.sh" "$DIR/lanzar.sh"; } | sha256sum | cut -c1-24)
+  before_images=$SECONDS
+  if (( SOLO )); then
+    : > "$TMP/tpu.image"
   else
-    h17_submit_build "$role" "$CTX" --config="$CTX/cloudbuild.yaml" --timeout=30m \
-    --substitutions="_REGION=us-central1,_REPO=clara-repo,_TAG=$tag,_DOCKERFILE=scripts/gcp/Dockerfile.$kind,_BASE_TAG=base-cu13,_GIT_SHA=$SHA"
-    img=$(gcloud artifacts docker images describe "$REGISTRY:$tag" --format='value(image_summary.digest)')
+    build tpu tpu
   fi
-  [[ $img =~ ^sha256:[a-f0-9]{64}$ ]] || die "Digest de imagen no verificado para $tag"
-  echo "$REGISTRY@$img" > "$TMP/$role.image"
-  {
-    echo '#!/usr/bin/env bash'
-    for key in JOB ROOT PROJECT BUCKET TZONE MODEL DEEP SOLO; do printf '%s=%q\n' "$key" "${!key}"; done
-    printf 'IMAGE=%q\nROLE=%q\n' "$REGISTRY@$img" "$role"
-    cat "$TMP/worker.sh"
-  } > "$TMP/$role.sh"
-  bash -n "$TMP/$role.sh"
-}
-BASE_DIGEST=$(gcloud artifacts docker images describe "$REGISTRY:base-cu13" --format='value(image_summary.digest)')
-[[ $BASE_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]] || die "No se pudo verificar base-cu13"
-FINGERPRINT=$({ printf '%s' "$SHA" "$BASE_DIGEST"; cat "$DIR/preparar.py" "$DIR/worker.sh" "$DIR/lanzar.sh"; } | sha256sum | cut -c1-24)
-before_images=$SECONDS
-if (( SOLO )); then
-  : > "$TMP/tpu.image"
+  build deepocsort l4
+  after_images=$SECONDS
+  if [[ $MODE == --precargar ]]; then
+    h17_cache tpu
+    h17_cache l4
+    echo "Precargas listas. No se solicitaron aceleradores."
+    exit 0
+  fi
+  printf '{"job":"%s","git_base":"%s","variante":"h17_e2e","recovery":1,"ensayo":"%s","solo_l4":%s,"deep":%s,"clip_sha256":"%s","cal_sha256":"%s","tpu":"%s","l4":"%s"}\n' \
+    "$JOB" "$SHA" "$FINGERPRINT" "$SOLO" "$DEEP" "$clip_sha" "$cal_sha" "$(cat "$TMP/tpu.image")" "$(cat "$TMP/l4.image")" > "$OUT/prueba.json"
+  gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/prueba.json"
+  gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/fases/plan"
 else
-  build tpu tpu
+  echo "2/5  Recuperando $RUN con sus imágenes y entradas originales"
+  before_images=$SECONDS
+  after_images=$SECONDS
 fi
-build deepocsort l4
-after_images=$SECONDS
-printf '{"job":"%s","git_base":"%s","variante":"h17_e2e","solo_l4":%s,"deep":%s,"clip_sha256":"%s","cal_sha256":"%s","tpu":"%s","l4":"%s"}\n' \
-  "$JOB" "$SHA" "$SOLO" "$DEEP" "$clip_sha" "$cal_sha" "$(cat "$TMP/tpu.image")" "$(cat "$TMP/l4.image")" > "$OUT/prueba.json"
-gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/prueba.json"
-opts=(--scopes=https://www.googleapis.com/auth/cloud-platform --labels="clara-job=$JOB")
-if [[ -n ${SERVICE_ACCOUNT:-} ]]; then opts+=(--service-account="$SERVICE_ACCOUNT"); fi
-printf 'gcloud compute instances delete %s-l4 --project=%s --zone=%s --quiet\ngcloud compute tpus tpu-vm delete %s-tpu --project=%s --zone=%s --quiet\n' \
-  "$JOB" "$PROJECT" "$GZONE" "$JOB" "$PROJECT" "$TZONE" > "$OUT/limpiar.sh"
-if (( SOLO )); then sed -i '2d' "$OUT/limpiar.sh"; fi
-echo "3/5  Solicitando recursos Spot. Si se corta la sesión revisa $OUT/limpiar.sh"
-before_hosts=$SECONDS
-if (( !SOLO )); then
-  {
-    echo '#!/usr/bin/env bash'
-    for key in JOB PROJECT ROOT; do printf '%s=%q\n' "$key" "${!key}"; done
-    cat "$DIR/apagado.sh"
-  } > "$TMP/apagado.sh"
-  bash -n "$TMP/apagado.sh"
-  gcloud compute tpus tpu-vm create "$JOB-tpu" --zone="$TZONE" --accelerator-type=v6e-1 --version=v2-alpha-tpuv6e \
-    --spot "${opts[@]}" --metadata-from-file="startup-script=$TMP/tpu.sh,shutdown-script=$TMP/apagado.sh"
-  TPU=1
-fi
-deadline=$((SECONDS+1800))
-gcloud compute instances create "$JOB-l4" --zone="$GZONE" --machine-type=g2-standard-8 \
-  --provisioning-model=SPOT --instance-termination-action=DELETE --max-run-duration=30m --maintenance-policy=TERMINATE \
-  --image-family=ubuntu-accelerator-2404-amd64-with-nvidia-580 --image-project=ubuntu-os-accelerator-images \
-  --boot-disk-size=100GB --boot-disk-type=pd-balanced "${opts[@]}" --metadata-from-file="startup-script=$TMP/l4.sh"
-L4=1
-echo "4/5  Esperando preparación y ejecución"
-inicio=0
-seen=""
-last_msg=$SECONDS
-while (( SECONDS < deadline )); do
-  states=$(gcloud storage ls "$ROOT/estado/*" 2>/dev/null || true)
-  if [[ "$states" != "$seen" ]]; then
-    printf '%s\n' "$states" | sed 's|.*/||'
-    seen=$states
+
+if (( !SOLO )); then h17_cache tpu; fi
+h17_cache l4
+for ((round=1; round<=MAX_ATTEMPTS; round++)); do
+  N=$((N + 1))
+  JOB="$RUN-a$N"
+  ATT="intentos/$N"
+  CURRENT="$ROOT/$ATT"
+  TZONE=""
+  GZONE=""
+  LOST=""
+  DONE=$(gcloud storage ls "$ROOT/fases/*" | sed 's|.*/||' | tr '\n' ' ')
+  need_tpu=$((1-SOLO))
+  need_l4=1
+  if [[ " $DONE " == *" l4_byte.fin "* ]]; then need_l4=0; fi
+  if [[ " $DONE " == *" serie.fin "* && ( $DEEP == 0 || " $DONE " == *" hibrido_deep.fin "* ) ]]; then need_tpu=0; fi
+  if (( !need_l4 && !need_tpu )); then break; fi
+  echo "3/5  Intento $N de $RUN. Si se corta la sesión revisa $OUT/limpiar.sh"
+  gcloud storage cp --quiet --if-generation-match=0 "$OUT/prueba.json" "$CURRENT/reserva"
+  CLAIMED=1
+  before_hosts=$SECONDS
+  : > "$OUT/limpiar.sh"
+  for role in l4 tpu; do
+    : > "$OUT/$role.sh"
+    printf 'bash %q\n' "$OUT/$role.sh" >> "$OUT/limpiar.sh"
+  done
+  preferred=""
+  if (( need_tpu )); then
+    {
+      echo '#!/usr/bin/env bash'
+      printf 'JOB=%q\nPROJECT=%q\nROOT=%q\n' "$JOB" "$PROJECT" "$CURRENT"
+      cat "$DIR/apagado.sh"
+    } > "$TMP/apagado.sh"
+    bash -n "$TMP/apagado.sh"
+    h17_orden "$PREV_TPU" "" "${TZONES[@]}"
+    preferred=${ZONAS[0]}
+    h17_crear tpu "${ZONAS[@]}" &
+    tpu_pid=$!
   fi
-  if [[ $states == *.error* ]]; then
-    for role in tpu l4; do
-      if [[ $states == *"/$role.error"* ]]; then
-        gcloud storage cat "$ROOT/logs/$role.log" | tail -45 || true
+  if (( need_l4 )); then
+    if [[ -n ${H17_L4_ZONES:-} ]]; then preferred=""; fi
+    h17_orden "$PREV_L4" "$preferred" "${GZONES[@]}"
+    h17_crear l4 "${ZONAS[@]}" &
+    l4_pid=$!
+  fi
+  h17_esperar_altas || die "Falló la reserva. Liberando las altas confirmadas"
+  (( TPU == need_tpu && L4 == need_l4 )) || die "Faltan recursos"
+  deadline=$((SECONDS+1800))
+  printf '%s,%s\n' "$TZONE" "$GZONE" > "$TMP/zonas"
+  gcloud storage cp --quiet "$TMP/zonas" "$CURRENT/zonas"
+  echo "4/5  Esperando preparación y ejecución de TPU=${TZONE:-omitida} L4=${GZONE:-omitida}"
+  inicio=0
+  seen=""
+  last_msg=$SECONDS
+  while (( SECONDS < deadline )); do
+    states=$(gcloud storage ls "$CURRENT/estado/*" 2>/dev/null || true)
+    if [[ "$states" != "$seen" ]]; then
+      printf '%s\n' "$states" | sed 's|.*/||'
+      seen=$states
+    fi
+    if [[ $states == *.error* ]]; then
+      for role in tpu l4; do
+        if [[ $states == *"/$role.error"* ]]; then
+          gcloud storage cat "$CURRENT/logs/$role.log" | tail -45 || true
+        fi
+      done
+      die "Worker fallido. Logs en $CURRENT/logs/"
+    fi
+    if (( TPU )) && [[ $states == *"/tpu.apagado"* && $states != *"/tpu.ok"* ]]; then
+      LOST=tpu
+      break
+    fi
+    if (( !inicio )) && [[ ( $L4 == 0 || $states == *"/l4.listo"* ) && ( $TPU == 0 || $states == *"/tpu.listo"* ) ]]; then
+      for role in tpu l4; do
+        if [[ $role == tpu && $TPU == 0 || $role == l4 && $L4 == 0 ]]; then continue; fi
+        gcloud storage cp --quiet "$CURRENT/$role.arranque.json" "$TMP/$role.arranque.json"
+        gcloud storage cp --quiet "$CURRENT/estado/$role.pose" "$TMP/$role.pose"
+        grep -Fxq '08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d' "$TMP/$role.pose" ||
+          die "Pesos de pose no verificados en $role"
+      done
+      printf '{"previos_s":%s,"imagenes_s":%s,"hosts_s":%s,"ensayo":"%s","intento":%s,"tpu_zone":"%s","l4_zone":"%s"}\n' \
+        "$before_images" "$((after_images-before_images))" "$((SECONDS-before_hosts))" "$FINGERPRINT" \
+        "$N" "$TZONE" "$GZONE" > "$TMP/preparacion.json"
+      python3 - "$TMP" "$TPU" "$L4" <<'PYTHON'
+import json, sys, pathlib
+d = pathlib.Path(sys.argv[1])
+p = d / "preparacion.json"
+info = json.loads(p.read_text())
+info["arranque"] = {r: json.loads((d / (r + ".arranque.json")).read_text())
+                    for r, active in zip(("tpu", "l4"), sys.argv[2:]) if int(active)}
+print("Tiempos de imagen", info["arranque"])
+p.write_text(json.dumps(info))
+PYTHON
+      gcloud storage cp --quiet "$TMP/preparacion.json" "$CURRENT/preparacion.json"
+      gcloud storage cp --quiet "$TMP/preparacion.json" "$ROOT/preparacion.json"
+      date -u +%s > "$TMP/inicio"
+      gcloud storage cp --quiet "$TMP/inicio" "$CURRENT/estado/inicio"
+      inicio=1
+      echo "Inicio del procesamiento."
+    fi
+    if (( L4 )) && [[ $states == *"/l4.ok"* ]]; then release l4 || die "No se pudo liberar L4"; fi
+    if (( TPU )) && [[ $states == *"/tpu.ok"* ]]; then release tpu || die "No se pudo liberar TPU"; fi
+    if (( !L4 && !TPU )); then break; fi
+    if (( SECONDS - last_msg >= 30 )); then
+      printf 'En espera de resultados. Quedan hasta %s s de supervisión.\n' "$((deadline - SECONDS))"
+      last_msg=$SECONDS
+      if (( TPU )) && ! h17_comprobar_tpu; then LOST=tpu; break; fi
+      if (( L4 )); then
+        nv=$(gcloud compute instances list --zones="$GZONE" --filter="name=$JOB-l4" --format='value(status)' 2>/dev/null || echo INCIERTO)
+        if [[ $nv == TERMINATED || $nv == STOPPING ]] || { [[ -z $nv ]] && h17_l4_ausente; }; then
+          LOST=l4
+          break
+        fi
       fi
-    done
-    die "Worker fallido. Logs en $ROOT/logs/"
-  fi
-  if (( TPU )) && [[ $states == *"/tpu.apagado"* && $states != *"/tpu.ok"* ]]; then
-    die "TPU apagada antes de completar el ensayo. Revisa $ROOT/estado/tpu.apagado"
-  fi
-  if (( !inicio )) && [[ $states == *"/l4.listo"* && ( $SOLO == 1 || $states == *"/tpu.listo"* ) ]]; then
-    if (( !SOLO )); then
-      for role in l4 tpu; do gcloud storage cp --quiet "$ROOT/estado/$role.pose" "$TMP/$role.pose"; done
-      grep -Eq '^[a-f0-9]{64}$' "$TMP/l4.pose" && cmp "$TMP/l4.pose" "$TMP/tpu.pose" || die "Pesos de pose distintos"
     fi
-    printf '{"previos_s":%s,"imagenes_s":%s,"hosts_s":%s,"ensayo":"%s"}\n' \
-      "$before_images" "$((after_images-before_images))" "$((SECONDS-before_hosts))" "$FINGERPRINT" > "$TMP/preparacion.json"
-    gcloud storage cp --quiet "$TMP/preparacion.json" "$ROOT/preparacion.json"
-    date -u +%s > "$TMP/inicio"
-    gcloud storage cp --quiet "$TMP/inicio" "$ROOT/estado/inicio"
-    inicio=1
-    echo "Inicio del procesamiento."
+    if (( !inicio && SECONDS > deadline-1080 )); then die "Los hosts no quedaron listos en 12 minutos."; fi
+    sleep 10
+  done
+  if [[ -z $LOST ]]; then
+    [[ ! -e $TMP/disk.active && ! -e $TMP/disk.pending ]] || return 1
+  (( !L4 && !TPU )) || die "Tiempo máximo agotado. Consulta $CURRENT/logs/"
+    free_attempt
+    break
   fi
-  if (( L4 )) && [[ $states == *"/l4.ok"* ]]; then release l4 || die "No se pudo liberar L4"; fi
-  if (( TPU )) && [[ $states == *"/tpu.ok"* ]]; then release tpu || die "No se pudo liberar TPU"; fi
-  if (( !L4 && !TPU )); then break; fi
-  if (( SECONDS - last_msg >= 30 )); then
-    printf 'En espera de resultados. Quedan hasta %s s de supervisión.\n' "$((deadline - SECONDS))"
-    last_msg=$SECONDS
-    if (( TPU )); then
-      h17_comprobar_tpu || die "Ensayo interrumpido. Revisa $ROOT/logs/tpu.parcial.log"
-    fi
-    if (( L4 )); then
-      nv=$(gcloud compute instances list --filter="name=$JOB-l4" --format='value(status)' 2>/dev/null || echo INCIERTO)
-      [[ -n "$nv" && $nv != TERMINATED ]] || die "Se perdió la L4 Spot"
-    fi
-  fi
-  if (( !inicio && SECONDS > deadline-1080 )); then die "Los hosts no quedaron listos en 12 minutos."; fi
-  sleep 10
+  echo "Se perdió $LOST en el intento $N. Registros en $CURRENT/logs/"
+  release l4 || die "No se confirmó la liberación de L4"
+  release tpu || die "No se confirmó la liberación de TPU"
+  free_attempt
+  (( round < MAX_ATTEMPTS )) || die "Límite de intentos. Para continuar usa --reanudar $RUN"
+  if [[ $LOST == l4 ]]; then PREV_L4=$GZONE; else PREV_TPU=$TZONE; fi
+  echo "Recuperando bloques y fases confirmadas en otra zona."
 done
-(( !L4 && !TPU )) || die "Tiempo máximo agotado. Consulta $ROOT/logs/"
+JOB=$RUN
 echo "5/5  Recursos liberados. Evaluando la corrida en Cloud Shell"
 recoger

@@ -207,6 +207,25 @@ class Journal:
         self.store.create(self._name(entry["start"]), _pack(entry))
         print(f"[checkpoint] GCS confirmado {entry['stop']}/{self.frames}", flush=True)
 
+    def _commit(self, state, timing):
+        if self.pending is not None:
+            self.pending.result()  # máximo un bloque en vuelo
+        stop = self.next_frame
+        entry = dict(signature=self.signature, start=stop - len(self.rows), stop=stop,
+                     rows=self.rows, timing=timing, state=state)
+        self.pending = self.writer.submit(self._upload, entry)
+        self.rows = []
+
+    def _entries(self):
+        for first in range(0, self.resume_at, self.block):
+            entry = _unpack(self.store.read(self._name(first)))
+            stop = min(first + self.block, self.frames)
+            if (entry["signature"] != self.signature or entry["start"] != first
+                    or entry["stop"] != stop or len(entry["rows"]) != stop - first
+                    or entry["state"]["frame"] != stop):
+                raise CheckpointError("Bloque incompatible o no consecutivo")
+            yield entry
+
     def record(self, index, result, balls, tracker, check, timing):
         if index != self.next_frame or index >= self.frames or tracker.frame_id != index + 1:
             raise CheckpointError("Desfase entre video, tracker y checkpoint")
@@ -214,13 +233,42 @@ class Journal:
         self.next_frame += 1
         if self.next_frame % self.block and self.next_frame != self.frames:
             return
-        if self.pending is not None:
-            self.pending.result()  # máximo un bloque en vuelo
-        stop = self.next_frame
-        entry = dict(signature=self.signature, start=stop - len(self.rows), stop=stop,
-                     rows=self.rows, timing=timing, state=snapshot(tracker, stop, bool(check and check.verified)))
-        self.pending = self.writer.submit(self._upload, entry)
-        self.rows = []
+        self._commit(snapshot(tracker, self.next_frame, bool(check and check.verified)), timing)
+
+    def record_pose_batch(self, results, model, check, timing):
+        # On the association thread, before another batch can advance the tracker.
+        stop = self.next_frame + len(results)
+        if (not results or self.block % model.batch_size or stop > self.frames
+                or stop != model._frame_seq or stop != model.tracker.frame_id
+                or len(results) != min(model.batch_size, self.frames - self.next_frame)):
+            raise CheckpointError("Lote de pose fuera de secuencia")
+        for result in results:
+            self.rows.append((self.next_frame, _tensor(result.boxes), _tensor(result.keypoints), []))
+            self.next_frame += 1
+        if stop % self.block == 0 or stop == self.frames:
+            self._commit(snapshot(model.tracker, stop, bool(check and check.verified)), timing)
+
+    def ball_stream(self, cap, predictor):
+        # Restore V4c's nine-frame ring on CPU. No CUDA forwards for recovered rows.
+        for entry in self._entries():
+            for idx, (saved_index, dets) in enumerate(entry["rows"], entry["start"]):
+                ok, frame = cap.read()
+                if not ok or saved_index != idx:
+                    raise CheckpointError("Vídeo o bloque de balón fuera de secuencia")
+                predictor.replay_step1(frame, idx, dets)
+                yield dets
+        while self.next_frame < self.frames:
+            ok, frame = cap.read()
+            if not ok:
+                raise CheckpointError("Vídeo truncado al reanudar el balón")
+            dets = predictor.update_many(frame, self.next_frame)
+            self.rows.append((self.next_frame, dets))
+            self.next_frame += 1
+            if self.next_frame % self.block == 0 or self.next_frame == self.frames:
+                self._commit(dict(frame=self.next_frame), {})
+            yield dets
+        if cap.read()[0]:
+            raise CheckpointError("El vídeo contiene más cuadros de los previstos")
 
     def close(self):
         self.writer.shutdown(wait=True)
@@ -231,29 +279,31 @@ class Journal:
         if not self.resume_at:
             return
         start = time.perf_counter()
-        for first in range(0, self.resume_at, self.block):
-            entry = _unpack(self.store.read(self._name(first)))
-            stop = min(first + self.block, self.frames)
+        for entry in self._entries():
             state = entry["state"]
-            if (entry["signature"] != self.signature or entry["start"] != first
-                    or entry["stop"] != stop or len(entry["rows"]) != stop - first
-                    or state["frame"] != stop):
-                raise CheckpointError("Bloque incompatible o no consecutivo")
+            first = entry["start"]
             self.prior_timing = entry["timing"]
             self.previous_s = self.prior_timing["elapsed"]
             for n, (index, boxes, keypoints, dets) in enumerate(entry["rows"], first):
                 image = reader.get()
                 if image is None or n != index:
                     raise CheckpointError(f"Video truncado o bloque desordenado en {n}")
-                ball.replay_step1(image, index, dets)
                 result = _result(image, boxes, keypoints)
-                future = Future()
-                future.set_result((dets, 0.0))
+                future = None
+                if ball is not None:
+                    ball.replay_step1(image, index, dets)
+                    future = Future()
+                    future.set_result((dets, 0.0))
                 yield index, image, result, future, 0.0, 0.0, False
         if check is not None:
             check.frames = self.resume_at
             check.verified = state["verified"]
-        if self.resume_at < self.frames:
+        if ball is None:
+            if self.resume_at != self.frames and self.resume_at % model.batch_size:
+                raise CheckpointError("El bloque no coincide con el lote TPU")
+            restore(model.tracker, state)
+            model._frame_seq = self.resume_at
+        elif self.resume_at < self.frames:
             _install(model, state)
         self.replay_s = time.perf_counter() - start
         print(f"[checkpoint] {self.resume_at} cuadros recuperados en {self.replay_s:.2f}s", flush=True)

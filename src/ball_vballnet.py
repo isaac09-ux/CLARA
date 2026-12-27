@@ -927,6 +927,7 @@ def detect_balls_with_metadata(
     model_contract=None,
     file_sha256=None,
     file_bytes=None,
+    checkpoint=None,
 ) -> tuple[list[dict], dict]:
     """Corre VballNet offline sobre un video y devuelve `(detections, metadata)`.
 
@@ -977,22 +978,35 @@ def detect_balls_with_metadata(
 
             detections = []
             frame_idx = 0
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                if eff_stride > 1 and frame_idx % eff_stride != 0:
+            if checkpoint is not None:
+                from spot_checkpoint import Bucket, CheckpointError, Journal
+                if eff_step != 1 or eff_stride != 1 or "CUDAExecutionProvider" not in predictor.providers:
+                    raise CheckpointError("Se requiere VBallNet CUDA paso 1 para H17")
+                uri, contract = checkpoint
+                journal = Journal(Bucket(uri), contract, total)
+                try:
+                    for emitted in journal.ball_stream(cap, predictor):
+                        detections.extend(emitted)
+                        frame_idx += 1
+                finally:
+                    journal.close()
+            else:
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    if eff_stride > 1 and frame_idx % eff_stride != 0:
+                        frame_idx += 1
+                        continue
+                    emitted = predictor.update_many(frame, frame_idx)
+                    if emitted:
+                        detections.extend(emitted)
                     frame_idx += 1
-                    continue
-                emitted = predictor.update_many(frame, frame_idx)
-                if emitted:
-                    detections.extend(emitted)
-                frame_idx += 1
-                if verbose and frame_idx % 500 == 0:
-                    print(
-                        f"[VballNet] frame {frame_idx}/{total} | "
-                        f"detecciones: {len(detections)}"
-                    )
+                    if verbose and frame_idx % 500 == 0:
+                        print(
+                            f"[VballNet] frame {frame_idx}/{total} | "
+                            f"detecciones: {len(detections)}"
+                        )
             flushed = predictor.flush()
             if flushed:
                 detections.extend(flushed)
@@ -1013,6 +1027,7 @@ def detect_balls_with_metadata(
                 "eligible_frames": int(predictor.eligible_frames),
                 "forward_calls": int(predictor.forward_calls),
                 "distinct_detections": int(predictor.distinct_detections),
+                **({"replayed_frames": journal.resume_at} if checkpoint is not None else {}),
             }
             if verbose:
                 rate = len(detections) / max(predictor.eligible_frames, 1) * 100

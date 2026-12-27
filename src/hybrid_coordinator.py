@@ -299,6 +299,13 @@ def run_nvidia_hybrid_worker(
     m_sha, m_bytes = clara._hash_file_sha256_and_size(mp)
 
     # ── Fase 1: Inferencia dedicada VBallNet en GPU NVIDIA (CUDAExecutionProvider) ──
+    checkpoint_args = {}
+    uri = os.environ.get("CLARA_H17_BALL_URI")
+    if uri and os.environ.get("CLARA_H17_BENCH") == "1":
+        from spot_checkpoint import image_identity
+        checkpoint_args["checkpoint"] = (uri, dict(
+            **image_identity(os.environ), video=v_sha, model=m_sha, threshold=vballnet_threshold,
+            stride=vballnet_stride, pred_step=vballnet_pred_step, worker="h17-ball"))
     t0_vb = time.perf_counter()
     raw_dets, meta = ball_vballnet.detect_balls_with_metadata(
         str(vp),
@@ -310,6 +317,7 @@ def run_nvidia_hybrid_worker(
         file_sha256=m_sha,
         file_bytes=m_bytes,
         verbose=True,
+        **checkpoint_args,
     )
     dt_vb = time.perf_counter() - t0_vb
 
@@ -351,7 +359,8 @@ def run_nvidia_hybrid_worker(
     cache_target = join_sync_target(sync_uri_or_dir, VBALLNET_ARTIFACT_NAME)
     publish_file_atomic(local_cache_file, cache_target)
     decoded_n = int(meta.get("decoded_frames") or 0)
-    vb_fps = round(decoded_n / max(dt_vb, 1e-6), 2)
+    replayed = int(meta.get("replayed_frames", 0))
+    vb_fps = None if replayed else round(decoded_n / max(dt_vb, 1e-6), 2)
     print(
         f"[Hybrid NVIDIA] VBallNet publicado ({len(raw_dets)} detecciones en {dt_vb:.2f}s "
         f"= {vb_fps} fps, providers={providers}) -> {cache_target}",
@@ -410,6 +419,7 @@ def run_nvidia_hybrid_worker(
         "vballnet_detections": len(raw_dets),
         "vballnet_elapsed_s": round(dt_vb, 3),
         "vballnet_fps": vb_fps,
+        "replayed_frames": replayed,
         "annotated_path": annotated_out,
         "nvenc_render_s": round(dt_nvenc, 3),
     }

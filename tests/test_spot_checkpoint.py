@@ -248,3 +248,95 @@ esac
     assert "builds submit" not in log.read_text()
     assert log.read_text().count("compute instances create") == 1
     assert subprocess.run(cmd + ["--resume", "wrong"], cwd=repo, env=env).returncode != 0
+
+
+@pytest.mark.parametrize("tracker", ["bytetrack", "deepocsort"])
+@pytest.mark.parametrize("split", [True, False])
+def test_h17_pose_checkpoint_restores_order_across_batches(monkeypatch, tracker, split):
+    from yolo_pipeline import _build_indexed_tracker, _IndexedBoxes
+
+    monkeypatch.setattr(deep_oc_sort, "build_encoder", lambda *a, **kw: Encoder())
+    n = 43
+    cfg = yaml.safe_load((ROOT / "src" / (tracker + "_clara.yaml")).read_text())
+
+    def execute(store, cut=None):
+        model = SimpleNamespace(batch_size=8, _frame_seq=0, tracker=_build_indexed_tracker(cfg))
+        j = Journal(store, dict(profile=tracker, split=split), n, 16)
+        images = iter(np.full((160, 160, 3), i, np.uint8) for i in range(n))
+        reader = SimpleNamespace(get=lambda: next(images))
+        batches = []
+
+        def replay():
+            yield from j.replay(reader, model, None, None)
+            return j.resume_at
+
+        def predict(batch):
+            batches.append(int(batch[0][0, 0, 0]))
+            # Interrupt after two confirmed groups and one incomplete block.
+            if cut is not None and batches[-1] == cut:
+                raise RuntimeError("Spot")
+            return batch
+
+        def associate(batch):
+            results = []
+            for frame in batch:
+                i = int(frame[0, 0, 0])
+                assert i == model._frame_seq
+                a, b = [10, 20, 50, 140, .92, 0], [90, 20, 130, 140, .94, 0]
+                dets = [] if i == 15 else ([a] if i < 12 else [b, a])
+                boxes = torch.tensor(dets, dtype=torch.float32).reshape(-1, 6)
+                tracks = model.tracker.update(_IndexedBoxes(boxes, frame.shape[:2]), frame)
+                if len(tracks):
+                    boxes = torch.tensor(tracks[:, :-1])
+                model._frame_seq += 1
+                kp = torch.ones((len(boxes), 17, 3))
+                kp[:, :, 0] = i
+                results.append(Results(frame, "f", {0: "person"}, boxes=boxes, keypoints=kp))
+            j.record_pose_batch(results, model, None, dict(elapsed=model._frame_seq))
+            return results, 0.
+
+        loop = clara._ordered_inference(
+            reader, n, 8, predict if split else lambda batch: associate(predict(batch)),
+            None, 1, replay=replay,
+            finish_track=(lambda images, future: associate(future.result())) if split else None)
+        try:
+            rows = [(i, r.boxes.data.tolist(), r.keypoints.data.tolist())
+                    for i, _, r, _, _, _, _ in loop]
+        finally:
+            loop.close()
+            j.close()
+        assert batches == list(range(j.resume_at, n, 8))
+        assert model.tracker.frame_id == model._frame_seq == n
+        return rows
+
+    clean = execute(Memory())
+    partial = Memory()
+    with pytest.raises(RuntimeError, match="Spot"):
+        execute(partial, 24)
+    assert len(partial.keys("blocks/")) == 1
+    assert execute(partial) == clean
+    assert execute(partial) == clean
+
+
+def test_h17_ball_checkpoint_restores_nine_frame_window(monkeypatch):
+    def run(store, limit=35):
+        images = iter(np.full((12, 20, 3), i, np.uint8) for i in range(limit))
+        cap = SimpleNamespace(read=lambda: next(source, (False, None)))
+        source = ((True, frame) for frame in images)
+        pred = ball_predictor(monkeypatch, 18)
+        j = Journal(store, dict(model="v4c"), 35, block=12)
+        try:
+            rows = list(j.ball_stream(cap, pred))
+        finally:
+            j.close()
+        assert pred.forward_calls == 35 - max(8, j.resume_at)
+        assert pred.admitted_frames == 35
+        return rows
+
+    clean = run(Memory())
+    interrupted = Memory()
+    with pytest.raises(CheckpointError, match="truncado"):
+        run(interrupted, 29)
+    assert len(interrupted.keys("blocks/")) == 2
+    assert run(interrupted) == clean
+    assert run(interrupted) == clean

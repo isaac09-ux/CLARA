@@ -113,12 +113,21 @@ def report(folder):
     names = ("l4_base", "l4_byte") if solo else (ALL_NAMES if run["deep"] else ALL_NAMES[:2])
     control, candidate = names[:2]
     setup = read(folder / "preparacion.json")
-    print(f"Preparación única del ensayo. Previos {setup['previos_s']}s | imágenes {setup['imagenes_s']}s | máquinas {setup['hosts_s']}s")
+    for role, times in setup.get("arranque", {}).items():
+        require(times["imagen"] == run[role], "Digest de arranque distinto para " + role)
+        def duration(key):
+            value = times.get(key)
+            return "s/d" if value is None else f"{value:.2f}s"
+        print(f"{role} · {times['origen']} · descarga {duration('descarga_s')} · "
+              f"descompresión {duration('descompresion_s')} · carga local {duration('carga_local_s')} · "
+              f"imagen total {duration('total_imagen_s')} · descarga de entradas {duration('entradas_s')}")
+    print(f"Preparación del intento {setup.get('intento', 1)}. Previos {setup['previos_s']}s | imágenes {setup['imagenes_s']}s | máquinas {setup['hosts_s']}s")
     if not solo:
         gpu = read(folder / "nvidia_worker_done.json")
         require(gpu["video_sha256"] == run["clip_sha256"] and gpu["vballnet_model_sha256"] == MODEL_SHA
                 and "CUDAExecutionProvider" in gpu["vballnet_providers"] and gpu["vballnet_detections"] > 0,
                 "Worker de balón sin evidencia de CUDA o datos incorrectos")
+    recovered = setup.get("intento", 1) > 1 or (not solo and bool(gpu.get("replayed_frames")))
     summaries, results = {}, {}
     ref = reference()
     for name in names:
@@ -133,8 +142,15 @@ def report(folder):
                 and p["precision"] == ("bf16" if hybrid else "fp16")
                 and bool(p.get("hybrid_mode")) == hybrid
                 and (hybrid or p["yolo_trt"] is True), name + " acelerador/precisión")
+        checkpoint = p.get("checkpoint") or {}
+        replayed = checkpoint.get("replayed_frames", 0)
+        if checkpoint:
+            require(0 <= replayed <= 1800 and replayed + checkpoint["new_frames"] == 1800
+                    and checkpoint["vballnet_replayed_forwards"] == (0 if hybrid else max(0, replayed - 8)),
+                    name + " checkpoint fuera de secuencia")
+        recovered |= bool(replayed)
         require("CUDAExecutionProvider" in p["vballnet_providers"] and p["vballnet_pred_step"] == 1
-                and p["vballnet_cache_hit"] is hybrid and p["vballnet_executed_forwards"] == (0 if hybrid else 1792)
+                and p["vballnet_cache_hit"] is hybrid and p["vballnet_executed_forwards"] == (0 if hybrid else 1792 - max(0, replayed - 8))
                 and p["vballnet_raw_sha256"] not in (None, "", hashlib.sha256(b"[]").hexdigest()),
                 name + " ejecución de V4c")
         meta = read(d / "scouting_data.json")
@@ -160,8 +176,11 @@ def report(folder):
         fps = float(p["fps_bucle"])
         wall = float((d / "wall_s.txt").read_text())
         require(all(math.isfinite(x) and x > 0 for x in (fps, p["fps_efectivo"], wall)), name + " tiempos")
-        summaries[name] = dict(
-            fps_bucle=fps, fps_clara=p["fps_efectivo"], pared_proceso_s=wall,
+        observed = p.get("timing", {}).get("total_ms", {})
+        inference = {k: round(observed[k] / 1000, 4)
+                     for k in ("yolo_track", "vballnet") if k in observed and not (hybrid and k == "vballnet")}
+        summaries[name] = dict(inferencia_s=inference,
+            checkpoint=checkpoint, fps_bucle=fps, fps_clara=p["fps_efectivo"], pared_proceso_s=wall,
             espera_balon_s=p.get("hybrid_vballnet_wait_s"), sha_balon=p["vballnet_raw_sha256"],
             umbral_bucle="objetivo" if fps >= 24 else ("mínimo" if fps >= 21 else "bajo"),
             bucle_s=p["bench_loop_s"], ocr_s=p["bench_ocr_s"], calentamiento_s=p["bench_warm_s"],
@@ -172,8 +191,11 @@ def report(folder):
         serial = read(folder / "serie" / "perfil.json")
         parallel = read(folder / "hibrido_byte" / "perfil.json")
         for name, profile in [("serial", serial), ("parallel", parallel)]:
+            restored = profile.get("replayed_frames", 0)
+            require(0 <= restored <= 1800 and restored % 8 == 0, name + " checkpoint TPU")
+            recovered |= bool(restored)
             require(profile["mode"] == name and profile["tracker"] == "bytetrack"
-                    and profile["frames"] == 1800 and profile["batch"] == 8 and profile["forwards"] == 225
+                    and profile["frames"] == 1800 and profile["batch"] == 8 and profile["forwards"] + restored // 8 == 225
                     and profile["precision"] == "bf16" and profile["video"] == run["clip_sha256"]
                     and profile["vball"] == summaries["hibrido_byte"]["sha_balon"]
                     and math.isfinite(profile["loop_s"]) and profile["loop_s"] > 0, name + " perfil TPU")
@@ -185,14 +207,18 @@ def report(folder):
         if run["deep"]:
             require(summaries["hibrido_deep"]["sha_balon"] == summaries["hibrido_byte"]["sha_balon"],
                     "Balón distinto entre híbridos")
+        summaries["hibrido_byte"]["inferencia_s"] = dict(
+            pose_y_transferencia=parallel["pose_transfer_s"], vballnet=gpu.get("vballnet_elapsed_s"))
         print("Control de ByteTrack superado. Los tracks en serie y en paralelo son idénticos.")
-        print(f"TPU en serie {1800/serial['loop_s']:.2f} fps | en paralelo {1800/parallel['loop_s']:.2f} fps")
-        print(f"Pose y transferencias {parallel['pose_transfer_s']:.2f}s | CPU y asociación {parallel['association_s']:.2f}s"
-              f" | tiempo simultáneo {parallel['overlap_s']:.2f}s")
+        if not recovered:
+            print(f"TPU en serie {1800/serial['loop_s']:.2f} fps | en paralelo {1800/parallel['loop_s']:.2f} fps")
+            print(f"Pose y transferencias {parallel['pose_transfer_s']:.2f}s | CPU y asociación {parallel['association_s']:.2f}s"
+                  f" | tiempo simultáneo {parallel['overlap_s']:.2f}s")
         require(gpu["annotated_path"] and gpu["nvenc_render_s"] > 0, "Falta el render de la L4")
-        summaries[candidate]["pared_proceso_s"] = combined_seconds(
-            float((folder / "start_gpu.txt").read_text()), float((folder / "end_gpu.txt").read_text()),
-            float((folder / candidate / "inicio.txt").read_text()), summaries[candidate]["pared_proceso_s"])
+        if not recovered:
+            summaries[candidate]["pared_proceso_s"] = combined_seconds(
+                float((folder / "start_gpu.txt").read_text()), float((folder / "end_gpu.txt").read_text()),
+                float((folder / candidate / "inicio.txt").read_text()), summaries[candidate]["pared_proceso_s"])
     else:
         hashes = [hashlib.sha256((folder / n / "raw_tracks.json").read_bytes()).hexdigest() for n in names]
         require(hashes[0] == hashes[1], "Las dos pasadas L4 produjeron tracks distintos")
@@ -203,20 +229,41 @@ def report(folder):
         warnings.append("Sin etiquetas humanas. No se ha comprobado la precisión.")
     if ref and not common:
         warnings.append("No hay posiciones comunes. No decidir por precisión.")
-    if not solo and parallel["overlap_s"] <= 0:
-        warnings.append("Sin solapamiento CPU/TPU medible.")
-    print("Comparación desde el inicio de los procesos hasta la salida con video anotado")
-    print("Corrida           Bucle FPS    OCR s   Video s    Total s   FPS efectivos")
+    for n, metrics in summaries.items():
+        for stage, seconds in metrics["inferencia_s"].items():
+            if seconds is not None:
+                print(f"{n} · inferencia {stage} {seconds:.2f} s")
+    if recovered:
+        warnings.append("Recuperación tras interrupción. FPS y ahorro no comparables.")
+        delta = None
+        for name, row in summaries.items():
+            cp = row["checkpoint"]
+            print(f"{name} · {cp.get('replayed_frames', 0)} cuadros recuperados · "
+                  f"{cp.get('replay_s', 0)} s de reconstrucción · {row['pared_proceso_s']:.2f} s en su última ejecución")
+            for field in ("fps_bucle", "fps_clara", "umbral_bucle"):
+                row[field] = None
+    else:
+        if not solo and parallel["overlap_s"] <= 0:
+            warnings.append("Sin solapamiento CPU/TPU medible.")
+        print("Comparación desde el inicio de los procesos hasta la salida con video anotado")
+        print("Corrida           Bucle FPS    OCR s   Video s    Total s   FPS efectivos")
+        for n, s in summaries.items():
+            if n == "hibrido_deep":
+                print(f"Deep sin segundo render ni inferencia de balón. Sólo bucle {s['fps_bucle']:.2f} FPS y dorsales.")
+            else:
+                require(math.isfinite(s["render_s"]) and s["render_s"] > 0, n + " sin tiempo de render")
+                s["fps_efectivos"] = round(1800 / s["pared_proceso_s"], 3)
+                print(f"{n:16} {s['fps_bucle']:10.2f} {s['ocr_s']:8.2f} {s['render_s']:9.2f}"
+                      f" {s['pared_proceso_s']:10.2f} {s['fps_efectivos']:15.2f}")
+            if s["fps_bucle"] < 21:
+                warnings.append(n + " por debajo del mínimo de 21 FPS de bucle.")
+        delta = base["pared_proceso_s"] - test["pared_proceso_s"]
+        if delta <= 0:
+            warnings.append("La variante no redujo el tiempo de proceso.")
+        print(f"Ahorro de {candidate} frente a {control} en 30 s de video {delta:+.2f} s")
+        print(f"Diferencias por fase · bucle {base['bucle_s'] - test['bucle_s']:+.2f} s"
+              f" · OCR {base['ocr_s'] - test['ocr_s']:+.2f} s · video {base['render_s'] - test['render_s']:+.2f} s")
     for n, s in summaries.items():
-        if n == "hibrido_deep":
-            print(f"Deep sin segundo render ni inferencia de balón. Sólo bucle {s['fps_bucle']:.2f} FPS y dorsales.")
-        else:
-            require(math.isfinite(s["render_s"]) and s["render_s"] > 0, n + " sin tiempo de render")
-            s["fps_efectivos"] = round(1800 / s["pared_proceso_s"], 3)
-            print(f"{n:16} {s['fps_bucle']:10.2f} {s['ocr_s']:8.2f} {s['render_s']:9.2f}"
-                  f" {s['pared_proceso_s']:10.2f} {s['fps_efectivos']:15.2f}")
-        if s["fps_bucle"] < 21:
-            warnings.append(n + " por debajo del mínimo de 21 FPS de bucle.")
         if s["sha_balon"] != base["sha_balon"]:
             warnings.append(n + " con detecciones de balón distintas. Revisar antes de adoptar.")
         if (not s["ocr_s"] > 0 or not s["peticiones_ocr"]
@@ -235,18 +282,13 @@ def report(folder):
     for n in names:
         s = summaries[n]
         print(f"{n} · {s['peticiones_ocr']} consultas · calentamiento {s['calentamiento_s']:.2f}s"
-              f" · espera de balón {s['espera_balon_s'] or 0:.2f}s · bucle {s['umbral_bucle']}")
+              f" · espera de balón {s['espera_balon_s'] or 0:.2f}s · bucle {s['umbral_bucle'] or 'recuperado'}")
     if base["peticiones_ocr"] != test["peticiones_ocr"]:
         warnings.append("Distinta carga OCR. No atribuir el cambio a la concurrencia sin repetir.")
-    delta = base["pared_proceso_s"] - test["pared_proceso_s"]
-    if delta <= 0:
-        warnings.append("La variante no redujo el tiempo de proceso.")
-    print(f"Ahorro de {candidate} frente a {control} en 30 s de video {delta:+.2f} s")
-    print(f"Diferencias por fase · bucle {base['bucle_s'] - test['bucle_s']:+.2f} s"
-          f" · OCR {base['ocr_s'] - test['ocr_s']:+.2f} s · video {base['render_s'] - test['render_s']:+.2f} s")
     for line in warnings:
         print("AVISO", line)
-    payload = dict(preparacion=setup, delta_s=round(delta, 3), control=control, candidato=candidate,
+    payload = dict(preparacion=setup, benchmark_eligible=not recovered,
+                   delta_s=round(delta, 3) if delta is not None else None, control=control, candidato=candidate,
                    prueba=run, posiciones=sum(map(len, ref.values())), cuadros_con_referencia=len(ref),
                    comunes=len(common), resultados=summaries, avisos=warnings)
     if not solo:

@@ -1,0 +1,53 @@
+# La comparación L4 necesita tanto V4c y NVENC como pose y OCR para el pase de control.
+# Copiar desde una etapa de construcción impide heredar la capa monolítica de base-cu13.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS dependencias
+RUN python -m pip uninstall -y panns-inference librosa soundfile pytorch-lightning \
+    torchmetrics lightning-utilities transformers sentencepiece nltk torchao timm \
+    umap-learn pynndescent numba llvmlite tokenizers huggingface-hub
+RUN python -m pip install --no-cache-dir 'google-cloud-storage>=2.16,<4' \
+    && python -m pip install --no-cache-dir --no-deps ultralytics==8.4.254
+
+# Cada COPY crea una capa. Separar CUDA y PyTorch permite descargar en paralelo
+# y descartar del runtime los paquetes opcionales eliminados en la primera etapa.
+RUN cd /opt/venv/lib/python3.12/site-packages && mv nvidia /nvidia-libs && mv torch /torch-lib
+
+FROM nvidia/cuda:13.0.3-base-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    OMP_NUM_THREADS=4 \
+    OMP_WAIT_POLICY=PASSIVE \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    CUDNN_LIB=/opt/venv/lib/python3.12/site-packages/nvidia/cudnn/lib
+ENV LD_LIBRARY_PATH=${CUDNN_LIB}:/opt/venv/lib/python3.12/site-packages/nvidia/cu13/lib:${LD_LIBRARY_PATH}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-venv \
+        python3-pip \
+        ffmpeg \
+        libgl1 \
+        ca-certificates \
+        libgomp1 \
+        libglib2.0-0 \
+        libsm6 \
+        libxext6 \
+        libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /app
+
+COPY --from=dependencias /opt/venv/ /opt/venv/
+COPY --from=dependencias /nvidia-libs/ /opt/venv/lib/python3.12/site-packages/nvidia/
+COPY --from=dependencias /torch-lib/ /opt/venv/lib/python3.12/site-packages/torch/
+COPY --from=dependencias /app/yolo26x-pose.pt /app/
+COPY scripts/gcp/check_gpu_stack.py /app/scripts/gcp/
+RUN python /app/scripts/gcp/check_gpu_stack.py "tensorrt==10.16.1.11"
