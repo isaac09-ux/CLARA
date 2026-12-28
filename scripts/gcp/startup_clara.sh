@@ -61,6 +61,7 @@ VM_ZONE_FULL="$(meta instance/zone)"
 VM_ZONE="${VM_ZONE_FULL##*/}"
 TRT_ENGINES_LOCAL="${SCRATCH}/modelos/engines"
 ENGINES_SYNCED=0
+ENGINE_WATCHER_PID=""
 
 sync_trt_engines_to_gcs() {
   if [[ "${ENGINES_SYNCED}" == 1 ]]; then
@@ -76,10 +77,45 @@ sync_trt_engines_to_gcs() {
   fi
 }
 
+start_trt_engine_watcher() {
+  if [[ -z "${BUCKET}" ]]; then
+    return 0
+  fi
+  (
+    set +e
+    declare -A uploaded=()
+    for f in "${TRT_ENGINES_LOCAL}"/*.engine; do
+      [[ -f "$f" ]] && uploaded["$(basename "$f")"]=1
+    done
+    while sleep 20; do
+      for f in "${TRT_ENGINES_LOCAL}"/*.engine; do
+        [[ -f "$f" ]] || continue
+        name="$(basename "$f")"
+        if [[ -z "${uploaded[$name]+x}" ]]; then
+          if gcloud storage cp "$f" "gs://${BUCKET}/modelos/engines/${name}" --quiet; then
+            uploaded["$name"]=1
+            log "Engine TensorRT respaldado en vivo: gs://${BUCKET}/modelos/engines/${name}"
+          fi
+        fi
+      done
+    done
+  ) &
+  ENGINE_WATCHER_PID=$!
+}
+
+stop_trt_engine_watcher() {
+  if [[ -n "${ENGINE_WATCHER_PID}" ]]; then
+    kill "${ENGINE_WATCHER_PID}" 2>/dev/null || true
+    wait "${ENGINE_WATCHER_PID}" 2>/dev/null || true
+    ENGINE_WATCHER_PID=""
+  fi
+}
+
 cleanup() {
   local rc=$?
   set +e
   log "Finalizando ejecucion (exit=${rc}). Limpiando secretos y subiendo log..."
+  stop_trt_engine_watcher
   rm -rf "${SECRETS_DIR}"
 
   sync_trt_engines_to_gcs || true
@@ -426,8 +462,10 @@ if [[ -n "${EXTRA_ARGS}" ]]; then
 fi
 
 log "Ejecutando ${LUCIA_ARGS[*]}"
+start_trt_engine_watcher
 rc=0
 docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${LUCIA_ARGS[@]}" || rc=$?
+stop_trt_engine_watcher
 sync_trt_engines_to_gcs || true
 if [[ "${rc}" != 0 && "${BENCHMARK_L4}" != 1 ]]; then
   exit "${rc}"

@@ -2794,6 +2794,9 @@ def _load_person_model_with_optional_trt(
                 }
                 if eff_trt_batch > 1:
                     export_kw["batch"] = eff_trt_batch
+                if eff_trt_hw is not None or eff_trt_batch > 1:
+                    # Acota el espacio de tácticas a 4 GiB para evitar builds >15 min en L4 Spot
+                    export_kw["workspace"] = 4
                 exported_raw = export_target.export(**export_kw)
                 exp_str = (exported_raw[0]
                            if isinstance(exported_raw, (tuple, list))

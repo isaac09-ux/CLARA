@@ -271,6 +271,7 @@ def test_trt_rectangular_and_batched_cache_keys_and_export(tmp_path, monkeypatch
         "format": "engine",
         "imgsz": [736, 1280],
         "batch": 4,
+        "workspace": 4,
         "half": True,
         "device": 0,
         "dynamic": False,
