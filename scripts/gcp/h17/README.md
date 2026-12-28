@@ -38,7 +38,7 @@ bash scripts/gcp/h17/lanzar.sh --precargar &&
 bash scripts/gcp/h17/lanzar.sh --ejecutar
 ```
 
-Las siguientes ejecuciones de esa versión sólo necesitan `--ejecutar`. Se buscan imágenes de la revisión actual y de hasta cinco antecesores consecutivos compatibles por primer padre. Si sólo cambió el arranque, se conserva la revisión de ambas imágenes y se usa el nuevo lanzador. El plan y los tiempos distinguen `git_lanzador` de `git_base`, la revisión de los modelos y del pipeline que se entrega al control de checkpoints.
+Las siguientes ejecuciones de esa versión sólo necesitan `--ejecutar`. Se buscan imágenes de la revisión actual y de hasta cinco antecesores consecutivos compatibles por primer padre. Si sólo cambió el arranque, se conserva la revisión de ambas imágenes y se usa el nuevo lanzador. El plan y los tiempos distinguen `git_lanzador` de `git_base`, la revisión de la imagen que se entrega al control de checkpoints. El módulo de pose TPU se identifica además por su propia huella.
 
 ### Reutilización estricta
 
@@ -49,7 +49,17 @@ H17_IMAGENES=4bb2533 bash scripts/gcp/h17/lanzar.sh --comprobar
 H17_IMAGENES=4bb2533 bash scripts/gcp/h17/lanzar.sh --ejecutar
 ```
 
-El primer comando consulta el catálogo, las etiquetas de Artifact Registry y las imágenes de datos listas, además de comprobar el clip. El segundo reserva los equipos sólo si existen las dos precargas. Ninguno inicia Cloud Build en este modo. Si faltan los artefactos, cambió la imagen base, la revisión pertenece a otra rama sin integrar o cambió un archivo de inferencia, la prueba se detiene. Para arrancar una prueba completa desde una imagen nueva usa `--precargar` sin `H17_IMAGENES`.
+El primer comando consulta el catálogo, las etiquetas de Artifact Registry y las imágenes de datos listas, además de comprobar el clip. El segundo reserva los equipos sólo si existen las dos precargas. Ninguno inicia Cloud Build en este modo. Si faltan los artefactos, cambió la imagen base, la revisión pertenece a otra rama sin integrar o cambió un archivo de inferencia fuera de la excepción de pose descrita abajo, la prueba se detiene. Para arrancar una prueba completa desde una imagen nueva usa `--precargar` sin `H17_IMAGENES`.
+
+### Pose estática en TPU
+
+Para probar esta optimización usa una corrida **nueva** con `--ejecutar`. El lanzador admite una sola transición entre versiones de `src/yolo_pipeline.py`, con los dos identificadores Git fijados en `imagenes.sh`. Así puede aprovechar las precargas de `4bb2533`. La L4 usa su imagen intacta. La TPU monta el módulo del commit del lanzador en modo de sólo lectura. El host y el proceso verifican el SHA-256 del archivo. El plan lo guarda en `xla_module_sha256` y los bloques TPU quedan en `checkpoints/FASE/SHA256/`. La reanudación exige el mismo código y el mismo objeto. Los planes antiguos conservan la pose y las rutas originales.
+
+El host de la TPU calcula una vez las anclas de YOLO con Ultralytics en CPU antes de compilar el grafo. Conserva BF16, 1280, lotes de ocho, todos los cuadros y el seguimiento en orden. Se limitan OpenMP y MKL a dos hilos y OpenBLAS a uno para reducir la competencia con la asociación. El ensayo falla si se pierde la compilación o aparecen valores no finitos. Las líneas que aparecen en el lanzador y en el registro de TPU permiten localizar demoras.
+
+- `[H17/XLA]` muestra la preparación y envío de entrada, seguidos por la ejecución hasta recibir las predicciones en CPU. Las operaciones son asíncronas. Los contadores de compilación, ejecución y lectura corresponden a ese lote. La lista de operaciones que recurrieron a CPU es acumulada. El lote 0 es el calentamiento.
+- `[H17/CPU]` muestra los tiempos del filtrado NMS y del seguimiento. El intervalo entre lotes terminados incluye las esperas. Como las etapas se solapan, usa el progreso para leer los FPS del bucle y el reporte final para los efectivos.
+- En el primer intento de `hibrido_byte`, si cuatro intervalos consecutivos entre los lotes 3 y 10 proyectan más de 1,560 segundos para 1,800 cuadros, H17 detiene la prueba y activa la limpieza normal. Es el doble de la espera de 780 segundos de la L4. Este corte detecta regresiones graves y se desactiva al recuperar un intento. No certifica el mínimo de 21 FPS.
 
 Para medir un arranque sin precarga usa `H17_PRECARGA=off bash scripts/gcp/h17/lanzar.sh --ejecutar`. Si no existe una precarga del digest exacto, el lanzador usa el registro. Los cambios de código o de imagen base pueden requerir otra precarga. La variante Deep comparte la imagen L4.
 
@@ -66,7 +76,7 @@ Ante falta de capacidad confirmada se pasa a la siguiente zona. Si desaparece un
 
 Cada fase publica su marcador en `fases/` después de guardar sus entregables. La TPU guarda bloques de 120 cuadros y la L4 de 300 en `checkpoints/`. Al reanudar, se relee el video para reconstruir el contexto y se restaura el seguimiento. No se repite la inferencia de los bloques confirmados. El trabajo que seguía en memoria o en tránsito puede repetirse. OCR reutiliza respuestas confirmadas que coincidan con los recortes y parámetros. Un render incompleto se repite desde el inicio. Una recuperación sirve para obtener resultados, pero queda fuera del comparativo de velocidad.
 
-Mantén Cloud Shell abierto para la supervisión automática. Si se corta la sesión, usa el ID de la misma prueba. El plan ya fija los digests originales, por lo que no se debe especificar `H17_IMAGENES`. La revisión original debe ser la actual o un ancestro compatible. El lanzador rechaza cambios en los archivos del contenedor salvo los scripts de arranque y la documentación enumerados en `imagenes.sh`.
+Mantén Cloud Shell abierto para la supervisión automática. Si se corta la sesión, usa el ID de la misma prueba. El plan ya fija los digests originales, por lo que no se debe especificar `H17_IMAGENES`. La revisión original debe ser la actual o un ancestro compatible. El lanzador rechaza cambios en los archivos del contenedor salvo los scripts de arranque, la documentación y la transición exacta de pose enumerados en `imagenes.sh`.
 
 ```bash
 bash scripts/gcp/h17/lanzar.sh --reanudar ID

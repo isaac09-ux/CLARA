@@ -175,6 +175,7 @@ CTX="$TMP/context"
 mkdir -p "$CTX" "$TMP/input"
 git -C "$REPO" archive "$LANZADOR" -- src scripts lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore | tar -x -C "$CTX"
 H17_BUILD_DEEP="$DEEP" python3 "$DIR/preparar.py" "$CTX" "$TMP"
+h17_pose
 bash -n "$TMP/worker.sh"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$CTX/src/clara.py" "$CTX/src/yolo_pipeline.py" "$CTX/src/detections_adapter.py" "$DIR/"*.py
 python3 "$DIR/comprobar.py" "$CTX"
@@ -235,8 +236,8 @@ if [[ $MODE != --reanudar ]]; then
     echo "Precargas listas. No se solicitaron aceleradores."
     exit 0
   fi
-  printf '{"job":"%s","git_base":"%s","git_lanzador":"%s","variante":"h17_e2e","recovery":1,"ensayo":"%s","solo_l4":%s,"deep":%s,"clip_sha256":"%s","cal_sha256":"%s","tpu":"%s","l4":"%s"}\n' \
-    "$JOB" "$SHA" "$LANZADOR" "$FINGERPRINT" "$SOLO" "$DEEP" "$clip_sha" "$cal_sha" "$(cat "$TMP/tpu.image")" "$(cat "$TMP/l4.image")" > "$OUT/prueba.json"
+  printf '{"job":"%s","git_base":"%s","git_lanzador":"%s","variante":"h17_e2e","recovery":1,"ensayo":"%s","solo_l4":%s,"deep":%s,"clip_sha256":"%s","cal_sha256":"%s","tpu":"%s","l4":"%s","xla_module_sha256":"%s"}\n' \
+    "$JOB" "$SHA" "$LANZADOR" "$FINGERPRINT" "$SOLO" "$DEEP" "$clip_sha" "$cal_sha" "$(cat "$TMP/tpu.image")" "$(cat "$TMP/l4.image")" "$XLA_SHA" > "$OUT/prueba.json"
   gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/prueba.json"
   gcloud storage cp --quiet "$OUT/prueba.json" "$ROOT/fases/plan"
 else
@@ -299,6 +300,7 @@ for ((round=1; round<=MAX_ATTEMPTS; round++)); do
   echo "4/5  Esperando preparación y ejecución de TPU=${TZONE:-omitida} L4=${GZONE:-omitida}"
   inicio=0
   seen=""
+  last_pose=""
   last_msg=$SECONDS
   while (( SECONDS < deadline )); do
     states=$(gcloud storage ls "$CURRENT/estado/*" 2>/dev/null || true)
@@ -352,6 +354,17 @@ PYTHON
     if (( SECONDS - last_msg >= 30 )); then
       printf 'En espera de resultados. Quedan hasta %s s de supervisión.\n' "$((deadline - SECONDS))"
       last_msg=$SECONDS
+      if (( inicio && TPU )) && [[ -n $XLA_SHA ]]; then
+        # Sólo una instantánea. La primera subida puede estar todavía en curso.
+        if pose=$(timeout 8s gcloud storage cat "$CURRENT/logs/tpu.parcial.log" 2>/dev/null |
+          awk '/^\[H17\/XLA\]/{x=$0} /^\[H17\/CPU\]/{c=$0} /^\[progreso\]/{p=$0}
+               END{if(x)print x; if(c)print c; if(p)print p}'); then
+          if [[ -n $pose && $pose != "$last_pose" ]]; then
+            printf '%s\n' "$pose"
+            last_pose=$pose
+          fi
+        fi
+      fi
       if (( TPU )) && ! h17_comprobar_tpu; then LOST=tpu; break; fi
       if (( L4 )); then
         nv=$(gcloud compute instances list --zones="$GZONE" --filter="name=$JOB-l4" --format='value(status)' 2>/dev/null || echo INCIERTO)

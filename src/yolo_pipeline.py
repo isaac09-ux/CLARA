@@ -1,6 +1,9 @@
 """YOLO26-pose por cuadros consecutivos (CUDA/TensorRT y Google Cloud TPU static-batch)."""
 
+import hashlib
 import math
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -413,6 +416,71 @@ class _TPUStaticForwardWrapper(torch.nn.Module):
         return _prediction(self.module(x))
 
 
+def _prime_h17_anchors(head, net_hw, batch, dtype, device):
+    """Llenar la caché de Detect con la misma geometría antes de trazar OpenXLA."""
+    from ultralytics.utils.tal import make_anchors
+
+    h, w = net_hw
+    strides = head.stride.detach().cpu().tolist()
+    if (head.dynamic or head.export or not strides or
+            any(s <= 0 or int(s) != s or h % s or w % s for s in strides)):
+        raise ValueError("Geometría incompatible con las anclas estáticas de H17")
+    # make_anchors sólo consulta tamaño, tipo y dispositivo de cada mapa.
+    # Ejecutarlo en CPU evita leer escalares de la TPU dentro del grafo.
+    maps = [torch.empty(1, 1, h // int(s), w // int(s), dtype=dtype, device="cpu")
+            for s in strides]
+    points, scales = make_anchors(maps, strides, 0.5)
+    head.anchors = points.T.contiguous().to(device)
+    head.strides = scales.T.contiguous().to(device)
+    channels = head.cv2[0][0].conv.in_channels
+    head.shape = torch.Size((batch, channels, *maps[0].shape[2:]))
+
+
+class _H17Probe:
+    """Un productor XLA y un consumidor CPU. Cada uno cuenta sus propios lotes."""
+
+    def __init__(self, metrics, budget):
+        self.metrics = metrics
+        self.budget = budget
+        self.slow = 0
+        self.last = None
+        self.batches = 0
+        self.prepare = 0.0
+
+    def counters(self):
+        return {key: (self.metrics.metric_data(key) or (0,))[0]
+                for key in ("CompileTime", "ExecuteTime", "TransferFromDeviceTime")}
+
+    @staticmethod
+    def sample(i):
+        return i <= 6 or i % 15 == 0
+
+    def forward(self, i, before, elapsed):
+        counts = {k: v - before[k] for k, v in self.counters().items()}
+        # XLA es asíncrono. La copia a CPU puede incluir ejecución pendiente.
+        print(f"[H17/XLA] lote={i} entrada_s={self.prepare:.4f} pose_y_copia_s={elapsed:.4f} "
+              f"compilaciones={counts['CompileTime']} "
+              f"ejecuciones={counts['ExecuteTime']} lecturas={counts['TransferFromDeviceTime']} "
+              f"fallback_acumulado={self.metrics.executed_fallback_ops()}", flush=True)
+
+    def association(self, frames, start, nms_end, end):
+        self.batches += 1
+        gap = end - self.last if self.last is not None else 0.0
+        self.last = end
+        if self.sample(self.batches):
+            print(f"[H17/CPU] lote={self.batches} nms_s={nms_end-start:.4f} "
+                  f"tracking_s={end-nms_end:.4f} intervalo_s={gap:.4f}", flush=True)
+        # Sólo el primer intento de la comparación de 1800 cuadros tiene
+        # esta barrera. Ignorar calentamiento, los dos primeros lotes y picos.
+        if self.budget and 2 < self.batches <= 10:
+            self.slow = self.slow + 1 if gap * 1800 > 2 * self.budget * frames else 0
+            if self.slow == 4:
+                raise RuntimeError(
+                    f"[H17] Pose demasiado lenta durante 4 lotes consecutivos. "
+                    f"Proyección superior al doble de los {self.budget}s de espera de la L4."
+                )
+
+
 class TPUYoloPoseAdapter:
     """Adaptador de inferencia por lotes de forma estática `[B, 3, H, W]` para `yolo26x-pose` en TPU.
 
@@ -571,6 +639,7 @@ class TPUYoloPoseAdapter:
         self._host_raw_bgr: np.ndarray | None = None
         self._host_batch_bgr: np.ndarray | None = None
         self.tpu_preprocess_offloaded = True
+        self._h17_probe = None
         self.warmed_up = False
         self.forward_calls = 0
         self.last_forward_shape: tuple[int, int, int, int] | None = None
@@ -622,11 +691,19 @@ class TPUYoloPoseAdapter:
                 f"Invariante de forma estática TPU violada: recibido {tuple(batch_tensor.shape)}, "
                 f"esperado {expected_raw} (uint8) o {expected_nchw}."
             )
+        probe = self._h17_probe
+        i = self.forward_calls + 1 if self.warmed_up else 0
+        sample = probe is not None and probe.sample(i)
+        if sample:
+            before = probe.counters()
+            start = time.perf_counter()
         with torch.no_grad():
             if self.compiled:
                 try:
                     out = self._forward_fn(batch_tensor)
                 except Exception as comp_exec_err:
+                    if probe is not None:
+                        raise
                     print(
                         f"⚠ [TPU YOLO] Falló ejecución compilada ({comp_exec_err}); "
                         "cayendo a grafo XLA directo sin recompilar."
@@ -640,6 +717,10 @@ class TPUYoloPoseAdapter:
             out = _prediction(out)
             accelerator.sync_device(self.runtime_profile)
             preds_cpu = out.detach().to(device="cpu", dtype=torch.float32)
+        if sample:
+            probe.forward(i, before, time.perf_counter() - start)
+        if probe is not None and not np.isfinite(preds_cpu.numpy()).all():
+            raise RuntimeError(f"[H17/XLA] Predicciones no finitas en el lote {i}")
         self.forward_calls += 1
         self.last_forward_shape = expected_nchw
         coords_scaled_on_tpu = bool(is_raw_tpu_offload and self.end2end)
@@ -649,6 +730,23 @@ class TPUYoloPoseAdapter:
         """Pre-compila el grafo fusionado TPU (LetterBox + YOLO26x-pose + Unscale) UNA sola vez."""
         self._ensure_static_buffers((frame_shape[0], frame_shape[1]))
         assert self.orig_hw is not None
+        digest = os.getenv("CLARA_H17_XLA_SHA256")
+        if digest and os.getenv("CLARA_H17_BENCH") == "1":
+            if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != digest:
+                raise RuntimeError("El módulo de pose no coincide con el plan H17")
+            if not self.compiled or self.compile_backend != "openxla":
+                raise RuntimeError("H17 requiere YOLO compilado con OpenXLA")
+            import torch_xla
+            from torch_xla import runtime
+            from torch_xla.debug import metrics
+            backend = runtime.device_type()
+            if os.environ.get("PJRT_DEVICE") == "TPU" and backend != "TPU":
+                raise RuntimeError(f"Dispositivo XLA inesperado en H17: {backend}")
+            _prime_h17_anchors(self.raw_module.model[-1], self.static_hw, self.batch_size,
+                               self.dtype, self.device)
+            torch_xla.sync(wait=True)
+            self._h17_probe = _H17Probe(metrics, int(os.getenv("CLARA_H17_RENDER_BUDGET") or 0))
+            print(f"[H17/XLA] {backend} · anclas estáticas {self.static_hw} · lote 0 = calentamiento", flush=True)
         dummy_raw = torch.zeros(
             (self.batch_size, self.orig_hw[0], self.orig_hw[1], 3),
             dtype=torch.uint8,
@@ -661,6 +759,7 @@ class TPUYoloPoseAdapter:
         return True
 
     def _preprocess_chunk_fixed_shape(self, chunk: list[np.ndarray]) -> torch.Tensor:
+        start = time.perf_counter()
         n = len(chunk)
         if not (1 <= n <= self.batch_size):
             raise ValueError(f"Tamaño de sub-lote inválido: {n} (B={self.batch_size})")
@@ -676,7 +775,10 @@ class TPUYoloPoseAdapter:
                 self._host_raw_bgr[idx] = frame
             if n < self.batch_size:
                 self._host_raw_bgr[n:] = 0
-            return torch.from_numpy(self._host_raw_bgr).to(device=self.device, non_blocking=True)
+            batch = torch.from_numpy(self._host_raw_bgr).to(device=self.device, non_blocking=True)
+            if self._h17_probe is not None:
+                self._h17_probe.prepare = time.perf_counter() - start
+            return batch
 
         # Fallback seguro si algún cuadro tuviese resolución heterogénea
         assert self._host_batch_bgr is not None and self._letterbox is not None
@@ -685,7 +787,10 @@ class TPUYoloPoseAdapter:
         if n < self.batch_size:
             self._host_batch_bgr[n:] = 0
         host_t = torch.from_numpy(self._host_batch_bgr).permute(0, 3, 1, 2).flip(1).contiguous()
-        return host_t.to(device=self.device, dtype=self.dtype) * (1.0 / 255.0)
+        batch = host_t.to(device=self.device, dtype=self.dtype) * (1.0 / 255.0)
+        if self._h17_probe is not None:
+            self._h17_probe.prepare = time.perf_counter() - start
+        return batch
 
     def _postprocess_and_track_chunk(
         self,
@@ -696,6 +801,7 @@ class TPUYoloPoseAdapter:
         coords_scaled_on_tpu: bool = False,
     ) -> list[Results]:
         assert self.static_hw is not None
+        start = time.perf_counter()
         nms_list = nms.non_max_suppression(
             valid_preds_cpu,
             conf_thres=float(conf),
@@ -707,6 +813,7 @@ class TPUYoloPoseAdapter:
             end2end=self.end2end,
         )
 
+        nms_end = time.perf_counter()
         out_results: list[Results] = []
         num_kpt_vals = int(self.kpt_shape[0] * self.kpt_shape[1])
 
@@ -763,6 +870,8 @@ class TPUYoloPoseAdapter:
 
             out_results.append(res)
 
+        if self._h17_probe is not None:
+            self._h17_probe.association(len(chunk), start, nms_end, time.perf_counter())
         return out_results
 
     def track_batch(self, frames: list[np.ndarray], conf: float) -> list[Results]:

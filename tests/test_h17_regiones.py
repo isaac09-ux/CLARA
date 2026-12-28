@@ -67,14 +67,20 @@ case "$*" in
 'compute tpus tpu-vm versions list'*) echo '"v2-alpha-tpuv6e"';;
 'artifacts docker images describe'*) printf 'sha256:%064d\n' 3;;
 'storage cp --quiet '*'modelos/'*'cal.json '*) echo '{"frame_shape":[1080,1920],"pixel_corners":[0,1]}' > "$5";;
-'storage cp --quiet '*'onnx '*) echo model > "$5";;
+'storage cp --quiet gs://'*'onnx '*) echo model > "$5";;
 'storage cp --quiet '*'clara.mp4 '*) echo video > "$5";;
 'storage cp --quiet '*'/estado/'*'.pose '*) echo 08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d > "$5";;
 'storage cp --quiet '*'estado/inicio') touch "$HOME/go";;
+'storage cat '*'/logs/tpu.parcial.log') printf '[H17/XLA] lote=4\n[H17/XLA] lote=5\n[H17/CPU] lote=5\n[progreso] 40/1800\n';;
 'storage cp --quiet '*'--if-generation-match=0 '*)
   rm -f "$HOME/go"
   cp "$5" "$HOME/plan";;
 'storage cp --quiet '*'/prueba.json '*'/original.json') cp "$HOME/plan" "$5";;
+'storage cp --quiet gs://'*'/input/yolo_pipeline.py '*) cp "$HOME/pose" "$5";;
+'storage cp --quiet '*'/input/yolo_pipeline.py '*)
+  for arg in "$@"; do
+    if [[ $arg == */input/yolo_pipeline.py ]]; then cp "$arg" "$HOME/pose"; fi
+  done;;
 'storage cp --quiet gs://'*'/zonas '*'/zonas') echo "us-central1-b,us-west1-a" > "$5";;
 'storage ls '*'/intentos/*/reserva') echo gs://test/intentos/1/reserva;;
 'storage ls '*'/fases/*')
@@ -104,6 +110,7 @@ case "$*" in
   worker=${metadata%%,*}
   grep -q "^TZONE=$z$" "$worker"
   grep -q "^ATT=intentos/" "$worker"
+  grep '^H17_XLA_SHA256=' "$worker" > "$HOME/pose.digest" || true
   if [[ $SCENARIO == *capacity && $z == us-central1-b ]]; then
     echo "RESOURCE_EXHAUSTED: There is no more capacity in the zone" >&2; exit 1
   fi;;
@@ -217,6 +224,42 @@ def test_image_prepare_without_accelerators(tmp_path):
     assert calls.count("storage rm --quiet") == 2
     assert "compute instances create" not in calls and "tpu-vm create" not in calls
     assert "clip.mp4" not in calls and "preproc/" not in calls
+    assert not (tmp_path / "pose").exists()
+
+
+def test_pose_plan_pins_module_across_spot_attempts(tmp_path):
+    import json
+
+    launch, env = launcher(tmp_path, "hot")
+    module = tmp_path / "repo/src/yolo_pipeline.py"
+    module.write_bytes(b"# verified TPU module\n")
+
+    def run(*args):
+        (tmp_path / "calls").write_text("")
+        return subprocess.run(["bash", str(launch), *args], env=env, timeout=20,
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    result = run("--ejecutar")
+    assert result.returncode == 0, result.stdout
+    plan = json.loads((tmp_path / "plan").read_text())
+    sha = hashlib.sha256(module.read_bytes()).hexdigest()
+    assert plan["xla_module_sha256"] == sha
+    assert "[H17/XLA] lote=5" in result.stdout and "[H17/XLA] lote=4" not in result.stdout
+    assert "[H17/CPU] lote=5" in result.stdout and "[progreso] 40/1800" in result.stdout
+    assert (tmp_path / "pose.digest").read_text().strip() == f"H17_XLA_SHA256={sha}"
+    assert (tmp_path / "pose").read_bytes() == module.read_bytes()
+    (tmp_path / "pose").write_bytes(b"bad object")
+    assert "difiere del plan" in run("--reanudar", plan["job"]).stdout
+    assert " create " not in (tmp_path / "calls").read_text()
+    module.write_bytes(b"# other revision\n")
+    assert "Cambió el módulo" in run("--reanudar", plan["job"]).stdout
+    assert " create " not in (tmp_path / "calls").read_text()
+    # Los planes anteriores al parche usan exclusivamente el código de su imagen.
+    del plan["xla_module_sha256"]
+    (tmp_path / "plan").write_text(json.dumps(plan))
+    result = run("--reanudar", plan["job"])
+    assert result.returncode == 0, result.stdout
+    assert not (tmp_path / "pose.digest").read_text()
 
 
 @pytest.mark.parametrize("deep", ("0", "1"))
@@ -506,6 +549,8 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
 
     git("init", "-q")
     (launch.parent / "estado.sh").unlink()
+    module = repo / "src/yolo_pipeline.py"
+    module.write_bytes(b"# legacy pose\n")
     original = commit()
     base = "sha256:" + "3".zfill(64)
     key = hashlib.sha256((original + base).encode() + b"".join(
@@ -515,6 +560,11 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     launch.write_text(launch.read_text() + "\n# launcher only\n")
     (launch.parent / "arranque.py").write_text("# host update\n")
     (launch.parent / "estado.sh").write_text("# host diagnostics\n")
+    # Simular la imagen anterior, pero comprobar el blob real del parche.
+    compatibility = launch.parent / "imagenes.sh"
+    compatibility.write_text(compatibility.read_text().replace(
+        "713d5897cb2d3411dd935148ef59e099cc564fe6", git("rev-parse", "HEAD:src/yolo_pipeline.py")))
+    shutil.copyfile(ROOT / "src/yolo_pipeline.py", module)
     current = commit()
     result = run("--ejecutar")
     assert result.returncode == 0, result.stdout
@@ -534,6 +584,12 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     plan = json.loads((tmp_path / "plan").read_text())
     result = run("--reanudar", plan["job"])
     assert result.returncode == 0, result.stdout
+    module.write_bytes(module.read_bytes() + b"\n# unpinned change\n")
+    commit()
+    env["H17_IMAGENES"] = original
+    assert "difiere" in run("--ejecutar").stdout
+    env.pop("H17_IMAGENES")
+    shutil.copyfile(ROOT / "src/yolo_pipeline.py", module)
     (repo / "src/clara.py").write_text("# inference change")
     commit()
     assert "cambió" in run("--reanudar", plan["job"]).stdout

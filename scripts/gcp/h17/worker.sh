@@ -81,6 +81,11 @@ inicio_entradas=$(python3 -c 'import time;print(time.monotonic())')
 for obj in clip.mp4 cal.json "$MODEL" SHA256SUMS; do
   gcloud storage cp --quiet "$ROOT/input/$obj" "$S/$obj"
 done
+if [[ $ROLE == tpu && -n ${H17_XLA_SHA256:-} ]]; then
+  [[ $H17_XLA_SHA256 =~ ^[0-9a-f]{64}$ ]]
+  gcloud storage cp --quiet "$ROOT/input/yolo_pipeline.py" "$S/yolo_pipeline.py"
+  echo "$H17_XLA_SHA256  $S/yolo_pipeline.py" | sha256sum -c -
+fi
 if [[ $ROLE == l4 ]]; then
   gcloud storage cp --quiet "$BUCKET/modelos/engines/yolo26x-pose_nvidia-l4_imgsz1280_fp16_trt10.16.engine" \
     "$S/engines/"
@@ -100,6 +105,10 @@ base+=(-e "CLARA_CHECKPOINT_IMAGE_ID=${IMAGE##*@}" -e "CLARA_CHECKPOINT_REVISION
        -e CLARA_CHECKPOINT_URI -e CLARA_H17_BALL_URI)
 if [[ $ROLE == tpu ]]; then
   base+=(--privileged -e CLARA_HYBRID_TRIAL -e "XLA_PERSISTENT_CACHE_PATH=$S/xla" -e PJRT_DEVICE=TPU -e CLARA_ACCELERATOR=tpu -e TPU_ACCELERATOR_TYPE=v6e-1 -e "CLARA_XLA_CACHE_DIR=$S/xla")
+  if [[ -n ${H17_XLA_SHA256:-} ]]; then
+    base+=(-v "$S/yolo_pipeline.py:/app/src/yolo_pipeline.py:ro" -e "CLARA_H17_XLA_SHA256=$H17_XLA_SHA256"
+           -e CLARA_H17_RENDER_BUDGET -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=1)
+  fi
 else
   base+=(--gpus all -e CLARA_ACCELERATOR=nvidia -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video)
 fi
@@ -146,15 +155,21 @@ print(json.dumps(s))' "$file" > "$S/$name.video.json"
   upload "$S/$name.video.json" "$name/video.json"
   upload "$file" "videos/$name.mp4"
 }
+render_timeout=780
 trial() {
   local name=$1 tracker=$2
   if complete "$name"; then log "Fase recuperada $name"; return 0; fi
   shift 2
   local dir="$S/out/$name" start workers=16 mode=""
+  local journal="$ROOT/checkpoints/$name" budget=""
   local -a items=(progress.json scouting_data.json raw_tracks.json wall_s.txt inicio.txt)
   export CLARA_NVENC_PREFETCH=1
   if [[ $name == l4_base ]]; then workers=12; export CLARA_NVENC_PREFETCH=0; fi
   if [[ $ROLE == tpu ]]; then
+    if [[ -n ${H17_XLA_SHA256:-} ]]; then
+      journal="$journal/$H17_XLA_SHA256"
+      if [[ $name == hibrido_byte && $ATT == intentos/1 ]]; then budget=$render_timeout; fi
+    fi
     mode=parallel
     items+=(perfil.json)
     if [[ $name == serie ]]; then
@@ -166,7 +181,8 @@ trial() {
   log "Ejecutando $name con $workers workers"
   start=$(date +%s.%N)
   echo "$start" > "$dir/inicio.txt"
-  CLARA_CHECKPOINT_URI="$ROOT/checkpoints/$name" CLARA_HYBRID_TRIAL="$mode" run_py /app/lucia_pipeline.py "$S/clip.mp4" --skip-preprocess --out "$dir" --mode scouting \
+  CLARA_CHECKPOINT_URI="$journal" CLARA_HYBRID_TRIAL="$mode" CLARA_H17_RENDER_BUDGET="$budget" \
+    run_py /app/lucia_pipeline.py "$S/clip.mp4" --skip-preprocess --out "$dir" --mode scouting \
     --stride 1 --imgsz 1280 --min-track-samples 60 --pose yolo --person-model /app/yolo26x-pose.pt \
     --player-tracker "$tracker" --ball-detector vballnet "${ball[@]}" --calibration "$S/cal.json" \
     --identify --save-ocr-crops --id-model gemini-helium --gcp-project "$PROJECT" --id-max-workers "$workers" "$@"
@@ -195,9 +211,9 @@ bridge() {
   done
   upload "$S/sync/vballnet_cache.json" sync/vballnet_cache.json
   if ! complete hibrido_byte; then
-    esperar "$ATT/estado/render.listo" "$S/render.listo" 780
+    esperar "$ATT/estado/render.listo" "$S/render.listo" "$render_timeout"
   fi
-  esperar sync/render_manifest.json "$S/sync/render_manifest.json" 780
+  esperar sync/render_manifest.json "$S/sync/render_manifest.json" "$render_timeout"
 }
 if [[ $ROLE == l4 ]]; then
   flags=(--accelerator cuda --yolo-half --yolo-trt --trt-cache-dir "$S/engines" --no-vballnet-cache)
@@ -209,7 +225,7 @@ if [[ $ROLE == l4 ]]; then
     copier=$!
     date +%s.%N > "$S/start_gpu.txt"
     CLARA_H17_BALL_URI="$ROOT/checkpoints/ball" run_py /app/src/hybrid_coordinator.py nvidia-worker "$S/clip.mp4" "${ball[@]}" \
-      --sync-uri "$S/sync" --out "$S/out/ball" --wait-timeout 780
+      --sync-uri "$S/sync" --out "$S/out/ball" --wait-timeout "$render_timeout"
     date +%s.%N > "$S/end_gpu.txt"
     wait "$copier"
     unset copier

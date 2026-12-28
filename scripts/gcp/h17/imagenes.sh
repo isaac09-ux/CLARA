@@ -5,13 +5,43 @@ h17_compatible() {
   [[ $rev =~ ^[0-9a-f]{40}$ ]] || return 1
   [[ $rev != "$LANZADOR" ]] || return 0
   git -C "$REPO" merge-base --is-ancestor "$rev" "$LANZADOR" || return 1
-  # Sólo se excluyen scripts ejecutados en Cloud Shell o en el host. Cambiar
-  # preparar.py, un Dockerfile, el pipeline o el modelo invalida la reutilización.
+  # La única excepción dentro de src es esta pareja exacta de blobs.
+  # La TPU monta el módulo verificado. La L4 conserva su código de imagen.
+  local -a pose=()
+  if [[ $(git -C "$REPO" rev-parse "$rev:src/yolo_pipeline.py") == 713d5897cb2d3411dd935148ef59e099cc564fe6 &&
+        $(git -C "$REPO" rev-parse "$LANZADOR:src/yolo_pipeline.py") == b32902c90d6e04cd3e34c6ddaa9dc83ba5017d80 ]]; then
+    pose=(':(exclude)src/yolo_pipeline.py')
+  fi
   git -C "$REPO" diff --quiet "$rev" "$LANZADOR" -- src scripts \
     lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore \
     ':(exclude)scripts/gcp/h17/arranque.py' ':(exclude)scripts/gcp/h17/lanzar.sh' \
     ':(exclude)scripts/gcp/h17/imagenes.sh' ':(exclude)scripts/gcp/h17/README.md' \
-    ':(exclude)scripts/gcp/h17/estado.sh' ':(exclude)scripts/gcp/h17/worker.sh'
+    ':(exclude)scripts/gcp/h17/estado.sh' ':(exclude)scripts/gcp/h17/worker.sh' "${pose[@]}"
+}
+
+# El digest llega al host por el script de arranque, separado del objeto en GCS.
+h17_pose() {
+  XLA_SHA=""
+  if (( SOLO )) || [[ $MODE == --precargar ]]; then return 0; fi
+  local module="$CTX/src/yolo_pipeline.py" expected
+  XLA_SHA=$(sha256sum "$module" | cut -d' ' -f1)
+  if [[ $MODE == --reanudar ]]; then
+    expected=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("xla_module_sha256",""))' "$TMP/original.json")
+    if [[ -z $expected ]]; then
+      XLA_SHA=""
+      echo "Ensayo anterior. Se conserva la pose original de la imagen."
+      return 0
+    fi
+    [[ $XLA_SHA == "$expected" ]] || die "Cambió el módulo de pose XLA del ensayo"
+    gcloud storage cp --quiet "$ROOT/input/yolo_pipeline.py" "$TMP/pose.original"
+    cmp -s "$module" "$TMP/pose.original" || die "El módulo de pose en GCS difiere del plan"
+  else
+    cp "$module" "$TMP/input/yolo_pipeline.py"
+  fi
+  echo "Pose estática H17/XLA · $XLA_SHA"
+  printf 'H17_XLA_SHA256=%q\n' "$XLA_SHA" > "$TMP/pose.worker"
+  cat "$TMP/worker.sh" >> "$TMP/pose.worker"
+  mv "$TMP/pose.worker" "$TMP/worker.sh"
 }
 
 h17_huella() {
