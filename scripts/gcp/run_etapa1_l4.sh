@@ -27,13 +27,19 @@ cd "$work"
 for item in "preproc/${match}_clara.mp4" "modelos/$model" "modelos/$cal"; do
   gcloud storage ls "gs://$BUCKET/$item" >/dev/null
 done
-echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot en $ZONE · 4 pasadas de 1800 cuadros"
+echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot (preferencia $ZONE, respaldo multi-zona) · 4 pasadas de 1800 cuadros"
 if [[ "$1" == --comprobar ]]; then
   echo "Entradas disponibles. Sin build ni reserva de GPU."
   exit 0
 fi
-gcloud builds submit . --project="$PROJECT_ID" --config=cloudbuild.yaml --timeout=20m \
-  --substitutions="_REGION=$REGION,_REPO=$REPO,_TAG=$IMAGE_TAG,_DOCKERFILE=Dockerfile.gcp,_BASE_TAG=base-cu13,_GIT_SHA=$sha"
+image_uri="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/clara:$IMAGE_TAG"
+existing_digest="$(gcloud artifacts docker images describe "$image_uri" --project="$PROJECT_ID" --format='value(image_summary.digest)' 2>/dev/null || true)"
+if [[ "${FORCE_BUILD:-0}" == 1 || ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  gcloud builds submit . --project="$PROJECT_ID" --config=cloudbuild.yaml --timeout=20m \
+    --substitutions="_REGION=$REGION,_REPO=$REPO,_TAG=$IMAGE_TAG,_DOCKERFILE=Dockerfile.gcp,_BASE_TAG=base-cu13,_GIT_SHA=$sha"
+else
+  echo "Reutilizando imagen ya compilada $image_uri ($existing_digest)."
+fi
 args=(
   --bench-etapa1 --mode scouting --no-annotate --imgsz 1280 --min-track-samples 60
   --pose yolo --person-model yolo26x-pose.pt --player-tracker bytetrack
