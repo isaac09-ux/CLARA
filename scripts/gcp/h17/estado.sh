@@ -65,7 +65,7 @@ print(*fields)' <<< "$info") || die "Metadatos de precarga inválidos"
     job=${job##*/}
     [[ $job =~ ^hyb-[0-9]{12}-[0-9a-f]{8}$ && $dir == "$BUCKET/h17-temporal/$job/$role" ]] ||
       die "Directorio de precarga inválido"
-    [[ ( $role == tpu && $size == 16 ) || ( $role == l4 && $size == 48 ) ]] || die "Rol o tamaño inválido"
+    [[ $role == l4 && $size == 48 ]] || die "Rol o tamaño inválido"
     log="$HOME/CLARA_pruebas/$job/build-cache-$role.log"
     grep -Fq "/builds/$id" "$log" || die "El identificador no corresponde al registro local $log"
     digest=${ref##*@sha256:}

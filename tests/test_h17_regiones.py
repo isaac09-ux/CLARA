@@ -1,5 +1,6 @@
 """Run the real H17 launcher against isolated fake Cloud Shell commands."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -20,17 +21,15 @@ trap 'rm -rf "$TMP"' EXIT
 die() { exit 4; }
 gcloud() {
     case "$*" in
-      *west*) echo '"v5litepod-1"' ;;
-      *versions*) echo '"v2-alpha-tpuv6e"' ;;
-      *) echo '"v6e-1"' ;;
+      *west*) echo 'NOT_FOUND' >&2; return 1 ;;
+      'compute machine-types describe g2-standard-8'*) return 0 ;;
+      *) exit 3 ;;
     esac
 }
-h17_zonas tpu us-west1-c,us-east1-d,us-central1-b,us-east1-d
-[[ ${ZONAS[*]} == "us-east1-d us-central1-b" ]]
-h17_orden us-east1-d "" "${ZONAS[@]}"
-[[ ${ZONAS[*]} == "us-central1-b us-east1-d" ]]
-h17_orden "" us-east1-d us-west1-a us-central1-b us-east1-c
-[[ ${ZONAS[*]} == "us-east1-c us-west1-a us-central1-b" ]]
+h17_zonas l4 us-west1-c,us-east1-c,us-central1-b,us-east1-c
+[[ ${ZONAS[*]} == "us-east1-c us-central1-b" ]]
+h17_orden us-east1-c "${ZONAS[@]}" us-east1-d
+[[ ${ZONAS[*]} == "us-central1-b us-east1-d us-east1-c" ]]
 for msg in 'PERMISSION_DENIED' 'RESOURCE_EXHAUSTED: quota exceeded' 'ZONE_RESOURCE_POOL_EXHAUSTED (rate_limit)' 'timeout'; do
     echo "$msg" > "$TMP/problem"
     if h17_sin_capacidad "$TMP/problem"; then exit 1; fi
@@ -41,18 +40,7 @@ done
 FAKE = r"""#!/bin/bash
 set -eu
 echo "$*" >> "$HOME/calls"
-if [[ $SCENARIO == parallel ]]; then
-  barrier() {
-    touch "$HOME/$1"
-    for i in {1..120}; do
-      if [[ -f $HOME/$2 ]]; then return; fi
-      /bin/sleep .02
-    done
-    exit 23
-  }
-  if [[ $* == 'compute instances create '* ]]; then barrier l4 tpu; fi
-  if [[ $* == 'compute tpus tpu-vm create '* ]]; then barrier tpu l4; fi
-fi
+if [[ $* == *"compute tpus"* || $* == *"compute disks"* || $* == *"-tpu"* ]]; then exit 23; fi
 case "$*" in
 'config get-value project') echo gen-lang-client-0253000117;;
 'compute images list '*)
@@ -62,60 +50,44 @@ case "$*" in
     echo "${value%% *}"
   fi;;
 'storage cp --quiet gs://'*'.arranque.json '*) echo '{}' > "$5";;
-'services list'*) printf '%s.googleapis.com\n' compute tpu aiplatform cloudbuild artifactregistry;;
-'compute tpus tpu-vm accelerator-types list'*) echo '"v6e-1"';;
-'compute tpus tpu-vm versions list'*) echo '"v2-alpha-tpuv6e"';;
+'services list'*) printf '%s.googleapis.com\n' compute aiplatform cloudbuild artifactregistry;;
 'artifacts docker images describe'*) printf 'sha256:%064d\n' 3;;
 'storage cp --quiet '*'modelos/'*'cal.json '*) echo '{"frame_shape":[1080,1920],"pixel_corners":[0,1]}' > "$5";;
 'storage cp --quiet gs://'*'onnx '*) echo model > "$5";;
 'storage cp --quiet '*'clara.mp4 '*) echo video > "$5";;
 'storage cp --quiet '*'/estado/'*'.pose '*) echo 08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d > "$5";;
 'storage cp --quiet '*'estado/inicio') touch "$HOME/go";;
-'storage cat '*'/logs/tpu.parcial.log') printf '[H17/XLA] lote=4\n[H17/XLA] lote=5\n[H17/CPU] lote=5\n[progreso] 40/1800\n';;
+'storage cat '*'/logs/l4.parcial.log') echo '[progreso] 40/1800';;
 'storage cp --quiet '*'--if-generation-match=0 '*)
   rm -f "$HOME/go"
   cp "$5" "$HOME/plan";;
 'storage cp --quiet '*'/prueba.json '*'/original.json') cp "$HOME/plan" "$5";;
-'storage cp --quiet gs://'*'/input/yolo_pipeline.py '*) cp "$HOME/pose" "$5";;
-'storage cp --quiet '*'/input/yolo_pipeline.py '*)
-  for arg in "$@"; do
-    if [[ $arg == */input/yolo_pipeline.py ]]; then cp "$arg" "$HOME/pose"; fi
-  done;;
-'storage cp --quiet gs://'*'/zonas '*'/zonas') echo "us-central1-b,us-west1-a" > "$5";;
+'storage cp --quiet gs://'*'/zonas '*'/zonas') echo ",us-west1-a" > "$5";;
 'storage ls '*'/intentos/*/reserva') echo gs://test/intentos/1/reserva;;
 'storage ls '*'/fases/*')
   echo gs://test/fases/plan
-  if [[ -e $HOME/finished-l4 ]]; then echo gs://test/fases/l4_byte.fin; fi;;
+  if [[ -e $HOME/finished-l4 ]]; then echo gs://test/fases/l4_base.fin; fi;;
 'storage ls '*'/estado/*')
-  printf 'gs://test/estado/%s.listo\n' tpu l4
+  printf 'gs://test/estado/%s.listo\n' l4
   if [[ -e $HOME/go ]]; then
     if [[ $* == */intentos/1/* ]]; then
       case "$SCENARIO" in
-        shutdown|resume) touch "$HOME/finished-l4"; echo gs://test/estado/tpu.apagado;;
-        worker) echo gs://test/estado/tpu.error;;
+        resume) touch "$HOME/missing";;
+        worker) echo gs://test/estado/l4.error;;
         lost_l4) touch "$HOME/missing";;
-        *) printf 'gs://test/estado/%s.ok\n' l4 tpu;;
+        *) printf 'gs://test/estado/%s.ok\n' l4;;
       esac
     else
-      printf 'gs://test/estado/%s.ok\n' l4 tpu
+      printf 'gs://test/estado/%s.ok\n' l4
     fi
   fi;;
-'compute tpus tpu-vm describe'*) echo READY;;
 'compute instances list'*)
   if [[ $* == *value\(status\)* && ( ! -e $HOME/missing || $* == *-a2-l4* ) ]]; then echo RUNNING; fi;;
-'compute tpus tpu-vm create '*)
-  z=${6#--zone=}
+'compute instances create '*)
   metadata="$*"
   metadata=${metadata#*--metadata-from-file=startup-script=}
-  worker=${metadata%%,*}
-  grep -q "^TZONE=$z$" "$worker"
-  grep -q "^ATT=intentos/" "$worker"
-  grep '^H17_XLA_SHA256=' "$worker" > "$HOME/pose.digest" || true
-  if [[ $SCENARIO == *capacity && $z == us-central1-b ]]; then
-    echo "RESOURCE_EXHAUSTED: There is no more capacity in the zone" >&2; exit 1
-  fi;;
-'compute instances create '*)
-  if [[ $SCENARIO == capacity && $* == *--zone=us-west1-a* ]]; then
+  cp "${metadata%% *}" "$HOME/start.sh"
+  if [[ $SCENARIO == *capacity && $* == *--zone=us-west1-a* ]]; then
     echo "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS" >&2; exit 1
   fi
   if [[ $SCENARIO == denied ]]; then echo PERMISSION_DENIED >&2; exit 1; fi;;
@@ -129,7 +101,7 @@ def launcher(tmp_path, scenario):
     repo = tmp_path / "repo"
     dst = repo / "scripts/gcp/h17"
     shutil.copytree(H17, dst)
-    for rel in ("cloudbuild.yaml", "scripts/gcp/Dockerfile.tpu", "scripts/gcp/Dockerfile.deepocsort",
+    for rel in ("cloudbuild.yaml", "scripts/gcp/Dockerfile.deepocsort",
                 "scripts/gcp/startup_clara.sh"):
         shutil.copyfile(ROOT / rel, repo / rel)
     (repo / "src").mkdir()
@@ -165,14 +137,13 @@ esac
     env = dict(os.environ, HOME=str(tmp_path), SCENARIO=scenario,
                PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], H17_INTENTOS="2",
                H17_TPU_ZONES="us-central1-b,us-east1-d", H17_L4_ZONES="us-west1-a,us-east1-c")
-    env.pop("CLARA_REFERENCIA", None)
+    for key in ("CLARA_REFERENCIA", "H17_IMAGENES", "H17_PRECARGA", "RECONSTRUIR"):
+        env.pop(key, None)
     return launch, env
 
 
-@pytest.mark.parametrize("scenario", ["parallel", "hot", "hot_capacity", "capacity", "shutdown", "lost_l4", "worker", "denied", "resume", "solo"])
+@pytest.mark.parametrize("scenario", ["hot", "hot_capacity", "capacity", "lost_l4", "worker", "denied", "resume", "solo"])
 def test_h17_attempts(tmp_path, scenario):
-    import json
-
     script, env = launcher(tmp_path, scenario)
     if scenario == "resume":
         env["H17_INTENTOS"] = "1"
@@ -188,29 +159,50 @@ def test_h17_attempts(tmp_path, scenario):
     calls = (tmp_path / "calls").read_text()
     assert bool(result.returncode) == (scenario in ("denied", "worker")), result.stdout
     creates = [line for line in calls.splitlines() if " create " in line and "disks create" not in line]
-    if scenario.startswith("hot"):
-        assert "--data-disk=source=projects/" in calls and "--create-disk=image=clara-h17-l4-" in calls
-        assert calls.count("disks create") == calls.count("disks delete") == (2 if scenario == "hot_capacity" else 1)
-        assert "--type=hyperdisk-balanced" in calls
-    else:
-        assert "--data-disk" not in calls and "--create-disk" not in calls
-    assert all("--spot " in c or "--provisioning-model=SPOT" in c for c in creates)
+    assert "compute tpus" not in calls and "disks create" not in calls and "tpu.image" not in calls
+    assert ("--create-disk=image=clara-h17-l4-" in calls) == scenario.startswith("hot")
+    assert "--data-disk" not in calls
+    assert all("--provisioning-model=SPOT" in c and "--machine-type=g2-standard-8" in c for c in creates)
     assert calls.count("preproc/smoke_20261010_clara.mp4") == 1
-    if scenario == "solo":
-        assert len(creates) == 1 and "compute tpus" not in calls
-    elif scenario == "hot_capacity":
-        assert len(creates) == 3 and "-tpu --zone=us-east1-d" in calls
-    elif scenario == "capacity":
-        assert len(creates) == 4
-        assert any("-tpu --zone=us-east1-d" in line for line in creates)
-        assert any("-l4 --zone=us-east1-c" in line for line in creates)
-    elif scenario in ("shutdown", "resume"):
-        assert len(creates) == 3 and "-a2-tpu" in creates[2] and "us-east1-d" in creates[2]
-        assert calls.index("instances delete") < calls.index(creates[2])
-    elif scenario == "lost_l4":
-        assert len(creates) == 4 and any("-a2-l4 --zone=us-east1-c" in line for line in creates)
+    plan = json.loads((tmp_path / "plan").read_text())
+    assert plan["solo_l4"] == 1 and plan["tpu"] == "" and plan["deep"] == 0
+    assert plan["comparar_l4"] == int(scenario == "solo")
+    worker = (tmp_path / "start.sh").read_text()
+    assert f'COMPARAR={plan["comparar_l4"]}\n' in worker
+    assert "CLARA_ACCELERATOR=nvidia" in worker and "--accelerator cuda" in worker
+    assert all(x not in worker for x in ("render_manifest", "--accelerator tpu", "PJRT_DEVICE", "hybrid_coordinator"))
+    if scenario.endswith("capacity"):
+        assert len(creates) == 2 and "-l4 --zone=us-east1-c" in creates[1]
+    elif scenario in ("lost_l4", "resume"):
+        assert len(creates) == 2 and "-a2-l4 --zone=us-east1-c" in creates[1]
+        assert calls.index("instances delete") < calls.index(creates[1])
     else:
-        assert len(creates) == 2
+        assert len(creates) == 1
+
+
+@pytest.mark.parametrize("args", [[], ["--comprobar"], ["--comprobar-l4"], ["--con-deep"], ["--precargar", "--con-deep"]])
+def test_l4_preflight_and_disabled_modes(tmp_path, args):
+    script, env = launcher(tmp_path, "hot")
+    result = subprocess.run(["bash", str(script), *args], env=env, timeout=12, text=True, capture_output=True)
+    disabled = "--con-deep" in args
+    assert bool(result.returncode) == disabled, result.stderr
+    calls = (tmp_path / "calls").read_text() if not disabled else ""
+    assert " create " not in calls and "builds submit" not in calls and "tpu" not in calls
+    assert not disabled or not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("patch", [dict(solo_l4=0), dict(deep=1), dict(tpu="image"), dict(xla_module_sha256="abc")])
+def test_no_hybrid_recovery(tmp_path, patch):
+    script, env = launcher(tmp_path, "hot")
+    job = "hyb-261228021307-779c1cc6"
+    plan = dict(job=job, git_base="1"*40, recovery=1, variante="h17_e2e", solo_l4=1, deep=0, tpu="",
+                clip_sha256="3"*64, cal_sha256="1"*64, ensayo="3"*24, l4="registry")
+    plan.update(patch)
+    (tmp_path / "plan").write_text(json.dumps(plan))
+    r = subprocess.run(["bash", str(script), "--reanudar", job], env=env, capture_output=True, text=True)
+    assert r.returncode and "Sólo se reanudan pruebas NVIDIA L4" in r.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == 2 and all(c.startswith(("config get-value", "storage cp --quiet gs://")) for c in calls)
 
 
 def test_image_prepare_without_accelerators(tmp_path):
@@ -219,47 +211,12 @@ def test_image_prepare_without_accelerators(tmp_path):
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     calls = (tmp_path / "calls").read_text()
-    assert calls.count("builds submit --no-source") == 2
-    assert calls.count("images create clara-h17-") == 2
-    assert calls.count("storage rm --quiet") == 2
+    assert calls.count("builds submit --no-source") == 1
+    assert calls.count("images create clara-h17-l4-") == 1
+    assert calls.count("storage rm --quiet") == 1
     assert "compute instances create" not in calls and "tpu-vm create" not in calls
     assert "clip.mp4" not in calls and "preproc/" not in calls
     assert not (tmp_path / "pose").exists()
-
-
-def test_pose_plan_pins_module_across_spot_attempts(tmp_path):
-    import json
-
-    launch, env = launcher(tmp_path, "hot")
-    module = tmp_path / "repo/src/yolo_pipeline.py"
-    module.write_bytes(b"# verified TPU module\n")
-
-    def run(*args):
-        (tmp_path / "calls").write_text("")
-        return subprocess.run(["bash", str(launch), *args], env=env, timeout=20,
-                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-    result = run("--ejecutar")
-    assert result.returncode == 0, result.stdout
-    plan = json.loads((tmp_path / "plan").read_text())
-    sha = hashlib.sha256(module.read_bytes()).hexdigest()
-    assert plan["xla_module_sha256"] == sha
-    assert "[H17/XLA] lote=5" in result.stdout and "[H17/XLA] lote=4" not in result.stdout
-    assert "[H17/CPU] lote=5" in result.stdout and "[progreso] 40/1800" in result.stdout
-    assert (tmp_path / "pose.digest").read_text().strip() == f"H17_XLA_SHA256={sha}"
-    assert (tmp_path / "pose").read_bytes() == module.read_bytes()
-    (tmp_path / "pose").write_bytes(b"bad object")
-    assert "difiere del plan" in run("--reanudar", plan["job"]).stdout
-    assert " create " not in (tmp_path / "calls").read_text()
-    module.write_bytes(b"# other revision\n")
-    assert "Cambió el módulo" in run("--reanudar", plan["job"]).stdout
-    assert " create " not in (tmp_path / "calls").read_text()
-    # Los planes anteriores al parche usan exclusivamente el código de su imagen.
-    del plan["xla_module_sha256"]
-    (tmp_path / "plan").write_text(json.dumps(plan))
-    result = run("--reanudar", plan["job"])
-    assert result.returncode == 0, result.stdout
-    assert not (tmp_path / "pose.digest").read_text()
 
 
 @pytest.mark.parametrize("deep", ("0", "1"))
@@ -274,11 +231,8 @@ def test_images_per_role(tmp_path, deep):
     subprocess.run([sys.executable, str(launch.with_name("preparar.py")), str(ctx), str(tmp_path)],
                    env=env, check=True)
     subprocess.run(["bash", "-n", str(tmp_path / "worker.sh")], check=True)
-    cpu = (d / "Dockerfile.tpu").read_text()
+    assert not (d / "Dockerfile.tpu").exists()
     gpu = (d / "Dockerfile.deepocsort").read_text()
-    assert "torch_xla[tpu]" in cpu and "google-cloud-storage" in cpu
-    assert "transformers>=" not in cpu and "panns-inference" not in cpu
-    assert ("yolo26x-cls.pt" in cpu) == (deep == "1")
     assert "yolo26x-cls.pt" not in gpu and "COPY --from=dependencias" in gpu
     assert "FROM nvidia/cuda:" in gpu and "check_gpu_stack.py" in gpu
     assert "clara@${_BASE_TAG}" in (ctx / "cloudbuild.yaml").read_text()
@@ -510,8 +464,6 @@ def test_preload_verifies_archived_config_without_credentials(tmp_path, monkeypa
 
 def test_launcher_update_reuses_only_compatible_images(tmp_path):
     """Real Git history, simulated GCP and a legacy H17 cache key."""
-    import json
-
     launch, env = launcher(tmp_path, "hot")
     (tmp_path / "git").unlink()
     repo = tmp_path / "repo"
@@ -560,11 +512,10 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     launch.write_text(launch.read_text() + "\n# launcher only\n")
     (launch.parent / "arranque.py").write_text("# host update\n")
     (launch.parent / "estado.sh").write_text("# host diagnostics\n")
-    # Simular la imagen anterior, pero comprobar el blob real del parche.
-    compatibility = launch.parent / "imagenes.sh"
-    compatibility.write_text(compatibility.read_text().replace(
-        "713d5897cb2d3411dd935148ef59e099cc564fe6", git("rev-parse", "HEAD:src/yolo_pipeline.py")))
-    shutil.copyfile(ROOT / "src/yolo_pipeline.py", module)
+    # La revisión intermedia cambió la pose. La reversa restaura exactamente los bytes de la imagen.
+    module.write_bytes(b"# temporary XLA change\n")
+    commit()
+    module.write_bytes(b"# legacy pose\n")
     current = commit()
     result = run("--ejecutar")
     assert result.returncode == 0, result.stdout
@@ -573,7 +524,7 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     env["H17_IMAGENES"] = original[:9]
     result = run("--comprobar")
     assert result.returncode == 0 and "usará la precarga" in result.stdout, result.stdout
-    env["MISSING_TAG"] = "-tpu"
+    env["MISSING_TAG"] = "-l4"
     assert run("--ejecutar").returncode != 0
     env.update(MISSING_TAG="absent", SCENARIO="cold")
     assert "Falta la precarga" in run("--ejecutar").stdout
@@ -589,7 +540,7 @@ def test_launcher_update_reuses_only_compatible_images(tmp_path):
     env["H17_IMAGENES"] = original
     assert "difiere" in run("--ejecutar").stdout
     env.pop("H17_IMAGENES")
-    shutil.copyfile(ROOT / "src/yolo_pipeline.py", module)
+    module.write_bytes(b"# legacy pose\n")
     (repo / "src/clara.py").write_text("# inference change")
     commit()
     assert "cambió" in run("--reanudar", plan["job"]).stdout
@@ -658,9 +609,9 @@ esac
     calls = (tmp_path / "calls").read_text()
     assert all(c.startswith(("builds describe ", "logging read ", "compute images ", "storage ls ",
                              "storage cat ", "storage rm ")) for c in calls.splitlines())
-    assert (result.returncode == 0) == (readonly or scenario in ("wait", "tpu", "ready")), result.stdout
-    assert ("compute images create " in calls) == (scenario in ("wait", "tpu", "failed_import"))
-    assert ("storage rm " in calls) == (scenario in ("wait", "tpu"))
+    assert (result.returncode == 0) == (readonly or scenario in ("wait", "ready")), result.stdout
+    assert ("compute images create " in calls) == (scenario in ("wait", "failed_import"))
+    assert ("storage rm " in calls) == (scenario == "wait")
     if scenario == "wait":
         assert "WORKING" in result.stdout and calls.count("builds describe ") == 2
     if scenario == "status":

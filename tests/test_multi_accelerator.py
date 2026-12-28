@@ -620,19 +620,8 @@ def test_tpu_deepocsort_persistent_xla_cache_and_gcp_scripts(tmp_path, monkeypat
     from ultralytics.trackers import deep_oc_sort
 
     dockerfile_tpu = (ROOT / "scripts" / "gcp" / "Dockerfile.tpu").read_text(encoding="utf-8")
-    launch_tpu = (ROOT / "scripts" / "gcp" / "launch_match_tpu.sh").read_text(encoding="utf-8")
-    launch_hybrid = (ROOT / "scripts" / "gcp" / "launch_match_hybrid.sh").read_text(encoding="utf-8")
-    launch_nvidia = (ROOT / "scripts" / "gcp" / "launch_match.sh").read_text(encoding="utf-8")
-
-    # Zero `--accelerator auto` anywhere in launchers or Dockerfile.tpu
-    assert "--accelerator auto" not in launch_tpu
-    assert "--accelerator auto" not in launch_hybrid
-    assert "--accelerator tpu" in launch_tpu
-    assert "--accelerator tpu" in launch_hybrid
     assert "CLARA_ACCELERATOR=tpu" in dockerfile_tpu
-    assert "CLARA_ACCELERATOR=nvidia" in launch_hybrid
-    assert "hybrid_coordinator.py nvidia-worker" in launch_hybrid
-    assert "g2-standard-8" in launch_nvidia  # Solo-NVIDIA launcher preserved 100%
+    assert "g2-standard-8" in (ROOT / "scripts/gcp/launch_match.sh").read_text()
 
     # Persistent XLA cache idempotency
     monkeypatch.setattr(accelerator, "_initialized_xla_cache_dir", None)

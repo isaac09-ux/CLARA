@@ -14,7 +14,7 @@ for folder in (ROOT, ROOT / "src"):
 from scripts.gcp.h17 import comprobar, evaluar  # noqa: E402
 
 
-def test_ordered_pose_and_cpu_association():
+def test_ordered_pose_and_ball():
     comprobar.main(ROOT)
 
 
@@ -113,13 +113,13 @@ gcloud() {
         echo '[{"textPayload":"Build failed"},{"textPayload":"Traceback\noriginal error"}]'
     fi
 }
-h17_submit_build tpu context
+h17_submit_build l4 context
 echo "proceed"
 """, "test", str(tmp_path), str(ROOT / "scripts/gcp/h17/cloud_build.sh"), scenario],
         capture_output=True, text=True)
     assert result.returncode == expected
     assert ("proceed" in result.stdout) == (expected == 0)
-    logs = (tmp_path / "build-tpu.log").read_text()
+    logs = (tmp_path / "build-l4.log").read_text()
     if scenario in ("docker", "denied"):
         assert 'resource.labels.build_id="12345678-90ab-cdef-0000-123456789abc"' in logs
         assert "--project=test" in logs
@@ -129,14 +129,9 @@ echo "proceed"
         assert "Traceback\noriginal error\nBuild failed" in logs
 
 
-def test_tpu_dockerfile_provides_shared_libpython_and_prepares_cleanly(tmp_path):
+def test_l4_prepares_without_tpu_files(tmp_path):
     import shutil
     import subprocess
-
-    dockerfile = (ROOT / "scripts/gcp/Dockerfile.tpu").read_text(encoding="utf-8")
-    assert "libpython3.12t64" in dockerfile
-    assert "libgl1" in dockerfile
-    assert "PJRT_DEVICE=CPU" in dockerfile
 
     ctx = tmp_path / "ctx"
     dest = tmp_path / "dest"
@@ -144,7 +139,6 @@ def test_tpu_dockerfile_provides_shared_libpython_and_prepares_cleanly(tmp_path)
     (ctx / "scripts/gcp").mkdir(parents=True)
     for rel in (
         "cloudbuild.yaml",
-        "scripts/gcp/Dockerfile.tpu",
         "scripts/gcp/Dockerfile.deepocsort",
         "scripts/gcp/startup_clara.sh",
     ):
@@ -154,8 +148,54 @@ def test_tpu_dockerfile_provides_shared_libpython_and_prepares_cleanly(tmp_path)
         [sys.executable, str(ROOT / "scripts/gcp/h17/preparar.py"), str(ctx), str(dest)],
         check=True,
     )
-    prepared = (ctx / "scripts/gcp/Dockerfile.tpu").read_text(encoding="utf-8")
-    assert "libpython3.12t64" in prepared
-    assert prepared.count("libgl1") == 1
+    prepared = (ctx / "scripts/gcp/Dockerfile.deepocsort").read_text(encoding="utf-8")
+    assert "check_gpu_stack.py" in prepared and "torch_xla" not in prepared
     assert "ultralytics==8.4.254" in prepared
     assert (dest / "worker.sh").is_file()
+
+
+@pytest.mark.parametrize("compare", [0, 1, None])
+def test_l4_report_and_historical_comparison(tmp_path, monkeypatch, compare):
+    import json
+
+    monkeypatch.delenv("CLARA_REFERENCIA", raising=False)
+
+    def save(path, **data):
+        path.write_text(json.dumps(data))
+
+    plan = dict(variante="h17_e2e", solo_l4=1, deep=0, git_base="rev", clip_sha256="clip", cal_sha256="cal")
+    if compare is not None:
+        plan["comparar_l4"] = compare
+    save(tmp_path / "prueba.json", **plan)
+    save(tmp_path / "preparacion.json", previos_s=5, imagenes_s=0, hosts_s=1)
+    names = ["l4_base"] if compare == 0 else ["l4_base", "l4_byte"]
+    for name in names:
+        folder = tmp_path / name
+        folder.mkdir()
+        base = name == "l4_base"
+        save(folder / "progress.json", phase="done", frame=1800, total=1800, player_tracker="bytetrack",
+             accelerator="cuda", precision="fp16", yolo_trt=True, vballnet_providers=["CUDAExecutionProvider"],
+             vballnet_pred_step=1, vballnet_cache_hit=False, vballnet_executed_forwards=1792,
+             vballnet_raw_sha256="ball", fps_bucle=25, fps_efectivo=21, bench_loop_s=72,
+             bench_warm_s=1, bench_ocr_s=2, bench_prefetch=not base, annotation_s=3)
+        pose = dict(checkpoint_sha256="08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d")
+        save(folder / "scouting_data.json", identify=True, id_max_workers=12 if base else 16, fps=60, stride=1,
+             id_model="gemini-helium", run=dict(source_video_sha256="clip", clara_commit="rev",
+             calibracion=dict(artefacto_sha256="cal"), inference_resolution=1280, modelos=dict(deteccion=pose)),
+             vballnet=dict(model_sha256=evaluar.MODEL_SHA, input_stride=1, threshold=.5, raw_sha256="ball"))
+        save(folder / "video.json", nb_read_packets=1800, codec_name="h264", width=1920, height=1080)
+        save(folder / "raw_tracks.json")
+        (folder / "wall_s.txt").write_text("90" if base else "88")
+
+    evaluar.report(tmp_path)
+    summary = evaluar.read(tmp_path / "resumen.json")
+    assert list(summary["resultados"]) == names
+    assert summary["resultados"]["l4_base"]["fps_efectivos"] == 20
+    assert summary["resultados"]["l4_base"]["fps_bucle"] == 25
+    assert summary["candidato"] == (None if compare == 0 else "l4_byte")
+    assert summary["delta_s"] == (None if compare == 0 else 2)
+
+    save(tmp_path / "preparacion.json", previos_s=1, imagenes_s=0, hosts_s=1, intento=2)
+    evaluar.report(tmp_path)
+    summary = evaluar.read(tmp_path / "resumen.json")
+    assert not summary["benchmark_eligible"] and summary["delta_s"] is None

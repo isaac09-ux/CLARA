@@ -1,95 +1,82 @@
-"""Test the H17 shutdown path without network, credentials or accelerators."""
+"""Retirada de TPU y confirmación de bajas Spot sin tocar la nube."""
 from pathlib import Path
 import subprocess
 
 import pytest
 
 
-H17 = Path(__file__).resolve().parents[1] / "scripts/gcp/h17"
+GCP = Path(__file__).resolve().parents[1] / "scripts/gcp"
 
 
-@pytest.mark.parametrize("action,scenario,rc,owned", [
-    ("comprobar", "ready", 0, 1),
-    ("comprobar", "gone", 1, 0),
-    ("comprobar", "deleting", 1, 1),
-    ("comprobar", "preempted", 1, 1),
-    ("comprobar", "denied", 0, 1),
-    ("comprobar", "unavailable", 0, 1),
-    ("comprobar", "list_failed", 0, 1),
-    ("comprobar", "present", 0, 1),
-    ("liberar", "gone", 0, 0),
-    ("liberar", "deleted", 0, 0),
-    ("liberar", "present", 1, 1),
-    ("liberar", "denied", 1, 1),
-    ("liberar", "list_failed", 1, 1),
-])
-def test_tpu_lifecycle(tmp_path, action, scenario, rc, owned):
+@pytest.mark.parametrize("script", ["launch_match_tpu.sh", "launch_match_hybrid.sh"])
+def test_disabled_before_any_gcloud(script, tmp_path):
+    result = subprocess.run(["bash", str(GCP / script), "smoke", "video.mp4"],
+                            env={"PATH": str(tmp_path), "BUCKET": "fake"}, text=True,
+                            capture_output=True, executable="/bin/bash")
+    assert result.returncode == 2 and "NVIDIA" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["deleted", "gone", "denied", "present", "list_failed"])
+def test_l4_release_requires_confirmed_absence(tmp_path, case):
     result = subprocess.run(["bash", "-c", r"""
 set -euo pipefail
 source "$1"
 TMP=$2
-action=$3
-scenario=$4
-TPU=1
-PROJECT=test
-TZONE=us-east1-d
-JOB=hyb-261227063155-adfb5673
+scenario=$3
+PROJECT=test GZONE=us-west1-a JOB=job L4=1
 gcloud() {
-    [[ $* == "compute tpus tpu-vm "* && $* == *"--project=test --zone=us-east1-d"* ]] || exit 20
-    if [[ $4 == list ]]; then
-        [[ $scenario != list_failed ]] || return 9
-        echo "$JOB-tpu-other"
-        if [[ $scenario == present ]]; then echo "projects/test/locations/us-east1-d/nodes/$JOB-tpu"; fi
+    [[ $* == "compute instances "* && $* == *"--project=test"* ]] || exit 10
+    if [[ $3 == list ]]; then
+        [[ $* == *"--zones=us-west1-a --filter=name=job-l4"* ]] || exit 11
+        [[ $scenario != list_failed && $scenario != denied ]] || return 1
+        if [[ $scenario == present ]]; then echo job-l4; fi
         return 0
     fi
-    [[ $5 == "$JOB-tpu" ]] || exit 21
-    case "$scenario" in
-        ready|preempted|deleting) echo "${scenario^^}"; return 0 ;;
-        deleted) [[ $4 == delete ]] || exit 22; return 0 ;;
-        denied) echo 'PERMISSION_DENIED: not allowed' >&2 ;;
-        unavailable) echo 'UNAVAILABLE: retry later' >&2 ;;
-        *) echo "NOT_FOUND: Resource '$JOB-tpu' was not found" >&2 ;;
-    esac
+    [[ $3 == delete && $4 == job-l4 && $* == *"--zone=us-west1-a"* ]] || exit 12
+    if [[ $scenario == deleted ]]; then return 0; fi
+    echo "failed" >&2
     return 1
 }
 rc=0
-"h17_${action}_tpu" || rc=$?
-echo "$rc $TPU"
-""", "test", str(H17 / "supervisar.sh"), str(tmp_path), action, scenario],
-        check=True, capture_output=True, text=True)
-    assert result.stdout.strip() == f"{rc} {owned}"
-    if scenario == "denied":
-        assert "PERMISSION_DENIED" in result.stderr
-    if action == "comprobar" and scenario == "gone":
-        assert "falta tpu.ok" in result.stderr
+h17_liberar_l4 || rc=$?
+echo "$rc $L4"
+""", "test", str(GCP / "h17/supervisar.sh"), str(tmp_path), case], check=True, text=True, capture_output=True)
+    assert result.stdout.strip() == ("0 0" if case in ("deleted", "gone") else "1 1")
 
 
-@pytest.mark.parametrize("value,expected", [
-    ("TRUE", "TRUE"), ("FALSE", "FALSE"), ("offline", "UNKNOWN"), ("<html>", "UNKNOWN"),
+@pytest.mark.parametrize("compare,done,expected", [
+    (0, "", ["l4_base"]),
+    (1, "", ["l4_base", "l4_byte"]),
+    (1, "l4_base.fin", ["l4_byte"]),
+    (0, "l4_base.fin", []),
 ])
-def test_shutdown_records_only_unfinished_tpu(tmp_path, value, expected):
-    # Isolate absolute paths and replace every external service with a function.
-    script = (H17 / "apagado.sh").read_text().replace("/mnt/scratch", str(tmp_path))
-    script = script.replace("/var/log", str(tmp_path))
-    (tmp_path / "test-tpu.log").write_text("x" * 100000 + "last line")
+def test_worker_phase_selection(tmp_path, compare, done, expected):
+    # Ejecutar el tramo de inferencia del worker, sustituyendo sólo los servicios externos.
+    worker = (GCP / "h17/worker.sh").read_text()
     script = r"""
-JOB=test PROJECT=demo ROOT=gs://fake/job
-curl() { [[ $VALUE != offline ]] || return 1; echo "$VALUE"; }
-timeout() {
-    [[ ${!#} == gs://fake/job/estado/tpu.apagado ]] || exit 9
-    cat
+set -euo pipefail
+S=$1 COMPARAR=$2 DONE=$3
+ROOT=gs://test ATT=intentos/1 ROLE=l4 MODEL=test.onnx PROJECT=test LOG="$S/log"
+log() { :; }
+complete() { [[ " $DONE " == *" $1.fin "* ]]; }
+signal_job() { echo "$1"; }
+upload() { :; }
+check_video() { :; }
+run_py() {
+    [[ $* == *"--accelerator cuda --yolo-half --yolo-trt"* ]]
+    [[ $* == *"--player-tracker bytetrack --ball-detector vballnet"* ]]
+    [[ $* == *"--vballnet-stride 1 --vballnet-pred-step 1"* ]]
+    [[ $* == *"--id-max-workers $workers"* ]]
+    [[ $CLARA_CHECKPOINT_URI == "$ROOT/checkpoints/$name" ]]
+    if [[ $name == l4_base ]]; then
+        [[ $workers == 12 && $CLARA_NVENC_PREFETCH == 0 ]]
+    else
+        [[ $workers == 16 && $CLARA_NVENC_PREFETCH == 1 ]]
+    fi
+    echo "[TRT] Cache HIT:" >> "$LOG"
+    for item in progress.json scouting_data.json raw_tracks.json; do echo '{}' > "$dir/$item"; done
 }
-VALUE=$1
-""" + script
-    for marker in (None, "tpu.ok", "tpu.error"):
-        if marker:
-            (tmp_path / marker).touch()
-        result = subprocess.run(["bash", "-c", script, "test", value],
-                                check=True, capture_output=True, text=True)
-        if marker:
-            assert not result.stdout
-            (tmp_path / marker).unlink()
-        else:
-            header, log = result.stdout.split("\n", 1)
-            assert header.endswith("preempted=" + expected)
-            assert len(log) == 65536 and log.endswith("last line")
+""" + next(line for line in worker.splitlines() if line.startswith("ball=(")) + "\n" + worker[worker.index("trial() {"):]
+    result = subprocess.run(["bash", "-c", script, "test", str(tmp_path), str(compare), done],
+                            check=True, text=True, capture_output=True)
+    assert result.stdout.splitlines() == [f"{name}.fin" for name in expected]

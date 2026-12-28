@@ -5,43 +5,23 @@ h17_compatible() {
   [[ $rev =~ ^[0-9a-f]{40}$ ]] || return 1
   [[ $rev != "$LANZADOR" ]] || return 0
   git -C "$REPO" merge-base --is-ancestor "$rev" "$LANZADOR" || return 1
-  # La única excepción dentro de src es esta pareja exacta de blobs.
-  # La TPU monta el módulo verificado. La L4 conserva su código de imagen.
-  local -a pose=()
-  if [[ $(git -C "$REPO" rev-parse "$rev:src/yolo_pipeline.py") == 713d5897cb2d3411dd935148ef59e099cc564fe6 &&
-        $(git -C "$REPO" rev-parse "$LANZADOR:src/yolo_pipeline.py") == b32902c90d6e04cd3e34c6ddaa9dc83ba5017d80 ]]; then
-    pose=(':(exclude)src/yolo_pipeline.py')
+  # Sólo la transición exacta a la receta L4 sin preparación de TPU.
+  # Nunca aceptar un cambio arbitrario de receta ni de fuentes del contenedor.
+  local -a recipe=()
+  if [[ $(git -C "$REPO" rev-parse "$rev:scripts/gcp/h17/preparar.py") == ba58fc6216bdd9522b411f87735325d9bd8e6295 &&
+        $(git -C "$REPO" rev-parse "$LANZADOR:scripts/gcp/h17/preparar.py") == 5794809351fd311e8be59fe5eb247cbba6ce4b39 ]]; then
+    recipe=(':(exclude)scripts/gcp/h17/preparar.py')
   fi
   git -C "$REPO" diff --quiet "$rev" "$LANZADOR" -- src scripts \
     lucia_pipeline.py video_preprocessor.py match_report.py cloudbuild.yaml .dockerignore \
     ':(exclude)scripts/gcp/h17/arranque.py' ':(exclude)scripts/gcp/h17/lanzar.sh' \
     ':(exclude)scripts/gcp/h17/imagenes.sh' ':(exclude)scripts/gcp/h17/README.md' \
-    ':(exclude)scripts/gcp/h17/estado.sh' ':(exclude)scripts/gcp/h17/worker.sh' "${pose[@]}"
-}
-
-# El digest llega al host por el script de arranque, separado del objeto en GCS.
-h17_pose() {
-  XLA_SHA=""
-  if (( SOLO )) || [[ $MODE == --precargar ]]; then return 0; fi
-  local module="$CTX/src/yolo_pipeline.py" expected
-  XLA_SHA=$(sha256sum "$module" | cut -d' ' -f1)
-  if [[ $MODE == --reanudar ]]; then
-    expected=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("xla_module_sha256",""))' "$TMP/original.json")
-    if [[ -z $expected ]]; then
-      XLA_SHA=""
-      echo "Ensayo anterior. Se conserva la pose original de la imagen."
-      return 0
-    fi
-    [[ $XLA_SHA == "$expected" ]] || die "Cambió el módulo de pose XLA del ensayo"
-    gcloud storage cp --quiet "$ROOT/input/yolo_pipeline.py" "$TMP/pose.original"
-    cmp -s "$module" "$TMP/pose.original" || die "El módulo de pose en GCS difiere del plan"
-  else
-    cp "$module" "$TMP/input/yolo_pipeline.py"
-  fi
-  echo "Pose estática H17/XLA · $XLA_SHA"
-  printf 'H17_XLA_SHA256=%q\n' "$XLA_SHA" > "$TMP/pose.worker"
-  cat "$TMP/worker.sh" >> "$TMP/pose.worker"
-  mv "$TMP/pose.worker" "$TMP/worker.sh"
+    ':(exclude)scripts/gcp/h17/estado.sh' ':(exclude)scripts/gcp/h17/worker.sh' \
+    ':(exclude)scripts/gcp/h17/regiones.sh' ':(exclude)scripts/gcp/h17/precarga.sh' \
+    ':(exclude)scripts/gcp/h17/apagado.sh' ':(exclude)scripts/gcp/h17/supervisar.sh' \
+    ':(exclude)scripts/gcp/h17/comprobar.py' ':(exclude)scripts/gcp/h17/evaluar.py' \
+    ':(exclude)scripts/gcp/h17/reanudar.py' ':(exclude)scripts/gcp/TPU.md' \
+    ':(exclude)scripts/gcp/launch_match_tpu.sh' ':(exclude)scripts/gcp/launch_match_hybrid.sh' "${recipe[@]}"
 }
 
 h17_huella() {
@@ -61,9 +41,8 @@ h17_huella() {
 }
 
 h17_tag() {
-  local suffix=$2
-  if [[ $2 == tpu && $DEEP == 1 ]]; then suffix=tpu-deep; fi
-  printf 'prueba-h17-%s-%s' "$1" "$suffix"
+  [[ $2 == l4 ]] || return 1
+  printf 'prueba-h17-%s-%s' "$1" "l4"
 }
 
 h17_buscar() {
@@ -80,9 +59,8 @@ h17_buscar() {
 }
 
 h17_seleccionar() {
-  local rev fingerprint role found
-  local -a roles=(l4) candidatos=("$LANZADOR")
-  if (( !SOLO )); then roles+=(tpu); fi
+  local rev fingerprint
+  local -a candidatos=("$LANZADOR")
   SHA=$LANZADOR
   FINGERPRINT=$(h17_huella "$LANZADOR")
   if [[ -n ${H17_IMAGENES:-} ]]; then
@@ -98,17 +76,13 @@ h17_seleccionar() {
     # Búsqueda acotada, sin recorrer todo el historial ni mezclar revisiones.
     while read -r rev; do
       [[ $rev != "$LANZADOR" ]] || continue
-      h17_compatible "$rev" || break
+      h17_compatible "$rev" || continue
       candidatos+=("$rev")
     done < <(git -C "$REPO" rev-list --first-parent --max-count=6 "$LANZADOR")
   fi
   for rev in "${candidatos[@]}"; do
     fingerprint=$(h17_huella "$rev")
-    found=1
-    for role in "${roles[@]}"; do
-      if ! h17_buscar "$fingerprint" "$role"; then found=0; break; fi
-    done
-    if (( found )); then
+    if h17_buscar "$fingerprint" l4; then
       SHA=$rev
       FINGERPRINT=$fingerprint
       echo "Reutilizando imágenes de $SHA · $FINGERPRINT"
@@ -116,14 +90,10 @@ h17_seleccionar() {
     fi
   done
   [[ -z ${H17_IMAGENES:-} ]] || die "Faltan imágenes de $rev. No se iniciaron builds ni máquinas."
-  rm -f "$TMP/tpu.image" "$TMP/l4.image"
+  rm -f "$TMP/l4.image"
 }
 
 h17_exigir_precargas() {
-  local role
-  for role in l4 tpu; do
-    if [[ $role == tpu && $SOLO == 1 ]]; then continue; fi
-    h17_cache "$role"
-    [[ -s $TMP/$role.cache ]] || die "Falta la precarga de $role. No se iniciaron builds ni máquinas."
-  done
+  h17_cache l4
+  [[ -s $TMP/l4.cache ]] || die "Falta la precarga de l4. No se iniciaron builds ni máquinas."
 }

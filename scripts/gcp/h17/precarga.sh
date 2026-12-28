@@ -1,6 +1,6 @@
 # Imágenes de datos por digest. Sólo --precargar genera almacenamiento permanente.
 h17_cache() {
-  local role=$1 ref digest name found dir size=16
+  local role=$1 ref digest name found dir size=48
   local file="$TMP/$role.cache"
   : > "$file"
   if [[ ${H17_PRECARGA:-auto} == off && $MODE != --precargar ]]; then return; fi
@@ -14,7 +14,6 @@ h17_cache() {
   fi
   if [[ $found != "$name" && $MODE == --precargar ]]; then
     dir="$BUCKET/h17-temporal/$RUN/$role"
-    if [[ $role == l4 ]]; then size=48; fi
     h17_submit_build "cache-$role" --no-source --config="$DIR/precarga.yaml" \
       --substitutions="_IMAGE=$ref,_DIR=$dir,_SIZE=$size" --timeout=40m
     local rc=0
@@ -30,20 +29,4 @@ h17_cache() {
   else
     echo "$role usará Artifact Registry"
   fi
-}
-
-h17_disco_tpu() {
-  local z=$1 cache=$2
-  echo "$z" > "$TMP/disk.pending"
-  gcloud compute disks create "$JOB-cache" --project="$PROJECT" --zone="$z" \
-    --type=hyperdisk-balanced --image="$cache" --image-project="$PROJECT" --labels="clara-job=$JOB"
-  mv "$TMP/disk.pending" "$TMP/disk.active"
-}
-
-h17_quitar_disco() {
-  local z
-  [[ -f $TMP/disk.active ]] || return 0
-  z=$(cat "$TMP/disk.active") || return 1
-  gcloud compute disks delete "$JOB-cache" --zone="$z" --project="$PROJECT" --quiet || return 1
-  rm -f "$TMP/disk.active"
 }

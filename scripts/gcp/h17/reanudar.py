@@ -7,24 +7,23 @@ import sys
 
 def recover(path, job, sha, registry, tmp):
     plan = json.loads(path.read_text())
+    if (plan.get("solo_l4") != 1 or plan.get("deep") != 0 or plan.get("tpu") != ""
+            or plan.get("xla_module_sha256") or plan.get("comparar_l4", 1) not in (0, 1)):
+        raise ValueError("Sólo se reanudan pruebas NVIDIA L4. Conserva el ID híbrido para --estado.")
     if (plan.get("job") != job or plan.get("git_base") != sha or plan.get("recovery") != 1
-            or plan.get("variante") != "h17_e2e" or plan.get("solo_l4") not in (0, 1)
-            or plan.get("deep") not in (0, 1) or (plan["solo_l4"] and plan["deep"])):
+            or plan.get("variante") != "h17_e2e"):
         raise ValueError("El ID, la versión o el commit no coinciden con el ensayo recuperable")
     for field, pattern in (("clip_sha256", r"[0-9a-f]{64}"), ("cal_sha256", r"[0-9a-f]{64}"),
                            ("ensayo", r"[0-9a-f]{24}")):
         if not re.fullmatch(pattern, plan[field]):
             raise ValueError(f"Huella incorrecta en {field}")
-    for role in ("tpu", "l4"):
-        image = plan[role]
-        if role == "tpu" and plan["solo_l4"]:
-            if image:
-                raise ValueError("No se esperaba TPU")
-        elif not re.fullmatch(re.escape(registry) + r"@sha256:[0-9a-f]{64}", image):
-            raise ValueError(f"Imagen no verificada para {role}")
-        (tmp / f"{role}.image").write_text(image + "\n")
-    (tmp / "modo").write_text(" ".join(str(plan[k]) for k in
-                                      ("solo_l4", "deep", "clip_sha256", "cal_sha256", "ensayo")) + "\n")
+    image = plan["l4"]
+    if not re.fullmatch(re.escape(registry) + r"@sha256:[0-9a-f]{64}", image):
+        raise ValueError("Imagen no verificada para L4")
+    (tmp / "l4.image").write_text(image + "\n")
+    # Los planes L4 originales comparaban siempre dos pasadas.
+    fields = [str(int(plan.get("comparar_l4", 1))), plan["clip_sha256"], plan["cal_sha256"], plan["ensayo"]]
+    (tmp / "modo").write_text(" ".join(fields) + "\n")
 
 
 if __name__ == "__main__":

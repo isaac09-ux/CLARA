@@ -111,7 +111,10 @@ def report(folder):
     solo = bool(run["solo_l4"])
     require(not (solo and run["deep"]), "Deep necesita la TPU")
     names = ("l4_base", "l4_byte") if solo else (ALL_NAMES if run["deep"] else ALL_NAMES[:2])
-    control, candidate = names[:2]
+    if solo and not run.get("comparar_l4", 1):
+        names = ("l4_base",)
+    control = names[0]
+    candidate = names[1] if len(names) > 1 else None
     setup = read(folder / "preparacion.json")
     for role, times in setup.get("arranque", {}).items():
         require(times["imagen"] == run[role], "Digest de arranque distinto para " + role)
@@ -219,10 +222,10 @@ def report(folder):
             summaries[candidate]["pared_proceso_s"] = combined_seconds(
                 float((folder / "start_gpu.txt").read_text()), float((folder / "end_gpu.txt").read_text()),
                 float((folder / candidate / "inicio.txt").read_text()), summaries[candidate]["pared_proceso_s"])
-    else:
+    elif candidate:
         hashes = [hashlib.sha256((folder / n / "raw_tracks.json").read_bytes()).hexdigest() for n in names]
         require(hashes[0] == hashes[1], "Las dos pasadas L4 produjeron tracks distintos")
-    base, test = summaries[control], summaries[candidate]
+    base, test = summaries[control], summaries.get(candidate)
     common = {i for i in results[control] if all(results[n][i][0] != "sin_pareja" for n in names[:2])}
     warnings = []
     if not ref:
@@ -245,7 +248,7 @@ def report(folder):
     else:
         if not solo and parallel["overlap_s"] <= 0:
             warnings.append("Sin solapamiento CPU/TPU medible.")
-        print("Comparación desde el inicio de los procesos hasta la salida con video anotado")
+        print("Tiempo desde el inicio del proceso hasta la salida con video anotado")
         print("Corrida           Bucle FPS    OCR s   Video s    Total s   FPS efectivos")
         for n, s in summaries.items():
             if n == "hibrido_deep":
@@ -257,12 +260,14 @@ def report(folder):
                       f" {s['pared_proceso_s']:10.2f} {s['fps_efectivos']:15.2f}")
             if s["fps_bucle"] < 21:
                 warnings.append(n + " por debajo del mínimo de 21 FPS de bucle.")
-        delta = base["pared_proceso_s"] - test["pared_proceso_s"]
-        if delta <= 0:
-            warnings.append("La variante no redujo el tiempo de proceso.")
-        print(f"Ahorro de {candidate} frente a {control} en 30 s de video {delta:+.2f} s")
-        print(f"Diferencias por fase · bucle {base['bucle_s'] - test['bucle_s']:+.2f} s"
-              f" · OCR {base['ocr_s'] - test['ocr_s']:+.2f} s · video {base['render_s'] - test['render_s']:+.2f} s")
+        delta = None
+        if test:
+            delta = base["pared_proceso_s"] - test["pared_proceso_s"]
+            if delta <= 0:
+                warnings.append("La variante no redujo el tiempo de proceso.")
+            print(f"Ahorro de {candidate} frente a {control} en 30 s de video {delta:+.2f} s")
+            print(f"Diferencias por fase · bucle {base['bucle_s'] - test['bucle_s']:+.2f} s"
+                  f" · OCR {base['ocr_s'] - test['ocr_s']:+.2f} s · video {base['render_s'] - test['render_s']:+.2f} s")
     for n, s in summaries.items():
         if s["sha_balon"] != base["sha_balon"]:
             warnings.append(n + " con detecciones de balón distintas. Revisar antes de adoptar.")
@@ -275,7 +280,7 @@ def report(folder):
         print("Aciertos, errores, abstenciones y posiciones sin pareja en la referencia completa")
         for n in names:
             print(n, counts(results[n], results[n]))
-        if (test["error"] > base["error"] or test["acierto"] < base["acierto"]
+        if test and (test["error"] > base["error"] or test["acierto"] < base["acierto"]
                 or test["sin_pareja"] > base["sin_pareja"] or test["comun"]["error"] > base["comun"]["error"]
                 or test["comun"]["acierto"] < base["comun"]["acierto"]):
             warnings.append("Retroceso de dorsal o cobertura en la muestra.")
@@ -283,7 +288,7 @@ def report(folder):
         s = summaries[n]
         print(f"{n} · {s['peticiones_ocr']} consultas · calentamiento {s['calentamiento_s']:.2f}s"
               f" · espera de balón {s['espera_balon_s'] or 0:.2f}s · bucle {s['umbral_bucle'] or 'recuperado'}")
-    if base["peticiones_ocr"] != test["peticiones_ocr"]:
+    if test and base["peticiones_ocr"] != test["peticiones_ocr"]:
         warnings.append("Distinta carga OCR. No atribuir el cambio a la concurrencia sin repetir.")
     for line in warnings:
         print("AVISO", line)
