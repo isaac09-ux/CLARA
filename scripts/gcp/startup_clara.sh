@@ -135,12 +135,18 @@ mkdir -p \
   "${SCRATCH}/cache/torch" \
   "${SCRATCH}/cache/ultralytics"
 
-# 3. Verificar GPU NVIDIA y asegurar Docker + NVIDIA Container Toolkit
+# 3. Verificar GPU(s) NVIDIA y asegurar Docker + NVIDIA Container Toolkit
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   log "ERROR: nvidia-smi no disponible en la imagen de VM."
   exit 4
 fi
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader
+GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
+if [[ "${GPU_COUNT}" -ge 2 ]]; then
+  log "Modo Multi-GPU detectado (${GPU_COUNT} GPUs, $(nproc) vCPUs): GPU 0=YOLO26x-Pose TRT FP16 | GPU 1=VBallNet+ReID/Aux+NVENC | CPU=ByteTrack/Analítica"
+else
+  log "Modo 1 GPU detectado (${GPU_COUNT} GPU, $(nproc) vCPUs)"
+fi
 
 # Verificar libnvidia-encode.so.1 en el host (necesario para h264_nvenc en contenedores)
 NVENC_LIB="$(ldconfig -p | awk '/libnvidia-encode\.so\.1/ {if (!f) f=$NF} END {print f}')"

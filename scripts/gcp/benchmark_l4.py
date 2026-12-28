@@ -23,7 +23,7 @@ def _digest(path):
     return digest.hexdigest()
 
 
-def _measure(path, group, wall_s, annotated):
+def _measure(path, group, wall_s, annotated, *, trt_batch=None):
     progress = _read(path / "progress.json")
     data = _read(path / "scouting_data.json")
     n = progress["total"]
@@ -31,12 +31,17 @@ def _measure(path, group, wall_s, annotated):
     calls = timing["calls"]
     run = data["run"]
     params = data["run_signature"]["params"]
+    eff_batch = max(int(group), int(trt_batch or 1))
     if not (n > 0 and progress["phase"] == "done" and n == progress["frame"] == timing["frames"]
             == data["samples_processed"] == calls["vballnet"]
-            and calls["yolo_track"] == math.ceil(n / group)
+            and calls["yolo_track"] == math.ceil(n / eff_batch)
             and progress["vballnet_raw_sha256"]
-            and progress["yolo_group_size"] == group
-            and params.get("yolo_group_size", 1) == group):
+            and progress["yolo_group_size"] == eff_batch
+            and (
+                params.get("yolo_group_size", 1) == group
+                if trt_batch is None or int(trt_batch) == 1
+                else params.get("yolo_trt_batch", 1) == int(trt_batch)
+            )):
         raise ValueError(f"{path}: cuadros o inferencias incompletos")
     if not (str(progress["yolo_device"]).startswith("cuda")
             and progress["yolo_fp16"] is data["yolo_half"]
@@ -57,8 +62,13 @@ def _measure(path, group, wall_s, annotated):
         finally:
             video.release()
     summary = {
-        "frames": n, "group": group, "imgsz": run["inference_resolution"],
+        "frames": n, "group": eff_batch, "imgsz": run["inference_resolution"],
         "cuda_graph": progress["yolo_cuda_graph"],
+        "yolo_trt_rect": bool(progress.get("yolo_trt_rect", False)),
+        "yolo_trt_batch": int(progress.get("yolo_trt_batch", 1)),
+        "yolo_static_hw": progress.get("yolo_static_hw"),
+        "multi_gpu": bool(progress.get("multi_gpu", False)),
+        "gpu_assignment": progress.get("gpu_assignment"),
         "fps_loop": progress["fps_bucle"], "fps_final": n * 1000 / progress["elapsed_ms"],
         "fps_process": n / wall_s, "quality": data["quality_score"],
         "timing": timing, "annotation_s": progress["annotation_s"],
@@ -73,6 +83,116 @@ def _measure(path, group, wall_s, annotated):
     params.pop("yolo_group_size", None)
     data["run_signature"].pop("timestamp", None)
     return summary, data
+
+
+def _touch_signature(touch, tracks_by_id):
+    """Describe a la jugadora atribuida por identidad/lado/posición media (invariante a permutación de track_id)."""
+    tid = touch.get("track_id")
+    if tid is None:
+        tid = touch.get("player_id")
+    tr = tracks_by_id.get(tid) or tracks_by_id.get(str(tid)) or {}
+    identity = (tr.get("identity") or {}).get("number")
+    side = touch.get("side") or tr.get("side")
+    pos = tr.get("avg_court_pos_m") or tr.get("avg_img_pos_px")
+    return {"tid": tid, "jersey": identity, "side": side, "pos": pos}
+
+
+def compare_scouting_parity(reference, candidate, *, frame_tol: int = 2, pos_tol_m: float = 1.25):
+    """Auditoría de precisión y atribución de jugadora entre baseline y candidato TRT rect/batched.
+
+    Regla de oro de CLARA: de poco sirve subir FPS si se acredita un remate o toque a la
+    jugadora equivocada. Verifica:
+      - Exactitud de cuadros procesados (0 frames saltados) y VBallNet bit-idéntico.
+      - Conteo de tracks limpios, rallies, toques y quality_score.
+      - Acuerdo de atribución jugadora-por-toque (mismo dorsal / misma jugadora espacial y mismo lado).
+    """
+    a, before = reference
+    b, after = candidate
+
+    tracks_a = {t.get("id"): t for t in (before.get("tracks") or [])}
+    tracks_b = {t.get("id"): t for t in (after.get("tracks") or [])}
+    touches_a = list(before.get("touches") or [])
+    touches_b = list(after.get("touches") or [])
+
+    matched_touches = 0
+    same_player_touches = 0
+    used_b = set()
+    for ta in touches_a:
+        fa = ta.get("frame")
+        if fa is None:
+            continue
+        best_j = None
+        best_df = frame_tol + 1
+        for j, tb in enumerate(touches_b):
+            if j in used_b:
+                continue
+            fb = tb.get("frame")
+            if fb is None:
+                continue
+            df = abs(int(fa) - int(fb))
+            if df <= frame_tol and df < best_df:
+                best_df = df
+                best_j = j
+        if best_j is None:
+            continue
+        used_b.add(best_j)
+        matched_touches += 1
+        sa = _touch_signature(ta, tracks_a)
+        sb = _touch_signature(touches_b[best_j], tracks_b)
+        same_side = (sa["side"] is None or sb["side"] is None or sa["side"] == sb["side"])
+        if sa["jersey"] is not None and sb["jersey"] is not None:
+            same_player = same_side and (str(sa["jersey"]) == str(sb["jersey"]))
+        elif sa["pos"] and sb["pos"] and len(sa["pos"]) >= 2 and len(sb["pos"]) >= 2:
+            dist = math.hypot(float(sa["pos"][0]) - float(sb["pos"][0]),
+                              float(sa["pos"][1]) - float(sb["pos"][1]))
+            # En coords imagen (px) usar 60px; en metros usar pos_tol_m
+            tol = 60.0 if (before.get("calibrated") is False) else float(pos_tol_m)
+            same_player = same_side and (dist <= tol)
+        else:
+            same_player = same_side and (sa["tid"] == sb["tid"])
+        if same_player:
+            same_player_touches += 1
+
+    attribution_pct = (
+        100.0 * same_player_touches / matched_touches
+        if matched_touches > 0 else 100.0
+    )
+    touch_recall_pct = (
+        100.0 * matched_touches / len(touches_a)
+        if touches_a else 100.0
+    )
+    rallies_a = len(before.get("rallies") or [])
+    rallies_b = len(after.get("rallies") or [])
+    quality_a = a.get("quality") or 0
+    quality_b = b.get("quality") or 0
+
+    frames_equal = (a["frames"] == b["frames"])
+    vballnet_exact = (a["vballnet_raw_sha256"] == b["vballnet_raw_sha256"])
+    quality_preserved = (quality_b >= quality_a - 2)
+    attribution_ok = (attribution_pct >= 98.0 and touch_recall_pct >= 95.0)
+    passed = bool(
+        frames_equal and vballnet_exact and quality_preserved and attribution_ok
+        and b["fps_final"] > a["fps_final"]
+    )
+    return {
+        "frames_equal": frames_equal,
+        "vballnet_exact": vballnet_exact,
+        "tracks_baseline": len(tracks_a),
+        "tracks_candidate": len(tracks_b),
+        "rallies_baseline": rallies_a,
+        "rallies_candidate": rallies_b,
+        "touches_baseline": len(touches_a),
+        "touches_candidate": len(touches_b),
+        "matched_touches": matched_touches,
+        "same_player_touches": same_player_touches,
+        "touch_recall_pct": round(touch_recall_pct, 2),
+        "touch_attribution_agreement_pct": round(attribution_pct, 2),
+        "quality_baseline": quality_a,
+        "quality_candidate": quality_b,
+        "quality_preserved": quality_preserved,
+        "speedup": round(b["fps_final"] / max(a["fps_final"], 1e-6), 3),
+        "passed": passed,
+    }
 
 
 def compare(reference, candidate):
@@ -94,6 +214,25 @@ def compare(reference, candidate):
     }
 
 
+def _strip_flag_with_value(argv, flag):
+    out = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == flag:
+            i += 2
+            continue
+        if argv[i].startswith(flag + "="):
+            i += 1
+            continue
+        out.append(argv[i])
+        i += 1
+    return out
+
+
+def _strip_bool_flags(argv, flags):
+    return [tok for tok in argv if tok not in flags]
+
+
 def main(argv):
     sys.path.insert(0, str(ROOT))
     import lucia_pipeline
@@ -102,29 +241,73 @@ def main(argv):
     args = lucia_pipeline._build_argparser().parse_args(argv)
     if not torch.cuda.is_available() or "L4" not in torch.cuda.get_device_name(0).split():
         raise SystemExit("Esta comparación requiere una NVIDIA L4.")
-    group = args.yolo_group_size if args.yolo_group_size != 1 else 4
-    if not 2 <= group <= 16 or args.ball_detector != "vballnet":
-        raise SystemExit("Usa --ball-detector vballnet y grupos de 2 a 16 cuadros.")
+    use_trt_candidate = bool(args.yolo_trt_rect or args.yolo_trt_batch > 1)
+    if use_trt_candidate:
+        cand_batch = args.yolo_trt_batch if args.yolo_trt_batch > 1 else 4
+        if not 1 <= cand_batch <= 16 or args.ball_detector != "vballnet":
+            raise SystemExit("Usa --ball-detector vballnet y --yolo-trt-batch de 1 a 16.")
+    else:
+        group = args.yolo_group_size if args.yolo_group_size != 1 else 4
+        if not 2 <= group <= 16 or args.ball_detector != "vballnet":
+            raise SystemExit("Usa --ball-detector vballnet y grupos de 2 a 16 cuadros.")
     if (args.pose not in (None, "yolo")
             or Path(args.person_model or "yolo26x-pose.pt").name != "yolo26x-pose.pt"):
         raise SystemExit("La comparación exige --pose yolo con yolo26x-pose.pt.")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    clean_argv = _strip_bool_flags(argv, {"--yolo-trt-rect", "--no-yolo-trt-rect"})
+    clean_argv = _strip_flag_with_value(clean_argv, "--yolo-trt-batch")
+    clean_argv = _strip_flag_with_value(clean_argv, "--yolo-group-size")
     results = []
-    for name, size in (("baseline", 1), ("candidate", group)):
+    if use_trt_candidate:
+        runs = [
+            ("baseline", ["--yolo-group-size", "1", "--no-yolo-trt-rect", "--yolo-trt-batch", "1"], 1, 1),
+            (
+                "candidate",
+                [
+                    "--yolo-group-size", "1",
+                    "--yolo-trt",
+                    ("--yolo-trt-rect" if args.yolo_trt_rect else "--no-yolo-trt-rect"),
+                    "--yolo-trt-batch", str(cand_batch),
+                ],
+                1,
+                cand_batch,
+            ),
+        ]
+    else:
+        runs = [
+            ("baseline", ["--yolo-group-size", "1"], 1, None),
+            ("candidate", ["--yolo-group-size", str(group)], group, None),
+        ]
+
+    for name, extra_flags, grp_sz, trt_b in runs:
         dest = out / name
         dest.mkdir(exist_ok=False)
         # Procesos nuevos para que el estado del tracker, el allocator y el
         # calentamiento sean independientes. Los dos leen el mismo archivo.
-        cmd = [sys.executable, str(ROOT / "lucia_pipeline.py"), *argv,
+        cmd = [sys.executable, str(ROOT / "lucia_pipeline.py"), *clean_argv,
                "--out", str(dest), "--skip-preprocess", "--no-vballnet-cache",
                "--stride", "1", "--vballnet-stride", "1", "--pose-stride", "1",
-               "--yolo-group-size", str(size)]
+               *extra_flags]
         start = time.perf_counter()
         subprocess.run(cmd, check=True)
-        results.append(_measure(dest, size, time.perf_counter() - start, not args.no_annotate))
-    report = compare(*results)
+        results.append(
+            _measure(dest, grp_sz, time.perf_counter() - start, not args.no_annotate, trt_batch=trt_b)
+        )
+    if use_trt_candidate:
+        parity = compare_scouting_parity(*results)
+        report = {
+            "mode": "trt_rect_batch_parity",
+            "baseline": results[0][0],
+            "candidate": results[1][0],
+            "scouting_parity": parity,
+            "speedup": parity["speedup"],
+            "passed": parity["passed"],
+        }
+    else:
+        report = compare(*results)
     report["gpu"] = torch.cuda.get_device_name(0)
+    report["gpu_count"] = int(torch.cuda.device_count())
     payload = json.dumps(report, indent=2, allow_nan=False)
     (out / "benchmark.json").write_text(payload, encoding="utf-8")
     print(payload, flush=True)

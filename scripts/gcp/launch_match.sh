@@ -104,7 +104,15 @@ fi
 echo "[launch] Subiendo ${STARTUP_LOCAL} -> ${STARTUP_GCS}..."
 gcloud storage cp "${STARTUP_LOCAL}" "${STARTUP_GCS}" --quiet
 
-# Nota GCP: g2-standard-8 ya incluye 1x NVIDIA L4 integrada (no usar --accelerator).
+# Nota GCP: g2-standard-8 incluye 1x NVIDIA L4 (1 Local SSD); g2-standard-24 incluye
+# 2x NVIDIA L4 (exige exactamente 2 Local SSDs); g2-standard-48 exige 4; g2-standard-96 exige 8.
+LOCAL_SSD_COUNT=1
+case "${MACHINE_TYPE}" in
+  g2-standard-24) LOCAL_SSD_COUNT=2 ;;
+  g2-standard-48) LOCAL_SSD_COUNT=4 ;;
+  g2-standard-96) LOCAL_SSD_COUNT=8 ;;
+esac
+
 GCLOUD_ARGS=(
   compute instances create "${VM_NAME}"
   --project="${PROJECT_ID}"
@@ -114,7 +122,6 @@ GCLOUD_ARGS=(
   --instance-termination-action=DELETE
   --max-run-duration="${MAX_RUN_DURATION}"
   --maintenance-policy=TERMINATE
-  --local-ssd=interface=NVME
   --image-family="${IMAGE_FAMILY}"
   --image-project="${IMAGE_PROJECT}"
   --boot-disk-size=100GB
@@ -122,6 +129,10 @@ GCLOUD_ARGS=(
   --scopes=https://www.googleapis.com/auth/cloud-platform
   --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}|OUTPUT_SUFFIX=${OUTPUT_SUFFIX:-}|SPOT_CHECKPOINT=${SPOT_CHECKPOINT:-0}"
 )
+
+for ((_ssd_i = 0; _ssd_i < LOCAL_SSD_COUNT; _ssd_i++)); do
+  GCLOUD_ARGS+=(--local-ssd=interface=NVME)
+done
 
 if [[ -n "${SERVICE_ACCOUNT}" ]]; then
   GCLOUD_ARGS+=(--service-account="${SERVICE_ACCOUNT}")

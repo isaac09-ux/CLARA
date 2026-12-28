@@ -475,6 +475,8 @@ def ingest_match(
     yolo_group_size: int = 1,
     yolo_trt: bool | None = None,
     trt_cache_dir: str | None = None,
+    yolo_trt_rect: bool = False,
+    yolo_trt_batch: int = 1,
     # ── Forzar ejecución sin calibración ──────────────────────────────────
     force: bool = False,
     # ── Modo de operación ─────────────────────────────────────────────────
@@ -739,6 +741,8 @@ def ingest_match(
             yolo_group_size=yolo_group_size,
             yolo_trt=eff_yolo_trt,
             trt_cache_dir=trt_cache_dir,
+            yolo_trt_rect=bool(yolo_trt_rect),
+            yolo_trt_batch=int(yolo_trt_batch),
             accelerator=accelerator,
             tpu_batch_size=tpu_batch_size,
             tpu_fp32=tpu_fp32,
@@ -970,6 +974,21 @@ Ejemplos:
         "--trt-cache-dir", default=None,
         help="Directorio de caché para engines TensorRT (default: $CLARA_TRT_CACHE_DIR o junto al peso .pt)."
     )
+    trt_rect_grp = p.add_mutually_exclusive_group()
+    trt_rect_grp.add_argument(
+        "--yolo-trt-rect", dest="yolo_trt_rect", action="store_true", default=False,
+        help="Engine TensorRT rectangular (ej. 736x1280 en 1080p 16:9: -42.5%% FLOPs, misma escala por jugadora) "
+             "con adaptador directo y tracker CPU desacoplado."
+    )
+    trt_rect_grp.add_argument(
+        "--no-yolo-trt-rect", dest="yolo_trt_rect", action="store_false",
+        help="Desactiva TensorRT rectangular y usa forma cuadrada estándar."
+    )
+    p.add_argument(
+        "--yolo-trt-batch", type=int, default=1,
+        help="Batch estático en GPU [B, 3, H, W] (1–16) para YOLO26x-pose directo CUDA/TensorRT "
+             "(rellena el lote final y rebana sin saltar frames)."
+    )
     player_tracking.add_tracker_args(p)
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
@@ -1089,6 +1108,8 @@ def main() -> None:
             yolo_group_size=args.yolo_group_size,
             yolo_trt=args.yolo_trt,
             trt_cache_dir=args.trt_cache_dir,
+            yolo_trt_rect=args.yolo_trt_rect,
+            yolo_trt_batch=args.yolo_trt_batch,
             force=args.force,
             mode=args.mode,
             accelerator=args.accelerator,

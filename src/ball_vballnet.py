@@ -416,14 +416,15 @@ def _check_compatible_model(session, model_path, *, model_contract=None):
 
 def _log_vballnet_model_once(spec: VballNetModelSpec, providers, *,
                              threshold: float, input_stride: int,
-                             pred_step: int) -> None:
+                             pred_step: int, ort_device_id: int | None = None) -> None:
     """Imprime una sola línea estructurada con el contrato y configuración activos."""
+    dev_suffix = f" cuda_device={int(ort_device_id)}" if ort_device_id is not None else ""
     print(
         f"[VballNet] model={spec.model_name} contract={spec.contract} "
         f"({spec.verified_by}) "
         f"in={spec.input_name}{_format_shape(spec.input_shape)}:{spec.input_dtype} "
         f"out={spec.output_name}{_format_shape(spec.output_shape)}:{spec.output_dtype} "
-        f"providers={list(providers)} threshold={float(threshold)} "
+        f"providers={list(providers)}{dev_suffix} threshold={float(threshold)} "
         f"stride={int(input_stride)} pred_step={int(pred_step)}"
     )
 
@@ -655,6 +656,7 @@ class VballNetPredictor:
         file_bytes=None,
         verbose=True,
         vballnet_backend=None,
+        ort_device_id=None,
     ):
         """Predictor de VballNet para procesamiento frame a frame (V1 y V4c).
 
@@ -671,12 +673,15 @@ class VballNetPredictor:
         self.input_stride = max(1, int(input_stride))
         self.model_path = Path(str(model_path))
         self.vballnet_backend = vballnet_backend
+        self.ort_device_id = None if ort_device_id is None else int(ort_device_id)
+        ort_kw = {}
         if vballnet_backend is not None:
-            self.session = device_utils.make_ort_session(
-                model_path, prefer=device, vballnet_backend=vballnet_backend
-            )
-        else:
-            self.session = device_utils.make_ort_session(model_path, prefer=device)
+            ort_kw["vballnet_backend"] = vballnet_backend
+        if self.ort_device_id is not None:
+            ort_kw["device_id"] = self.ort_device_id
+        self.session = device_utils.make_ort_session(
+            model_path, prefer=device, **ort_kw
+        )
         self.model_spec = inspect_vballnet_model(
             self.session,
             model_path,
@@ -718,12 +723,15 @@ class VballNetPredictor:
                 threshold=self.threshold,
                 input_stride=self.input_stride,
                 pred_step=self.pred_step,
+                ort_device_id=self.ort_device_id,
             )
 
     def model_metadata(self) -> dict:
         """Metadatos serializables del modelo/contrato validado."""
         meta = self.model_spec.to_metadata_dict()
         meta["providers"] = list(self.providers)
+        if self.ort_device_id is not None:
+            meta["ort_device_id"] = int(self.ort_device_id)
         meta["threshold"] = float(self.threshold)
         meta["input_stride"] = int(self.input_stride)
         meta["pred_step"] = int(self.pred_step)

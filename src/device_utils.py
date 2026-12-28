@@ -418,14 +418,135 @@ def pick_torch_device(prefer=None):
     return accel[0] if accel else "cpu"
 
 
+def cuda_device_count() -> int:
+    """Número de GPUs CUDA visibles en este proceso (0 si CUDA no está activo)."""
+    torch = _torch()
+    if torch is None:
+        return 0
+    try:
+        if not torch.cuda.is_available():
+            return 0
+        count_fn = getattr(torch.cuda, "device_count", None)
+        if callable(count_fn):
+            return max(0, int(count_fn()))
+        return 1
+    except Exception:
+        return 0
+
+
+def _parse_optional_gpu_index(raw_val, *, name: str, gpu_count: int):
+    if raw_val is None or not str(raw_val).strip():
+        return None
+    try:
+        idx = int(str(raw_val).strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} inválido: {raw_val!r} (se espera entero >= 0)") from exc
+    if idx < 0 or (gpu_count > 0 and idx >= gpu_count):
+        raise ValueError(
+            f"{name}={idx} fuera de rango para {gpu_count} GPU(s) CUDA disponibles."
+        )
+    return idx
+
+
+def resolve_cuda_gpu_plan(yolo_device="cuda", *, env=None) -> dict:
+    """Resuelve el reparto de GPUs CUDA en una misma máquina (1 GPU L4 o multi-GPU g2-standard-24).
+
+    En máquinas con >= 2 GPUs NVIDIA (ej. `g2-standard-24` con 2x L4):
+      - GPU 0 (`cuda:0`): dedicada 100% a YOLO26x-Pose TensorRT FP16.
+      - GPU 1 (`cuda:1`): VBallNet (ORT `CUDAExecutionProvider` device_id=1),
+        Deep OC-SORT ReID, detector auxiliar de balón, ViT y renderizado NVENC (`-gpu 1`).
+      - CPU: decode, ByteTrack / asociación y analítica frame a frame.
+
+    En máquinas con 1 GPU (ej. `g2-standard-8`) conserva el comportamiento legado
+    (`vballnet_device_id=None`, `nvenc_gpu=None`, `yolo_device` intacto).
+    Acepta overrides opcionales `CLARA_YOLO_GPU`, `CLARA_AUX_GPU`, `CLARA_NVENC_GPU`.
+    """
+    dev_str = str(yolo_device or "cpu")
+    if not dev_str.startswith("cuda"):
+        return {
+            "gpu_count": 0,
+            "multi_gpu": False,
+            "yolo_gpu": None,
+            "aux_gpu": None,
+            "nvenc_gpu": None,
+            "yolo_device": dev_str,
+            "aux_device": dev_str,
+            "vballnet_device_id": None,
+            "gpu_names": (),
+        }
+
+    env_map = os.environ if env is None else env
+    gpu_count = cuda_device_count()
+    torch = _torch()
+    gpu_names = []
+    if torch is not None and gpu_count > 0:
+        for i in range(gpu_count):
+            try:
+                gpu_names.append(str(torch.cuda.get_device_name(i) or f"CUDA:{i}"))
+            except Exception:
+                gpu_names.append(f"CUDA:{i}")
+
+    explicit_yolo = _parse_optional_gpu_index(
+        env_map.get("CLARA_YOLO_GPU"), name="CLARA_YOLO_GPU", gpu_count=gpu_count
+    )
+    explicit_aux = _parse_optional_gpu_index(
+        env_map.get("CLARA_AUX_GPU"), name="CLARA_AUX_GPU", gpu_count=gpu_count
+    )
+    explicit_nvenc = _parse_optional_gpu_index(
+        env_map.get("CLARA_NVENC_GPU"), name="CLARA_NVENC_GPU", gpu_count=gpu_count
+    )
+
+    if gpu_count >= 2:
+        yolo_idx = 0 if explicit_yolo is None else explicit_yolo
+        default_aux = 1 if yolo_idx == 0 else 0
+        aux_idx = default_aux if explicit_aux is None else explicit_aux
+        nvenc_idx = aux_idx if explicit_nvenc is None else explicit_nvenc
+        return {
+            "gpu_count": gpu_count,
+            "multi_gpu": True,
+            "yolo_gpu": yolo_idx,
+            "aux_gpu": aux_idx,
+            "nvenc_gpu": nvenc_idx,
+            "yolo_device": f"cuda:{yolo_idx}",
+            "aux_device": f"cuda:{aux_idx}",
+            "vballnet_device_id": aux_idx,
+            "gpu_names": tuple(gpu_names),
+        }
+
+    # 1 GPU (o entorno mockeado con device_count <= 1): preservar exactamente la ruta previa.
+    base_idx = 0
+    if ":" in dev_str:
+        try:
+            base_idx = int(dev_str.split(":", 1)[1])
+        except ValueError:
+            base_idx = 0
+    yolo_idx = base_idx if explicit_yolo is None else explicit_yolo
+    aux_idx = yolo_idx if explicit_aux is None else explicit_aux
+    eff_yolo_dev = f"cuda:{yolo_idx}" if explicit_yolo is not None else dev_str
+    eff_aux_dev = f"cuda:{aux_idx}" if explicit_aux is not None else eff_yolo_dev
+    return {
+        "gpu_count": max(1, gpu_count) if gpu_count > 0 else 0,
+        "multi_gpu": False,
+        "yolo_gpu": yolo_idx,
+        "aux_gpu": aux_idx,
+        "nvenc_gpu": explicit_nvenc,
+        "yolo_device": eff_yolo_dev,
+        "aux_device": eff_aux_dev,
+        "vballnet_device_id": explicit_aux,
+        "gpu_names": tuple(gpu_names),
+    }
+
+
 # ============================================================
 #  ONNX Runtime (VballNet)
 # ============================================================
-def onnx_providers(prefer=None):
+def onnx_providers(prefer=None, *, device_id=None):
     """(providers, provider_options) para ort.InferenceSession.
 
     El EP de la GPU (integrada o no) va primero y CPUExecutionProvider SIEMPRE
     al final, de modo que ORT reparta los nodos del grafo entre iGPU y CPU.
+    `device_id` (int opcional) fija la GPU CUDA exacta para `CUDAExecutionProvider`
+    (p.ej. `device_id=1` en `g2-standard-24` para aislar VBallNet en GPU 1).
     provider_options es una lista alineada con providers, o None si todas vacías.
     """
     normalize_prefer(prefer)
@@ -445,6 +566,8 @@ def onnx_providers(prefer=None):
             # HETERO:GPU,CPU divide los subgrafos entre la iGPU Intel y la CPU.
             # Fijo (sin override de entorno): el reparto iGPU+CPU es obligatorio.
             options.append({"device_type": "HETERO:GPU,CPU"})
+        elif ep == "CUDAExecutionProvider" and device_id is not None:
+            options.append({"device_id": str(int(device_id))})
         else:
             options.append({})
 
@@ -493,12 +616,14 @@ def build_ort_session_options(ort_mod=None, cuda_active=False, *,
 
 
 def make_ort_session(model_path, prefer=None, sess_options=None, *,
-                     vballnet_backend=None):
+                     vballnet_backend=None, device_id=None):
     """Crea un InferenceSession repartido iGPU+CPU, con fallback a CPU.
 
     Si `vballnet_backend` es `"ort_cpu_parallel"` (perfil Cloud TPU) o `"ort_cpu"`
     (`--accelerator cpu`), fija `CPUExecutionProvider` explícitamente (con hilos
     paralelos afinados sin busy-wait en `ort_cpu_parallel`).
+    Si `device_id` (int) se indica en CUDA (p.ej. `1` en `g2-standard-24`),
+    fija `CUDAExecutionProvider` a esa GPU exacta.
     Si el EP de la iGPU está listado pero falla al inicializar (driver/dll que
     falta, modelo no soportado), reintenta en CPU en vez de reventar.
     En CUDA configura SessionOptions sin busy-wait spinning si no se pasaron.
@@ -523,7 +648,10 @@ def make_ort_session(model_path, prefer=None, sess_options=None, *,
             )
         )
     else:
-        providers, options = onnx_providers(prefer)
+        if device_id is not None:
+            providers, options = onnx_providers(prefer, device_id=device_id)
+        else:
+            providers, options = onnx_providers(prefer)
         eff_sess_options = (
             sess_options if sess_options is not None
             else build_ort_session_options(ort, cuda_active=("CUDAExecutionProvider" in providers))

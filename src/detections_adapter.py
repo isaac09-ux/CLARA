@@ -32,23 +32,29 @@ _NVENC_MIN_W, _NVENC_MAX_W = 146, 4096
 _NVENC_MIN_H, _NVENC_MAX_H = 50, 4096
 
 
-def _probe_nvenc_available(ffmpeg_bin: str | None = None) -> tuple[bool, str | None]:
+def _probe_nvenc_available(
+    ffmpeg_bin: str | None = None,
+    gpu_index: int | None = None,
+) -> tuple[bool, str | None]:
     """Verifica con un micro-encode real (1 cuadro 256x256 rawvideo -> null) que
     `ffmpeg` está disponible y que `h264_nvenc` (libnvidia-encode) inicializa en el host.
-    Cachea el resultado por ruta de binario para no repetir el probe."""
+    Cachea el resultado por ruta de binario (y GPU opcional) para no repetir el probe."""
     bin_path = ffmpeg_bin or shutil.which("ffmpeg")
     if not bin_path:
         return False, None
-    cached = _NVENC_PROBE_CACHE.get(bin_path)
+    eff_gpu = None if gpu_index is None else int(gpu_index)
+    cache_key = bin_path if eff_gpu is None else f"{bin_path}#gpu{eff_gpu}"
+    cached = _NVENC_PROBE_CACHE.get(cache_key)
     if cached is not None:
         return cached, (bin_path if cached else None)
 
+    gpu_args = ["-gpu", str(eff_gpu)] if eff_gpu is not None else []
     cmd = [
         bin_path, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
         "-s", "256x256", "-r", "30", "-i", "-",
         "-frames:v", "1",
-        "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "23", "-pix_fmt", "yuv420p",
+        "-c:v", "h264_nvenc", *gpu_args, "-preset", "p2", "-cq", "23", "-pix_fmt", "yuv420p",
         "-f", "null", "-",
     ]
     try:
@@ -62,7 +68,7 @@ def _probe_nvenc_available(ffmpeg_bin: str | None = None) -> tuple[bool, str | N
         ok = (res.returncode == 0)
     except Exception:
         ok = False
-    _NVENC_PROBE_CACHE[bin_path] = ok
+    _NVENC_PROBE_CACHE[cache_key] = ok
     return ok, (bin_path if ok else None)
 
 
@@ -112,16 +118,18 @@ class _NvencVideoWriter:
     """Escritor de video por pipe a `ffmpeg` usando `h264_nvenc` (raw `bgr24`)."""
 
     def __init__(self, out_path: str | Path, width: int, height: int,
-                 fps: float, ffmpeg_bin: str):
+                 fps: float, ffmpeg_bin: str, *, gpu_index: int | None = None):
         self.out_path = str(out_path)
         self.width = int(width)
         self.height = int(height)
         self.fps = float(fps) if (fps and fps > 0) else 30.0
         self.ffmpeg_bin = ffmpeg_bin
+        self.gpu_index = None if gpu_index is None else int(gpu_index)
         self._proc: subprocess.Popen | None = None
         self._stderr_file = None
 
     def _build_cmd(self) -> list[str]:
+        gpu_args = ["-gpu", str(self.gpu_index)] if self.gpu_index is not None else []
         return [
             self.ffmpeg_bin, "-y", "-hide_banner", "-nostats", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
@@ -130,6 +138,7 @@ class _NvencVideoWriter:
             "-i", "-",
             "-an",
             "-c:v", "h264_nvenc",
+            *gpu_args,
             "-preset", "p2",
             "-cq", "23",
             "-pix_fmt", "yuv420p",
@@ -310,7 +319,7 @@ def draw_ball(cv2, frame, point):
 
 
 def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
-                   dorsals=None, previews=None, video_encoder=None):
+                   dorsals=None, previews=None, video_encoder=None, nvenc_gpu=None):
     """Escribe un video anotado con supervision a partir de las detecciones que
     CLARA YA calculó (jugadoras con tracker_id + balón). CONECTA supervision al
     pipeline: usa sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink (API
@@ -319,6 +328,7 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
 
     tracks_by_id: {tid: [samples con 'frame' y 'bbox']}
     ball_track:   [{'frame','img_x','img_y'}, ...]
+    nvenc_gpu:    índice opcional de GPU CUDA para `h264_nvenc -gpu <N>` (p.ej. 1 en g2-standard-24).
     """
     try:
         import cv2
@@ -349,15 +359,62 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
             lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
             cap = cv2.VideoCapture(str(video_path))
             from concurrent.futures import ThreadPoolExecutor
-            writer = ThreadPoolExecutor(max_workers=1) if isinstance(sink_obj, _NvencVideoWriter) else None
+            import queue
+            import threading
+            use_async = isinstance(sink_obj, _NvencVideoWriter)
+            writer = ThreadPoolExecutor(max_workers=1) if use_async else None
             pending = None
             count = 0
+            # Prefetch de decodificación acotado (4 cuadros) para solapar decode + dibujo + NVENC
+            # sin alterar un solo píxel ni el orden de los cuadros.
+            frame_q = queue.Queue(maxsize=4) if use_async else None
+            stop_ev = threading.Event() if use_async else None
+            read_err: list[BaseException] = []
+            reader_t = None
+
+            if use_async:
+                def _decode_loop():
+                    try:
+                        while not stop_ev.is_set():
+                            ok, frm = cap.read()
+                            if not ok:
+                                break
+                            while not stop_ev.is_set():
+                                try:
+                                    frame_q.put(frm, timeout=0.2)
+                                    break
+                                except queue.Full:
+                                    continue
+                    except BaseException as exc:
+                        read_err.append(exc)
+                    finally:
+                        while True:
+                            try:
+                                frame_q.put(None, timeout=0.2)
+                                break
+                            except queue.Full:
+                                if stop_ev.is_set():
+                                    try:
+                                        frame_q.get_nowait()
+                                    except queue.Empty:
+                                        pass
+
+                reader_t = threading.Thread(target=_decode_loop, daemon=True)
+                reader_t.start()
+
             try:
                 idx = 0
                 while True:
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
+                    if use_async:
+                        frame = frame_q.get()
+                        if frame is None:
+                            if read_err:
+                                raise read_err[0]
+                            break
+                    else:
+                        ok, frame = cap.read()
+                        if not ok:
+                            break
                     if previews is not None and idx in previews.at:
                         previews.capture(idx, frame, cv2)
                     items = players.get(idx, [])
@@ -385,6 +442,16 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                 if pending is not None:
                     pending.result()
             finally:
+                if stop_ev is not None:
+                    stop_ev.set()
+                if reader_t is not None:
+                    # Drain queue so reader exits promptly on exception
+                    while not frame_q.empty():
+                        try:
+                            frame_q.get_nowait()
+                        except queue.Empty:
+                            break
+                    reader_t.join(timeout=5.0)
                 if writer is not None:
                     writer.shutdown(wait=True)
                 cap.release()
@@ -407,16 +474,22 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                     except OSError:
                         pass
         else:
-            nvenc_ok, ffmpeg_bin = (
-                _probe_nvenc_available()
-                if _nvenc_supports_resolution(width, height)
-                else (False, None)
-            )
+            eff_nvenc_gpu = None if nvenc_gpu is None else int(nvenc_gpu)
+            if _nvenc_supports_resolution(width, height):
+                if eff_nvenc_gpu is not None:
+                    nvenc_ok, ffmpeg_bin = _probe_nvenc_available(gpu_index=eff_nvenc_gpu)
+                else:
+                    nvenc_ok, ffmpeg_bin = _probe_nvenc_available()
+            else:
+                nvenc_ok, ffmpeg_bin = (False, None)
             if nvenc_ok and ffmpeg_bin is not None:
                 try:
-                    with _NvencVideoWriter(out_path, width, height, fps, ffmpeg_bin) as sink:
+                    with _NvencVideoWriter(
+                        out_path, width, height, fps, ffmpeg_bin, gpu_index=eff_nvenc_gpu
+                    ) as sink:
                         n = _render_into_sink(sink)
-                    print(f"[supervision] video anotado (h264_nvenc): {out_path} ({n} frames)")
+                    gpu_tag = f", gpu={eff_nvenc_gpu}" if eff_nvenc_gpu is not None else ""
+                    print(f"[supervision] video anotado (h264_nvenc{gpu_tag}): {out_path} ({n} frames)")
                     return str(out_path)
                 except Exception as nv_err:
                     print(f"⚠ anotación h264_nvenc falló ({nv_err}); cayendo a sv.VideoSink")

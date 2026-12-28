@@ -344,6 +344,29 @@ def _resolve_video_encoder(encoder: str, ffmpeg_bin: str) -> str:
     return "libx264"
 
 
+def _default_nvenc_gpu() -> int | None:
+    """Devuelve GPU 1 automáticamente cuando hay >=2 GPUs NVIDIA (ej. g2-standard-24),
+    o el valor explícito de `CLARA_NVENC_GPU`, o None en sistemas de 1 GPU."""
+    import os
+    raw = str(os.environ.get("CLARA_NVENC_GPU", "") or "").strip()
+    if raw:
+        try:
+            idx = int(raw)
+            if idx >= 0:
+                return idx
+        except ValueError:
+            pass
+    try:
+        import torch
+        if (torch.cuda.is_available()
+                and not getattr(torch.version, "hip", None)
+                and torch.cuda.device_count() >= 2):
+            return 1
+    except Exception:
+        pass
+    return None
+
+
 def _build_ffmpeg_cmd(
     ffmpeg_bin: str,
     video_path: Path,
@@ -356,6 +379,7 @@ def _build_ffmpeg_cmd(
     end_s: float | None = None,
     faststart: bool = True,
     output_height: int | None = None,
+    nvenc_gpu: int | None = None,
 ) -> list[str]:
     """Construye el comando ffmpeg completo (puro, testeable sin ejecutar)."""
     cmd = [ffmpeg_bin, "-y", "-v", "error"]
@@ -374,8 +398,10 @@ def _build_ffmpeg_cmd(
             maxrate, bufsize = "12M", "24M"
         else:
             maxrate, bufsize = "25M", "50M"
+        gpu_args = ["-gpu", str(int(nvenc_gpu))] if nvenc_gpu is not None else []
         cmd += [
             "-c:v", "h264_nvenc",
+            *gpu_args,
             "-preset", "p4",
             "-rc", "vbr",
             "-cq", "20",
@@ -432,6 +458,7 @@ def preprocess_video(
     faststart: bool = True,
     timeout_s: int | None = _DEFAULT_TIMEOUT_S,
     strict_disk: bool = False,
+    nvenc_gpu: int | None = None,
 ) -> Path:
     """Corrige un video para el pipeline con UNA pasada de ffmpeg: recorte
     opcional (--desde/--hasta), tonemap HDR→SDR y/o escalado.
@@ -559,6 +586,11 @@ def preprocess_video(
         )
 
     codec = _resolve_video_encoder(encoder, ffmpeg_bin)
+    eff_nvenc_gpu = (
+        (nvenc_gpu if nvenc_gpu is not None else _default_nvenc_gpu())
+        if codec == "h264_nvenc"
+        else None
+    )
     out_h = min(orig_h, max_height) if (max_height and orig_h) else orig_h
     cmd = _build_ffmpeg_cmd(
         ffmpeg_bin=ffmpeg_bin,
@@ -572,6 +604,7 @@ def preprocess_video(
         end_s=end_s,
         faststart=faststart,
         output_height=out_h,
+        nvenc_gpu=eff_nvenc_gpu,
     )
 
     logger.info(
@@ -864,6 +897,8 @@ def _build_argparser() -> argparse.ArgumentParser:
                    help="Aborta si el espacio libre es < 2x el tamaño estimado.")
     p.add_argument("--crf", type=int, default=18, help="CRF para libx264 (default 18).")
     p.add_argument("--preset", default="fast", help="Preset para libx264 (default fast).")
+    p.add_argument("--nvenc-gpu", type=int, default=None, dest="nvenc_gpu",
+                   help="Índice de GPU NVIDIA para h264_nvenc (-gpu N; auto=1 en máquinas >=2 GPUs).")
     return p
 
 
@@ -882,6 +917,7 @@ def main() -> None:
         faststart=not args.no_faststart,
         timeout_s=args.timeout_s,
         strict_disk=args.strict_disk,
+        nvenc_gpu=args.nvenc_gpu,
     )
     print(f"[preprocessor] Listo: {out}")
 
