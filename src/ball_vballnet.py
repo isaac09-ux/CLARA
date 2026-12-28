@@ -1142,13 +1142,14 @@ class VballNetPredictor:
             if (getattr(self, "_supports_dynamic_batch", False) and self.batch_size > 1)
             else 1
         )
-        if self._compact:
+        compact = is_trt and getattr(self, "_compact", False)
+        if compact:
             self.session.compact_input(warm_b).fill(0)
         else:
             dummy = np.zeros((warm_b, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
         n_runs = 2 if is_cuda else 1
         for _ in range(n_runs):
-            if self._compact:
+            if compact:
                 self.session._execute(warm_b, compact=True)
             else:
                 self.session.run(None, {self.input_name: dummy})
