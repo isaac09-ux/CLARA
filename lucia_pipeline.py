@@ -486,12 +486,6 @@ def ingest_match(
     player_tracker: str = "bytetrack",
     reid_model: str | None = None,
     human_review: bool = False,
-    accelerator: str | None = None,
-    tpu_batch_size: int = 8,
-    tpu_fp32: bool = False,
-    tpu_compile: bool = True,
-    hybrid_sync_uri: str | None = None,
-    hybrid_wait_timeout: float = 3600.0,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -526,30 +520,7 @@ def ingest_match(
     video_path = Path(video_path)
     start_ts = time.time()
 
-    raw_arg = "" if accelerator is None else str(accelerator).strip().lower()
-    raw_env = str(sys.modules["os"].environ.get("CLARA_ACCELERATOR", "") or "").strip().lower()
-    explicit_accel = bool(raw_arg or raw_env)
-    eff_req_accel = device_utils.resolve_requested_accelerator(accelerator, default="cuda")
-    if isinstance(tpu_batch_size, bool) or not (1 <= int(tpu_batch_size) <= 64):
-        raise ValueError("tpu_batch_size debe estar entre 1 y 64")
-    tpu_batch_size = int(tpu_batch_size)
-
-    tpu_active_now = False
-    if not explicit_accel:
-        cuda_active_now = _cuda_acceleration_active()
-    elif eff_req_accel == "cpu":
-        cuda_active_now = False
-    elif eff_req_accel == "cuda" and _cuda_acceleration_active():
-        cuda_active_now = True
-    else:
-        resolved_prof = device_utils.detect_runtime_profile(
-            eff_req_accel,
-            tpu_batch_size=tpu_batch_size,
-            tpu_fp32=tpu_fp32,
-        )
-        cuda_active_now = (resolved_prof.accelerator == "cuda")
-        tpu_active_now = (resolved_prof.accelerator == "tpu")
-
+    cuda_active_now = _cuda_acceleration_active()
     eff_pose_mode, eff_person_model, eff_yolo_half, scouting_gpu_auto = (
         _resolve_scouting_gpu_defaults(
             mode=mode,
@@ -557,23 +528,19 @@ def ingest_match(
             person_model_path=person_model_path,
             ball_detector=ball_detector,
             ball_model_path=ball_model_path,
-            yolo_half=(False if (tpu_active_now or (explicit_accel and eff_req_accel == "cpu")) else yolo_half),
-            cuda_active=(cuda_active_now or tpu_active_now),
-        )
-    )
-    if tpu_active_now or (explicit_accel and eff_req_accel == "cpu"):
-        eff_yolo_half = False
-        eff_yolo_trt = False
-    else:
-        if yolo_trt is True and yolo_half is None and cuda_active_now:
-            eff_yolo_half = True
-        eff_yolo_trt = _resolve_yolo_trt_default(
-            mode=mode,
-            yolo_trt=yolo_trt,
-            eff_yolo_half=eff_yolo_half,
-            yolo_half_raw=yolo_half,
+            yolo_half=yolo_half,
             cuda_active=cuda_active_now,
         )
+    )
+    if yolo_trt is True and yolo_half is None and cuda_active_now:
+        eff_yolo_half = True
+    eff_yolo_trt = _resolve_yolo_trt_default(
+        mode=mode,
+        yolo_trt=yolo_trt,
+        eff_yolo_half=eff_yolo_half,
+        yolo_half_raw=yolo_half,
+        cuda_active=cuda_active_now,
+    )
     if eff_pose_mode not in ("none", "yolo", "rfdetr"):
         raise ValueError(
             f"pose_mode inválido: {eff_pose_mode!r} (válidos: 'none', 'yolo', 'rfdetr')."
@@ -581,15 +548,8 @@ def ingest_match(
     player_tracking.validate_tracker(player_tracker, eff_pose_mode, reid_model)
     if eff_pose_mode == "rfdetr" or ball_detector == "rfdetr":
         from rfdetr_backend import validate_options
-        validate_options(
-            eff_pose_mode,
-            eff_person_model,
-            imgsz_override,
-            (False if tpu_active_now else yolo_half),
-            (False if tpu_active_now else yolo_trt),
-            ball_detector,
-            ball_model_path,
-        )
+        validate_options(eff_pose_mode, eff_person_model, imgsz_override,
+                         yolo_half, yolo_trt, ball_detector, ball_model_path)
     if eff_pose_mode == "yolo" and ball_detector == "yolo" and not ball_model_path:
         raise ValueError(
             "--pose yolo usa un modelo YOLO-pose (solo clase 0 'person', sin clase 32 "
@@ -597,17 +557,11 @@ def ingest_match(
             "un detector de balón separado con --ball-model <ruta .pt>."
         )
     if scouting_gpu_auto:
-        if tpu_active_now:
-            logger.info(
-                "[lucia] Scouting TPU: default single-pass pose=yolo (%s, bf16=%s, batch=%d).",
-                eff_person_model, not tpu_fp32, tpu_batch_size,
-            )
-        else:
-            logger.info(
-                "[lucia] Scouting GPU (CUDA): default single-pass pose=yolo "
-                "(%s, yolo_half=%s).",
-                eff_person_model, eff_yolo_half,
-            )
+        logger.info(
+            "[lucia] Scouting GPU (CUDA): default single-pass pose=yolo "
+            "(%s, yolo_half=%s).",
+            eff_person_model, eff_yolo_half,
+        )
 
     # ═══════════════════════════════════════════════════════════════════════
     # FASE 0: Pre-procesamiento de video
@@ -747,12 +701,6 @@ def ingest_match(
             trt_cache_dir=trt_cache_dir,
             yolo_trt_rect=bool(yolo_trt_rect),
             yolo_trt_batch=int(yolo_trt_batch),
-            accelerator=accelerator,
-            tpu_batch_size=tpu_batch_size,
-            tpu_fp32=tpu_fp32,
-            tpu_compile=tpu_compile,
-            hybrid_sync_uri=hybrid_sync_uri,
-            hybrid_wait_timeout=hybrid_wait_timeout,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")
@@ -1010,33 +958,6 @@ Ejemplos:
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
-
-    # ── Dispositivo / Acelerador (explícito, sin modo auto) ───────────────
-    p.add_argument(
-        "--accelerator", choices=["cuda", "nvidia", "tpu", "cpu"], default=None,
-        help="Acelerador explícito (sin auto): nvidia/cuda (GPU NVIDIA TensorRT/FP16/NVENC, default), "
-             "tpu (Cloud TPU TorchTPU / PyTorch-XLA bf16 estático) o cpu."
-    )
-    p.add_argument(
-        "--tpu-batch-size", type=int, default=8,
-        help="Tamaño de lote estático [B, 3, H, W] para yolo26x-pose en Cloud TPU (default: 8)."
-    )
-    p.add_argument(
-        "--tpu-fp32", action="store_true",
-        help="Fuerza FP32 en Cloud TPU en lugar de bfloat16 nativo."
-    )
-    p.add_argument(
-        "--no-tpu-compile", action="store_true",
-        help="Desactiva torch.compile(backend='openxla') en Cloud TPU."
-    )
-    p.add_argument(
-        "--hybrid-sync-uri", default=None,
-        help="Carpeta o URI gs://.../.hybrid para corrida híbrida paralela Cloud TPU + NVIDIA L4."
-    )
-    p.add_argument(
-        "--hybrid-wait-timeout", type=float, default=3600.0,
-        help="Segundos máximos esperando vballnet_cache.json del worker NVIDIA en modo híbrido."
-    )
     p.add_argument("--device", default=None,
                    help="Dispositivo de inferencia legado (por defecto autodetección GPU+CPU).")
     p.add_argument("--no-gpu", action="store_true",
@@ -1059,22 +980,12 @@ def main() -> None:
     # ── Validar calibración ───────────────────────────────────────────────
     _validate_calibration_input(args, mode=args.mode)
 
-    # ── Reparto acelerador+CPU (rechazando auto y respetando --accelerator cpu) ──
-    import os as _os
+    # ── Reparto iGPU+CPU obligatorio ──────────────────────────────────────
     try:
-        device_utils.resolve_requested_accelerator(args.accelerator, default="cuda")
-    except ValueError as e:
-        parser.error(str(e))
-    _explicit_cpu = (
-        (args.accelerator is not None and str(args.accelerator).strip().lower() == "cpu")
-        or str(_os.environ.get("CLARA_ACCELERATOR", "")).strip().lower() == "cpu"
-    )
-    if not _explicit_cpu:
-        try:
-            device_utils.reject_cpu_only("cpu" if args.no_gpu else args.device)
-        except device_utils.CpuOnlyForbiddenError as e:
-            print(f"\n{e}")
-            raise SystemExit(2)
+        device_utils.reject_cpu_only("cpu" if args.no_gpu else args.device)
+    except device_utils.CpuOnlyForbiddenError as e:
+        print(f"\n{e}")
+        raise SystemExit(2)
 
     # ── Ejecutar pipeline ─────────────────────────────────────────────────
     try:
@@ -1131,12 +1042,6 @@ def main() -> None:
             yolo_trt_batch=args.yolo_trt_batch,
             force=args.force,
             mode=args.mode,
-            accelerator=args.accelerator,
-            tpu_batch_size=args.tpu_batch_size,
-            tpu_fp32=args.tpu_fp32,
-            tpu_compile=not args.no_tpu_compile,
-            hybrid_sync_uri=args.hybrid_sync_uri,
-            hybrid_wait_timeout=args.hybrid_wait_timeout,
         )
     except device_utils.NoAcceleratorError as e:
         print(f"\n{e}")

@@ -16,8 +16,6 @@ El programa usa la biblioteca estándar de Python y genera `scouting_data.review
 
 **Cargar decisiones** acepta exportaciones anteriores con el mismo JSON original. Comprueba los avisos de solapamiento antes de aplicar. El respaldo del navegador depende de su configuración. Descarga el archivo antes de cerrar. El CSV es un resumen de los tramos decididos y no sustituye a `decisiones.json`.
 
-La ruta TPU pasa por el mismo exportador de CLARA. Para habilitar la revisión conserva tus argumentos de ejecución y agrega `--identify --human-review` en los argumentos de LUCIA con el OCR configurado. La exportación de cajas ocurre al final, fuera del bucle de inferencia.
-
 ## Interpretar la salida
 
 - `#? | T42` significa dorsal sin confirmar. `~T42` representa una caja visual estimada entre dos mediciones. No genera estadísticas adicionales.

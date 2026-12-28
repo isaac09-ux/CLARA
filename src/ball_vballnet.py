@@ -988,7 +988,6 @@ class VballNetPredictor:
         file_sha256=None,
         file_bytes=None,
         verbose=True,
-        vballnet_backend=None,
         ort_device_id=None,
         use_trt=False,
         trt_cache_dir=None,
@@ -1009,13 +1008,12 @@ class VballNetPredictor:
         self.pred_step = validate_pred_step(pred_step)
         self.input_stride = max(1, int(input_stride))
         self.model_path = Path(str(model_path))
-        self.vballnet_backend = vballnet_backend
         self.ort_device_id = None if ort_device_id is None else int(ort_device_id)
         self.batch_size = max(1, int(batch_size))
         self.trt_active = False
         self.trt_engine_path = None
 
-        if use_trt and vballnet_backend not in ("ort_cpu_parallel", "ort_cpu"):
+        if use_trt:
             try:
                 trt_sess = _VballNetTrtSession(
                     self.model_path,
@@ -1035,8 +1033,6 @@ class VballNetPredictor:
 
         if not self.trt_active:
             ort_kw = {}
-            if vballnet_backend is not None:
-                ort_kw["vballnet_backend"] = vballnet_backend
             if self.ort_device_id is not None:
                 ort_kw["device_id"] = self.ort_device_id
             self.session = device_utils.make_ort_session(
@@ -1129,13 +1125,12 @@ class VballNetPredictor:
             pass
 
     def warmup(self):
-        """Calienta la sesión (TensorRT FP32, ORT CUDA o pool paralelo CPU de TPU) sin avanzar el anillo."""
+        """Calienta la sesión (TensorRT FP32 u ORT CUDA) sin avanzar el anillo ni los contadores del video."""
         get_providers = getattr(self.session, "get_providers", None)
         providers_now = list(get_providers()) if callable(get_providers) else []
         is_trt = bool(getattr(self, "trt_active", False))
         is_cuda = is_trt or ("CUDAExecutionProvider" in providers_now)
-        is_tpu_cpu_parallel = getattr(self, "vballnet_backend", None) == "ort_cpu_parallel"
-        if not (is_cuda or is_tpu_cpu_parallel):
+        if not is_cuda:
             return False
         warm_b = (
             self.batch_size
@@ -1147,15 +1142,14 @@ class VballNetPredictor:
             self.session.compact_input(warm_b).fill(0)
         else:
             dummy = np.zeros((warm_b, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
-        n_runs = 2 if is_cuda else 1
-        for _ in range(n_runs):
+        for _ in range(2):
             if compact:
                 self.session._execute(warm_b, compact=True)
             else:
                 self.session.run(None, {self.input_name: dummy})
             if callable(get_providers):
                 self.providers = list(get_providers())
-            if is_cuda and not is_trt and "CUDAExecutionProvider" not in self.providers:
+            if not is_trt and "CUDAExecutionProvider" not in self.providers:
                 raise RuntimeError(f"ORT desactivó CUDA durante el warmup. Activo: {self.providers}")
         return True
 

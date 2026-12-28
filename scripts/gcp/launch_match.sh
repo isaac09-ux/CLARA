@@ -32,7 +32,8 @@ Variables de entorno configurables:
   BUCKET          (obligatoria) Bucket GCS para raw/, preproc/, modelos/, out/ y scripts/
   PROJECT_ID      Proyecto GCP (default: gcloud config get-value project)
   REGION          Region Artifact Registry (default: us-central1)
-  ZONE            Zona de la VM Spot (default: us-central1-a)
+  ZONE            Zona preferida de la VM Spot (default: us-central1-a)
+  FALLBACK_ZONES  Zonas L4 Spot de respaldo ante stockout (espacios/comas; vacío desactiva)
   REPO            Repositorio Artifact Registry (default: clara-repo)
   IMAGE_TAG       Tag de imagen Docker (default: latest)
   IMAGE_FAMILY    Familia de imagen CUDA (default: ubuntu-accelerator-2404-amd64-with-nvidia-580)
@@ -113,10 +114,52 @@ case "${MACHINE_TYPE}" in
   g2-standard-96) LOCAL_SSD_COUNT=8 ;;
 esac
 
-GCLOUD_ARGS=(
-  compute instances create "${VM_NAME}"
-  --project="${PROJECT_ID}"
-  --zone="${ZONE}"
+# Zonas L4 Spot de respaldo en EE. UU. (priorizando primero ZONE y su misma región).
+# Con SPOT_CHECKPOINT=1 sin FALLBACK_ZONES explícito, se conserva solo ZONE para
+# no desalinear el monitoreo de preempción de run_tracking_smoke.sh.
+if [[ -z "${FALLBACK_ZONES+x}" ]]; then
+  if [[ "${SPOT_CHECKPOINT:-0}" == 1 ]]; then
+    FALLBACK_ZONES=""
+  else
+    FALLBACK_ZONES="us-west1-a us-west1-b us-west1-c us-central1-a us-central1-b us-central1-c us-east1-b us-east1-c us-east1-d us-east4-a us-east4-b us-east4-c"
+  fi
+fi
+
+_has_zone() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "${item}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+ZONE_REGION="${ZONE%-*}"
+CANDIDATE_ZONES=()
+_append_unique_zone() {
+  local z="${1:-}"
+  [[ -n "${z}" ]] || return 0
+  if (( ${#CANDIDATE_ZONES[@]} > 0 )) && _has_zone "${z}" "${CANDIDATE_ZONES[@]}"; then
+    return 0
+  fi
+  CANDIDATE_ZONES+=("${z}")
+}
+
+_append_unique_zone "${ZONE}"
+_RAW_FALLBACK="${FALLBACK_ZONES//,/ }"
+for _z in ${_RAW_FALLBACK}; do
+  if [[ "${_z%-*}" == "${ZONE_REGION}" ]]; then
+    _append_unique_zone "${_z}"
+  fi
+done
+for _z in ${_RAW_FALLBACK}; do
+  _append_unique_zone "${_z}"
+done
+
+COMMON_GCLOUD_TAIL=(
   --machine-type="${MACHINE_TYPE}"
   --provisioning-model=SPOT
   --instance-termination-action=DELETE
@@ -131,17 +174,79 @@ GCLOUD_ARGS=(
 )
 
 for ((_ssd_i = 0; _ssd_i < LOCAL_SSD_COUNT; _ssd_i++)); do
-  GCLOUD_ARGS+=(--local-ssd=interface=NVME)
+  COMMON_GCLOUD_TAIL+=(--local-ssd=interface=NVME)
 done
 
 if [[ -n "${SERVICE_ACCOUNT}" ]]; then
-  GCLOUD_ARGS+=(--service-account="${SERVICE_ACCOUNT}")
+  COMMON_GCLOUD_TAIL+=(--service-account="${SERVICE_ACCOUNT}")
 fi
 
-echo "[launch] Creando VM Spot ${VM_NAME} (${MACHINE_TYPE}, ${ZONE}, imagen=${IMAGE_FAMILY})..."
-gcloud "${GCLOUD_ARGS[@]}"
+TRIED_ZONES=()
+CHOSEN_ZONE=""
+ERR_TMP="$(mktemp)"
+trap 'rm -f -- "${ERR_TMP}"' EXIT
+
+_idx=0
+while (( _idx < ${#CANDIDATE_ZONES[@]} )); do
+  try_zone="${CANDIDATE_ZONES[$_idx]}"
+  _idx=$((_idx + 1))
+  if (( ${#TRIED_ZONES[@]} > 0 )) && _has_zone "${try_zone}" "${TRIED_ZONES[@]}"; then
+    continue
+  fi
+  TRIED_ZONES+=("${try_zone}")
+
+  echo "[launch] Creando VM Spot ${VM_NAME} (${MACHINE_TYPE}, ${try_zone}, imagen=${IMAGE_FAMILY})..."
+  set +e
+  gcloud compute instances create "${VM_NAME}" \
+    --project="${PROJECT_ID}" \
+    --zone="${try_zone}" \
+    "${COMMON_GCLOUD_TAIL[@]}" 2>"${ERR_TMP}"
+  rc=$?
+  set -e
+  if [[ -s "${ERR_TMP}" ]]; then
+    cat "${ERR_TMP}" >&2
+  fi
+
+  if [[ "${rc}" -eq 0 ]]; then
+    CHOSEN_ZONE="${try_zone}"
+    break
+  fi
+
+  # Reintentar en otra zona únicamente ante agotamiento de stock Spot/L4 si el respaldo está activo.
+  if [[ -n "${FALLBACK_ZONES}" ]] && grep -Eqi "ZONE_RESOURCE_POOL_EXHAUSTED|STOCKOUT|resource_availability|does not have enough resources" "${ERR_TMP}"; then
+    hinted_raw="$(sed -nE 's/^[[:space:]]*zonesAvailable:[[:space:]]*//p' "${ERR_TMP}" | tr ',;' '  ' || true)"
+    if [[ -n "${hinted_raw}" ]]; then
+      PRIORITIZED=()
+      for _hz in ${hinted_raw}; do
+        _hz="$(printf '%s' "${_hz}" | tr -cd 'a-z0-9-')"
+        if [[ -n "${_hz}" ]] && ! _has_zone "${_hz}" "${TRIED_ZONES[@]}"; then
+          PRIORITIZED+=("${_hz}")
+        fi
+      done
+      if (( ${#PRIORITIZED[@]} > 0 )); then
+        if (( _idx < ${#CANDIDATE_ZONES[@]} )); then
+          CANDIDATE_ZONES=("${PRIORITIZED[@]}" "${CANDIDATE_ZONES[@]:$_idx}")
+        else
+          CANDIDATE_ZONES=("${PRIORITIZED[@]}")
+        fi
+        _idx=0
+      fi
+    fi
+    if (( _idx < ${#CANDIDATE_ZONES[@]} )); then
+      echo "[launch] ⚠ Sin stock L4 Spot en ${try_zone}; probando siguiente zona disponible..." >&2
+    fi
+    continue
+  fi
+
+  exit "${rc}"
+done
+
+if [[ -z "${CHOSEN_ZONE}" ]]; then
+  echo "[launch] ERROR: sin stock L4 Spot en ninguna zona intentada: ${TRIED_ZONES[*]}" >&2
+  exit 1
+fi
 
 echo "[launch] VM lanzada."
-echo "  Log en vivo: gcloud compute ssh ${VM_NAME} --zone=${ZONE} --command='tail -f /var/log/clara_run.log'"
+echo "  Log en vivo: gcloud compute ssh ${VM_NAME} --zone=${CHOSEN_ZONE} --command='tail -f /var/log/clara_run.log'"
 echo "  Log final:   gs://${BUCKET}/${OUTPUT_PREFIX}/logs/run.log"
 echo "  Salida:      gs://${BUCKET}/${OUTPUT_PREFIX}/"

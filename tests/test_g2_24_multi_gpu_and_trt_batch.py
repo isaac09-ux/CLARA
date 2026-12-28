@@ -617,6 +617,9 @@ def test_scouting_parity_gate_catches_wrong_player_attribution_and_gcp_scripts()
     launch_l4 = (ROOT / "scripts" / "gcp" / "launch_match_l4_max.sh").read_text(encoding="utf-8")
     startup = (ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(encoding="utf-8")
     assert "g2-standard-24) LOCAL_SSD_COUNT=2" in launch
+    assert "FALLBACK_ZONES" in launch
+    assert "ZONE_RESOURCE_POOL_EXHAUSTED" in launch
+    assert "zonesAvailable" in launch
     assert "g2-standard-24" in launch_24
     assert "--yolo-trt-rect" in launch_24 and "--yolo-trt-batch 4" in launch_24
     assert "--vballnet-pred-step 1" in launch_24 and "--stride 1" in launch_24
