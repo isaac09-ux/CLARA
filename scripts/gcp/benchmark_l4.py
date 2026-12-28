@@ -45,7 +45,7 @@ def _measure(path, group, wall_s, annotated, *, trt_batch=None):
         raise ValueError(f"{path}: cuadros o inferencias incompletos")
     if not (str(progress["yolo_device"]).startswith("cuda")
             and progress["yolo_fp16"] is data["yolo_half"]
-            and progress["vballnet_providers"][:1] == ["CUDAExecutionProvider"]
+            and progress["vballnet_providers"][:1] in (["CUDAExecutionProvider"], ["TensorrtExecutionProvider"])
             and progress["vballnet_dtype"] == "tensor(float)"
             and data["pose_model"] == "yolo26x-pose"
             and data["pose_mode"] == "yolo" and data["ball_detector"] == "vballnet"
@@ -67,6 +67,8 @@ def _measure(path, group, wall_s, annotated, *, trt_batch=None):
         "yolo_trt_rect": bool(progress.get("yolo_trt_rect", False)),
         "yolo_trt_batch": int(progress.get("yolo_trt_batch", 1)),
         "yolo_static_hw": progress.get("yolo_static_hw"),
+        "vballnet_trt": bool(progress.get("vballnet_trt", False)),
+        "vballnet_batch": int(progress.get("vballnet_batch", 1)),
         "multi_gpu": bool(progress.get("multi_gpu", False)),
         "gpu_assignment": progress.get("gpu_assignment"),
         "fps_loop": progress["fps_bucle"], "fps_final": n * 1000 / progress["elapsed_ms"],
@@ -168,15 +170,46 @@ def compare_scouting_parity(reference, candidate, *, frame_tol: int = 2, pos_tol
 
     frames_equal = (a["frames"] == b["frames"])
     vballnet_exact = (a["vballnet_raw_sha256"] == b["vballnet_raw_sha256"])
+
+    # Cuando el candidato usa VBallNet TensorRT FP32, el orden de suma en GPU puede
+    # variar ~1e-6 (cambiando el sha256 crudo sin alterar detecciones). En ese caso
+    # exigimos >=99.5% de recall por frame y mediana de error espacial <= 1.0 px.
+    ball_a = {
+        int(pt["frame"]): (float(pt["img_x"]), float(pt["img_y"]))
+        for pt in (before.get("ball_track") or [])
+        if pt.get("frame") is not None and pt.get("img_x") is not None and pt.get("img_y") is not None
+        and not pt.get("is_interpolated", False)
+    }
+    ball_b = {
+        int(pt["frame"]): (float(pt["img_x"]), float(pt["img_y"]))
+        for pt in (after.get("ball_track") or [])
+        if pt.get("frame") is not None and pt.get("img_x") is not None and pt.get("img_y") is not None
+        and not pt.get("is_interpolated", False)
+    }
+    ball_errs = [
+        math.hypot(ball_a[f][0] - ball_b[f][0], ball_a[f][1] - ball_b[f][1])
+        for f in ball_a if f in ball_b
+    ]
+    ball_recall_pct = (100.0 * len(ball_errs) / len(ball_a)) if ball_a else 100.0
+    ball_errs_sorted = sorted(ball_errs)
+    ball_med_px = ball_errs_sorted[len(ball_errs_sorted) // 2] if ball_errs_sorted else 0.0
+    if b.get("vballnet_trt"):
+        vballnet_ok = bool(vballnet_exact or (ball_recall_pct >= 99.5 and ball_med_px <= 1.0))
+    else:
+        vballnet_ok = bool(vballnet_exact)
+
     quality_preserved = (quality_b >= quality_a - 2)
     attribution_ok = (attribution_pct >= 98.0 and touch_recall_pct >= 95.0)
     passed = bool(
-        frames_equal and vballnet_exact and quality_preserved and attribution_ok
+        frames_equal and vballnet_ok and quality_preserved and attribution_ok
         and b["fps_final"] > a["fps_final"]
     )
     return {
         "frames_equal": frames_equal,
         "vballnet_exact": vballnet_exact,
+        "vballnet_ok": vballnet_ok,
+        "ball_frame_recall_pct": round(ball_recall_pct, 2),
+        "ball_median_err_px": round(ball_med_px, 3),
         "tracks_baseline": len(tracks_a),
         "tracks_candidate": len(tracks_b),
         "rallies_baseline": rallies_a,
@@ -241,11 +274,15 @@ def main(argv):
     args = lucia_pipeline._build_argparser().parse_args(argv)
     if not torch.cuda.is_available() or "L4" not in torch.cuda.get_device_name(0).split():
         raise SystemExit("Esta comparación requiere una NVIDIA L4.")
-    use_trt_candidate = bool(args.yolo_trt_rect or args.yolo_trt_batch > 1)
+    use_trt_candidate = bool(
+        args.yolo_trt_rect or args.yolo_trt_batch > 1
+        or args.vballnet_trt or args.vballnet_batch > 1
+    )
     if use_trt_candidate:
         cand_batch = args.yolo_trt_batch if args.yolo_trt_batch > 1 else 4
-        if not 1 <= cand_batch <= 16 or args.ball_detector != "vballnet":
-            raise SystemExit("Usa --ball-detector vballnet y --yolo-trt-batch de 1 a 16.")
+        cand_vb_batch = args.vballnet_batch if args.vballnet_batch > 1 else 1
+        if not 1 <= cand_batch <= 16 or not 1 <= cand_vb_batch <= 16 or args.ball_detector != "vballnet":
+            raise SystemExit("Usa --ball-detector vballnet y batches de 1 a 16.")
     else:
         group = args.yolo_group_size if args.yolo_group_size != 1 else 4
         if not 2 <= group <= 16 or args.ball_detector != "vballnet":
@@ -255,13 +292,25 @@ def main(argv):
         raise SystemExit("La comparación exige --pose yolo con yolo26x-pose.pt.")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    clean_argv = _strip_bool_flags(argv, {"--yolo-trt-rect", "--no-yolo-trt-rect"})
+    clean_argv = _strip_bool_flags(
+        argv, {"--yolo-trt-rect", "--no-yolo-trt-rect", "--vballnet-trt", "--no-vballnet-trt"}
+    )
     clean_argv = _strip_flag_with_value(clean_argv, "--yolo-trt-batch")
+    clean_argv = _strip_flag_with_value(clean_argv, "--vballnet-batch")
     clean_argv = _strip_flag_with_value(clean_argv, "--yolo-group-size")
     results = []
     if use_trt_candidate:
         runs = [
-            ("baseline", ["--yolo-group-size", "1", "--no-yolo-trt-rect", "--yolo-trt-batch", "1"], 1, 1),
+            (
+                "baseline",
+                [
+                    "--yolo-group-size", "1",
+                    "--no-yolo-trt-rect", "--yolo-trt-batch", "1",
+                    "--no-vballnet-trt", "--vballnet-batch", "1",
+                ],
+                1,
+                1,
+            ),
             (
                 "candidate",
                 [
@@ -269,6 +318,8 @@ def main(argv):
                     "--yolo-trt",
                     ("--yolo-trt-rect" if args.yolo_trt_rect else "--no-yolo-trt-rect"),
                     "--yolo-trt-batch", str(cand_batch),
+                    ("--vballnet-trt" if args.vballnet_trt else "--no-vballnet-trt"),
+                    "--vballnet-batch", str(cand_vb_batch),
                 ],
                 1,
                 cand_batch,

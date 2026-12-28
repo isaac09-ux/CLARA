@@ -355,8 +355,16 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                 and np.isfinite([b["img_x"], b["img_y"]]).all()}
 
         def _render_into_sink(sink_obj) -> int:
-            box = sv.BoxAnnotator(thickness=2)
-            lab = sv.LabelAnnotator(text_scale=0.45, text_thickness=1)
+            # Paleta oficial de supervision convertida a BGR y caché de etiquetas para
+            # dibujar directo con OpenCV sin instanciar sv.Detections/Annotators por frame.
+            palette_bgr = [
+                (int(c.b), int(c.g), int(c.r))
+                for c in sv.ColorPalette.DEFAULT.colors
+            ] or [(0, 200, 255)]
+            n_colors = len(palette_bgr)
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            label_cache: dict[tuple[int, bool], tuple[str, int, int, int]] = {}
+
             cap = cv2.VideoCapture(str(video_path))
             from concurrent.futures import ThreadPoolExecutor
             import queue
@@ -417,16 +425,32 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                             break
                     if previews is not None and idx in previews.at:
                         previews.capture(idx, frame, cv2)
-                    items = players.get(idx, [])
+                    items = players.get(idx)
                     if items:
-                        xyxy = np.asarray([it[0] for it in items], float)
-                        tids = np.asarray([it[1] for it in items], int)
-                        det = sv.Detections(xyxy=xyxy,
-                                            class_id=np.zeros(len(items), int),
-                                            tracker_id=tids)
-                        frame = box.annotate(frame, det)
-                        labels = [player_label(t, dorsals, est) for _, t, est in items]
-                        frame = lab.annotate(frame, det, labels=labels)
+                        fh, fw = frame.shape[:2]
+                        for bb, tid, est in items:
+                            x1 = max(0, min(fw - 1, int(round(bb[0]))))
+                            y1 = max(0, min(fh - 1, int(round(bb[1]))))
+                            x2 = max(0, min(fw - 1, int(round(bb[2]))))
+                            y2 = max(0, min(fh - 1, int(round(bb[3]))))
+                            color = palette_bgr[tid % n_colors]
+                            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                            lkey = (tid, est)
+                            cached = label_cache.get(lkey)
+                            if cached is None:
+                                txt = player_label(tid, dorsals, est)
+                                (tw, th), base = cv2.getTextSize(txt, font, 0.45, 1)
+                                cached = (txt, tw, th, base)
+                                label_cache[lkey] = cached
+                            txt, tw, th, base = cached
+                            ly2 = max(th + 6, y1)
+                            ly1 = max(0, ly2 - th - 6)
+                            lx2 = min(fw - 1, x1 + tw + 8)
+                            cv2.rectangle(frame, (x1, ly1), (lx2, ly2), color, -1)
+                            cv2.putText(
+                                frame, txt, (x1 + 4, ly2 - 3),
+                                font, 0.45, (0, 0, 0), 1, cv2.LINE_AA,
+                            )
                     if idx in ball:
                         draw_ball(cv2, frame, ball[idx])
                     if writer is None:

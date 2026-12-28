@@ -449,6 +449,8 @@ def ingest_match(
     vballnet_threshold: float = 0.5,
     vballnet_cache: bool = True,
     vballnet_pred_step: int = 1,
+    vballnet_trt: bool = False,
+    vballnet_batch: int = 1,
     # ── Pose ──────────────────────────────────────────────────────────────
     pose_mode: str | None = None,
     pose_stride: int = 1,
@@ -714,6 +716,8 @@ def ingest_match(
             vballnet_threshold=vballnet_threshold,
             vballnet_cache=vballnet_cache,
             vballnet_pred_step=vballnet_pred_step,
+            vballnet_trt=bool(vballnet_trt),
+            vballnet_batch=int(vballnet_batch),
             pose_mode=eff_pose_mode,
             pose_stride=pose_stride,
             court_model=court_model,
@@ -909,6 +913,19 @@ Ejemplos:
                    help="Paso de prediccion temporal de VballNet (1 o 3; default 1).")
     p.add_argument("--vballnet-threshold", type=float, default=0.5)
     p.add_argument("--no-vballnet-cache", action="store_true")
+    vb_trt_grp = p.add_mutually_exclusive_group()
+    vb_trt_grp.add_argument(
+        "--vballnet-trt", dest="vballnet_trt", action="store_true", default=False,
+        help="Usa/compila engine TensorRT nativo estrictamente FP32 para VBallNet en CUDA Stream dedicado."
+    )
+    vb_trt_grp.add_argument(
+        "--no-vballnet-trt", dest="vballnet_trt", action="store_false",
+        help="Usa ONNX Runtime estándar para VBallNet."
+    )
+    p.add_argument(
+        "--vballnet-batch", type=int, default=1,
+        help="Batch de ventanas deslizantes consecutivas [B, 9, 288, 512] (1–16) para VBallNet (pred_step=1 exacto)."
+    )
 
     # ── Pose ──────────────────────────────────────────────────────────────
     p.add_argument(
@@ -1085,6 +1102,8 @@ def main() -> None:
             vballnet_threshold=args.vballnet_threshold,
             vballnet_cache=not args.no_vballnet_cache,
             vballnet_pred_step=args.vballnet_pred_step,
+            vballnet_trt=args.vballnet_trt,
+            vballnet_batch=args.vballnet_batch,
             pose_mode=args.pose,
             pose_stride=args.pose_stride,
             vit=args.vit,

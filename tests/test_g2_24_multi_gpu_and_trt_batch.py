@@ -610,12 +610,157 @@ def test_scouting_parity_gate_catches_wrong_player_attribution_and_gcp_scripts()
     assert bad_rep["passed"] is False
     assert bad_rep["touch_attribution_agreement_pct"] == 50.0
 
-    # Verificar scripts GCP para g2-standard-24 (2 Local SSDs obligatorios en GCP)
+    # Verificar scripts GCP para g2-standard-24 (2 Local SSDs obligatorios en GCP) y 1x L4 max
     launch = (ROOT / "scripts" / "gcp" / "launch_match.sh").read_text(encoding="utf-8")
     launch_24 = (ROOT / "scripts" / "gcp" / "launch_match_g2_24.sh").read_text(encoding="utf-8")
+    launch_l4 = (ROOT / "scripts" / "gcp" / "launch_match_l4_max.sh").read_text(encoding="utf-8")
     startup = (ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(encoding="utf-8")
     assert "g2-standard-24) LOCAL_SSD_COUNT=2" in launch
     assert "g2-standard-24" in launch_24
     assert "--yolo-trt-rect" in launch_24 and "--yolo-trt-batch 4" in launch_24
     assert "--vballnet-pred-step 1" in launch_24 and "--stride 1" in launch_24
+    assert "--vballnet-trt" in launch_l4 and "--vballnet-batch 4" in launch_l4
+    assert "--yolo-trt-rect" in launch_l4 and "--yolo-trt-batch 4" in launch_l4
     assert "GPU_COUNT" in startup and "Multi-GPU" in startup
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  5. Single-L4 Max: VBallNet Batched Windows + TRT FP32 Key/Fallback + Ball Parity
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_vballnet_update_batch_matches_serial_update_bit_for_bit(monkeypatch):
+    monkeypatch.setattr(ball_vballnet, "MODEL_H", 6)
+    monkeypatch.setattr(ball_vballnet, "MODEL_W", 10)
+
+    def _run_fn(_, feed):
+        x = feed["clip"]
+        assert x.dtype == np.float32 and x.flags.c_contiguous
+        bsz = x.shape[0]
+        out = np.zeros((bsz, 18, 6, 10), dtype=np.float32)
+        for b in range(bsz):
+            center_px = int(round(float(x[b, 4, 0, 0]) * 255.0))
+            if center_px % 2 == 0:
+                px = 2 + (center_px % 6)
+                out[b, 4, 3, px] = 0.86
+                out[b, 4, 3, max(0, px - 1)] = 0.42
+                out[b, 4, 3, min(9, px + 1)] = 0.51
+                out[b, 13, 3, px] = 0.015
+        return [out]
+
+    def _make_sess():
+        return types.SimpleNamespace(
+            run=_run_fn,
+            get_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            get_inputs=lambda: [
+                types.SimpleNamespace(name="clip", shape=["batch", 9, 6, 10], type="tensor(float)")
+            ],
+            get_outputs=lambda: [
+                types.SimpleNamespace(name="heatmaps", shape=["batch", 18, 6, 10], type="tensor(float)")
+            ],
+        )
+
+    monkeypatch.setattr(ball_vballnet.device_utils, "make_ort_session", lambda *a, **kw: _make_sess())
+
+    frames = [np.full((36, 60, 3), i * 5, dtype=np.uint8) for i in range(25)]
+
+    serial = ball_vballnet.VballNetPredictor(
+        "VballNetV4c.onnx",
+        model_contract=ball_vballnet.CONTRACT_V4C_PROB9_RADIUS9,
+        verbose=False,
+    )
+    serial_dets = []
+    for i, f in enumerate(frames):
+        d = serial.update(f, i)
+        if d is not None:
+            serial_dets.append(d)
+
+    batched = ball_vballnet.VballNetPredictor(
+        "VballNetV4c.onnx",
+        model_contract=ball_vballnet.CONTRACT_V4C_PROB9_RADIUS9,
+        batch_size=4,
+        verbose=False,
+    )
+    batched_dets = []
+    for start in range(0, len(frames), 4):
+        chunk = frames[start:start + 4]
+        indices = list(range(start, start + len(chunk)))
+        per_frame = batched.update_batch(chunk, indices)
+        assert len(per_frame) == len(chunk)
+        for dlist in per_frame:
+            batched_dets.extend(dlist)
+    batched.close()
+
+    assert batched_dets == serial_dets
+    assert batched.admitted_frames == serial.admitted_frames == 25
+    assert batched.eligible_frames == serial.eligible_frames == 17
+    assert batched.distinct_detections == serial.distinct_detections
+    # En vez de 17 forwards individuales (batch=1), ejecutó solo 5 forwards batched!
+    assert serial.forward_calls == 17
+    assert batched.forward_calls == 5
+
+    # Clave de caché TRT FP32 de VBallNet y fallback limpio si TRT/CUDA no está disponible
+    key = ball_vballnet._build_vballnet_trt_engine_filename(
+        "VballNetV4c.onnx", "NVIDIA L4", "10.16.1.11", max_batch=4, file_sha256="8eea11cc9999"
+    )
+    assert key == "VballNetV4c_8eea11cc_nvidia-l4_b4_fp32_trt10.16.engine"
+    fb = ball_vballnet.VballNetPredictor(
+        "VballNetV4c.onnx",
+        model_contract=ball_vballnet.CONTRACT_V4C_PROB9_RADIUS9,
+        use_trt=True,
+        batch_size=4,
+        verbose=False,
+    )
+    assert fb.trt_active is False
+    fb.close()
+
+
+def test_ordered_inference_batched_ball_and_trt_ball_parity_gate():
+    frames = [object() for _ in range(10)]
+    it = iter(frames)
+    ball_batches = []
+
+    def _ball_batch(chunk, start_idx):
+        ball_batches.append((start_idx, len(chunk)))
+        return [[start_idx + j] for j in range(len(chunk))], 0.004
+
+    rows = list(
+        clara._ordered_inference(
+            types.SimpleNamespace(get=it.__next__),
+            10,
+            4,
+            lambda batch: (batch, 0.01),
+            lambda img, i: ([i], 0.001),
+            1,
+            finish_track=lambda preds, batch: (
+                [types.SimpleNamespace(orig_img=img) for img in batch],
+                0.005,
+            ),
+            detect_ball_batch=_ball_batch,
+        )
+    )
+    assert len(rows) == 10
+    assert ball_batches == [(0, 4), (4, 4), (8, 2)]
+    for i, (idx, img, res, fut, _, _, _) in enumerate(rows):
+        assert idx == i and img is frames[i] and res.orig_img is frames[i]
+        dets, dt = fut.result()
+        assert dets == [i] and dt > 0
+
+    # Gate de paridad espacial de balón cuando vballnet_trt=True
+    base_info = {"frames": 100, "vballnet_raw_sha256": "aaa", "fps_final": 25.0, "quality": 72}
+    cand_info = {"frames": 100, "vballnet_raw_sha256": "bbb", "fps_final": 52.0, "quality": 72, "vballnet_trt": True}
+    ball_base = [{"frame": f, "img_x": 200.0 + f, "img_y": 150.0} for f in range(50)]
+    ball_trt_ok = [{"frame": f, "img_x": 200.05 + f, "img_y": 150.02} for f in range(50)]
+    ball_trt_bad = [{"frame": f, "img_x": 215.0 + f, "img_y": 150.0} for f in range(50)]
+    base_d = {"tracks": [], "rallies": [], "touches": [], "ball_track": ball_base}
+    ok_rep = benchmark_l4.compare_scouting_parity((base_info, base_d), (cand_info, {**base_d, "ball_track": ball_trt_ok}))
+    assert ok_rep["passed"] is True and ok_rep["ball_frame_recall_pct"] == 100.0
+    assert ok_rep["ball_median_err_px"] < 0.1
+    bad_rep = benchmark_l4.compare_scouting_parity((base_info, base_d), (cand_info, {**base_d, "ball_track": ball_trt_bad}))
+    assert bad_rep["passed"] is False and bad_rep["vballnet_ok"] is False
+
+    # CLI lucia_pipeline parsea --vballnet-trt y --vballnet-batch
+    parsed = lucia_pipeline._build_argparser().parse_args(
+        ["match.mp4", "--vballnet-trt", "--vballnet-batch", "4"]
+    )
+    assert parsed.vballnet_trt is True and parsed.vballnet_batch == 4
+

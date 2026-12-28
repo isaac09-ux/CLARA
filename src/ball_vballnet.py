@@ -20,10 +20,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import os as _os
 from pathlib import Path
+import re as _re
+import shutil as _shutil
+from types import SimpleNamespace as _SimpleNamespace
 
 import cv2
 import numpy as np
@@ -180,6 +184,302 @@ def _is_valid_batch_dim(dim) -> bool:
     if _is_concrete_int(dim):
         return int(dim) in (1, -1)
     return False
+
+
+def _dim_is_dynamic_batch(dim) -> bool:
+    if dim is None or isinstance(dim, str):
+        return True
+    if _is_concrete_int(dim):
+        return int(dim) == -1
+    return False
+
+
+def _build_vballnet_trt_engine_filename(
+    model_path,
+    gpu_name: str,
+    trt_version: str,
+    *,
+    max_batch: int = 4,
+    file_sha256: str | None = None,
+) -> str:
+    """Nombre determinista del `.engine` TensorRT FP32 para VBallNet."""
+    stem = Path(str(model_path)).stem
+    gpu_slug = _re.sub(r"[^a-z0-9]+", "-", str(gpu_name or "").strip().lower()).strip("-") or "gpu"
+    nums = _re.findall(r"\d+", str(trt_version or ""))
+    trt_ver = f"{int(nums[0])}.{int(nums[1])}" if len(nums) >= 2 else (f"{int(nums[0])}.0" if nums else "unknown")
+    sha_tag = f"_{file_sha256[:8]}" if file_sha256 else ""
+    return f"{stem}{sha_tag}_{gpu_slug}_b{max(1, int(max_batch))}_fp32_trt{trt_ver}.engine"
+
+
+class _VballNetTrtSession:
+    """Sesión TensorRT nativa **estrictamente FP32** para VBallNet en un CUDA Stream dedicado.
+
+    - Comparte el contexto CUDA de PyTorch (elimina la contención de contextos ORT<->PyTorch
+      en una sola NVIDIA L4) y ejecuta en un `torch.cuda.Stream` no bloqueante para solaparse
+      vía Hyper-Q con YOLO26x-Pose.
+    - Desactiva FP16 y TF32 para preservar precisión IEEE-754 FP32 en mapas Sigmoid/Exp.
+    - Expone exactamente la interfaz de `ort.InferenceSession` (`run`, `get_inputs`,
+      `get_outputs`, `get_providers`) para que `inspect_vballnet_model` valide el contrato
+      V1/V4c sin cambios.
+    """
+
+    def __init__(
+        self,
+        onnx_path: str | Path,
+        *,
+        max_batch: int = 4,
+        device_id: int = 0,
+        cache_dir: str | Path | None = None,
+        file_sha256: str | None = None,
+    ):
+        import tensorrt as trt
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("VBallNet TensorRT requiere CUDA disponible.")
+        self.onnx_path = Path(str(onnx_path))
+        self.max_batch = max(1, int(max_batch))
+        self.device_id = max(0, int(device_id))
+        self.device = torch.device(f"cuda:{self.device_id}")
+        self.trt_version = str(getattr(trt, "__version__", "unknown"))
+        self.gpu_name = str(torch.cuda.get_device_name(self.device_id) or "cuda")
+        self.file_sha256 = file_sha256
+
+        if cache_dir is not None and str(cache_dir).strip():
+            eff_cache = Path(str(cache_dir).strip())
+        elif (_os.environ.get("CLARA_TRT_CACHE_DIR") or "").strip():
+            eff_cache = Path(_os.environ["CLARA_TRT_CACHE_DIR"].strip())
+        else:
+            eff_cache = self.onnx_path.resolve().parent
+        eff_cache.mkdir(parents=True, exist_ok=True)
+        self.engine_path = eff_cache / _build_vballnet_trt_engine_filename(
+            self.onnx_path,
+            self.gpu_name,
+            self.trt_version,
+            max_batch=self.max_batch,
+            file_sha256=self.file_sha256,
+        )
+
+        torch.cuda.set_device(self.device)
+        logger = trt.Logger(trt.Logger.WARNING)
+        if not (self.engine_path.is_file() and self.engine_path.stat().st_size > 0):
+            self._build_engine_file(trt, logger)
+            print(
+                f"[VballNet TRT] Engine FP32 compilado y cacheado: {self.engine_path.name} "
+                f"(GPU={self.gpu_name}, max_batch={self.max_batch}, TRT={self.trt_version})"
+            )
+        else:
+            print(
+                f"[VballNet TRT] Cache HIT: {self.engine_path.name} "
+                f"(GPU={self.gpu_name}, max_batch={self.max_batch})"
+            )
+
+        with open(self.engine_path, "rb") as fh, trt.Runtime(logger) as runtime:
+            self._engine = runtime.deserialize_cuda_engine(fh.read())
+        if self._engine is None:
+            # Engine corrupto o de otra versión: recompilar una vez
+            self.engine_path.unlink(missing_ok=True)
+            self._build_engine_file(trt, logger)
+            with open(self.engine_path, "rb") as fh, trt.Runtime(logger) as runtime:
+                self._engine = runtime.deserialize_cuda_engine(fh.read())
+        if self._engine is None:
+            raise RuntimeError(f"No se pudo deserializar engine TensorRT: {self.engine_path}")
+
+        self._context = self._engine.create_execution_context()
+        self._is_trt10 = not hasattr(self._engine, "num_bindings")
+        in_name = None
+        out_name = None
+        in_shape = None
+        out_shape = None
+        if self._is_trt10:
+            for i in range(self._engine.num_io_tensors):
+                name = self._engine.get_tensor_name(i)
+                mode = self._engine.get_tensor_mode(name)
+                shape = tuple(self._engine.get_tensor_shape(name))
+                if mode == trt.TensorIOMode.INPUT:
+                    in_name, in_shape = name, shape
+                else:
+                    out_name, out_shape = name, shape
+        else:
+            for i in range(self._engine.num_bindings):
+                name = self._engine.get_binding_name(i)
+                shape = tuple(self._engine.get_binding_shape(i))
+                if self._engine.binding_is_input(i):
+                    in_name, in_shape = name, shape
+                else:
+                    out_name, out_shape = name, shape
+
+        if in_name is None or out_name is None or in_shape is None or out_shape is None:
+            raise RuntimeError("Engine TensorRT VBallNet sin tensor de entrada/salida válido.")
+
+        self._in_name = str(in_name)
+        self._out_name = str(out_name)
+        self._in_shape_raw = tuple(in_shape)
+        self._dynamic_batch = (int(in_shape[0]) == -1)
+        if not self._dynamic_batch:
+            self.max_batch = max(1, int(in_shape[0]))
+        if self._is_trt10:
+            if self._dynamic_batch:
+                self._context.set_input_shape(
+                    self._in_name, (self.max_batch, SEQ_LEN, MODEL_H, MODEL_W)
+                )
+            resolved_out = tuple(self._context.get_tensor_shape(self._out_name))
+        else:
+            if self._dynamic_batch:
+                in_idx = self._engine.get_binding_index(self._in_name)
+                self._context.set_binding_shape(
+                    in_idx, (self.max_batch, SEQ_LEN, MODEL_H, MODEL_W)
+                )
+            out_idx = self._engine.get_binding_index(self._out_name)
+            resolved_out = tuple(self._context.get_binding_shape(out_idx))
+
+        self._out_c = int(resolved_out[1])
+        self._out_h = int(resolved_out[2])
+        self._out_w = int(resolved_out[3])
+        self._in_shape_meta = (
+            ("batch" if self._dynamic_batch else self.max_batch),
+            SEQ_LEN,
+            MODEL_H,
+            MODEL_W,
+        )
+        self._out_shape_meta = (
+            ("batch" if self._dynamic_batch else self.max_batch),
+            self._out_c,
+            self._out_h,
+            self._out_w,
+        )
+
+        # Stream CUDA dedicado + buffers reutilizables en GPU y memoria pinned CPU
+        self._torch = torch
+        self._stream = torch.cuda.Stream(device=self.device)
+        self._in_gpu = torch.empty(
+            (self.max_batch, SEQ_LEN, MODEL_H, MODEL_W), dtype=torch.float32, device=self.device
+        )
+        self._out_gpu = torch.empty(
+            (self.max_batch, self._out_c, self._out_h, self._out_w),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self._in_pin = torch.empty(
+            (self.max_batch, SEQ_LEN, MODEL_H, MODEL_W),
+            dtype=torch.float32,
+            device="cpu",
+            pin_memory=True,
+        )
+        self._out_pin = torch.empty(
+            (self.max_batch, self._out_c, self._out_h, self._out_w),
+            dtype=torch.float32,
+            device="cpu",
+            pin_memory=True,
+        )
+
+    def _build_engine_file(self, trt, logger) -> None:
+        builder = trt.Builder(logger)
+        config = builder.create_builder_config()
+        if hasattr(config, "set_memory_pool_limit"):
+            config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
+        # Precisión FP32 estricta (sin FP16 ni TF32) para no alterar picos Sigmoid/Exp.
+        if hasattr(trt, "BuilderFlag") and hasattr(trt.BuilderFlag, "TF32"):
+            try:
+                config.clear_flag(trt.BuilderFlag.TF32)
+            except Exception:
+                pass
+        trt_major = int(str(trt.__version__).split(".", 1)[0])
+        flag = 0 if trt_major >= 10 else (1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+        network = builder.create_network(flag)
+        parser = trt.OnnxParser(network, logger)
+        if not parser.parse_from_file(str(self.onnx_path)):
+            errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+            raise RuntimeError(f"TRT OnnxParser falló en {self.onnx_path}: {errs}")
+        inp = network.get_input(0)
+        if int(inp.shape[0]) == -1:
+            profile = builder.create_optimization_profile()
+            profile.set_shape(
+                inp.name,
+                min=(1, SEQ_LEN, MODEL_H, MODEL_W),
+                opt=(self.max_batch, SEQ_LEN, MODEL_H, MODEL_W),
+                max=(self.max_batch, SEQ_LEN, MODEL_H, MODEL_W),
+            )
+            config.add_optimization_profile(profile)
+        if hasattr(builder, "build_serialized_network"):
+            serialized = builder.build_serialized_network(network, config)
+        else:
+            eng = builder.build_engine(network, config)
+            serialized = None if eng is None else eng.serialize()
+        if serialized is None:
+            raise RuntimeError("TensorRT no pudo compilar el engine FP32 de VBallNet.")
+        tmp_path = self.engine_path.parent / f".{self.engine_path.name}.{_os.getpid()}.tmp"
+        try:
+            with open(tmp_path, "wb") as fh:
+                fh.write(bytes(serialized))
+            _os.replace(str(tmp_path), str(self.engine_path))
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def get_inputs(self):
+        return [
+            _SimpleNamespace(
+                name=self._in_name, shape=list(self._in_shape_meta), type=_FP32_ORT_TYPE
+            )
+        ]
+
+    def get_outputs(self):
+        return [
+            _SimpleNamespace(
+                name=self._out_name, shape=list(self._out_shape_meta), type=_FP32_ORT_TYPE
+            )
+        ]
+
+    def get_providers(self):
+        return ["TensorrtExecutionProvider", "CUDAExecutionProvider"]
+
+    def _run_chunk(self, arr: np.ndarray) -> np.ndarray:
+        torch = self._torch
+        bsz = int(arr.shape[0])
+        if not self._dynamic_batch and bsz != self.max_batch:
+            raise ValueError(f"VBallNet TRT estático exige batch={self.max_batch}, recibido {bsz}")
+        np.copyto(self._in_pin[:bsz].numpy(), arr)
+        with torch.cuda.device(self.device), torch.cuda.stream(self._stream):
+            in_view = self._in_gpu[:bsz]
+            out_view = self._out_gpu[:bsz]
+            in_view.copy_(self._in_pin[:bsz], non_blocking=True)
+            if self._is_trt10:
+                if self._dynamic_batch:
+                    self._context.set_input_shape(
+                        self._in_name, (bsz, SEQ_LEN, MODEL_H, MODEL_W)
+                    )
+                self._context.set_tensor_address(self._in_name, int(in_view.data_ptr()))
+                self._context.set_tensor_address(self._out_name, int(out_view.data_ptr()))
+                if not self._context.execute_async_v3(self._stream.cuda_stream):
+                    raise RuntimeError("TensorRT execute_async_v3 falló en VBallNet")
+            else:
+                if self._dynamic_batch:
+                    in_idx = self._engine.get_binding_index(self._in_name)
+                    self._context.set_binding_shape(
+                        in_idx, (bsz, SEQ_LEN, MODEL_H, MODEL_W)
+                    )
+                self._context.execute_async_v2(
+                    [int(in_view.data_ptr()), int(out_view.data_ptr())],
+                    self._stream.cuda_stream,
+                )
+            self._out_pin[:bsz].copy_(out_view, non_blocking=True)
+        self._stream.synchronize()
+        return self._out_pin[:bsz].numpy().copy()
+
+    def run(self, output_names, feed_dict):
+        arr = np.ascontiguousarray(feed_dict[self._in_name], dtype=np.float32)
+        bsz = int(arr.shape[0])
+        if bsz <= self.max_batch and (self._dynamic_batch or bsz == self.max_batch):
+            return [self._run_chunk(arr)]
+        chunks = [
+            self._run_chunk(arr[s:s + self.max_batch])
+            for s in range(0, bsz, self.max_batch)
+        ]
+        return [np.concatenate(chunks, axis=0)]
 
 
 def _format_shape(shape) -> str:
@@ -613,7 +913,7 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
     return det
 
 
-def _validate_runtime_output(output, spec: VballNetModelSpec) -> np.ndarray:
+def _validate_runtime_output(output, spec: VballNetModelSpec, *, expected_batch: int = 1) -> np.ndarray:
     """Valida el tensor devuelto por session.run() contra el contrato inspeccionado."""
     arr = np.asarray(output)
     if arr.dtype != np.float32:
@@ -621,21 +921,21 @@ def _validate_runtime_output(output, spec: VballNetModelSpec) -> np.ndarray:
             f"Salida ONNX inválida en {spec.model_name}: se esperaba float32, "
             f"recibido {arr.dtype}."
         )
-    if arr.ndim != 4 or arr.shape[0] != 1 or arr.shape[1] != spec.output_channels:
+    if arr.ndim != 4 or arr.shape[0] != int(expected_batch) or arr.shape[1] != spec.output_channels:
         raise ValueError(
             f"Forma de salida ONNX inválida en {spec.model_name}: recibido "
-            f"{tuple(arr.shape)}, esperado (1, {spec.output_channels}, H, W)."
+            f"{tuple(arr.shape)}, esperado ({int(expected_batch)}, {spec.output_channels}, H, W)."
         )
     return arr
 
 
 def decode_vballnet_slot(output: np.ndarray, slot: int, spec: VballNetModelSpec,
-                         threshold: float, orig_w=None, orig_h=None):
+                         threshold: float, orig_w=None, orig_h=None, *, batch_idx: int = 0):
     """Decodifica un plano temporal `slot` (0..SEQ_LEN-1) según el contrato validado."""
     if not 0 <= slot < SEQ_LEN:
         raise ValueError(f"Slot temporal fuera de rango: {slot} (esperado 0..{SEQ_LEN - 1})")
-    heatmap = output[0, slot]
-    radius_map = output[0, SEQ_LEN + slot] if spec.has_radius_maps else None
+    heatmap = output[batch_idx, slot]
+    radius_map = output[batch_idx, SEQ_LEN + slot] if spec.has_radius_maps else None
     return _postprocess_heatmap(
         heatmap, threshold=threshold, orig_w=orig_w, orig_h=orig_h,
         radius_map=radius_map,
@@ -657,31 +957,58 @@ class VballNetPredictor:
         verbose=True,
         vballnet_backend=None,
         ort_device_id=None,
+        use_trt=False,
+        trt_cache_dir=None,
+        batch_size=1,
     ):
         """Predictor de VballNet para procesamiento frame a frame (V1 y V4c).
 
         Mantiene un buffer circular contiguo de 9 frames cronológicos grayscale.
         - `pred_step=1`: una predicción central (slot 4) por ventana completa.
           `update()` devuelve `dict | None` (compatibilidad exacta con V1).
+          `update_batch()` ejecuta `B` ventanas deslizantes consecutivas en un
+          solo forward `[B, 9, 288, 512]` (100% idéntico matemáticamente a `pred_step=1`).
         - `pred_step=3`: ventanas completas en 0, 3, 6, ... decodificando slots
-          3, 4, 5 restringidos exactamente al rango elegible [4, N-5]. Retiene
-          predicciones de frontera hasta que sean elegibles y ejecuta la última
-          ventana completa en `flush()` solo cuando falta cubrir el extremo EOF.
-          `update()` devuelve `list[dict]`.
+          3, 4, 5 restringidos exactamente al rango elegible [4, N-5].
+        - `use_trt=True`: compila/usa un engine TensorRT nativo estrictamente FP32
+          en un CUDA Stream dedicado (fallback transparente a ORT CUDA si falla).
         """
         self.pred_step = validate_pred_step(pred_step)
         self.input_stride = max(1, int(input_stride))
         self.model_path = Path(str(model_path))
         self.vballnet_backend = vballnet_backend
         self.ort_device_id = None if ort_device_id is None else int(ort_device_id)
-        ort_kw = {}
-        if vballnet_backend is not None:
-            ort_kw["vballnet_backend"] = vballnet_backend
-        if self.ort_device_id is not None:
-            ort_kw["device_id"] = self.ort_device_id
-        self.session = device_utils.make_ort_session(
-            model_path, prefer=device, **ort_kw
-        )
+        self.batch_size = max(1, int(batch_size))
+        self.trt_active = False
+        self.trt_engine_path = None
+
+        if use_trt and vballnet_backend not in ("ort_cpu_parallel", "ort_cpu"):
+            try:
+                trt_sess = _VballNetTrtSession(
+                    self.model_path,
+                    max_batch=self.batch_size,
+                    device_id=(0 if self.ort_device_id is None else self.ort_device_id),
+                    cache_dir=trt_cache_dir,
+                    file_sha256=file_sha256,
+                )
+                self.session = trt_sess
+                self.trt_active = True
+                self.trt_engine_path = trt_sess.engine_path
+            except Exception as trt_err:
+                print(
+                    f"⚠ [VballNet TRT] No se pudo activar TensorRT FP32 ({trt_err}); "
+                    "continuando con ONNX Runtime."
+                )
+
+        if not self.trt_active:
+            ort_kw = {}
+            if vballnet_backend is not None:
+                ort_kw["vballnet_backend"] = vballnet_backend
+            if self.ort_device_id is not None:
+                ort_kw["device_id"] = self.ort_device_id
+            self.session = device_utils.make_ort_session(
+                model_path, prefer=device, **ort_kw
+            )
         self.model_spec = inspect_vballnet_model(
             self.session,
             model_path,
@@ -695,6 +1022,12 @@ class VballNetPredictor:
         self.providers = (
             list(self.session.get_providers())
             if hasattr(self.session, "get_providers") else []
+        )
+        self._supports_dynamic_batch = _dim_is_dynamic_batch(self.model_spec.input_shape[0])
+        self._batch_buf: np.ndarray | None = None
+        self._prep_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=min(4, self.batch_size), thread_name_prefix="vball-pre")
+            if self.batch_size > 1 else None
         )
 
         # Anillo con copia contigua: cada ventana de nueve planos es una vista
@@ -732,26 +1065,50 @@ class VballNetPredictor:
         meta["providers"] = list(self.providers)
         if self.ort_device_id is not None:
             meta["ort_device_id"] = int(self.ort_device_id)
+        if self.trt_active:
+            meta["trt_active"] = True
+            if self.trt_engine_path is not None:
+                meta["trt_engine"] = Path(self.trt_engine_path).name
+        if self.batch_size > 1:
+            meta["batch_size"] = int(self.batch_size)
         meta["threshold"] = float(self.threshold)
         meta["input_stride"] = int(self.input_stride)
         meta["pred_step"] = int(self.pred_step)
         return meta
 
+    def close(self) -> None:
+        pool = getattr(self, "_prep_pool", None)
+        self._prep_pool = None
+        if pool is not None:
+            pool.shutdown(wait=False)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def warmup(self):
-        """Calienta la sesión ORT (CUDA o pool paralelo CPU de TPU) sin avanzar el anillo."""
+        """Calienta la sesión (TensorRT FP32, ORT CUDA o pool paralelo CPU de TPU) sin avanzar el anillo."""
         get_providers = getattr(self.session, "get_providers", None)
         providers_now = list(get_providers()) if callable(get_providers) else []
-        is_cuda = "CUDAExecutionProvider" in providers_now
+        is_trt = bool(getattr(self, "trt_active", False))
+        is_cuda = is_trt or ("CUDAExecutionProvider" in providers_now)
         is_tpu_cpu_parallel = getattr(self, "vballnet_backend", None) == "ort_cpu_parallel"
         if not (is_cuda or is_tpu_cpu_parallel):
             return False
-        dummy = np.zeros((1, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
+        warm_b = (
+            self.batch_size
+            if (getattr(self, "_supports_dynamic_batch", False) and self.batch_size > 1)
+            else 1
+        )
+        dummy = np.zeros((warm_b, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
         n_runs = 2 if is_cuda else 1
         for _ in range(n_runs):
             self.session.run(None, {self.input_name: dummy})
             if callable(get_providers):
                 self.providers = list(get_providers())
-            if is_cuda and "CUDAExecutionProvider" not in self.providers:
+            if is_cuda and not is_trt and "CUDAExecutionProvider" not in self.providers:
                 raise RuntimeError(f"ORT desactivó CUDA durante el warmup. Activo: {self.providers}")
         return True
 
@@ -759,23 +1116,27 @@ class VballNetPredictor:
         input_tensor = self._planes[None, self._next:self._next + SEQ_LEN]
         raw_out = self.session.run(None, {self.input_name: input_tensor})[0]
         self.forward_calls += 1
-        return _validate_runtime_output(raw_out, self.model_spec)
+        return _validate_runtime_output(raw_out, self.model_spec, expected_batch=1)
 
-    def _push_frame(self, frame, frame_idx):
+    def _push_preprocessed(self, proc: np.ndarray, frame_idx: int, shape_hw: tuple[int, int]):
         if self._flushed:
             raise RuntimeError(
                 "VballNetPredictor.update() llamado después de flush()."
             )
-        proc = _preprocess_frame(frame)
         self._planes[self._next] = proc
         self._planes[self._next + SEQ_LEN] = proc
         self._next = (self._next + 1) % SEQ_LEN
         self.buffer_indices.append(int(frame_idx))
-        self._buffer_shapes.append((int(frame.shape[0]), int(frame.shape[1])))
+        self._buffer_shapes.append((int(shape_hw[0]), int(shape_hw[1])))
         if len(self.buffer_indices) > SEQ_LEN:
             self.buffer_indices.pop(0)
             self._buffer_shapes.pop(0)
         self.admitted_frames += 1
+
+    def _push_frame(self, frame, frame_idx):
+        self._push_preprocessed(
+            _preprocess_frame(frame), int(frame_idx), (int(frame.shape[0]), int(frame.shape[1]))
+        )
 
     def _release_pending_if_eligible(self, max_eligible_admitted: int, emitted: list):
         if self._pending_boundary is None:
@@ -859,6 +1220,65 @@ class VballNetPredictor:
                 output, window_start, max_eligible, emitted, allow_pending=True
             )
         return emitted
+
+    def update_batch(self, frames: list[np.ndarray], frame_indices: list[int]) -> list[list[dict]]:
+        """Procesa un lote cronológico de frames con ventanas deslizantes en UN solo forward `[W, 9, 288, 512]`.
+
+        Devuelve `per_frame` de longitud `len(frames)` donde `per_frame[j]` es la lista
+        exacta de detecciones emitidas al admitir `frames[j]` — 100% idéntico a llamar
+        `update_many(frames[j], frame_indices[j])` frame a frame (cero cuadros saltados).
+        """
+        n = len(frames)
+        if n == 0:
+            return []
+        if n != len(frame_indices):
+            raise ValueError("frames y frame_indices deben tener la misma longitud")
+        if self.pred_step != 1 or n == 1 or not self._supports_dynamic_batch:
+            return [self.update_many(f, i) for f, i in zip(frames, frame_indices)]
+
+        # 1. Preprocesado BGR->gris->288x512 en paralelo en CPU (OpenCV libera el GIL)
+        if self._prep_pool is not None and n > 1:
+            procs = list(self._prep_pool.map(_preprocess_frame, frames))
+        else:
+            procs = [_preprocess_frame(f) for f in frames]
+
+        # 2. Avanzar el anillo en orden estricto y apilar todas las ventanas completas
+        per_frame: list[list[dict]] = [[] for _ in range(n)]
+        if self._batch_buf is None or self._batch_buf.shape[0] < n:
+            self._batch_buf = np.empty((max(n, self.batch_size), SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
+
+        win_meta: list[tuple[int, int, int, int]] = []  # (out_pos, center_fidx, orig_h, orig_w)
+        for j, (proc, frame, fidx) in enumerate(zip(procs, frames, frame_indices)):
+            self._push_preprocessed(proc, int(fidx), (int(frame.shape[0]), int(frame.shape[1])))
+            if len(self.buffer_indices) == SEQ_LEN:
+                w_idx = len(win_meta)
+                self._batch_buf[w_idx] = self._planes[self._next:self._next + SEQ_LEN]
+                orig_h, orig_w = self._buffer_shapes[self.center]
+                win_meta.append((j, self.buffer_indices[self.center], orig_h, orig_w))
+
+        w_count = len(win_meta)
+        if w_count == 0:
+            return per_frame
+
+        # 3. Un solo forward batched [w_count, 9, 288, 512] FP32
+        raw_out = self.session.run(None, {self.input_name: self._batch_buf[:w_count]})[0]
+        self.forward_calls += 1
+        output = _validate_runtime_output(raw_out, self.model_spec, expected_batch=w_count)
+
+        # 4. Decodificar el slot central (4) de cada ventana en orden cronológico
+        for w_idx, (out_pos, center_fidx, orig_h, orig_w) in enumerate(win_meta):
+            det = decode_vballnet_slot(
+                output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
+                batch_idx=w_idx,
+            )
+            self.eligible_frames += 1
+            self._last_evaluated_admitted = self.admitted_frames - (n - out_pos) - self.center
+            if det is not None:
+                det["frame"] = center_fidx
+                self.distinct_detections += 1
+                per_frame[out_pos].append(det)
+
+        return per_frame
 
     def update(self, frame, frame_idx):
         """Procesa un frame admitido.

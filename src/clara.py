@@ -356,15 +356,33 @@ class AsyncFrameReader:
         self.cap.release()
 
 
+class _BatchBallSlice:
+    """Vista por cuadro de un futuro de VBallNet batched (1 forward por lote, sin saltar frames)."""
+
+    __slots__ = ("_fut", "_idx", "_n")
+
+    def __init__(self, fut, idx: int, n: int):
+        self._fut = fut
+        self._idx = idx
+        self._n = max(1, int(n))
+
+    def result(self):
+        per_frame, total_dt = self._fut.result()
+        return per_frame[self._idx], (total_dt / self._n)
+
+
 def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride,
-                       *, prepare=None, flush_ball=None, replay=None, finish_track=None):
+                       *, prepare=None, flush_ball=None, replay=None, finish_track=None,
+                       detect_ball_batch=None):
     """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
 
     El consumidor recibe cuadros en orden estricto 0, 1, ..., N-1.
     Cuando `finish_track` se provee (p.ej. `CudaBatchedYoloPoseAdapter`), un 3er
     worker dedicado (`assoc`) ejecuta postprocesado + ByteTrack/Deep OC-SORT en CPU
     (con ReID en GPU 1 en multi-GPU) solapado tanto con el forward GPU 0 del lote
-    siguiente (`yolo`) como con VBallNet en GPU 1 (`ball`).
+    siguiente (`yolo`) como con VBallNet (`ball`).
+    Cuando `detect_ball_batch` se provee y `ball_stride == 1`, VBallNet procesa el
+    lote completo de ventanas deslizantes en una sola llamada GPU sin omitir frames.
     Si `flush_ball` se provee, se ejecuta en el MISMO worker de balón solo tras
     completar todos los cuadros sin error (nunca en corridas parciales/fallidas).
     """
@@ -406,11 +424,18 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
                     if start == 0 and group_size > 1:
                         # Durante la captura CUDA no se permite otra inferencia en paralelo.
                         tracked.result()
-                balls = [
-                    ball.submit(detect_ball, img, i)
-                    if detect_ball is not None and i % ball_stride == 0 else None
-                    for i, img in enumerate(frames, start)
-                ]
+                if detect_ball_batch is not None and ball_stride == 1 and len(frames) > 1:
+                    batch_ball_fut = ball.submit(detect_ball_batch, frames, start)
+                    balls = [
+                        _BatchBallSlice(batch_ball_fut, idx, len(frames))
+                        for idx in range(len(frames))
+                    ]
+                else:
+                    balls = [
+                        ball.submit(detect_ball, img, i)
+                        if detect_ball is not None and i % ball_stride == 0 else None
+                        for i, img in enumerate(frames, start)
+                    ]
                 pending.append((start, frames, decode_s, tracked, balls))
                 start += len(frames)
 
@@ -1956,7 +1981,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      yolo_trt=False, vballnet_pred_step=1,
                      rfdetr_imgsz=None,
                      ball_imgsz=None, ball_classes=None, player_tracker="bytetrack",
-                     human_review=False, yolo_trt_rect=False, yolo_trt_batch=1):
+                     human_review=False, yolo_trt_rect=False, yolo_trt_batch=1,
+                     vballnet_trt=False, vballnet_batch=1):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1979,6 +2005,10 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["yolo_trt_rect"] = True
     if int(yolo_trt_batch) != 1:
         p["yolo_trt_batch"] = int(yolo_trt_batch)
+    if vballnet_trt:
+        p["vballnet_trt"] = True
+    if int(vballnet_batch) != 1:
+        p["vballnet_batch"] = int(vballnet_batch)
     if yolo_group_size != 1:
         p["yolo_group_size"] = yolo_group_size
     if pose_stride != 1:
@@ -2521,7 +2551,14 @@ def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
                     ready.append("VballNet CPU-parallel")
                 else:
                     vb_dev = getattr(vballnet, "ort_device_id", None)
-                    ready.append(f"VballNet CUDA (GPU {vb_dev})" if vb_dev is not None else "VballNet CUDA")
+                    vb_trt = bool(getattr(vballnet, "trt_active", False))
+                    vb_b = int(getattr(vballnet, "batch_size", 1) or 1)
+                    if vb_trt:
+                        b_tag = f" B={vb_b}" if vb_b > 1 else ""
+                        g_tag = f" GPU {vb_dev}" if vb_dev is not None else ""
+                        ready.append(f"VballNet TRT FP32{b_tag}{g_tag}")
+                    else:
+                        ready.append(f"VballNet CUDA (GPU {vb_dev})" if vb_dev is not None else "VballNet CUDA")
         except Exception as exc:
             errors.append(f"VballNet: {exc}")
     if ready or errors:
@@ -3000,6 +3037,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         yolo_trt=False, trt_cache_dir=None,
         yolo_trt_rect=False, yolo_trt_batch=1,
         vballnet_pred_step=1,
+        vballnet_trt=False, vballnet_batch=1,
         ball_imgsz=None,
         ball_classes=None,
         player_tracker="bytetrack", reid_model=None, human_review=False,
@@ -3015,6 +3053,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         raise ValueError("yolo_trt_batch debe estar entre 1 y 16")
     yolo_trt_batch = int(yolo_trt_batch)
     yolo_trt_rect = bool(yolo_trt_rect)
+    if isinstance(vballnet_batch, bool) or not (1 <= int(vballnet_batch) <= 16):
+        raise ValueError("vballnet_batch debe estar entre 1 y 16")
+    vballnet_batch = int(vballnet_batch)
+    vballnet_trt = bool(vballnet_trt)
     player_tracking.validate_tracker(player_tracker, pose_mode, reid_model)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -3734,6 +3776,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 _vb_has_kw or "ort_device_id" in _vb_params
             ):
                 _vb_kw["ort_device_id"] = _vballnet_ort_device_id
+            if vballnet_trt and str(aux_device).startswith("cuda") and (
+                _vb_has_kw or "use_trt" in _vb_params
+            ):
+                _vb_kw["use_trt"] = True
+                if _vb_has_kw or "trt_cache_dir" in _vb_params:
+                    _vb_kw["trt_cache_dir"] = trt_cache_dir
+            if vballnet_batch > 1 and (_vb_has_kw or "batch_size" in _vb_params):
+                _vb_kw["batch_size"] = vballnet_batch
             vballnet_predictor = VballNetPredictor(vballnet_model, **_vb_kw)
             print(
                 f"[VballNet] Iniciando predictor para fusión en tiempo real "
@@ -3896,6 +3946,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if checkpoint_uri:
         if (pose_mode != "yolo" or ball_detector != "vballnet" or vballnet_predictor is None
                 or yolo_group_size != 1 or yolo_trt_rect or yolo_trt_batch != 1
+                or vballnet_trt or vballnet_batch != 1
                 or stride != 1 or vballnet_pred_step != 1
                 or vballnet_stride != 1 or vit or (identify and identifier is None)
                 or ultralytics.__version__ != "8.4.254"):
@@ -4009,6 +4060,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             _dets = [_det]
         return _dets, _dt
+
+    def _run_vball_batch_timed(images, start_idx):
+        _t0 = time.perf_counter()
+        _indices = list(range(start_idx, start_idx + len(images)))
+        _per_frame = vballnet_predictor.update_batch(images, _indices)
+        return _per_frame, (time.perf_counter() - _t0)
 
     _vball_flushed_holder = []
 
@@ -4135,6 +4192,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else None
     )
     ball_step = _run_vball_timed if vballnet_predictor is not None else None
+    ball_batch_step = (
+        _run_vball_batch_timed
+        if (
+            vballnet_predictor is not None
+            and rf_ball is None
+            and journal is None
+            and vballnet_batch > 1
+            and vballnet_stride == 1
+            and vballnet_pred_step == 1
+            and hasattr(vballnet_predictor, "update_batch")
+        )
+        else None
+    )
     if rf_ball is not None:
         ball_step = _run_rf_ball_timed
     inference = _ordered_inference(
@@ -4144,6 +4214,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         prepare=_prepare_inference,
         flush_ball=_flush_cb, replay=_replay if journal else None,
         finish_track=(_run_yolo_assoc_timed if cuda_batched_pose else None),
+        detect_ball_batch=ball_batch_step,
     )
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
@@ -4461,6 +4532,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         reader.stop()
         if hasattr(person_model, "close"):
             person_model.close()
+        if vballnet_predictor is not None and hasattr(vballnet_predictor, "close"):
+            vballnet_predictor.close()
         if journal is not None:
             journal.close()
 
@@ -5263,6 +5336,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 yolo_trt=_eff_yolo_trt,
                 yolo_trt_rect=bool(yolo_trt_rect and cuda_batched_pose),
                 yolo_trt_batch=(int(person_model.batch_size) if cuda_batched_pose else 1),
+                vballnet_trt=bool(getattr(vballnet_predictor, "trt_active", False)),
+                vballnet_batch=(int(vballnet_batch) if ball_batch_step is not None else 1),
                 rfdetr_imgsz=eff_imgsz if rf_pose else None,
                 vballnet_pred_step=vballnet_pred_step,
                 ball_imgsz=ball_imgsz,
@@ -5821,6 +5896,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
             "vballnet_raw_sha256": _vball_hash,
             "vballnet_pred_step": (int(vballnet_pred_step) if ball_detector == "vballnet" else None),
+            "vballnet_trt": bool(getattr(vballnet_predictor, "trt_active", False)),
+            "vballnet_batch": (int(vballnet_batch) if ball_batch_step is not None else 1),
             "vballnet_cache_hit": (bool(_vball_cache_hit) if ball_detector == "vballnet" else False),
             "vballnet_executed_forwards": (int(_vball_executed_forwards) if ball_detector == "vballnet" else 0),
             "ball_yolo_calls": (_ball_yolo_timing["calls"] if _ball_yolo_timing else None),
@@ -7893,6 +7970,21 @@ if __name__ == "__main__":
         help="Tamaño de lote estático en GPU [B, 3, H, W] (1–16) para el adaptador directo "
              "CUDA/TensorRT de YOLO26x-pose (rellena el lote final y rebana sin saltar frames)."
     )
+    vb_trt_grp = p.add_mutually_exclusive_group()
+    vb_trt_grp.add_argument(
+        "--vballnet-trt", dest="vballnet_trt", action="store_true", default=False,
+        help="Compila/usa engine TensorRT nativo estrictamente FP32 para VBallNet en un "
+             "CUDA Stream dedicado (sin contención ORT<->PyTorch, sin pérdida de precisión)."
+    )
+    vb_trt_grp.add_argument(
+        "--no-vballnet-trt", dest="vballnet_trt", action="store_false",
+        help="Usa ONNX Runtime estándar para VBallNet."
+    )
+    p.add_argument(
+        "--vballnet-batch", type=int, default=1,
+        help="Ventanas deslizantes consecutivas [B, 9, 288, 512] (1–16) evaluadas en un "
+             "solo forward de VBallNet (idéntico a pred_step=1, cero frames saltados)."
+    )
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
@@ -8046,6 +8138,8 @@ if __name__ == "__main__":
             trt_cache_dir=a.trt_cache_dir,
             yolo_trt_rect=bool(a.yolo_trt_rect),
             yolo_trt_batch=int(a.yolo_trt_batch),
+            vballnet_trt=bool(a.vballnet_trt),
+            vballnet_batch=int(a.vballnet_batch),
             accelerator=a.accelerator,
             tpu_batch_size=a.tpu_batch_size,
             tpu_fp32=a.tpu_fp32,
