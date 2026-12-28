@@ -438,15 +438,40 @@ class _VballNetTrtSession:
         return ["TensorrtExecutionProvider", "CUDAExecutionProvider"]
 
     def _run_chunk(self, arr: np.ndarray) -> np.ndarray:
-        torch = self._torch
         bsz = int(arr.shape[0])
         if not self._dynamic_batch and bsz != self.max_batch:
             raise ValueError(f"VBallNet TRT estático exige batch={self.max_batch}, recibido {bsz}")
         np.copyto(self._in_pin[:bsz].numpy(), arr)
+        # run() conserva la propiedad del resultado incluso al concatenar varios chunks.
+        return self._execute(bsz, compact=False).copy()
+
+    def compact_input(self, batch: int) -> np.ndarray:
+        """Vista pinned para B ventanas consecutivas de V4c (B+8 planos únicos)."""
+        if not self._dynamic_batch or not 1 <= batch <= self.max_batch:
+            raise ValueError("Lote compacto fuera del perfil dinámico de VBallNet")
+        if tuple(self._out_gpu.shape[1:]) != (2 * SEQ_LEN, MODEL_H, MODEL_W):
+            raise ValueError("La ruta compacta requiere los 18 mapas de V4c")
+        return self._in_pin.view(-1, MODEL_H, MODEL_W)[:batch + SEQ_LEN - 1].numpy()
+
+    def _execute(self, bsz: int, *, compact: bool) -> np.ndarray:
+        """Usa los buffers de la sesión. La vista devuelta vence en la próxima llamada."""
+        torch = self._torch
         with torch.cuda.device(self.device), torch.cuda.stream(self._stream):
             in_view = self._in_gpu[:bsz]
             out_view = self._out_gpu[:bsz]
-            in_view.copy_(self._in_pin[:bsz], non_blocking=True)
+            if compact:
+                # El transporte cambia, el binding de TRT sigue siendo FP32 [B,9,H,W].
+                planes = self._in_pin.view(-1, MODEL_H, MODEL_W)
+                if not hasattr(self, "_unique_gpu"):
+                    self._unique_gpu = torch.empty_like(
+                        planes[:self.max_batch + SEQ_LEN - 1], device=self.device
+                    )
+                count = bsz + SEQ_LEN - 1
+                unique = self._unique_gpu[:count]
+                unique.copy_(planes[:count], non_blocking=True)
+                in_view.copy_(unique.unfold(0, SEQ_LEN, 1).movedim(-1, 1))
+            else:
+                in_view.copy_(self._in_pin[:bsz], non_blocking=True)
             if self._is_trt10:
                 if self._dynamic_batch:
                     self._context.set_input_shape(
@@ -462,13 +487,21 @@ class _VballNetTrtSession:
                     self._context.set_binding_shape(
                         in_idx, (bsz, SEQ_LEN, MODEL_H, MODEL_W)
                     )
-                self._context.execute_async_v2(
+                if not self._context.execute_async_v2(
                     [int(in_view.data_ptr()), int(out_view.data_ptr())],
                     self._stream.cuda_stream,
-                )
-            self._out_pin[:bsz].copy_(out_view, non_blocking=True)
+                ):
+                    raise RuntimeError("TensorRT execute_async_v2 falló en VBallNet")
+            if compact:
+                # Empaquetar en GPU antes del D2H. Sólo se consumen los slots 4 y 13.
+                out_view = out_view.view(bsz, 2, SEQ_LEN, MODEL_H, MODEL_W)
+                out_view = out_view[:, :, SEQ_LEN // 2].contiguous()
+                dest = self._out_pin.view(-1, 2, MODEL_H, MODEL_W)[:bsz]
+            else:
+                dest = self._out_pin[:bsz]
+            dest.copy_(out_view, non_blocking=True)
         self._stream.synchronize()
-        return self._out_pin[:bsz].numpy().copy()
+        return dest.numpy()
 
     def run(self, output_names, feed_dict):
         arr = np.ascontiguousarray(feed_dict[self._in_name], dtype=np.float32)
@@ -1024,6 +1057,13 @@ class VballNetPredictor:
             if hasattr(self.session, "get_providers") else []
         )
         self._supports_dynamic_batch = _dim_is_dynamic_batch(self.model_spec.input_shape[0])
+        self._compact = (
+            _os.environ.get("CLARA_VBALLNET_COMPACT") == "1"
+            and self.trt_active and self._supports_dynamic_batch
+            and self.model_spec.has_radius_maps and self.input_stride == self.pred_step == 1
+        )
+        self.compact_windows = 0
+        self.compact_batches = 0
         self._batch_buf: np.ndarray | None = None
         self._prep_pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=min(4, self.batch_size), thread_name_prefix="vball-pre")
@@ -1102,10 +1142,16 @@ class VballNetPredictor:
             if (getattr(self, "_supports_dynamic_batch", False) and self.batch_size > 1)
             else 1
         )
-        dummy = np.zeros((warm_b, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
+        if self._compact:
+            self.session.compact_input(warm_b).fill(0)
+        else:
+            dummy = np.zeros((warm_b, SEQ_LEN, MODEL_H, MODEL_W), dtype=self._planes.dtype)
         n_runs = 2 if is_cuda else 1
         for _ in range(n_runs):
-            self.session.run(None, {self.input_name: dummy})
+            if self._compact:
+                self.session._execute(warm_b, compact=True)
+            else:
+                self.session.run(None, {self.input_name: dummy})
             if callable(get_providers):
                 self.providers = list(get_providers())
             if is_cuda and not is_trt and "CUDAExecutionProvider" not in self.providers:
@@ -1244,7 +1290,10 @@ class VballNetPredictor:
 
         # 2. Avanzar el anillo en orden estricto y apilar todas las ventanas completas
         per_frame: list[list[dict]] = [[] for _ in range(n)]
-        if self._batch_buf is None or self._batch_buf.shape[0] < n:
+        unique = None
+        if self._compact and n <= self.session.max_batch:
+            unique = self.session.compact_input(n)
+        elif self._batch_buf is None or self._batch_buf.shape[0] < n:
             self._batch_buf = np.empty((max(n, self.batch_size), SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
 
         win_meta: list[tuple[int, int, int, int]] = []  # (out_pos, center_fidx, orig_h, orig_w)
@@ -1252,7 +1301,12 @@ class VballNetPredictor:
             self._push_preprocessed(proc, int(fidx), (int(frame.shape[0]), int(frame.shape[1])))
             if len(self.buffer_indices) == SEQ_LEN:
                 w_idx = len(win_meta)
-                self._batch_buf[w_idx] = self._planes[self._next:self._next + SEQ_LEN]
+                if unique is None:
+                    self._batch_buf[w_idx] = self._planes[self._next:self._next + SEQ_LEN]
+                elif w_idx == 0:
+                    unique[:SEQ_LEN] = self._planes[self._next:self._next + SEQ_LEN]
+                else:
+                    unique[SEQ_LEN - 1 + w_idx] = proc
                 orig_h, orig_w = self._buffer_shapes[self.center]
                 win_meta.append((j, self.buffer_indices[self.center], orig_h, orig_w))
 
@@ -1261,16 +1315,27 @@ class VballNetPredictor:
             return per_frame
 
         # 3. Un solo forward batched [w_count, 9, 288, 512] FP32
-        raw_out = self.session.run(None, {self.input_name: self._batch_buf[:w_count]})[0]
+        if unique is not None:
+            output = self.session._execute(w_count, compact=True)
+            self.compact_windows += w_count
+            self.compact_batches += 1
+        else:
+            raw_out = self.session.run(None, {self.input_name: self._batch_buf[:w_count]})[0]
+            output = _validate_runtime_output(raw_out, self.model_spec, expected_batch=w_count)
         self.forward_calls += 1
-        output = _validate_runtime_output(raw_out, self.model_spec, expected_batch=w_count)
 
         # 4. Decodificar el slot central (4) de cada ventana en orden cronológico
         for w_idx, (out_pos, center_fidx, orig_h, orig_w) in enumerate(win_meta):
-            det = decode_vballnet_slot(
-                output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
-                batch_idx=w_idx,
-            )
+            if unique is not None:
+                det = _postprocess_heatmap(
+                    output[w_idx, 0], threshold=self.threshold, orig_w=orig_w, orig_h=orig_h,
+                    radius_map=output[w_idx, 1],
+                )
+            else:
+                det = decode_vballnet_slot(
+                    output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
+                    batch_idx=w_idx,
+                )
             self.eligible_frames += 1
             self._last_evaluated_admitted = self.admitted_frames - (n - out_pos) - self.center
             if det is not None:

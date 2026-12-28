@@ -4018,17 +4018,26 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _yolo_kw["predictor"] = SequentialPosePredictor
         print(f"[YOLO] Grupos de {yolo_group_size} frames consecutivos, batch de red = 1")
 
+    # Cada contador pertenece a un único worker. Se leen al terminar el bucle.
+    _forward_s = _assoc_s = 0.0
+
     def _run_yolo_forward_timed(images):
+        nonlocal _forward_s
         _t0 = time.perf_counter()
         _preds = person_model.forward_chunk(images)
-        return _preds, (time.perf_counter() - _t0)
+        dt = time.perf_counter() - _t0
+        _forward_s += dt
+        return _preds, dt
 
     def _run_yolo_assoc_timed(preds_cpu, images):
+        nonlocal _assoc_s
         _t0 = time.perf_counter()
         _res = person_model.finish_track_chunk(preds_cpu, images, _yolo_kw["conf"])
         if tracker_check:
             tracker_check.observe(person_model.predictor, len(images))
-        return _res, (time.perf_counter() - _t0)
+        dt = time.perf_counter() - _t0
+        _assoc_s += dt
+        return _res, dt
 
     def _run_yolo_timed(images):
         _t0 = time.perf_counter()
@@ -5899,6 +5908,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
             "vballnet_raw_sha256": _vball_hash,
             "vballnet_pred_step": (int(vballnet_pred_step) if ball_detector == "vballnet" else None),
+            "vballnet_compact_windows": int(getattr(vballnet_predictor, "compact_windows", 0)),
+            "vballnet_compact_batches": int(getattr(vballnet_predictor, "compact_batches", 0)),
+            **({"yolo_forward_s": round(_forward_s, 4), "yolo_assoc_s": round(_assoc_s, 4)}
+               if cuda_batched_pose else {}),
             "vballnet_trt": bool(getattr(vballnet_predictor, "trt_active", False)),
             "vballnet_batch": (int(vballnet_batch) if ball_batch_step is not None else 1),
             "vballnet_cache_hit": (bool(_vball_cache_hit) if ball_detector == "vballnet" else False),

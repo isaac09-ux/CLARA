@@ -3,9 +3,11 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -228,7 +230,7 @@ def compare_scouting_parity(reference, candidate, *, frame_tol: int = 2, pos_tol
     }
 
 
-def compare(reference, candidate):
+def _differences(reference, candidate):
     a, before = reference
     b, after = candidate
     changed = sorted(k for k in before.keys() | after.keys()
@@ -239,6 +241,12 @@ def compare(reference, candidate):
         changed.append("vballnet_raw")
     if a["frames"] != b["frames"]:
         changed.append("frames")
+    return changed
+
+
+def compare(reference, candidate):
+    a, b = reference[0], candidate[0]
+    changed = _differences(reference, candidate)
     same = not changed
     return {
         "baseline": a, "candidate": b, "differences": changed,
@@ -266,11 +274,88 @@ def _strip_bool_flags(argv, flags):
     return [tok for tok in argv if tok not in flags]
 
 
+def _measure_stage1(dest, wall_s, compact):
+    summary, data = _measure(dest, 1, wall_s, False, trt_batch=4)
+    progress = _read(dest / "progress.json")
+    counters = summary["timing"]["vballnet_counters"]
+    if not (
+        summary["frames"] == 1800 and 59.9 <= data["fps"] <= 60.1
+        and data["frame_size_px"] == [1920, 1080]
+        and data["calibrated"] and data["run"]["modelos"]["ocr"]["habilitado"] is False
+        and progress["player_tracker"] == "bytetrack" and not summary["multi_gpu"]
+        and progress["yolo_trt"] and progress["yolo_fp16"] and summary["yolo_trt_rect"]
+        and summary["yolo_static_hw"] == [736, 1280] and summary["yolo_trt_batch"] == 4
+        and summary["vballnet_trt"] and summary["vballnet_batch"] == 4
+        and progress["vballnet_pred_step"] == 1 and not counters["cache_hit"]
+        and counters["eligible_frames"] == 1792 and counters["executed_forwards"] == 448
+        and progress["vballnet_compact_windows"] == (1792 if compact else 0)
+        and progress["vballnet_compact_batches"] == (448 if compact else 0)
+        and summary["annotation_s"] == 0 and summary["timing"]["loop_wall_s"] > 0
+    ):
+        raise ValueError(f"{dest}: perfil de etapa 1 incompleto, caché o fallback de motor")
+    summary.update({k: progress[k] for k in (
+        "yolo_forward_s", "yolo_assoc_s", "vballnet_compact_windows", "vballnet_compact_batches"
+    )})
+    return summary, data
+
+
+def _stage1_report(results):
+    """Comparar las cuatro pasadas, sin sumar tiempos de workers concurrentes."""
+    a1, b1, b2, a2 = results
+    differences = {name: _differences(a1, run)
+                   for name, run in zip(("B1", "B2", "A2"), (b1, b2, a2))}
+    exact = not any(differences.values())
+
+    def seconds(run):
+        return run[0]["timing"]["loop_wall_s"]
+
+    base_s, compact_s = seconds(a1) + seconds(a2), seconds(b1) + seconds(b2)
+    improved = seconds(b1) < seconds(a1) and seconds(b2) < seconds(a2)
+    return {
+        "mode": "etapa1_vballnet_abba",
+        "runs": {name: run[0] for name, run in zip(("A1", "B1", "B2", "A2"), results)},
+        "differences_vs_A1": differences, "exact_match": exact,
+        "fps_loop_base": round(3600 / base_s, 3), "fps_loop_compact": round(3600 / compact_s, 3),
+        "speedup": round(base_s / compact_s, 4), "both_pairs_faster": improved,
+        "passed": exact and improved and max(seconds(b1), seconds(b2)) <= 1800 / 24,
+    }
+
+
+def _stage1(argv, args, out):
+    if (argv[0] != args.video or args.identify or args.human_review or not args.no_annotate
+            or args.player_tracker != "bytetrack" or args.vballnet_pred_step != 1
+            or not (args.yolo_trt and args.yolo_trt_rect and args.vballnet_trt)
+            or args.yolo_trt_batch != 4 or args.vballnet_batch != 4):
+        raise SystemExit("Usa el perfil de run_etapa1_l4.sh sin OCR ni video anotado.")
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = Path(tmp) / "clip.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", args.video,
+                        "-map", "0:v:0", "-frames:v", "1800", "-c:v", "copy", str(clip)], check=True)
+        flags = _strip_flag_with_value(argv[1:], "--out")
+        for name in ("A1", "B1", "B2", "A2"):
+            dest = out / name
+            dest.mkdir(exist_ok=False)
+            compact = name.startswith("B")
+            print(f"[etapa1] {name} · compacto={int(compact)}", flush=True)
+            cmd = [sys.executable, str(ROOT / "lucia_pipeline.py"), str(clip), *flags,
+                   "--out", str(dest), "--skip-preprocess", "--no-vballnet-cache",
+                   "--stride", "1", "--vballnet-stride", "1", "--pose-stride", "1"]
+            start = time.perf_counter()
+            subprocess.run(cmd, check=True, env=dict(os.environ, CLARA_VBALLNET_COMPACT=str(int(compact))))
+            result = _measure_stage1(dest, time.perf_counter() - start, compact)
+            results.append(result)
+            print(f"[etapa1] {name} · {result[0]['fps_loop']} FPS de bucle", flush=True)
+    return _stage1_report(results)
+
+
 def main(argv):
     sys.path.insert(0, str(ROOT))
     import lucia_pipeline
     import torch
 
+    stage1 = "--bench-etapa1" in argv
+    argv = _strip_bool_flags(argv, {"--bench-etapa1"})
     args = lucia_pipeline._build_argparser().parse_args(argv)
     if not torch.cuda.is_available() or "L4" not in torch.cuda.get_device_name(0).split():
         raise SystemExit("Esta comparación requiere una NVIDIA L4.")
@@ -292,6 +377,10 @@ def main(argv):
         raise SystemExit("La comparación exige --pose yolo con yolo26x-pose.pt.")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    if stage1:
+        if torch.cuda.device_count() != 1:
+            raise SystemExit("La etapa 1 requiere exactamente una L4 visible.")
+        return _save_report(out, _stage1(argv, args, out), torch)
     clean_argv = _strip_bool_flags(
         argv, {"--yolo-trt-rect", "--no-yolo-trt-rect", "--vballnet-trt", "--no-vballnet-trt"}
     )
@@ -357,6 +446,10 @@ def main(argv):
         }
     else:
         report = compare(*results)
+    return _save_report(out, report, torch)
+
+
+def _save_report(out, report, torch):
     report["gpu"] = torch.cuda.get_device_name(0)
     report["gpu_count"] = int(torch.cuda.device_count())
     payload = json.dumps(report, indent=2, allow_nan=False)
