@@ -55,6 +55,16 @@ def _measure(path, group, wall_s, annotated, *, trt_batch=None):
         raise ValueError(f"{path}: se requiere YOLO26x-pose y VballNet FP32 en CUDA, stride 1")
     if not data["tracks"] or not data["pose_stats"] or not data["ball_frames_oncourt"]:
         raise ValueError(f"{path}: sin evidencia suficiente de jugadoras, poses o balón")
+    yolo_input = {}
+    if progress.get("yolo_trt"):
+        fields = ("yolo_fp16_requested", "yolo_input_dtype", "yolo_input_source", "yolo_compute_precision")
+        yolo_input = {key: progress.get(key) for key in fields}
+        dtype = yolo_input["yolo_input_dtype"]
+        if (dtype not in ("fp16", "fp32")
+                or progress["yolo_fp16"] is not (dtype == "fp16")
+                or yolo_input["yolo_input_source"] not in ("binding", "backend.fp16")
+                or any(data.get(k) != v for k, v in yolo_input.items())):
+            raise ValueError(f"{path}: tipo de entrada YOLO TensorRT desconocido o inconsistente")
     if annotated:
         import cv2
         video = cv2.VideoCapture(str(path / "annotated.mp4"))
@@ -64,6 +74,7 @@ def _measure(path, group, wall_s, annotated, *, trt_batch=None):
         finally:
             video.release()
     summary = {
+        **yolo_input,
         "frames": n, "group": eff_batch, "imgsz": run["inference_resolution"],
         "cuda_graph": progress["yolo_cuda_graph"],
         "yolo_trt_rect": bool(progress.get("yolo_trt_rect", False)),
@@ -283,7 +294,7 @@ def _measure_stage1(dest, wall_s, compact):
         and data["frame_size_px"] == [1920, 1080]
         and data["calibrated"] and data["run"]["modelos"]["ocr"]["habilitado"] is False
         and progress["player_tracker"] == "bytetrack" and not summary["multi_gpu"]
-        and progress["yolo_trt"] and progress["yolo_fp16"] and summary["yolo_trt_rect"]
+        and progress["yolo_trt"] and summary["yolo_trt_rect"] and summary["yolo_fp16_requested"] is True
         and summary["yolo_static_hw"] == [736, 1280] and summary["yolo_trt_batch"] == 4
         and summary["vballnet_trt"] and summary["vballnet_batch"] == 4
         and progress["vballnet_pred_step"] == 1 and not counters["cache_hit"]
@@ -311,13 +322,20 @@ def _stage1_report(results):
 
     base_s, compact_s = seconds(a1) + seconds(a2), seconds(b1) + seconds(b2)
     improved = seconds(b1) < seconds(a1) and seconds(b2) < seconds(a2)
+    # Conservar las mediciones aun si el motor exportado con half=True exige entrada FP32.
+    inputs = [run[0].get("yolo_input_dtype") for run in results]
+    same_input = inputs[0] in ("fp16", "fp32") and len(set(inputs)) == 1
+    fp16_input = same_input and inputs[0] == "fp16"
+    ab_passed = same_input and exact and improved and max(seconds(b1), seconds(b2)) <= 1800 / 24
     return {
         "mode": "etapa1_vballnet_abba",
         "runs": {name: run[0] for name, run in zip(("A1", "B1", "B2", "A2"), results)},
         "differences_vs_A1": differences, "exact_match": exact,
         "fps_loop_base": round(3600 / base_s, 3), "fps_loop_compact": round(3600 / compact_s, 3),
         "speedup": round(base_s / compact_s, 4), "both_pairs_faster": improved,
-        "passed": exact and improved and max(seconds(b1), seconds(b2)) <= 1800 / 24,
+        "yolo_input_consistent": same_input, "yolo_fp16_input": fp16_input,
+        "vballnet_ab_passed": ab_passed,
+        "passed": ab_passed and fp16_input,
     }
 
 
@@ -345,8 +363,15 @@ def _stage1(argv, args, out):
             subprocess.run(cmd, check=True, env=dict(os.environ, CLARA_VBALLNET_COMPACT=str(int(compact))))
             result = _measure_stage1(dest, time.perf_counter() - start, compact)
             results.append(result)
-            print(f"[etapa1] {name} · {result[0]['fps_loop']} FPS de bucle", flush=True)
-    return _stage1_report(results)
+            print(f"[etapa1] {name} · {result[0]['fps_loop']} FPS de bucle · "
+                  f"entrada YOLO {result[0]['yolo_input_dtype'].upper()}", flush=True)
+    report = _stage1_report(results)
+    if not report["yolo_input_consistent"]:
+        print("[etapa1] A/B inválido. Cambió el tipo de entrada de YOLO entre pasadas.", flush=True)
+    elif not report["yolo_fp16_input"]:
+        print("[etapa1] YOLO usó entrada FP32. La prueba de entrada FP16 queda pendiente. "
+              "Consulta vballnet_ab_passed para la comparación de VBallNet.", flush=True)
+    return report
 
 
 def main(argv):

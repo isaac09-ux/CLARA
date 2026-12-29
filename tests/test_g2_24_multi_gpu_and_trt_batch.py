@@ -282,6 +282,41 @@ def test_trt_rectangular_and_batched_cache_keys_and_export(tmp_path, monkeypatch
 #  3. CudaBatchedYoloPoseAdapter + 3-Stage Decoupled Overlap + DeepOCSORT Fix
 # ═══════════════════════════════════════════════════════════════════════════════
 
+@pytest.mark.parametrize("dtype,expected", [(np.float32, torch.float32), (np.float16, torch.float16)])
+def test_direct_trt_uses_image_binding_for_warmup_and_real_frames(dtype, expected):
+    class Backend(_FakeStaticTrtBackend):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # El wrapper puede declarar fp16=False aunque el binding pida half.
+            self.backend = types.SimpleNamespace(input_names=["images"], bindings={
+                "output0": types.SimpleNamespace(dtype=np.float16),
+                "images": types.SimpleNamespace(dtype=np.dtype(dtype), shape=(1, 3, 96, 128)),
+            })
+            self.received = []
+
+        def __call__(self, x):
+            self.received.append(x.dtype)
+            return torch.zeros((1, 1, 57))
+
+    model = CudaBatchedYoloPoseAdapter("model_fp16.engine", device="cpu", batch_size=1,
+                                      fp16=True, backend_cls=Backend)
+    assert model.input_source == "binding"
+    assert model.fp16 is (expected == torch.float16)
+    frame = np.zeros((96, 128, 3), dtype=np.uint8)
+    assert model.warmup(frame.shape)
+    model.forward_chunk([frame])
+    assert model.backend.received == [expected] * 3
+
+
+def test_trt_input_unsupported_or_missing_is_not_fp16():
+    from yolo_pipeline import trt_input_precision
+    assert trt_input_precision(None) == (None, None)
+    assert trt_input_precision(types.SimpleNamespace(fp16=False)) == ("fp32", "backend.fp16")
+    backend = types.SimpleNamespace(fp16=True, bindings={"images": types.SimpleNamespace(dtype=np.int8)})
+    with pytest.raises(ValueError, match="no soportado"):
+        trt_input_precision(backend)
+
+
 def test_cuda_batched_adapter_exact_letterbox_padding_and_decoupled_parity():
     from ultralytics.data.augment import LetterBox
 
@@ -557,6 +592,14 @@ def test_end_to_end_dual_l4_clara_run_and_lucia_cli(tmp_path, monkeypatch):
     assert progress["yolo_trt_batch"] == 4
     assert progress["yolo_static_hw"] == [384, 640]
     assert progress["timing"]["calls"] == {"yolo_track": 3, "vballnet": 10}
+    data = json.loads((out_dir / "scouting_data.json").read_text(encoding="utf-8"))
+    assert progress["yolo_fp16"] is data["yolo_half"] is False
+    assert progress["yolo_input_dtype"] == data["yolo_input_dtype"] == "fp32"
+    assert progress["yolo_compute_precision"] is None and progress["yolo_fp16_requested"] is True
+    assert data["run"]["modelos"]["pose"]["input_dtype"] == "fp32"
+    assert data["run"]["modelos"]["deteccion"]["input_dtype"] == "fp32"
+    assert "yolo_half" not in data["run_signature"]["params"]
+    assert "entrada=FP32" in log.getvalue() and "TensorRT FP16 activo" not in log.getvalue()
 
     # CLI lucia_pipeline parsea --yolo-trt-rect y --yolo-trt-batch
     parser = lucia_pipeline._build_argparser()

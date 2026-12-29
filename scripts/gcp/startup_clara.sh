@@ -179,7 +179,7 @@ fi
 nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader
 GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
 if [[ "${GPU_COUNT}" -ge 2 ]]; then
-  log "Modo Multi-GPU detectado (${GPU_COUNT} GPUs, $(nproc) vCPUs): GPU 0=YOLO26x-Pose TRT FP16 | GPU 1=VBallNet+ReID/Aux+NVENC | CPU=ByteTrack/Analítica"
+  log "Modo Multi-GPU detectado (${GPU_COUNT} GPUs, $(nproc) vCPUs): GPU 0=YOLO26x-Pose | GPU 1=VBallNet+ReID/Aux+NVENC | CPU=ByteTrack/Analítica"
 else
   log "Modo 1 GPU detectado (${GPU_COUNT} GPU, $(nproc) vCPUs)"
 fi

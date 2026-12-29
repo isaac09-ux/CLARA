@@ -1,5 +1,6 @@
 """YOLO26-pose por cuadros consecutivos y batch estático CUDA/TensorRT."""
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 import math
 from types import SimpleNamespace
@@ -10,6 +11,40 @@ from ultralytics.data.augment import LetterBox
 from ultralytics.engine.results import Boxes, Results
 from ultralytics.models.yolo.pose.predict import PosePredictor
 from ultralytics.utils import nms, ops
+
+
+def _image_binding(backend):
+    """Ultralytics expone los bindings directamente o bajo AutoBackend.backend."""
+    for target in (getattr(backend, "backend", None), backend):
+        bindings = getattr(target, "bindings", None)
+        if not isinstance(bindings, Mapping):
+            continue
+        name = getattr(target, "input", None)
+        names = getattr(target, "input_names", None)
+        if not isinstance(name, str):
+            name = names[0] if isinstance(names, (list, tuple)) and len(names) == 1 else "images"
+        if name in bindings:
+            return bindings[name]
+    return None
+
+
+def trt_input_precision(backend):
+    """Devuelve (tipo de entrada, fuente). La precisión de las capas es independiente."""
+    binding = _image_binding(backend)
+    dtype = getattr(binding, "dtype", None)
+    if dtype is None:
+        dtype = getattr(getattr(binding, "data", None), "dtype", None)
+    if dtype is not None:
+        if dtype in (torch.float16, np.float16, "float16", "fp16"):
+            return "fp16", "binding"
+        if dtype in (torch.float32, np.float32, "float32", "fp32"):
+            return "fp32", "binding"
+        raise ValueError(f"Tipo de entrada TensorRT de YOLO no soportado: {dtype}")
+    for target in (getattr(backend, "backend", None), backend):
+        half = getattr(target, "fp16", None)
+        if isinstance(half, (bool, np.bool_)):
+            return ("fp16" if half else "fp32"), "backend.fp16"
+    return None, None
 
 
 def warmup_yolo(model, frame_shape, *, is_trt, **kwargs):
@@ -460,7 +495,18 @@ class CudaBatchedYoloPoseAdapter:
             )
 
         self.format = str(getattr(self.backend, "format", "engine" if self.ckpt_path.lower().endswith(".engine") else "pt"))
-        self.fp16 = bool(getattr(self.backend, "fp16", fp16))
+        self.input_source = None
+        if self.format == "engine" or self.ckpt_path.lower().endswith(".engine"):
+            dtype, self.input_source = trt_input_precision(self.backend)
+            if dtype is None:
+                raise ValueError("YOLO TensorRT no informó el tipo de entrada del motor")
+            self.fp16 = dtype == "fp16"
+            # AutoBackend puede convertir a half antes de invocar el motor.
+            inner = getattr(self.backend, "backend", None)
+            if not self.fp16 and getattr(inner, "fp16", getattr(self.backend, "fp16", False)):
+                raise ValueError("YOLO TensorRT requiere entrada FP32 pero AutoBackend fuerza FP16")
+        else:
+            self.fp16 = bool(getattr(self.backend, "fp16", fp16))
         self.names = dict(getattr(self.backend, "names", None) or {0: "person"})
 
         kpt_shape = getattr(self.backend, "kpt_shape", None)
@@ -494,10 +540,7 @@ class CudaBatchedYoloPoseAdapter:
 
         # Si el engine TensorRT compilado expone bindings estáticos exactos, alinear
         # batch y (H_net, W_net) al binding real para hacer imposible un mismatch de forma.
-        binding_shape = None
-        bindings = getattr(self.backend, "bindings", None)
-        if isinstance(bindings, dict) and "images" in bindings:
-            binding_shape = tuple(getattr(bindings["images"], "shape", ()))
+        binding_shape = tuple(getattr(_image_binding(self.backend), "shape", ()))
         if binding_shape and len(binding_shape) == 4 and not getattr(self.backend, "dynamic", False):
             if int(binding_shape[0]) > 0:
                 self.batch_size = int(binding_shape[0])

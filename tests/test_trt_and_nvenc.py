@@ -145,8 +145,8 @@ def test_trt_engine_cache_key_naming_and_cache_dir_resolution(tmp_path, monkeypa
 #  2. Cache HIT (explicit task="pose"), Cache MISS export, & graceful fallbacks
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@pytest.mark.parametrize("group_size", [1, 4])
-def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypatch, group_size):
+@pytest.mark.parametrize("group_size,half", [(1, True), (4, True), (1, False), (1, None)])
+def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypatch, group_size, half):
     clara = _import_clara_safe(monkeypatch)
     import torch
 
@@ -192,6 +192,7 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
 
         def predict(self, frame, **kw):
             nonlocal now
+            self.predictor = types.SimpleNamespace(model=types.SimpleNamespace(fp16=half))
             workers["yolo"] = threading.get_ident()
             predict_calls.append((frame, kw))
             now += 0.75
@@ -280,7 +281,10 @@ def test_trt_cache_hit_loads_engine_with_pose_task_end_to_end(tmp_path, monkeypa
     assert "rtmpose" not in progress["timing_ms_per_frame"]
 
     assert metrics["yolo_trt"] is True
-    assert metrics["yolo_half"] is True
+    assert metrics["yolo_half"] is progress["yolo_fp16"] is half
+    assert metrics["yolo_fp16_requested"] is True
+    assert metrics["yolo_input_dtype"] == {True: "fp16", False: "fp32", None: None}[half]
+    assert "TensorRT FP16 activo" not in log.getvalue()
     assert metrics["pose_model"] == "yolo26x-pose"
     assert metrics["yolo_engine"] == expected_eng.name
     assert metrics["run"]["modelos"]["deteccion"]["backend"] == "tensorrt"

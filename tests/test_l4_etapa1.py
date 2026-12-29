@@ -133,8 +133,9 @@ def test_compact_binding_limits_and_engine_failure(monkeypatch):
 def test_benchmark_rejects_drift_noise_and_slow_loop():
     from scripts.gcp import benchmark_l4 as bench
 
-    def run(seconds, ball="same", raw="same", pose=1):
+    def run(seconds, ball="same", raw="same", pose=1, dtype="fp16"):
         return ({
+            "yolo_input_dtype": dtype,
             "timing": {"loop_wall_s": seconds}, "vballnet_raw_sha256": ball,
             "raw_sha256": raw, "frames": 1800, "fps_final": 15,
         }, {"pose_stats": [pose]})
@@ -145,9 +146,17 @@ def test_benchmark_rejects_drift_noise_and_slow_loop():
     for bad in [run(74), run(70, ball="changed"), run(70, raw="changed"), run(70, pose=2)]:
         assert not bench._stage1_report([run(72), run(69), bad, run(73)])["passed"]
     assert not bench._stage1_report([run(80), run(78), run(79), run(81)])["passed"]
+    fp32 = [run(s, dtype="fp32") for s in (72, 69, 70, 73)]
+    report = bench._stage1_report(fp32)
+    assert report["vballnet_ab_passed"] and not report["passed"]
+    assert not report["yolo_fp16_input"]
+    fp32[2] = run(70)
+    mixed = bench._stage1_report(fp32)
+    assert not mixed["yolo_input_consistent"] and not mixed["vballnet_ab_passed"]
 
 
-def test_benchmark_abba_cli_and_fallback(monkeypatch, tmp_path):
+@pytest.mark.parametrize("dtype", ["fp16", "fp32"])
+def test_benchmark_abba_cli_and_fallback(monkeypatch, tmp_path, dtype):
     import json
     import lucia_pipeline
     from scripts.gcp import benchmark_l4 as bench
@@ -172,10 +181,13 @@ def test_benchmark_abba_cli_and_fallback(monkeypatch, tmp_path):
         compact = int(env["CLARA_VBALLNET_COMPACT"])
         calls.append((dest.name, compact))
         seconds = 72 - 3 * compact
+        precision = {"yolo_fp16_requested": True, "yolo_input_dtype": dtype,
+                     "yolo_input_source": "binding", "yolo_compute_precision": None}
         progress = {
+            **precision,
             "frame": 1800, "total": 1800, "phase": "done", "player_tracker": "bytetrack",
             "fps_bucle": 1800 / seconds, "elapsed_ms": 100000, "annotation_s": 0,
-            "yolo_device": "cuda:0", "yolo_fp16": True, "yolo_group_size": 4,
+            "yolo_device": "cuda:0", "yolo_fp16": dtype == "fp16", "yolo_group_size": 4,
             "yolo_trt": True, "yolo_trt_rect": True, "yolo_trt_batch": 4,
             "yolo_static_hw": [736, 1280], "yolo_cuda_graph": False, "multi_gpu": False,
             "yolo_forward_s": 59, "yolo_assoc_s": 3,
@@ -189,11 +201,12 @@ def test_benchmark_abba_cli_and_fallback(monkeypatch, tmp_path):
                                             "executed_forwards": 448}},
         }
         data = {
+            **precision,
             "fps": 60, "frame_size_px": [1920, 1080], "tracks": [1], "pose_stats": [1],
             "calibrated": True, "run": {"inference_resolution": 1280, "run_id": "abc",
                                        "modelos": {"deteccion": {}, "ocr": {"habilitado": False}}},
             "run_signature": {"params": {"stride": 1, "vballnet_stride": 1, "yolo_trt_batch": 4}},
-            "samples_processed": 1800, "yolo_half": True, "pose_mode": "yolo",
+            "samples_processed": 1800, "yolo_half": dtype == "fp16", "pose_mode": "yolo",
             "pose_model": "yolo26x-pose", "ball_detector": "vballnet",
             "ball_frames_oncourt": 600, "quality_score": 78, "timing": progress["timing"],
         }
@@ -206,11 +219,20 @@ def test_benchmark_abba_cli_and_fallback(monkeypatch, tmp_path):
              "--pose", "yolo", "--mode", "scouting", "--ball-detector", "vballnet",
              "--yolo-trt", "--yolo-trt-rect", "--yolo-trt-batch", "4",
              "--vballnet-trt", "--vballnet-batch", "4", "--player-tracker", "bytetrack"]
-    assert bench.main(flags) == 0
+    assert bench.main(flags) == (0 if dtype == "fp16" else 1)
     assert calls == [("A1", 0), ("B1", 1), ("B2", 1), ("A2", 0)]
-    assert json.loads((out / "benchmark.json").read_text())["passed"]
+    report = json.loads((out / "benchmark.json").read_text())
+    assert report["passed"] is (dtype == "fp16")
+    assert report["vballnet_ab_passed"]
+    assert all(run["yolo_input_dtype"] == dtype for run in report["runs"].values())
     with pytest.raises(ValueError):
         bench._measure_stage1(out / "A1", 80, True)
+    path = out / "A1" / "progress.json"
+    progress = json.loads(path.read_text())
+    for invalid in (None, "fp32" if dtype == "fp16" else "fp16"):
+        path.write_text(json.dumps({**progress, "yolo_input_dtype": invalid}))
+        with pytest.raises(ValueError, match="entrada YOLO"):
+            bench._measure_stage1(path.parent, 80, False)
     with pytest.raises(SystemExit):
         bench.main(flags + ["--identify"])
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
