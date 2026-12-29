@@ -121,7 +121,7 @@ if [[ -z "${FALLBACK_ZONES+x}" ]]; then
   if [[ "${SPOT_CHECKPOINT:-0}" == 1 ]]; then
     FALLBACK_ZONES=""
   else
-    FALLBACK_ZONES="us-west1-a us-west1-b us-west1-c us-central1-a us-central1-b us-central1-c us-east1-b us-east1-c us-east1-d us-east4-a us-east4-b us-east4-c"
+    FALLBACK_ZONES="us-west1-a us-west1-b us-central1-a us-central1-b us-central1-c us-central1-f us-east1-b us-east1-c us-east4-a us-east4-c"
   fi
 fi
 
@@ -149,13 +149,13 @@ _append_unique_zone() {
 }
 
 _append_unique_zone "${ZONE}"
-_RAW_FALLBACK="${FALLBACK_ZONES//,/ }"
-for _z in ${_RAW_FALLBACK}; do
+read -r -a _RAW_FALLBACK <<< "${FALLBACK_ZONES//,/ }"
+for _z in "${_RAW_FALLBACK[@]}"; do
   if [[ "${_z%-*}" == "${ZONE_REGION}" ]]; then
     _append_unique_zone "${_z}"
   fi
 done
-for _z in ${_RAW_FALLBACK}; do
+for _z in "${_RAW_FALLBACK[@]}"; do
   _append_unique_zone "${_z}"
 done
 
@@ -186,13 +186,10 @@ CHOSEN_ZONE=""
 ERR_TMP="$(mktemp)"
 trap 'rm -f -- "${ERR_TMP}"' EXIT
 
-_idx=0
-while (( _idx < ${#CANDIDATE_ZONES[@]} )); do
-  try_zone="${CANDIDATE_ZONES[$_idx]}"
-  _idx=$((_idx + 1))
-  if (( ${#TRIED_ZONES[@]} > 0 )) && _has_zone "${try_zone}" "${TRIED_ZONES[@]}"; then
-    continue
-  fi
+# Consumir cada zona como máximo una vez. Una respuesta ambigua no autoriza otra VM.
+while (( ${#CANDIDATE_ZONES[@]} )); do
+  try_zone="${CANDIDATE_ZONES[0]}"
+  CANDIDATE_ZONES=("${CANDIDATE_ZONES[@]:1}")
   TRIED_ZONES+=("${try_zone}")
 
   echo "[launch] Creando VM Spot ${VM_NAME} (${MACHINE_TYPE}, ${try_zone}, imagen=${IMAGE_FAMILY})..."
@@ -212,33 +209,30 @@ while (( _idx < ${#CANDIDATE_ZONES[@]} )); do
     break
   fi
 
-  # Reintentar en otra zona únicamente ante agotamiento de stock Spot/L4 si el respaldo está activo.
-  if [[ -n "${FALLBACK_ZONES}" ]] && grep -Eqi "ZONE_RESOURCE_POOL_EXHAUSTED|STOCKOUT|resource_availability|does not have enough resources" "${ERR_TMP}"; then
-    hinted_raw="$(sed -nE 's/^[[:space:]]*zonesAvailable:[[:space:]]*//p' "${ERR_TMP}" | tr ',;' '  ' || true)"
-    if [[ -n "${hinted_raw}" ]]; then
-      PRIORITIZED=()
-      for _hz in ${hinted_raw}; do
-        _hz="$(printf '%s' "${_hz}" | tr -cd 'a-z0-9-')"
-        if [[ -n "${_hz}" ]] && ! _has_zone "${_hz}" "${TRIED_ZONES[@]}"; then
-          PRIORITIZED+=("${_hz}")
-        fi
-      done
-      if (( ${#PRIORITIZED[@]} > 0 )); then
-        if (( _idx < ${#CANDIDATE_ZONES[@]} )); then
-          CANDIDATE_ZONES=("${PRIORITIZED[@]}" "${CANDIDATE_ZONES[@]:$_idx}")
-        else
-          CANDIDATE_ZONES=("${PRIORITIZED[@]}")
-        fi
-        _idx=0
-      fi
-    fi
-    if (( _idx < ${#CANDIDATE_ZONES[@]} )); then
-      echo "[launch] ⚠ Sin stock L4 Spot en ${try_zone}; probando siguiente zona disponible..." >&2
-    fi
-    continue
+  if ! grep -Eqi 'ZONE_RESOURCE_POOL_EXHAUSTED|REGION_RESOURCE_POOL_EXHAUSTED|POOL_CAPACITY_INSUFFICIENT|STOCKOUT|resource_availability|does not have enough resources' "${ERR_TMP}"; then
+    exit "${rc}"
   fi
+  if [[ -z "${FALLBACK_ZONES}" ]]; then
+    echo "[launch] Sin capacidad en ${try_zone}. Respaldo desactivado (FALLBACK_ZONES vacío)." >&2
+    exit "${rc}"
+  fi
+  (( ${#CANDIDATE_ZONES[@]} )) || break
 
-  exit "${rc}"
+  # zonesAvailable solo cambia la prioridad dentro de las zonas pendientes.
+  hints="$(sed -nE 's/^[[:space:]]*zonesAvailable:[[:space:]]*//p' "${ERR_TMP}" | tr -cs '[:alnum:]-' ' ')"
+  if [[ -n "${hints}" ]]; then
+    preferred=()
+    remaining=()
+    for z in "${CANDIDATE_ZONES[@]}"; do
+      if [[ " ${hints} " == *" ${z} "* ]]; then
+        preferred+=("${z}")
+      else
+        remaining+=("${z}")
+      fi
+    done
+    CANDIDATE_ZONES=("${preferred[@]}" "${remaining[@]}")
+  fi
+  echo "[launch] Sin capacidad L4 Spot en ${try_zone}. Probando ${CANDIDATE_ZONES[0]}..." >&2
 done
 
 if [[ -z "${CHOSEN_ZONE}" ]]; then
