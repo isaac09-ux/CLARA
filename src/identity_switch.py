@@ -9,6 +9,8 @@ from statistics import median
 
 from fragment_review import readings
 
+SHIRT_DELTA = 65.
+
 
 def _partial(a, b):
     small, big = sorted((a, b))
@@ -155,11 +157,11 @@ def _shirt(window, n, colors):
         return 0.
     a, b = _center(left), _center(right)
     delta = dist(a, b)
-    if (delta > 65 and dist(rgb[n-1], rgb[n]) > .5*delta
+    if (delta > SHIRT_DELTA and dist(rgb[n-1], rgb[n]) > .5*delta
             and dist(rgb[n-1], a) < .48*delta and dist(rgb[n], b) < .48*delta
             and sum(dist(v, a) < .48*delta for v in left)
             + sum(dist(v, b) < .48*delta for v in right) >= required):
-        return delta/65
+        return delta/SHIRT_DELTA
     return 0.
 
 
@@ -260,7 +262,7 @@ def _continuation_metrics(left, right, stride):
 
 
 def _possible_source(tid, hint, tracks, identities, fps, stride):
-    """Review context only. Neither an identity assignment nor an automatic join."""
+    """Collect corroboration without assigning a number or joining two tracks."""
     last, first = hint["before"][-1], hint["after"][0]
     incoming = [(f, n) for f, n in readings(identities[tid].get("per_image") or ()) if f >= first]
     if len(incoming) < 2 or len({n for _, n in incoming}) != 1:
@@ -289,6 +291,39 @@ def _possible_source(tid, hint, tracks, identities, fps, stride):
                 and all(f in frames and n == incoming[0][1] for f, n in votes)):
             return dict(match, reading=incoming[0][1], votes=len(votes))
     return None
+
+
+def _corroborate_return(tid, event, tracks, identities, fps, stride):
+    """Split at the first observed return only with independent support.
+
+    A stable color gap by itself remains a review hint. The vote at the
+    return, or a second track observed through the gap, must corroborate it.
+    """
+    hint = event["review_gap"]
+    source = _possible_source(tid, hint, tracks, identities, fps, stride)
+    if source:
+        hint["possible_source"] = source
+    last, first = hint["before"][-1], hint["after"][0]
+    if (not identities[tid].get("mixed_identities") or first-last-stride > fps
+            or hint["median_bgr_distance"] < SHIRT_DELTA/2):
+        return
+    votes = dict(readings(identities[tid].get("per_image") or ()))
+    if _partial(votes[event["start"]], votes[event["end"]]):
+        return
+    if first == event["end"]:
+        reason = "return_reading"
+    elif source:
+        other = source["track"]
+        # The incoming player must already be tracked alongside the old
+        # reading and have a matching number observed during the absence.
+        if not any(s["frame"] == event["start"] for s in tracks[other]):
+            return
+        if not any(last < f < first for f, _ in readings(identities[other]["per_image"])):
+            return
+        reason = "return_track"
+    else:
+        return
+    event.update(cut=first, reason=reason, reappearance=event.pop("review_gap"))
 
 
 def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
@@ -325,9 +360,6 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
         shirt_colors.update(colors)
     for tid in colors:
         _locate(tracks[tid], events[tid], fps, stride, colors[tid])
-        hint = events[tid].get("review_gap")
-        if hint:
-            source = _possible_source(tid, hint, tracks, identities, fps, stride)
-            if source:
-                hint["possible_source"] = source
+        if "review_gap" in events[tid]:
+            _corroborate_return(tid, events[tid], tracks, identities, fps, stride)
     return events

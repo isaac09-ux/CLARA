@@ -52,14 +52,15 @@ def score(events):
             "error_cuadros": cut-expected if cut is not None and expected is not None else None,
             "exacto": cut == expected and (expected is not None or not prediction),
         }
-        hint = prediction.get("review_gap")
-        if hint and cut is None:
-            results[tid]["revision_sugerida"] = dict(
+        hint = prediction.get("review_gap") or prediction.get("reappearance")
+        if hint:
+            key = "revision_sugerida" if cut is None else "evidencia_reaparicion"
+            results[tid][key] = dict(
                 observaciones_antes=hint["before"], observaciones_despues=hint["after"],
                 sin_muestras=hint["missing"], distancia_bgr_mediana=hint["median_bgr_distance"])
             source = hint.get("possible_source")
             if source:
-                results[tid]["revision_sugerida"]["posible_continuacion_de"] = dict(
+                results[tid][key]["posible_continuacion_de"] = dict(
                     id=source["track"], ultimo_cuadro=source["end"], reaparicion=source["resume"],
                     lectura_sin_confirmar=source["reading"], lecturas_previas=source["votes"],
                     iou=source["iou"], error_prediccion_px=source["forward_px"],

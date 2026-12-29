@@ -179,6 +179,43 @@ class TestContinuity(unittest.TestCase):
         self.assertIsNone(inspect(prior[:-1]+[dict(prior[-1], _torso_xy=[96, 30])], votes))
         self.assertIsNone(inspect(prior[:-1]+[dict(prior[-1], bbox=[0, 0, 40, 100])], votes))
 
+    def test_return_with_ocr_needs_repeated_full_numbers_and_physical_evidence(self):
+        samples = track(0, 48)+track(83, 153)
+        votes = [(3, 14), (26, 14), (83, 18), (139, 18)]
+
+        def locate(v, mixed=True, delta=26):
+            colors = {s["frame"]: (80+(delta if s["frame"] >= 83 else 0),)*3 for s in samples}
+            return identity_switch.detect({91: samples}, {91: identity(v, mixed)}, 60., 1,
+                                          shirt_colors={91: colors}).get(91, {})
+
+        event = locate(votes)
+        self.assertEqual((event["cut"], event["reason"]), (83, "return_reading"))
+        self.assertEqual(event["reappearance"]["missing"], [48, 82])
+        self.assertIsNone(locate(votes[:-1]).get("cut"))
+        self.assertIsNone(locate(votes, mixed=False)["cut"])
+        self.assertIsNone(locate(votes, delta=2)["cut"])
+        self.assertIsNone(locate(votes[:2]+[(83, 4), (139, 4)])["cut"])
+        self.assertIsNone(locate(votes[:2]+[(84, 18), (139, 18)])["cut"])
+
+    def test_return_from_another_track_needs_a_matching_vote_during_absence(self):
+        target = track(0, 63)+track(89, 194)
+        prior = track(15, 88, 71)
+        for sample in target+prior:
+            sample["_torso_xy"] = [20, 30]
+        colors = {s["frame"]: (110 if s["frame"] < 63 else 82,)*3 for s in target}
+
+        def locate(end_vote, start=15):
+            source = identity([(45, 15), (end_vote, 15)], mixed=False)
+            tracks = {7: target, 71: [s for s in prior if s["frame"] >= start]}
+            return identity_switch.detect(tracks, {7: self.labels[11], 71: source}, 60., 1,
+                                          shirt_colors={7: colors})[7]
+
+        event = locate(77)
+        self.assertEqual((event["cut"], event["reason"]), (89, "return_track"))
+        self.assertEqual(event["reappearance"]["possible_source"]["track"], 71)
+        self.assertIsNone(locate(59)["cut"])
+        self.assertIsNone(locate(77, start=28)["cut"])
+
     def test_partial_digit_duplicate_view_and_consistent_control(self):
         for votes in ([(0, 19), (24, 19), (121, 15), (121, 15)],
                       [(0, 15), (24, 15), (121, 5), (169, 5)],
