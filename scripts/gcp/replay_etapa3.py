@@ -57,6 +57,13 @@ def score(events):
             results[tid]["revision_sugerida"] = dict(
                 observaciones_antes=hint["before"], observaciones_despues=hint["after"],
                 sin_muestras=hint["missing"], distancia_bgr_mediana=hint["median_bgr_distance"])
+            source = hint.get("possible_source")
+            if source:
+                results[tid]["revision_sugerida"]["posible_continuacion_de"] = dict(
+                    id=source["track"], ultimo_cuadro=source["end"], reaparicion=source["resume"],
+                    lectura_sin_confirmar=source["reading"], lecturas_previas=source["votes"],
+                    iou=source["iou"], error_prediccion_px=source["forward_px"],
+                    error_prediccion_inversa_px=source["backward_px"])
     return results
 
 

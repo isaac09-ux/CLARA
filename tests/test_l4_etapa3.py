@@ -148,6 +148,37 @@ class TestContinuity(unittest.TestCase):
             self.assertIsNone(event["cut"])
             self.assertNotIn("review_gap", event)
 
+    def test_review_links_only_a_unique_corroborated_source_without_cutting(self):
+        def moving(start, stop, frag):
+            return [dict(frame=f, _fragment=frag, bbox=[f, 0, f+40, 100], _torso_xy=[f+20, 30])
+                    for f in range(start, stop)]
+
+        target = track(0, 64)+moving(98, 194, 42)
+        prior = moving(34, 97, 66)
+        colors = {s["frame"]: (70,)*3 if s["frame"] < 64 else (100,)*3 for s in target}
+        votes = identity([(40, 15), (79, 15)], mixed=False)
+
+        def inspect(source, label, rival=None):
+            tracks = {101: target, 66: source}
+            if rival:
+                tracks[67] = rival
+            event = identity_switch.detect(tracks, {101: self.labels[11], 66: label}, 60., 1,
+                                           shirt_colors={101: colors})[101]
+            self.assertIsNone(event["cut"])
+            return event["review_gap"].get("possible_source")
+
+        match = inspect(prior, votes)
+        self.assertEqual((match["track"], match["end"], match["resume"]), (66, 96, 98))
+        self.assertEqual((match["forward_px"], match["backward_px"]), (0., 0.))
+        self.assertIsNone(inspect(prior, votes, moving(50, 97, 67)))
+        self.assertIsNone(inspect(prior, identity([(40, 15), (40, 15)], mixed=False)))
+        self.assertIsNone(inspect(prior, identity([(40, 15), (79, 15)], mixed=True)))
+        self.assertIsNone(inspect(prior, identity([(40, 13), (79, 13)], mixed=False)))
+        self.assertIsNone(inspect(prior[:-10], votes))
+        self.assertIsNone(inspect(prior[:-1]+[dict(prior[-1], _torso_xy=None)], votes))
+        self.assertIsNone(inspect(prior[:-1]+[dict(prior[-1], _torso_xy=[96, 30])], votes))
+        self.assertIsNone(inspect(prior[:-1]+[dict(prior[-1], bbox=[0, 0, 40, 100])], votes))
+
     def test_partial_digit_duplicate_view_and_consistent_control(self):
         for votes in ([(0, 19), (24, 19), (121, 15), (121, 15)],
                       [(0, 15), (24, 15), (121, 5), (169, 5)],

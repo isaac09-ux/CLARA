@@ -233,6 +233,64 @@ def _locate(samples, event, fps, stride, colors):
             event["review_gap"] = evidence
 
 
+def _continuation_metrics(left, right, stride):
+    """Check spatial overlap and two independent short motion predictions."""
+    for part in (left, right):
+        if (len(part) < 5 or not all(s.get("bbox") for s in part)
+                or any(b["frame"]-a["frame"] != stride or b["_fragment"] != a["_fragment"]
+                       for a, b in zip(part, part[1:]))):
+            return None
+    a, b = left[-1]["bbox"], right[0]["bbox"]
+    overlap = max(0., min(a[2], b[2])-max(a[0], b[0])) * max(0., min(a[3], b[3])-max(a[1], b[1]))
+    union = sum((x2-x1)*(y2-y1) for x1, y1, x2, y2 in (a, b))-overlap
+    if union <= 0 or overlap/union < .7:
+        return None
+    points = [[torso_center(s) for s in part] for part in (left, right)]
+    if not all(points[0]+points[1]):
+        return None
+    dt = (right[0]["frame"]-left[-1]["frame"])/stride
+    displacement = [v-u for u, v in zip(points[0][-1], points[1][0])]
+    errors = []
+    for part in points:
+        step = _center([(v[0]-u[0], v[1]-u[1]) for u, v in zip(part, part[1:])])
+        errors.append(dist(displacement, [dt*d for d in step]))
+    if max(errors) > .05*min(a[3]-a[1], b[3]-b[1]):
+        return None
+    return dict(iou=round(overlap/union, 3), forward_px=round(errors[0], 2), backward_px=round(errors[1], 2))
+
+
+def _possible_source(tid, hint, tracks, identities, fps, stride):
+    """Review context only. Neither an identity assignment nor an automatic join."""
+    last, first = hint["before"][-1], hint["after"][0]
+    incoming = [(f, n) for f, n in readings(identities[tid].get("per_image") or ()) if f >= first]
+    if len(incoming) < 2 or len({n for _, n in incoming}) != 1:
+        return None
+    right = [s for s in tracks[tid] if first <= s["frame"] <= first+4*stride]
+    match = None
+    for other, samples in tracks.items():
+        if other == tid or not samples:
+            continue
+        end = samples[-1]["frame"]
+        if not last < end < first or first-end > max(stride, round(.1*fps)):
+            continue
+        if not any(s["frame"] == last for s in samples):
+            continue  # Require evidence that both tracks existed before the gap.
+        metrics = _continuation_metrics(samples[-5:], right, stride)
+        if not metrics:
+            continue
+        if match is not None:
+            return None  # Even an unnumbered geometric rival makes the link ambiguous.
+        match = dict(track=other, end=end, resume=first, **metrics)
+    if match:
+        source = identities.get(match["track"]) or {}
+        votes = readings(source.get("per_image") or ())
+        frames = {s["frame"] for s in tracks[match["track"]]}
+        if (not source.get("mixed_identities") and len(votes) >= 2
+                and all(f in frames and n == incoming[0][1] for f, n in votes)):
+            return dict(match, reading=incoming[0][1], votes=len(votes))
+    return None
+
+
 def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
     """Map pre-merge IDs to a cut or review interval, preserving source tracks.
 
@@ -267,4 +325,9 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
         shirt_colors.update(colors)
     for tid in colors:
         _locate(tracks[tid], events[tid], fps, stride, colors[tid])
+        hint = events[tid].get("review_gap")
+        if hint:
+            source = _possible_source(tid, hint, tracks, identities, fps, stride)
+            if source:
+                hint["possible_source"] = source
     return events
