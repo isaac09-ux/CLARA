@@ -1,0 +1,200 @@
+"""Reported readings and annotated frames, synthetic motion and shirt colors."""
+from collections import Counter
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import fragment_review
+import identity_switch
+import ocr_quota
+from touch_machine import _check_contact_evidence
+
+
+def track(start, stop, fragment=42, jump=None):
+    samples = []
+    for f in range(start, stop):
+        x = 40 if jump is not None and f >= jump else 0
+        samples.append(dict(frame=f, _fragment=fragment, bbox=[x, 0, x+40, 100]))
+    return samples
+
+
+def identity(values, mixed=True):
+    return dict(number=None, mixed_identities=mixed, needs_review=True,
+                per_image=[dict(frame=f, legible=n is not None, reading=n) for f, n in values])
+
+
+class TestContinuity(unittest.TestCase):
+    def setUp(self):
+        self.tracks = {5: track(0, 1800, 5), 11: track(0, 194, 11, 73),
+                       29: track(705, 845, 29)+track(887, 946, 34),
+                       21: track(352, 500, 21, 466)}
+        self.labels = {
+            5: identity([(6, 2), (174, 2), (342, None), (462, None), (593, 2), (708, 2),
+                         (854, 6), (1022, 6), (1118, 6), (1358, 6), (1592, 6), (1786, 6)]),
+            11: identity([(0, 19), (24, 19), (121, 15), (145, None), (169, 15), (193, 15)]),
+            29: identity([(705, 19), (782, None), (830, 13), (887, 3)]),
+            21: identity([(352, None), (454, 5), (487, None)], mixed=False)}
+
+    def test_split_only_with_local_evidence(self):
+        def colors(video, windows):
+            for lo, hi, ss, dest in windows:
+                if ss is self.tracks[5]:
+                    dest.update({f: (175,)*3 if f < 831 else (30,)*3 for f in range(lo, hi+1)})
+
+        with patch.object(identity_switch, "_colors", colors):
+            events = identity_switch.detect(self.tracks, self.labels, 60., 1, "synthetic")
+        self.assertEqual({i: (e["cut"], e["reason"]) for i, e in events.items()},
+                         {5: (831, "shirt"), 11: (73, "motion"), 29: (887, "fragment")})
+        tracks, identities, meta, sources = fragment_review.partition(
+            self.tracks, self.labels, {t: {} for t in self.tracks}, {34: 34}, 60., 1,
+            None, None, lambda _: None, switches=events, switches_only=True)
+        self.assertEqual(len(tracks), 7)
+        self.assertEqual(identities[21], self.labels[21])
+        for t, ss in self.tracks.items():
+            children = [k for k, src in sources.items() if t == src]
+            self.assertEqual([s for k in children for s in tracks[k]], ss)
+            if t == 21:
+                continue
+            self.assertEqual(tracks[children[1]][0]["frame"], events[t]["cut"])
+            for k in children:
+                self.assertTrue(identities[k]["needs_review"])
+                self.assertFalse(identities[k]["auto_merge_eligible"])
+                self.assertIsNone(identities[k]["number"])
+                for crop in identities[k]["per_image"]:
+                    self.assertIn(crop["frame"], meta[k]["frames"])
+        child = next(k for k in tracks if k != 5 and sources[k] == 5)
+        touches = [dict(track_id=child, frame=854)]
+        _check_contact_evidence(touches, dict(tracking_continuity={}, tracks=[
+            dict(id=child, identity=identities[child], raw_spans=[[5, 831, 1799]])]))
+        self.assertIsNone(touches[0]["track_id"])
+
+    def test_no_guessed_frame_from_ocr_or_two_jumps(self):
+        events = identity_switch.detect(self.tracks, self.labels, 60., 1)
+        self.assertEqual(events[5], dict(start=708, end=854, cut=None, reason="unresolved"))
+        samples = track(0, 60, jump=30) + track(60, 194)
+        event = identity_switch.detect({80: samples}, {80: self.labels[11]}, 60., 1)
+        self.assertIsNone(event[80]["cut"])
+
+    def test_partial_digit_duplicate_view_and_consistent_control(self):
+        for votes in ([(0, 19), (24, 19), (121, 15), (121, 15)],
+                      [(0, 15), (24, 15), (121, 5), (169, 5)],
+                      [(0, 15), (24, 15), (121, 15), (169, 15)]):
+            with self.subTest(votes=votes):
+                self.assertFalse(identity_switch.detect({80: self.tracks[11]},
+                                 {80: identity(votes, mixed=False)}, 60., 1))
+
+    def test_shirt_patch_and_video_frame_numbering(self):
+        import cv2
+        import numpy as np
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            video = str(Path(folder) / "sample.avi")
+            writer = cv2.VideoWriter(video, cv2.VideoWriter_fourcc(*"MJPG"), 60, (120, 100))
+            self.assertTrue(writer.isOpened())
+            for f in range(210):
+                writer.write(np.full((100, 120, 3), 200 if f < 97 else 35, dtype=np.uint8))
+            writer.release()
+            events = identity_switch.detect({900: track(0, 210)}, {900: self.labels[11]}, 60., 1, video)
+            self.assertEqual(events[900]["cut"], 97)
+
+
+    def test_replay_uses_original_boxes_and_rejects_unknown_cuts(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "gcp"))
+        self.addCleanup(sys.path.pop, 0)
+        import replay_etapa3
+        raw = {"29": [dict(frame=844, bbox=[0, 0, 2, 2])], "34": [dict(frame=887, bbox=[2, 2, 4, 4])]}
+        data = dict(tracks=[dict(id=29, source_track_ids=[29], identity={},
+                                 raw_spans=[[29, 844, 844], [34, 887, 887]])],
+                    track_samples=[dict(id=29, samples=[dict(frame=844, fragment=29),
+                                                        dict(frame=887, fragment=34)])])
+        tracks, _ = replay_etapa3.reconstruct(data, raw)
+        self.assertEqual([s["_fragment"] for s in tracks[29]], [29, 34])
+        self.assertEqual(tracks[29][1]["bbox"], [2, 2, 4, 4])
+        report = replay_etapa3.score({29: dict(start=830, end=887, cut=887),
+                                       11: dict(start=24, end=121, cut=None)})
+        self.assertTrue(report[29]["exacto"])
+        self.assertTrue(report[21]["exacto"])
+        self.assertFalse(report[11]["exacto"])
+        self.assertFalse(report[5]["exacto"])
+
+
+class TestQuota(unittest.TestCase):
+    def setUp(self):
+        self.stats = Counter()
+        self.gate = ocr_quota.QuotaGate()
+        self.now = 100.
+        self.clock = patch.object(ocr_quota, "time")
+        clock = self.clock.start()
+        self.addCleanup(self.clock.stop)
+        clock.monotonic.side_effect = lambda: self.now
+        clock.sleep.side_effect = lambda s: setattr(self, "now", self.now+s)
+
+    def call(self, fn):
+        return self.gate.call(fn, 2, lambda k, n=1: self.stats.update({k: n}))
+
+    def test_retry_is_bounded_and_headers_respected(self):
+        error = RuntimeError("429 RESOURCE_EXHAUSTED")
+        from types import SimpleNamespace
+        error.response = SimpleNamespace(headers={"Retry-After": "3"})
+        def request():
+            if self.stats["requests"] == 1:
+                raise error
+            return "success"
+        self.assertEqual(self.call(request), "success")
+        self.assertGreaterEqual(self.now, 103)
+        self.assertEqual(self.stats["requests"], 2)
+        self.assertEqual(self.stats["retry_recoveries"], 1)
+        self.assertEqual(self.stats["rate_limit_events"], 1)
+
+    def test_no_amplification_on_persistent_failure(self):
+        def request():
+            raise RuntimeError("RESOURCE_EXHAUSTED")
+        with self.assertRaises(RuntimeError):
+            self.call(request)
+        self.assertEqual(self.stats["requests"], 2)
+        self.assertEqual(self.stats["retry_recoveries"], 0)
+
+    def test_long_backoff_pauses_other_workers(self):
+        from types import SimpleNamespace
+        error = RuntimeError("429")
+        error.response = SimpleNamespace(headers={"Retry-After": "60"})
+        def request():
+            raise error
+        with self.assertRaises(RuntimeError):
+            self.call(request)
+        with self.assertRaises(RuntimeError):
+            self.call(lambda: "must not run")
+        self.assertEqual(self.stats["requests"], 1)
+        self.assertEqual(self.stats["cooldown_skips"], 1)
+
+    def test_resolver_keeps_pass1_on_exhausted_second_pass(self):
+        import jersey_id
+        from types import SimpleNamespace
+        first = jersey_id.PreparedCrop(0, 705, "tight", b"first", 1.)
+        second = jersey_id.PreparedCrop(1, 887, "wide", b"second", 1.)
+        def call(crops, stage, budget):
+            if stage == 2:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            return dict(number=None, confidence=0., mixed_identities=True,
+                        per_image=[dict(idx=0, reading=19, legible=True, view="back")])
+        ident = jersey_id.JerseyIdentifier(call_fn=call)
+        self.addCleanup(ident.close)
+        with patch.object(jersey_id, "build_pass1_crops", return_value=[first]), \
+             patch.object(jersey_id, "build_pass2_crops", return_value=[first, second]):
+            result = ident._resolve_single_track(29, [SimpleNamespace(frame=705, quality_score=1.)], None, None)
+        self.assertEqual(result["pass_used"], 1)
+        self.assertEqual(result["per_image"][0]["reading"], 19)
+        self.assertTrue(result["needs_review"])
+        self.assertFalse(result["auto_merge_eligible"])
+        self.assertEqual(ident.last_resolve_stats["pass2_requests"], 2)
+        self.assertEqual(ident.last_resolve_stats["throttling"], 1)
+
+    def test_nonquota_errors_are_not_retried(self):
+        def request():
+            raise ValueError("Failed to generate response")
+        with self.assertRaises(ValueError):
+            self.call(request)
+        self.assertEqual(self.stats["requests"], 1)
+        self.assertNotIn("rate_limit_events", self.stats)
