@@ -1980,7 +1980,7 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      rfdetr_imgsz=None,
                      ball_imgsz=None, ball_classes=None, player_tracker="bytetrack",
                      human_review=False, yolo_trt_rect=False, yolo_trt_batch=1,
-                     vballnet_trt=False, vballnet_batch=1):
+                     vballnet_trt=False, vballnet_batch=1, yolo_input_dtype=None):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1999,6 +1999,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
         p["yolo_half"] = True
     if yolo_trt:
         p["yolo_trt"] = True
+        if yolo_input_dtype is not None:
+            p["yolo_input_dtype"] = yolo_input_dtype
     if yolo_trt_rect:
         p["yolo_trt_rect"] = True
     if int(yolo_trt_batch) != 1:
@@ -2500,12 +2502,18 @@ def _yolo_fp16_kwargs(enabled, cfg_mod=None):
 
 def _yolo_track_extra_kwargs(enabled, is_trt_engine=False, cfg_mod=None):
     """Kwargs extra de precisión para `person_model.track(...)`.
-    Cuando se ejecuta un `.engine` TensorRT, la precisión FP16 ya está compilada
-    en el engine (y AutoBackend ajusta `fp16` según el dtype del binding), por lo
-    que se omiten flags redundantes (`half` / `quantize`) para evitar warnings."""
+    En TensorRT el motor define el tipo de entrada. No pasar half ni quantize."""
     if is_trt_engine:
         return {}
     return _yolo_fp16_kwargs(enabled, cfg_mod=cfg_mod)
+
+
+def _yolo_trt_input(model, batched):
+    """El adaptador directo ya conoce el tipo. YOLO.track crea el backend al primer uso."""
+    if batched:
+        return ("fp16" if model.fp16 else "fp32"), model.input_source
+    from yolo_pipeline import trt_input_precision
+    return trt_input_precision(getattr(getattr(model, "predictor", None), "model", None))
 
 
 def _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet, frame_shape,
@@ -3224,7 +3232,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         g1 = gnames[gpu_plan["aux_gpu"]] if gpu_plan["aux_gpu"] < len(gnames) else "NVIDIA GPU"
         print(
             f"[Multi-GPU] {gpu_plan['gpu_count']} GPUs CUDA detectadas en la misma máquina:\n"
-            f"  • GPU {gpu_plan['yolo_gpu']} ({yolo_device} · {g0}): YOLO26x-Pose TensorRT FP16\n"
+            f"  • GPU {gpu_plan['yolo_gpu']} ({yolo_device} · {g0}): YOLO26x-Pose\n"
             f"  • GPU {gpu_plan['aux_gpu']} ({aux_device} · {g1}): VBallNet CUDA + ReID/Aux + NVENC (-gpu {_nvenc_gpu_index})\n"
             f"  • CPU ({os.cpu_count() or '?'} vCPUs): Decode + {tracker_label} asociación + Analítica frame a frame"
         )
@@ -3307,7 +3315,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             print(
                 f"[YOLO Directo] {Path(str(_person_weights)).name} en {yolo_device} "
                 f"(format={person_model.format}, shape={_hw_lbl}, batch={person_model.batch_size}, "
-                f"fp16={person_model.fp16}, tracker_desacoplado=True)"
+                f"entrada={'FP16' if person_model.fp16 else 'FP32'}, tracker_desacoplado=True)"
             )
         elif (not rf_pose and player_tracker == "deepocsort"
               and gpu_plan["multi_gpu"]):
@@ -3315,11 +3323,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             route_ultralytics_tracker_reid_device(person_model, aux_device)
 
     _apply_cuda_thread_caps(yolo_device)
-    _eff_yolo_half = bool((yolo_half or _eff_yolo_trt) and str(yolo_device).startswith("cuda"))
-    if yolo_half and not _eff_yolo_half:
+    _yolo_half_cuda = bool((yolo_half or _eff_yolo_trt) and str(yolo_device).startswith("cuda"))
+    _eff_yolo_half = _yolo_half_cuda
+    _yolo_input = _yolo_source = None
+    if _eff_yolo_trt:
+        _yolo_input, _yolo_source = _yolo_trt_input(person_model, cuda_batched_pose)
+        _eff_yolo_half = None if _yolo_input is None else _yolo_input == "fp16"
+        print(f"[YOLO] TensorRT activo en {yolo_device} ({Path(str(_active_engine_path)).name}) · "
+              f"FP16 solicitado={yolo_half} · entrada={(_yolo_input or 'pendiente').upper()} · "
+              "precisión interna sin verificar")
+    elif cuda_batched_pose:
+        _eff_yolo_half = person_model.fp16
+    elif yolo_half and not _eff_yolo_half:
         print(f"⚠ --yolo-half ignorado: device activo es '{yolo_device}' (requiere CUDA).")
-    elif _eff_yolo_trt:
-        print(f"[YOLO] TensorRT FP16 activo en {yolo_device} ({Path(str(_active_engine_path)).name})")
     elif _eff_yolo_half:
         _fp16_note = (
             "(single-pass YOLO-pose FP16; VballNet permanece en FP32)"
@@ -3481,16 +3497,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 print(f"⚠ Ball model no pudo usar '{_ball_yolo_device}' ({e}); usando CPU.")
                 _ball_yolo_device = "cpu"
         _eff_ball_yolo_half = bool(
-            (_is_ball_yolo_trt or _eff_yolo_half)
+            (_is_ball_yolo_trt or _yolo_half_cuda)
             and str(_ball_yolo_device).startswith("cuda")
         )
-        _ball_yolo_precision = "fp16" if _eff_ball_yolo_half else "fp32"
+        _ball_yolo_precision = None if _is_ball_yolo_trt else ("fp16" if _eff_ball_yolo_half else "fp32")
         _ball_yolo_backend = "tensorrt" if _is_ball_yolo_trt else "pytorch"
         print(
             f"[Ball YOLO] model={Path(str(ball_model_path)).name} "
             f"task={_ball_yolo_info['task']} classes={_ball_yolo_info['class_ids']} "
             f"({_ball_yolo_info['mapping_source']}) imgsz={_eff_ball_imgsz} "
-            f"device={_ball_yolo_device} precision={_ball_yolo_precision} "
+            f"device={_ball_yolo_device} precision={_ball_yolo_precision or 'pendiente'} "
             f"conf={ball_conf}"
         )
 
@@ -3606,6 +3622,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             _yolo_ckpt = getattr(person_model, "ckpt_path", None) or _person_weights
             _yolo_name = Path(str(_yolo_ckpt)).stem
+        # En TensorRT solo se conoce la entrada, nunca inferir la aritmética de las capas.
+        _yolo_identity = (
+            {"input_dtype": _yolo_input, "fp16_requested": yolo_half}
+            if _eff_yolo_trt else {"precision": "fp16" if _eff_yolo_half else None}
+        )
         if rf_pose:
             rf_identity = person_model.identity()
             registro.modelo("deteccion", **rf_identity, threshold=min(person_conf, ball_conf))
@@ -3614,7 +3635,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             checkpoint=Path(str(_yolo_ckpt)).name,
                             checkpoint_sha256=sha256_archivo(_yolo_ckpt),
                             group_size=yolo_group_size if yolo_group_size > 1 else None,
-                            precision=("fp16" if _eff_yolo_half else None),
+                            **_yolo_identity,
                             backend=("tensorrt" if _eff_yolo_trt else None),
                             engine=(Path(str(_active_engine_path)).name if _eff_yolo_trt and _active_engine_path else None))
         import ultralytics
@@ -3671,7 +3692,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             checkpoint=Path(str(_yolo_ckpt)).name,
                             checkpoint_sha256=sha256_archivo(_yolo_ckpt),
                             version=getattr(ultralytics, "__version__", None),
-                            precision=("fp16" if _eff_yolo_half else None),
+                            **_yolo_identity,
                             backend=("tensorrt" if _eff_yolo_trt else None),
                             engine=(Path(str(_active_engine_path)).name if _eff_yolo_trt and _active_engine_path else None),
                             stride=(pose_stride if pose_stride > 1 else None))
@@ -3693,7 +3714,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             registro.calibracion(habilitado=False)
         run_block = registro.bloque()
-        _half_tag = ", yolo_fp16" if _eff_yolo_half else ""
+        _half_tag = (f", entrada_yolo={_yolo_input}" if _yolo_input else
+                     ", yolo_fp16" if _eff_yolo_half else "")
         _pstride_tag = (
             f", pose_stride={pose_stride}"
             if (pose_enabled and pose_stride > 1) else ""
@@ -4300,6 +4322,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
 
+    _trt_precision = {}
+    if _eff_yolo_trt:
+        if not cuda_batched_pose:
+            _yolo_input, _yolo_source = _yolo_trt_input(person_model, False)
+            _eff_yolo_half = None if _yolo_input is None else _yolo_input == "fp16"
+            print(f"[YOLO] TensorRT · entrada={(_yolo_input or 'desconocida').upper()}")
+        _trt_precision = {
+            "yolo_fp16_requested": yolo_half,
+            "yolo_input_dtype": _yolo_input,
+            "yolo_input_source": _yolo_source,
+            "yolo_compute_precision": None,  # No se inspeccionaron las capas del motor.
+        }
+
     # Contadores exactos de VballNet (separados de timing["calls"] por compatibilidad)
     if ball_detector == "vballnet":
         _vball_admitted_frames = (
@@ -4883,7 +4918,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _b_pred = getattr(ball_model, "predictor", None)
             _b_dev_eff = str(getattr(_b_pred, "device", _ball_yolo_device))
             _b_fp16_attr = getattr(getattr(_b_pred, "model", None), "fp16", None)
-            if isinstance(_b_fp16_attr, bool) and not _is_ball_yolo_trt:
+            if _is_ball_yolo_trt:
+                _b_prec_eff, _ = _yolo_trt_input(ball_model, False)
+            elif isinstance(_b_fp16_attr, bool):
                 _b_prec_eff = "fp16" if _b_fp16_attr else "fp32"
             else:
                 _b_prec_eff = _ball_yolo_precision
@@ -4947,7 +4984,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 ),
                 "imgsz": int(eff_imgsz),
                 "device": _pm_dev_eff,
-                "precision": ("fp16" if _eff_yolo_half else "fp32"),
+                "precision": _yolo_input if _eff_yolo_trt else ("fp16" if _eff_yolo_half else "fp32"),
                 "backend": ("tensorrt" if _eff_yolo_trt else "pytorch"),
                 "conf_threshold": float(ball_conf),
                 "stride": int(stride),
@@ -5065,6 +5102,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 pose_stride=(pose_stride if pose_enabled else 1),
                 pose_mode=pose_mode,
                 yolo_trt=_eff_yolo_trt,
+                yolo_input_dtype=_yolo_input,
                 yolo_trt_rect=bool(yolo_trt_rect and cuda_batched_pose),
                 yolo_trt_batch=(int(person_model.batch_size) if cuda_batched_pose else 1),
                 vballnet_trt=bool(getattr(vballnet_predictor, "trt_active", False)),
@@ -5139,6 +5177,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         },
         "yolo_half": _eff_yolo_half,
         "yolo_trt": _eff_yolo_trt,
+        **_trt_precision,
         "pose_mode": pose_mode,
         "identify": bool(identifier),
         "id_model": (identifier.model if identifier else None),
@@ -5549,9 +5588,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 else str(getattr(predictor, "device", yolo_device))
             ),
             **({"rfdetr_device": person_model.device, "rfdetr_imgsz": eff_imgsz} if rf_pose else {}),
-            "yolo_fp16": (
-                True if _eff_yolo_trt else getattr(getattr(predictor, "model", None), "fp16", None)
-            ),
+            "yolo_fp16": _eff_yolo_half if _eff_yolo_trt else getattr(getattr(predictor, "model", None), "fp16", None),
+            **_trt_precision,
             "yolo_trt": _eff_yolo_trt,
             "yolo_trt_rect": bool(yolo_trt_rect and cuda_batched_pose),
             "yolo_trt_batch": (int(person_model.batch_size) if cuda_batched_pose else 1),
