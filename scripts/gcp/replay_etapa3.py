@@ -2,6 +2,7 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from identity_switch import detect  # noqa: E402
+from identity_switch import detect, torso_center  # noqa: E402
 
 # Solo para la evaluación de este clip. Los cortes nunca se pasan al detector.
 CLIP = "c487008c6ed7449766e2a6b271a91d6a5f78d329216a391b89409ad38e0ecb31"
@@ -54,7 +55,41 @@ def score(events):
     return results
 
 
-def replay(folder, video):
+def save_signals(path, tracks, identities, colors, fps, stride):
+    """Only numeric detector inputs. No video, individual joints, OCR prose or labels."""
+    rows = {}
+    for tid, samples in tracks.items():
+        ident = identities.get(tid) or {}
+        votes = [{k: v.get(k) for k in ("frame", "legible", "reading")}
+                 for v in ident.get("per_image") or ()]
+        rows[tid] = dict(
+            mixed=bool(ident.get("mixed_identities")), votes=votes,
+            samples=[[s["frame"], s["_fragment"], s["bbox"], torso_center(s),
+                      colors.get(tid, {}).get(s["frame"])] for s in samples])
+    payload = json.dumps(dict(version=1, clip_sha256=CLIP, run=RUN, fps=fps,
+                              stride=stride, tracks=rows), allow_nan=False, separators=(",", ":"))
+    with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+        out.write(payload)
+
+
+def replay_signals(path):
+    data = json.loads(path.read_bytes())
+    if (data.get("version") != 1 or data.get("clip_sha256") != CLIP or data.get("run") != RUN
+            or data["stride"] != 1 or not abs(data["fps"]-60) <= .1):
+        raise ValueError("Las señales no corresponden a la prueba de etapa 3")
+    tracks, identities, colors = {}, {}, {}
+    for key, row in data["tracks"].items():
+        tid = int(key)
+        identities[tid] = dict(mixed_identities=row["mixed"], per_image=row["votes"])
+        tracks[tid], colors[tid] = [], {}
+        for f, fragment, box, center, mean in row["samples"]:
+            tracks[tid].append(dict(frame=f, _fragment=fragment, bbox=box, _torso_xy=center))
+            if mean is not None:
+                colors[tid][f] = mean
+    return evaluate(tracks, identities, data["fps"], data["stride"], colors=colors)
+
+
+def replay(folder, video, save=None):
     bench = json.loads((folder / "benchmark.json").read_bytes())
     data = json.loads((folder / "scouting_data.json").read_bytes())
     raw = (folder / "raw_tracks.json").read_bytes()
@@ -62,14 +97,43 @@ def replay(folder, video):
             or data["stride"] != 1 or not data["identify"] or data["samples_processed"] != 1800):
         raise ValueError("El benchmark o las trayectorias no corresponden al clip revisado")
     tracks, identities = reconstruct(data, json.loads(raw))
-    if not LABELS.keys() <= tracks.keys():
+    return evaluate(tracks, identities, data["fps"], data["stride"], str(video), save=save)
+
+
+def print_misses(report, tracks, colors):
+    """Compact diagnostics for pasting from Cloud Shell after scoring."""
+    for tid, row in report.items():
+        if row["exacto"]:
+            continue
+        anchor = row["esperado"] if row["esperado"] is not None else row["corte"]
+        if anchor is None:
+            continue
+        samples = tracks[tid]
+        i = next((j for j, s in enumerate(samples) if s["frame"] >= anchor), len(samples))
+        snippet = []
+        for s in samples[max(0, i-5):i+5]:
+            f = s["frame"]
+            bgr = colors.get(tid, {}).get(f)
+            snippet.append([f, list(map(round, bgr)) if bgr else None])
+        print(f"T{tid} [cuadro, BGR del torso] {json.dumps(snippet)}", file=sys.stderr)
+
+
+def evaluate(tracks, identities, fps, stride, video=None, save=None, colors=None):
+    if not LABELS.keys() <= tracks.keys() or any(not tracks[t] for t in LABELS):
         raise ValueError("Faltan casos revisados")
+    if colors is None:
+        colors = {}
     start = time.perf_counter()
-    events = detect(tracks, identities, data["fps"], data["stride"], str(video))
+    events = detect(tracks, identities, fps, stride, video, shirt_colors=colors)
     elapsed = time.perf_counter()-start
+    if save is not None:
+        save_signals(save, tracks, identities, colors, fps, stride)
+        print(f"Señales guardadas en {save}", file=sys.stderr)
     report = score(events)
     passed = all(row["exacto"] for row in report.values())
-    print(json.dumps(dict(coinciden_cuatro=passed, casos=report,
+    if not passed:
+        print_misses(report, tracks, colors)
+    print(json.dumps(dict(coinciden_cuatro=passed, fuente="video" if video else "senales", casos=report,
                           otros_eventos_sin_etiqueta={t: e for t, e in events.items() if t not in LABELS},
                           tiempo_detector_cpu_s=round(elapsed, 3)), ensure_ascii=False, indent=2))
     return 0 if passed else 1
@@ -79,7 +143,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--opencv-temporal", action="store_true", help="Si falta OpenCV, instalarlo en una carpeta temporal")
     p.add_argument("--bucket", help="Nombre del bucket sin gs://. Por defecto se usa el proyecto activo")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--guardar-senales", type=Path, metavar="JSON",
+                      help="Guardar medidas sin imágenes en un archivo nuevo, incluso si hay discrepancias")
+    mode.add_argument("--desde-senales", type=Path, metavar="JSON",
+                      help="Repetir el detector sin descargar datos ni importar OpenCV")
     args = p.parse_args()
+    if args.desde_senales is not None:
+        return replay_signals(args.desde_senales)
+    if args.guardar_senales is not None and args.guardar_senales.exists():
+        p.error("El archivo ya existe. Usa --desde-senales o elige otro nombre")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         try:
@@ -107,7 +180,7 @@ def main():
                 raise ValueError("El video no coincide con el perfil de la prueba")
         finally:
             cap.release()
-        return replay(folder, video)
+        return replay(folder, video, args.guardar_senales)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ Only a physical boundary can split a track. OCR frames bracket the search and
 never define the cut by themselves. The same functions work on archived data.
 """
 from itertools import groupby
-from math import dist, hypot
+from math import dist
 from statistics import median
 
 from fragment_review import readings
@@ -48,17 +48,25 @@ def _candidate(samples, identity):
     return dict(start=lo, end=hi, cut=None, reason="unresolved")
 
 
-def _torso(frame, sample):
-    """Central shirt patch. Prefer shoulders/hips over the whole box."""
+def torso_center(sample):
+    """Center of reliable shoulders and hips, never inferred from the box."""
+    if "_torso_xy" in sample:  # Offline numeric replay.
+        return sample["_torso_xy"]
     pose = sample.get("pose") or {}
     pts, conf = pose.get("kp") or [], pose.get("sc") or []
     x1, y1, x2, y2 = sample["bbox"]
-    w, h = x2 - x1, y2 - y1
-    cx, cy = (x1+x2)/2, y1+.36*h
     if len(pts) >= 13 and len(conf) >= 13:
         ids = (5, 6, 11, 12)
         if all(conf[i] >= .5 and x1 <= pts[i][0] <= x2 and y1 <= pts[i][1] <= y2 for i in ids):
-            cx, cy = (sum(pts[i][d] for i in ids)/4 for d in (0, 1))
+            return tuple(sum(pts[i][d] for i in ids)/4 for d in (0, 1))
+    return None
+
+
+def _torso(frame, sample):
+    """Central shirt patch. Prefer shoulders/hips over the whole box."""
+    x1, y1, x2, y2 = sample["bbox"]
+    w, h = x2 - x1, y2 - y1
+    cx, cy = torso_center(sample) or ((x1+x2)/2, y1+.36*h)
     roi = frame[max(0, int(cy-.09*h)):int(cy+.09*h),
                 max(0, int(cx-.15*w)):int(cx+.15*w)]
     if min(roi.shape[:2]) < 5:
@@ -92,9 +100,72 @@ def _colors(video, windows):
         capture.release()
 
 
+def _center(points):
+    return tuple(map(median, zip(*points)))
+
+
+def _jump(points, n):
+    """Require an abrupt step that persists on the far side of the boundary."""
+    if not all(points):
+        return 0.
+    jump = dist(points[n-1], points[n])
+    steps = [dist(a, b) for a, b in zip(points, points[1:])]
+    if jump <= 4*max(1., median(steps)):
+        return 0.
+    left, right = _center(points[:n]), _center(points[n:])
+    if dist(left, right) < .6*jump or dist(points[0], points[-1]) < .6*jump:
+        return 0.
+    # A transient excursion can coincide with a gradual drift. Check that
+    # both samples at the boundary belong to their respective groups.
+    if dist(left, points[n-1]) > .5*jump or dist(right, points[n]) > .5*jump:
+        return 0.
+    return jump
+
+
+def _motion(window, n):
+    boxes = [s.get("bbox") for s in window]
+    if not all(boxes):
+        return 0., ""
+    height = max(1., median(b[3]-b[1] for b in boxes))
+    feet = [((x1+x2)/2, y2) for x1, y1, x2, y2 in boxes]
+    jump = _jump(feet, n)
+    if jump >= .28*height:
+        return jump/(.28*height), "motion"
+    # Smaller jumps require independent support from the pose, moving
+    # in the same direction at the very same frame.
+    if jump >= .12*height:
+        torso = [torso_center(s) for s in window]
+        shift = _jump(torso, n)
+        if shift >= .12*height:
+            dot = sum((feet[n][d]-feet[n-1][d])*(torso[n][d]-torso[n-1][d]) for d in (0, 1))
+            if dot >= .8*jump*shift:
+                return min(jump, shift)/(.12*height), "pose_motion"
+    return 0., ""
+
+
+def _shirt(window, n, colors):
+    rgb = [colors.get(s["frame"]) for s in window]
+    # Both observations bracketing the proposed cut must be usable.
+    # Allow at most one bad peripheral crop in a ten-sample window.
+    if not rgb[n-1] or not rgb[n]:
+        return 0.
+    left, right = [v for v in rgb[:n] if v], [v for v in rgb[n:] if v]
+    required = 2*n - int(n >= 5)
+    if len(left)+len(right) < required:
+        return 0.
+    a, b = _center(left), _center(right)
+    delta = dist(a, b)
+    if (delta > 65 and dist(rgb[n-1], rgb[n]) > .5*delta
+            and dist(rgb[n-1], a) < .48*delta and dist(rgb[n], b) < .48*delta
+            and sum(dist(v, a) < .48*delta for v in left)
+            + sum(dist(v, b) < .48*delta for v in right) >= required):
+        return delta/65
+    return 0.
+
+
 def _locate(samples, event, fps, stride, colors):
-    # Require multiple observations on both sides. A one-frame occluder
-    # or two similarly plausible transitions must not force a decision.
+    # Compare observed shirts across a short occlusion. Never treat the
+    # movement accumulated while invisible as a one-frame displacement.
     n = max(3, round(.08 * fps / stride))
     lo, hi = event["start"], event["end"]
     peaks = []
@@ -105,41 +176,32 @@ def _locate(samples, event, fps, stride, colors):
             continue
         if prev["_fragment"] != curr["_fragment"]:
             return
-        left, right = samples[i-n:i], samples[i:i+n]
-        if (prev["frame"]-left[0]["frame"] != (n-1)*stride or
-                right[-1]["frame"]-f != (n-1)*stride):
+        window = samples[i-n:i+n]
+        if any(s["_fragment"] != curr["_fragment"] for s in window):
             continue
-        gap = f - prev["frame"] - stride
-        score, reason = 0., ""
-        if gap >= max(1, round(.08*fps)):
-            score, reason = 1.2, "gap"
-        elif gap == 0:
-            boxes = [s.get("bbox") for s in left+right]
-            if all(boxes):
-                pts = [((x1+x2)/2, y2) for x1, y1, x2, y2 in boxes]
-                height = max(1., median(b[3]-b[1] for b in boxes))
-                jumps = [hypot(a[0]-b[0], a[1]-b[1]) for a, b in zip(pts, pts[1:])]
-                jump = jumps[n-1]
-                # Large displacement relative to body size AND local movement.
-                if jump > 4*max(1., median(jumps)) and dist(pts[0], pts[-1]) > .6*jump:
-                    score, reason = jump/(.28*height), "motion"
-            rgb = [colors.get(s["frame"]) for s in left+right]
-            if all(rgb):
-                a, b = [tuple(map(median, zip(*part))) for part in (rgb[:n], rgb[n:])]
-                delta = dist(a, b)
-                if (delta > 65 and dist(rgb[n-1], rgb[n]) > .5*delta
-                        and all(dist(v, a) < .48*delta for v in rgb[:n])
-                        and all(dist(v, b) < .48*delta for v in rgb[n:])):
-                    score, reason = max(score, delta/65), "shirt"
+        holes = [b["frame"]-a["frame"]-stride for a, b in zip(window, window[1:])]
+        # Bound the missing time and require at least one adjacent pair at
+        # the boundary. Sparse observations away from it may support color.
+        if min(holes) < 0 or sum(holes) > fps or all(holes[n-2:n+1]):
+            continue
+        score, reason = _motion(window, n) if not any(holes) else (0., "")
+        shirt = _shirt(window, n, colors)
+        if shirt >= 1.:
+            score, reason = max(score, shirt), "shirt"
         if score >= 1.:
             peaks.append((score, f, reason))
+    # Missing frames alone are not evidence for a particular cut.
     peaks.sort(reverse=True)
     if peaks and (len(peaks) == 1 or peaks[0][0] > 1.5*peaks[1][0]):
         event.update(cut=peaks[0][1], reason=peaks[0][2])
 
 
-def detect(tracks, identities, fps, stride, video=None):
-    """Map pre-merge IDs to a cut or a review interval. Do not mutate input."""
+def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
+    """Map pre-merge IDs to a cut or review interval, preserving source tracks.
+
+    With video, optionally record the measured colors in shirt_colors.
+    Without video, use that same mapping to replay the numeric evidence.
+    """
     events, colors, windows = {}, {}, []
     for tid, ident in identities.items():
         if not ident or tid not in tracks:
@@ -151,7 +213,7 @@ def detect(tracks, identities, fps, stride, video=None):
         events[tid] = event
         if event["cut"] is not None:
             continue
-        colors[tid] = {}
+        colors[tid] = {} if video or shirt_colors is None else shirt_colors.get(tid, {})
         if video and event["end"] - event["start"] <= 4*fps:
             pad = max(3*stride, round(.1*fps))
             windows.append((max(0, event["start"]-pad), min(samples[-1]["frame"], event["end"]+pad),
@@ -164,6 +226,8 @@ def detect(tracks, identities, fps, stride, video=None):
             print(f"[ID] Sin lectura de color. Se usará solo la geometría ({exc}).")
             for values in colors.values():
                 values.clear()
+    if video and shirt_colors is not None:
+        shirt_colors.update(colors)
     for tid in colors:
         _locate(tracks[tid], events[tid], fps, stride, colors[tid])
     return events

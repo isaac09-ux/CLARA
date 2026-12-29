@@ -77,6 +77,44 @@ class TestContinuity(unittest.TestCase):
         event = identity_switch.detect({80: samples}, {80: self.labels[11]}, 60., 1)
         self.assertIsNone(event[80]["cut"])
 
+    def test_shirt_before_or_after_occlusion_without_fixed_offset(self):
+        # Real observation times, synthetic colors. Include alternative cuts
+        # and different track IDs to rule out a fixed offset or memorized mark.
+        five = [s for s in self.tracks[5] if not 785 < s["frame"] < 830]
+        eleven = track(0, 75)+track(121, 123)+track(124, 125)+track(133, 134)
+        eleven += track(144, 153)+track(160, 201)
+        for tid, samples, cuts in ((5, five, (830, 831, 832)), (11, eleven, (72, 73, 74))):
+            for cut in cuts:
+                with self.subTest(cut=cut):
+                    colors = {s["frame"]: (180,)*3 if s["frame"] < cut else (24,)*3 for s in samples}
+                    event = identity_switch.detect({88: samples}, {88: self.labels[tid]}, 60., 1,
+                                                   shirt_colors={88: colors})[88]
+                    self.assertEqual((event["cut"], event["reason"]), (cut, "shirt"))
+
+    def test_gap_or_one_bad_crop_does_not_imply_a_switch(self):
+        samples = track(0, 63) + track(99, 194, jump=99)
+        colors = {s["frame"]: (30,)*3 for s in samples}
+        for flash in (None, 62, 99, 100):
+            with self.subTest(flash=flash):
+                rgb = dict(colors)
+                if flash is not None:
+                    rgb[flash] = (215,)*3
+                event = identity_switch.detect({1: samples}, {1: self.labels[11]}, 60., 1,
+                                               shirt_colors={1: rgb})[1]
+                self.assertIsNone(event["cut"])
+                self.assertEqual(event["reason"], "unresolved")
+
+    def test_moderate_jump_needs_consistent_pose(self):
+        for shift, expected in ((0, None), (-14, None), (14, 56)):
+            samples = track(0, 194)
+            for s in samples:
+                after = s["frame"] >= 56
+                x = 14 if after else 0
+                s["bbox"] = [x, 0, x+80, 100]
+                s["pose"] = dict(kp=[[40+(shift if after else 0), 30]]*17, sc=[.9]*17)
+            event = identity_switch.detect({1: samples}, {1: self.labels[11]}, 60., 1)[1]
+            self.assertEqual(event["cut"], expected)
+
     def test_partial_digit_duplicate_view_and_consistent_control(self):
         for votes in ([(0, 19), (24, 19), (121, 15), (121, 15)],
                       [(0, 15), (24, 15), (121, 5), (169, 5)],
@@ -99,6 +137,40 @@ class TestContinuity(unittest.TestCase):
             events = identity_switch.detect({900: track(0, 210)}, {900: self.labels[11]}, 60., 1, video)
             self.assertEqual(events[900]["cut"], 97)
 
+
+    def test_replay_numeric_inputs_roundtrip_without_video(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from tempfile import TemporaryDirectory
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "gcp"))
+        self.addCleanup(sys.path.pop, 0)
+        import replay_etapa3
+
+        def measure(video, windows):
+            for lo, hi, ss, dest in windows:
+                if ss is self.tracks[5]:
+                    dest.update({f: (170,)*3 if f < 799 else (10,)*3 for f in range(lo, hi+1)})
+
+        self.labels[5]["reason"] = "private OCR text"
+        self.tracks[5][799]["pose"] = dict(kp=[[25, 42]]*17, sc=[.8]*17)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "signals.json"
+            with patch.object(identity_switch, "_colors", measure), redirect_stdout(io.StringIO()) as original:
+                self.assertEqual(replay_etapa3.evaluate(self.tracks, self.labels, 60., 1, "clip", path), 1)
+            payload = path.read_text()
+            self.assertNotIn("private OCR text", payload)
+            self.assertNotIn('"kp"', payload)
+            self.assertNotIn("esperado", payload)
+            with patch.object(identity_switch, "_colors", side_effect=AssertionError), \
+                    redirect_stdout(io.StringIO()) as replayed:
+                self.assertEqual(replay_etapa3.replay_signals(path), 1)
+            self.assertEqual(json.loads(original.getvalue())["casos"], json.loads(replayed.getvalue())["casos"])
+            with self.assertRaises(FileExistsError):
+                replay_etapa3.save_signals(path, self.tracks, self.labels, {}, 60., 1)
+            path.write_text(payload.replace(replay_etapa3.CLIP, "other"))
+            with self.assertRaises(ValueError):
+                replay_etapa3.replay_signals(path)
 
     def test_replay_uses_original_boxes_and_rejects_unknown_cuts(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "gcp"))
