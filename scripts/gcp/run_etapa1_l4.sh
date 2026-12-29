@@ -27,7 +27,11 @@ cd "$work"
 for item in "preproc/${match}_clara.mp4" "modelos/$model" "modelos/$cal"; do
   gcloud storage ls "gs://$BUCKET/$item" >/dev/null
 done
-echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot (preferencia $ZONE, respaldo multi-zona) · 4 pasadas de 1800 cuadros"
+zones="preferencia $ZONE, respaldo multizona"
+if [[ -z "${FALLBACK_ZONES-default}" ]]; then
+  zones="solo $ZONE, respaldo desactivado"
+fi
+echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · 4 pasadas de 1800 cuadros"
 if [[ "$1" == --comprobar ]]; then
   echo "Entradas disponibles. Sin build ni reserva de GPU."
   exit 0
