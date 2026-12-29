@@ -298,8 +298,9 @@ def test_direct_trt_uses_image_binding_for_warmup_and_real_frames(dtype, expecte
             self.received.append(x.dtype)
             return torch.zeros((1, 1, 57))
 
-    model = CudaBatchedYoloPoseAdapter("model_fp16.engine", device="cpu", batch_size=1,
-                                      fp16=True, backend_cls=Backend)
+    model = CudaBatchedYoloPoseAdapter(
+        "model_fp16.engine", device="cpu", batch_size=1, fp16=True, backend_cls=Backend,
+    )
     assert model.input_source == "binding"
     assert model.fp16 is (expected == torch.float16)
     frame = np.zeros((96, 128, 3), dtype=np.uint8)
@@ -315,6 +316,17 @@ def test_trt_input_unsupported_or_missing_is_not_fp16():
     backend = types.SimpleNamespace(fp16=True, bindings={"images": types.SimpleNamespace(dtype=np.int8)})
     with pytest.raises(ValueError, match="no soportado"):
         trt_input_precision(backend)
+
+
+def test_trt_rejects_autocast_against_fp32_binding():
+    class ConflictingBackend(_FakeStaticTrtBackend):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.fp16 = True
+            self.bindings = {"images": types.SimpleNamespace(dtype=np.float32)}
+
+    with pytest.raises(ValueError, match="entrada FP32"):
+        CudaBatchedYoloPoseAdapter("pose.engine", device="cpu", backend_cls=ConflictingBackend)
 
 
 def test_cuda_batched_adapter_exact_letterbox_padding_and_decoupled_parity():
