@@ -196,7 +196,7 @@ else
     DRV_SUFFIX="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | awk -F. 'NR==1 {gsub(/[^0-9]/, "", $1); print $1}')"
   fi
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
+  apt-get update -qq || log "AVISO: apt-get update fallo al buscar libnvidia-encode-*."
   ENCODE_PKG=""
   if [[ -n "${DRV_SUFFIX}" ]]; then
     for cand in \
@@ -210,16 +210,25 @@ else
     done
   fi
   if [[ -n "${ENCODE_PKG}" ]]; then
-    DRV_VER="$({ dpkg-query -W -f='${Status}\t${Version}\n' "libnvidia-compute-${ENCODE_PKG#libnvidia-encode-}" 2>/dev/null || true; } \
+    PKG_BRANCH="${ENCODE_PKG#libnvidia-encode-}"
+    DECODE_PKG="libnvidia-decode-${PKG_BRANCH}"
+    DRV_VER="$({ dpkg-query -W -f='${Status}\t${Version}\n' "libnvidia-compute-${PKG_BRANCH}" 2>/dev/null || true; } \
       | awk '$1=="install" && $2=="ok" && $3=="installed" {if (!v) v=$4} END {print v}')"
-    ENCODE_SPEC="${ENCODE_PKG}"
+    NVENC_SPECS=("${ENCODE_PKG}")
     if [[ -n "${DRV_VER}" ]] && apt-cache madison "${ENCODE_PKG}" 2>/dev/null \
       | awk -F'|' -v v="${DRV_VER}" '{gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2 == v) found=1} END {exit !found}'; then
-      ENCODE_SPEC="${ENCODE_PKG}=${DRV_VER}"
+      NVENC_SPECS=("${ENCODE_PKG}=${DRV_VER}")
+      if apt-cache madison "${DECODE_PKG}" 2>/dev/null \
+        | awk -F'|' -v v="${DRV_VER}" '{gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2 == v) found=1} END {exit !found}'; then
+        NVENC_SPECS=("${DECODE_PKG}=${DRV_VER}" "${ENCODE_PKG}=${DRV_VER}")
+      fi
     fi
-    log "Instalando ${ENCODE_SPEC} para habilitar NVENC en contenedores..."
-    apt-get install -y -qq --no-install-recommends "${ENCODE_SPEC}"
-    ldconfig
+    log "Instalando ${NVENC_SPECS[*]} para habilitar NVENC en contenedores..."
+    if apt-get install -y -qq --no-install-recommends "${NVENC_SPECS[@]}"; then
+      ldconfig
+    else
+      log "AVISO: no se pudo instalar ${NVENC_SPECS[*]} (paquetes retenidos/conflictos del driver en el host); continuando sin NVENC host."
+    fi
   else
     log "AVISO: no se encontro paquete libnvidia-encode-* para sufijo '${DRV_SUFFIX}'."
   fi

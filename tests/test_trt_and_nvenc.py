@@ -894,3 +894,6 @@ def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
     assert 'CLARA_TRT_CACHE_DIR=/mnt/scratch/modelos/engines' in startup
     assert 'gs://${BUCKET}/modelos/engines/' in startup
     assert 'sync_trt_engines_to_gcs' in startup
+    # NVENC host install pins libnvidia-decode alongside libnvidia-encode and never aborts startup on apt failure
+    assert 'DECODE_PKG="libnvidia-decode-${PKG_BRANCH}"' in startup
+    assert 'if apt-get install -y -qq --no-install-recommends "${NVENC_SPECS[@]}"; then' in startup
