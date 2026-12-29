@@ -163,6 +163,39 @@ def _shirt(window, n, colors):
     return 0.
 
 
+def _review_gap(samples, event, fps, stride, colors):
+    """Select observed frames for inspection, never a split or a new OCR bound."""
+    if not colors:
+        return None
+    evidence = None
+    for i in range(3, len(samples)-2):
+        a, b = samples[i-1]["frame"], samples[i]["frame"]
+        if (not event["start"] <= a < b <= event["end"]
+                or b-a < 2*stride or b-a-stride < max(1, round(.08*fps))):
+            continue
+        window = samples[i-3:i+3]
+        if any(s["_fragment"] != window[0]["_fragment"] for s in window):
+            continue
+        before, after = [s["frame"] for s in window[:3]], [s["frame"] for s in window[3:]]
+        if max(a-before[0], after[-1]-b) > max(2*stride, round(.1*fps)):
+            continue
+        left, right = [colors.get(f) for f in before], [colors.get(f) for f in after]
+        if not all(left+right):
+            continue
+        # Require two compact, separated groups. A single anomalous crop or
+        # a gradual drift across a missing block is not a precise timestamp.
+        x, y = _center(left), _center(right)
+        delta = dist(x, y)
+        spread = max([dist(x, v) for v in left] + [dist(y, v) for v in right])
+        if delta <= 3*max(1., spread):
+            continue
+        if evidence is not None:
+            return None  # No unique gap to prioritize.
+        evidence = dict(before=before, after=after, missing=[a+1, b-1],
+                        median_bgr_distance=round(delta, 2))
+    return evidence
+
+
 def _locate(samples, event, fps, stride, colors):
     # Compare observed shirts across a short occlusion. Never treat the
     # movement accumulated while invisible as a one-frame displacement.
@@ -194,6 +227,10 @@ def _locate(samples, event, fps, stride, colors):
     peaks.sort(reverse=True)
     if peaks and (len(peaks) == 1 or peaks[0][0] > 1.5*peaks[1][0]):
         event.update(cut=peaks[0][1], reason=peaks[0][2])
+    elif not peaks:
+        evidence = _review_gap(samples, event, fps, stride, colors)
+        if evidence is not None:
+            event["review_gap"] = evidence
 
 
 def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):

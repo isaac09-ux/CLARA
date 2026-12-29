@@ -115,6 +115,39 @@ class TestContinuity(unittest.TestCase):
             event = identity_switch.detect({1: samples}, {1: self.labels[11]}, 60., 1)[1]
             self.assertEqual(event["cut"], expected)
 
+    def test_stable_color_groups_across_gap_only_prioritize_observed_frames(self):
+        samples = track(0, 65)+track(102, 104)+track(105, 194)
+        colors = {s["frame"]: (90,)*3 if s["frame"] < 65 else (120,)*3 for s in samples}
+        tracks, labels = {11: samples}, {11: self.labels[11]}
+        events = identity_switch.detect(tracks, labels, 60., 1, shirt_colors={11: colors})
+        e = events[11]
+        self.assertEqual((e["start"], e["end"], e["cut"], e["reason"]), (24, 121, None, "unresolved"))
+        self.assertEqual(e["review_gap"]["before"], [62, 63, 64])
+        self.assertEqual(e["review_gap"]["after"], [102, 103, 105])
+        self.assertEqual(e["review_gap"]["missing"], [65, 101])
+        kept, ids, _, _ = fragment_review.partition(
+            tracks, labels, {11: {}}, {42: 42}, 60., 1, None, None, lambda _: None,
+            switches=events, switches_only=True)
+        self.assertEqual(kept, tracks)
+        self.assertTrue(ids[11]["needs_review"])
+        self.assertFalse(ids[11]["auto_merge_eligible"])
+        self.assertIsNone(ids[11]["number"])
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "gcp"))
+        self.addCleanup(sys.path.pop, 0)
+        import replay_etapa3
+        row = replay_etapa3.score(events)[11]
+        self.assertFalse(row["exacto"])
+        self.assertEqual(row["revision_sugerida"]["sin_muestras"], [65, 101])
+
+    def test_review_does_not_pick_competing_gaps_or_unstable_crops(self):
+        samples = track(0, 45)+track(60, 82)+track(101, 194)
+        colors = {s["frame"]: (90,)*3 if 60 <= s["frame"] <= 81 else (120,)*3 for s in samples}
+        for seq, rgb in ((samples, colors), (track(0, 82)+track(101, 194), {**colors, 101: (90,)*3})):
+            event = identity_switch.detect({7: seq}, {7: self.labels[11]}, 60., 1,
+                                           shirt_colors={7: rgb})[7]
+            self.assertIsNone(event["cut"])
+            self.assertNotIn("review_gap", event)
+
     def test_partial_digit_duplicate_view_and_consistent_control(self):
         for votes in ([(0, 19), (24, 19), (121, 15), (121, 15)],
                       [(0, 15), (24, 15), (121, 5), (169, 5)],

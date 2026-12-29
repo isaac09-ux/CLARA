@@ -52,6 +52,11 @@ def score(events):
             "error_cuadros": cut-expected if cut is not None and expected is not None else None,
             "exacto": cut == expected and (expected is not None or not prediction),
         }
+        hint = prediction.get("review_gap")
+        if hint and cut is None:
+            results[tid]["revision_sugerida"] = dict(
+                observaciones_antes=hint["before"], observaciones_despues=hint["after"],
+                sin_muestras=hint["missing"], distancia_bgr_mediana=hint["median_bgr_distance"])
     return results
 
 
@@ -133,7 +138,10 @@ def evaluate(tracks, identities, fps, stride, video=None, save=None, colors=None
     passed = all(row["exacto"] for row in report.values())
     if not passed:
         print_misses(report, tracks, colors)
-    print(json.dumps(dict(coinciden_cuatro=passed, fuente="video" if video else "senales", casos=report,
+    pending = [t for t, e in events.items() if e["cut"] is None]
+    print(json.dumps(dict(coinciden_cuatro=passed, fuente="video" if video else "senales",
+                          exactos=sum(r["exacto"] for r in report.values()), pendientes_de_corte=pending,
+                          casos=report,
                           otros_eventos_sin_etiqueta={t: e for t, e in events.items() if t not in LABELS},
                           tiempo_detector_cpu_s=round(elapsed, 3)), ensure_ascii=False, indent=2))
     return 0 if passed else 1
