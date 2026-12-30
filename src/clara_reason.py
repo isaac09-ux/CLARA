@@ -80,9 +80,9 @@ REGLAS:
   no esta, pon "no observable". No inventes dorsales ni jugadas que no esten.
 - Las zonas son las zonas FIVB 1-6 por lado (A y B son los dos lados de la red).
   zone_visits = cuanto tiempo paso gente en cada zona (densidad de ocupacion).
-- Los ids de jugadora (campo "id" y las claves de toques) son IDs de SEGUIMIENTO
-  del tracker, NO numeros de camiseta, salvo que el campo se llame "dorsal" o
-  venga etiquetado "#N". No los presentes como dorsales.
+- "id" identifica una trayectoria y "player_id" una jugadora del video. Los
+  toques usan "player_id" cuando existe el registro. Solo "dorsal" o "#N"
+  indican numeros de camiseta. No confundas rivales con el mismo dorsal.
 - "toques_por_jugadora"/"secuencias_rally" (si estan) salen de la maquina de
   toques: quien toco el balon y en que orden por rally. "toques_sin_atribuir"
   son contactos sin jugadora cercana confiable — no los repartas.
@@ -178,11 +178,14 @@ def resumir_toques(d, max_rallies=8):
     t_rallies = d.get("touch_rallies") or []
     if not touches and not t_rallies:
         return None
+    registered = "player_registry" in d
+    confirmed = {p["player_id"] for p in (d.get("player_registry") or {}).get("players", [])
+                 if p["status"] == "confirmed"}
     por_jugadora = {}
     sin_atribuir = 0
     for t in touches:
-        tid = t.get("track_id")
-        if tid is None:
+        tid = t.get("player_id" if registered else "track_id")
+        if tid is None or (registered and tid not in confirmed):
             sin_atribuir += 1
         else:
             k = str(tid)
@@ -193,7 +196,8 @@ def resumir_toques(d, max_rallies=8):
         "dur_s": r.get("duration_s"),
         "n": r.get("n_touches"),
         "por_jugadora": {str(k): v
-                         for k, v in (r.get("touches_by_player") or {}).items()},
+                         for k, v in (r.get("touches_by_player") or {}).items()
+                         if not registered or k in confirmed},
     } for r in t_rallies[:max_rallies]]
     return {
         "toques_por_jugadora": top,
@@ -234,6 +238,11 @@ def resumir_metricas(d, *, max_tracks=14, max_rallies=8, roster=None):
             "distancia_m": t.get("distance_m"),
             "vel_media_mps": t.get("avg_speed_m_per_s"),
         }
+        if "player_registry" in d:
+            if t.get("player_status") == "confirmed":
+                row["player_id"] = t.get("player_id")
+            else:
+                row["dorsal"] = None
         # Señales extra (solo si existen — JSON viejo las omite):
         if t.get("seconds_tracked") is not None:
             row["seg_seguido"] = t["seconds_tracked"]
@@ -282,8 +291,9 @@ def resumir_metricas(d, *, max_tracks=14, max_rallies=8, roster=None):
         # Etiquetar ids con dorsal/nombre cuando el track se identificó
         # (--identify). Sin identidad las claves quedan como id de tracking —
         # el prompt ya aclara que NO son dorsales.
+        # Keep registered IDs distinct even if opponents share a number.
         etiquetas = {}
-        for t in d.get("tracks", []):
+        for t in ([] if "player_registry" in d else d.get("tracks", [])):
             num = (t.get("identity") or {}).get("number")
             if num is None:
                 continue

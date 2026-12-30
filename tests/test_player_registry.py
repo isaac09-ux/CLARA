@@ -135,3 +135,72 @@ class TestPlayerRegistry(unittest.TestCase):
         d["track_samples"].append(deepcopy(d["track_samples"][0]))
         with self.assertRaises(ValueError):
             rebuild(d)
+
+
+class TestPlayerTouches(unittest.TestCase):
+    @staticmethod
+    def _data():
+        d = match((7, "A", 11, 0), (17, "A", 11, 12), (23, "B", 11, 0))
+        for row in d["tracks"]:
+            row["raw_spans"] = [[row["id"], 0, 99]]
+        rebuild(d)
+        return d
+
+    def test_rally_tracks_and_opponents(self):
+        import touch_machine as tm
+        from clara_reason import resumir_metricas
+        data = self._data()
+        touches = [dict(frame=f, track_id=t, court_y=0, gate_verdict="real")
+                   for f, t in [(5, 7), (15, 17)]]
+        tm._check_contact_evidence(touches, data)
+        rally, = tm.group_into_rallies(touches, 60)
+        self.assertEqual(rally["touches_by_player"], {"P0007": 2})
+        self.assertEqual(rally["touches_by_track"], {7: 1, 17: 1})
+        self.assertEqual(tm.label_touches_geometricos(touches, (9, 18)), 1)
+        self.assertNotIn("label", touches[1])
+        touches.append(dict(frame=7, track_id=23, gate_verdict="real", rally_id=0))
+        data.update(touches=touches, touch_rallies=[dict(id=0, n_touches=3)])
+        rebuild(data)
+        summary = resumir_metricas(data)["toques"]
+        expected = {"P0007": 2, "P0023": 1}
+        self.assertEqual(summary["toques_por_jugadora"], expected)
+        self.assertEqual(summary["secuencias_rally"][0]["por_jugadora"], expected)
+        self.assertEqual(data["touches_by_player"], expected)
+        data["tracks"][1]["identity"]["needs_review"] = True
+        rebuild(data)
+        self.assertEqual(data["touches_by_player"], {"P0007": 1, "P0023": 1})
+        self.assertEqual(data["touch_rallies"][0]["touches_by_player"], data["touches_by_player"])
+        self.assertEqual(resumir_metricas(data)["toques"]["toques_sin_atribuir"], 1)
+
+    def test_doubt_does_not_award_a_stat(self):
+        from touch_machine import _check_contact_evidence, group_into_rallies
+        data = self._data()
+        data["tracks"][1]["identity"]["needs_review"] = True
+        touches = [dict(frame=5, track_id=7, gate_verdict=v) for v in ("unknown", "reject", "suspect")]
+        touches.extend([dict(frame=5, track_id=7),
+                        dict(frame=2, track_id=7, gate_verdict="real", is_interpolated=True),
+                        dict(frame=10, track_id=7, gate_verdict="real"),
+                        dict(frame=15, track_id=17, gate_verdict="real")])
+        _check_contact_evidence(touches, data)
+        self.assertTrue(all(t["player_id"] is None and t["track_id"] is None for t in touches))
+        self.assertEqual(touches[-1]["candidate_track_id"], 17)
+        self.assertEqual(touches[-2]["attribution_withheld"], "missing_player_segment")
+        self.assertFalse(group_into_rallies(touches, 60)[0]["touches_by_player"])
+
+    def test_stale_registration_and_team_conflicts(self):
+        from touch_machine import _check_contact_evidence
+        for field in ("scope", "number", "team", "group", "registry", "raw_spans"):
+            d = self._data()
+            if field == "team":
+                d["tracks"][0]["team"], d["tracks"][1]["team"] = "red", "blue"
+            elif field == "group":
+                d["track_samples"][0]["player_id"] = "P9999"
+            elif field == "registry":
+                d["player_registry"]["players"][0]["track_ids"] = [17]
+            elif field == "raw_spans":
+                d["tracks"][0]["raw_spans"] = []
+            else:
+                d["player_registry"]["players"][0][field] = None
+            touch = dict(frame=1, track_id=7, player_id="P0007", gate_verdict="real")
+            _check_contact_evidence([touch], d)
+            self.assertIsNone(touch["player_id"], field)

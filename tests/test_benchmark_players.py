@@ -1,4 +1,5 @@
 """CPU checks of launch isolation and the stage 3 report. No GCP credentials."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 import lucia_pipeline
 from player_registry import rebuild
-from scripts.gcp import benchmark_l4 as bench, benchmark_players as players
+from scripts.gcp import benchmark_l4 as bench, benchmark_players as players, validate_players as validator
 
 
 def fixture():
@@ -49,6 +50,63 @@ class TestBenchmarkPlayers(unittest.TestCase):
         d["track_samples"][1]["samples"][0]["frame"] = 4
         with self.assertRaises(ValueError):
             players.audit(d)
+
+    def test_one_confirmed_and_eleven_unresolved_do_not_pass_coverage(self):
+        summary, data = fixture()
+        data["tracks"][1]["identity"]["mixed_identities"] = True
+        for n in range(10):
+            for field in ("tracks", "track_samples"):
+                copy = deepcopy(data[field][1])
+                copy["id"] = n + 100
+                data[field].append(copy)
+        rebuild(data)
+        report = players.summarize(summary, data)
+        self.assertTrue(report["objetivo_bucle_24"])
+        self.assertFalse(report["cobertura_completa"])
+        self.assertEqual(report["cobertura_observaciones"], 1/12)
+        self.assertEqual(report["sin_id"], 11)
+        self.assertEqual(report["cuadros_por_ocupacion"][0], 1790)
+        data["track_samples"][-1]["samples"][0]["frame"] = 31
+        with self.assertRaises(ValueError):
+            players.audit(data)
+
+    def test_audit_rejects_stale_registry(self):
+        for field, value in (("needs_review", True), ("number", 8), ("mixed_identities", True)):
+            _, data = fixture()
+            data["tracks"][1]["identity"][field] = value
+            with self.assertRaises(ValueError):
+                players.audit(data)
+
+    def test_visual_evidence(self):
+        _, data = fixture()
+        ref = validator.template(data, "test")
+        with self.assertRaises(ValueError):
+            validator.evaluate(data, ref)
+        for frame in ref["cuadros"]:
+            frame["revisado"] = True
+            for label in frame["jugadoras"]:
+                self.assertIsNone(label["dorsal"])
+                label.update(lado="A", dorsal=7)
+        result = validator.evaluate(data, ref)
+        self.assertTrue(result["muestra_aprobada"])
+        self.assertEqual(result["regresos_correctos"], 1)
+        self.assertEqual(result["por_jugadora"]["A#7"]["aciertos"], 4)
+        data["tracks"][1]["player_id"] = "P0003"
+        result = validator.evaluate(data, ref)
+        self.assertFalse(result["muestra_aprobada"])
+        self.assertEqual(result["cambios_id"], 1)
+        rebuild(data)
+        ref["cuadros"][0]["jugadoras"][0]["dorsal"] = 9
+        result = validator.evaluate(data, ref)
+        self.assertEqual(result["fusiones_erroneas"], 1)
+        self.assertFalse(result["muestra_aprobada"])
+        ref["cuadros"][0]["jugadoras"][0].update(track_id=None)
+        result = validator.evaluate(data, ref)
+        self.assertEqual((result["omitidas"], result["sobrantes"]), (1, 1))
+        self.assertFalse(result["muestra_aprobada"])
+        ref["cuadros"].pop()
+        with self.assertRaises(ValueError):
+            validator.evaluate(data, ref)
 
     def test_report_is_still_keyed_by_track(self):
         _, d = fixture()
@@ -108,6 +166,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
                 self.assertTrue(args.identify and args.vit and args.stride == 1 and args.no_vballnet_cache)
                 self.assertEqual(args.id_model, "gemini-helium")
                 invocations.append(args.out)
+                (Path(args.out)/"scouting_data.json").write_text(json.dumps(fixture()[1]))
 
             with patch.dict(sys.modules, torch=SimpleNamespace(cuda=cuda)), \
                     patch.object(subprocess, "run", simulate), \
@@ -115,4 +174,22 @@ class TestBenchmarkPlayers(unittest.TestCase):
                 self.assertEqual(bench.main(argv), 0)
                 self.assertTrue(measured.call_args.kwargs["identify"])
             self.assertEqual(invocations, [str(out/"con_ocr")])
-            self.assertTrue(json.loads((out/"benchmark.json").read_text())["passed"])
+            report = json.loads((out/"benchmark.json").read_text())
+            self.assertFalse(report["passed"])
+            self.assertTrue(report["passed_technical"])
+            self.assertEqual(report["estado_calidad"], "pendiente_revision")
+            ref = validator.review(out)
+            for frame in ref["cuadros"]:
+                frame["revisado"] = True
+                for label in frame["jugadoras"]:
+                    label.update(lado="A", dorsal=7)
+            path = home/"ref.json"
+            path.write_text(json.dumps(ref))
+            self.assertTrue(validator.review(out, path)["passed"])
+            self.assertFalse(json.loads((out/"benchmark.json").read_text())["passed"])
+            report["passed_technical"] = False
+            (out/"benchmark.json").write_text(json.dumps(report))
+            self.assertFalse(validator.review(out, path)["passed"])
+            (out/"con_ocr"/"scouting_data.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                validator.review(out, path)

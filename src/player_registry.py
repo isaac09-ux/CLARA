@@ -4,7 +4,7 @@ Only labels change. Do not interpolate, relabel a jersey or merge trajectories.
 This module also runs in the offline review CLI without OpenCV or a cloud client.
 """
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import dist, fsum, hypot, isfinite
 
 
@@ -192,4 +192,77 @@ def rebuild(data):
     data["player_registry"] = dict(version=1, scope="current_video",
                                    players=sorted(players, key=lambda p: p["player_id"]),
                                    unresolved_track_ids=sorted(unresolved))
+    if "touches" in data or "touch_rallies" in data:
+        # ID membership may have changed during an offline review.
+        touches = data.get("touches") or []
+        bind_touch_players(data, touches)
+        by_rally = defaultdict(list)
+        for touch in touches:
+            by_rally[touch.get("rally_id")].append(touch)
+        for rally in data.get("touch_rallies") or []:
+            rally.update(touch_counts(by_rally[rally["id"]]))
+        data.update(touch_counts(touches))
     return data["player_registry"]
+
+
+def touch_counts(touches):
+    """Keep identities and physical tracks in separate namespaces."""
+    return {f"touches_by_{key}": dict(Counter(t[key + "_id"] for t in touches
+                                             if t.get(key + "_id") is not None))
+            for key in ("track", "player")}
+
+
+def bind_touch_players(data, touches):
+    """Resolve only confirmed identities with observed ball, body and track evidence."""
+    rows = {r["id"]: r for r in data["tracks"]}
+    registry = data.get("player_registry") or {}
+    players = registry.get("players") or []
+    membership = Counter(t for p in players for t in p["track_ids"])
+    pid_counts = Counter(p["player_id"] for p in players)
+    confirmed = {}
+    for player in players:
+        pid = player["player_id"]
+        members = player["track_ids"]
+        teams = {rows[t].get("team") for t in members if t in rows} - {None, ""}
+        if (player["status"] != "confirmed" or not pid or pid_counts[pid] != 1
+                or len(teams) > 1 or any(membership[t] != 1 for t in members)):
+            continue
+        for tid in members:
+            row = rows.get(tid, {})
+            ident = row.get("identity") or {}
+            if (row.get("player_status") == "confirmed" and row.get("player_id") == pid
+                    and player["scope"] and player["scope"] == _scope(row, ident)
+                    and type(ident.get("number")) is int and ident["number"] == player["number"]
+                    and not any(ident.get(k) for k in ("mixed_identities", "continuity_pending", "needs_review"))):
+                confirmed[tid] = pid
+
+    # Index just the requested frames, not every observation of a long match.
+    wanted = {(t["track_id"], t["frame"]) for t in touches if t.get("track_id") is not None}
+    observed = set()
+    for group in data.get("track_samples") or []:
+        tid = group["id"]
+        if not confirmed.get(tid) or confirmed[tid] != group.get("player_id"):
+            continue
+        for sample in group["samples"]:
+            key = tid, sample["frame"]
+            if key in wanted and not sample.get("is_interpolated") and not sample.get("ambiguous"):
+                observed.add(key)
+    for t in touches:
+        t["player_id"] = None
+        tid = t.get("track_id")
+        if tid is None:
+            continue
+        frame = t["frame"]
+        if t.get("is_interpolated"):
+            reason = "estimated_ball"
+        elif t.get("gate_verdict") != "real":
+            reason = "unverified_contact"
+        elif tid not in confirmed:
+            reason = "unverified_identity"
+        elif ((tid, frame) not in observed
+              or not any(lo <= frame <= hi for _, lo, hi in rows[tid].get("raw_spans", ()))):
+            reason = "missing_player_segment"
+        else:
+            t["player_id"] = confirmed[tid]
+            continue
+        t.update(candidate_track_id=tid, track_id=None, attribution_withheld=reason)
