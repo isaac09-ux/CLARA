@@ -28,7 +28,7 @@ Después de una ejecución con esta versión, desde la raíz del repositorio, de
 )
 ```
 
-La plantilla incluye un cuadro por segundo y los extremos de cada trayectoria. Se pueden añadir cuadros de cruces, ausencias y regresos. La plantilla deja los dorsales y lados en blanco. Usar el video y las cajas originales para revisar sin copiar las predicciones del modelo. Para cada cuadro, incluso si está vacío, completar lo siguiente.
+La plantilla incluye un cuadro por segundo y los extremos de cada trayectoria. Se pueden añadir cuadros de cruces, ausencias y regresos. El campo `cuadro_video` indica el cuadro en el video preprocesado y `posicion_m` permite ubicar la trayectoria en la cancha. La plantilla deja los dorsales y lados en blanco para que se revisen de forma independiente. Para cada cuadro, incluso si está vacío, completar lo siguiente.
 
 1. Registrar cada jugadora visible una sola vez con `lado` A o B, `dorsal` entero del 1 al 99 y `track_id` de la caja. Dejar `dorsal` en `null` si la identificación es incierta.
 2. Añadir una entrada con `track_id` en `null` para cada jugadora omitida. Quitar la entrada si la caja era una detección falsa. El validador cuenta las cajas retiradas como sobrantes.
@@ -45,4 +45,4 @@ La precisión es la fracción de coincidencias exactas de lado y dorsal entre la
 
 ## Estadísticas de contacto
 
-Con registro de jugadoras, `touches_by_player` usa los IDs confirmados del video y `touches_by_track` conserva el desglose físico. Se exige un veredicto espacial `real`, balón observado y muestra de la trayectoria en ese cuadro. Sin evidencia suficiente el evento se conserva sin crédito individual. Al desactivar la comprobación espacial o si faltan las poses, los contactos quedan sin atribución individual. Los archivos antiguos sin registro mantienen el conteo por trayectoria. Los datos de movimiento del informe táctico siguen separados por trayectoria.
+Con registro de jugadoras, `touches_by_player` usa los IDs confirmados del video y `touches_by_track` conserva el desglose físico. Se exige un veredicto espacial `real`, balón observado y muestra de la trayectoria en ese cuadro. Sin evidencia suficiente el evento se conserva sin crédito individual. Al desactivar la comprobación espacial o si faltan los datos necesarios para hacerla, los contactos quedan sin atribución individual. Si la única duda era la identidad, una revisión posterior permite recuperar el toque al confirmar la jugadora y verificar de nuevo la evidencia. Los archivos antiguos sin registro mantienen el conteo por trayectoria. Los datos de movimiento del informe táctico siguen separados por trayectoria.

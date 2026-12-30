@@ -809,7 +809,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     touches = attribute_touches(touches, tracks, ball_by_frame,
                                 court_size=court_size, fps=fps)
     attributed = sum(1 for t in touches if t["track_id"] is not None)
-    print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
+    print(f"▸ toques con trayectoria candidata:  {attributed} / {len(touches)}")
 
     # ─── Rescate en PÍXELES (--attribution pixel-rescue, opt-in) ───
     # Solo toques huérfanos; propone por balón→silueta en píxeles y el gate
@@ -836,7 +836,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     # MAX_ATTRIBUTION_DIST_M es laxo y cuela toques fantasma en scrambles.
     # touch_gate verifica EN PÍXELES que el balón tocó el cuerpo de la jugadora
     # atribuida (keypoints+bbox de raw_tracks.json) y DESATRIBUYE lo imposible.
-    # Opt-in por presencia de raw_tracks.json — sin él el resultado no cambia.
+    # Con registro, un contacto sin validación espacial no recibe crédito individual.
     gate_summary = None
     if gate:
         rt_path = _find_raw_tracks(scouting_path, raw_tracks)
@@ -987,6 +987,8 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     if "player_registry" in data:
         from player_registry import touch_counts
         data.update(touch_counts(touches))
+        credited = sum(data["touches_by_player"].values())
+        print(f"▸ toques con jugadora confirmada: {credited} / {len(touches)}")
     if fuse_diag is not None:
         data["touch_audio_fusion_version"] = touch_audio_fusion.VERSION
         data["touch_audio_fusion"] = fuse_diag

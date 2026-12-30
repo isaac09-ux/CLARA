@@ -171,6 +171,14 @@ class TestPlayerTouches(unittest.TestCase):
         self.assertEqual(data["touches_by_player"], {"P0007": 1, "P0023": 1})
         self.assertEqual(data["touch_rallies"][0]["touches_by_player"], data["touches_by_player"])
         self.assertEqual(resumir_metricas(data)["toques"]["toques_sin_atribuir"], 1)
+        data["tracks"][1]["identity"].update(source="human", review_status="verified", needs_review=False)
+        rebuild(data)
+        rebuild(data)
+        self.assertEqual(data["touches_by_player"], expected)
+        self.assertEqual(data["touch_rallies"][0]["touches_by_player"], expected)
+        self.assertNotIn("attribution_withheld", touches[1])
+        self.assertNotIn("candidate_track_id", touches[1])
+        self.assertEqual(touches[1]["track_id"], 17)
 
     def test_doubt_does_not_award_a_stat(self):
         from touch_machine import _check_contact_evidence, group_into_rallies
@@ -186,6 +194,11 @@ class TestPlayerTouches(unittest.TestCase):
         self.assertEqual(touches[-1]["candidate_track_id"], 17)
         self.assertEqual(touches[-2]["attribution_withheld"], "missing_player_segment")
         self.assertFalse(group_into_rallies(touches, 60)[0]["touches_by_player"])
+        data["touches"] = touches
+        data["tracks"][1]["identity"]["needs_review"] = False
+        touches[-1]["gate_rejected_track_id"] = 17
+        rebuild(data)
+        self.assertFalse(data["touches_by_player"])
 
     def test_stale_registration_and_team_conflicts(self):
         from touch_machine import _check_contact_evidence

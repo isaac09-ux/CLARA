@@ -236,8 +236,15 @@ def bind_touch_players(data, touches):
                     and not any(ident.get(k) for k in ("mixed_identities", "continuity_pending", "needs_review"))):
                 confirmed[tid] = pid
 
+    def candidate(t):
+        # Reconsider only an identity hold. A rejected contact stays rejected.
+        if (t.get("track_id") is None and t.get("attribution_withheld") == "unverified_identity"
+                and t.get("gate_rejected_track_id") is None):
+            return t.get("candidate_track_id")
+        return t.get("track_id")
+
     # Index just the requested frames, not every observation of a long match.
-    wanted = {(t["track_id"], t["frame"]) for t in touches if t.get("track_id") is not None}
+    wanted = {(candidate(t), t["frame"]) for t in touches if candidate(t) is not None}
     observed = set()
     for group in data.get("track_samples") or []:
         tid = group["id"]
@@ -249,7 +256,7 @@ def bind_touch_players(data, touches):
                 observed.add(key)
     for t in touches:
         t["player_id"] = None
-        tid = t.get("track_id")
+        tid = candidate(t)
         if tid is None:
             continue
         frame = t["frame"]
@@ -263,6 +270,9 @@ def bind_touch_players(data, touches):
               or not any(lo <= frame <= hi for _, lo, hi in rows[tid].get("raw_spans", ()))):
             reason = "missing_player_segment"
         else:
-            t["player_id"] = confirmed[tid]
+            t.update(track_id=tid, player_id=confirmed[tid])
+            if t.get("attribution_withheld") == "unverified_identity":
+                t.pop("attribution_withheld")
+                t.pop("candidate_track_id", None)
             continue
         t.update(candidate_track_id=tid, track_id=None, attribution_withheld=reason)

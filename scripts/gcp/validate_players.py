@@ -25,10 +25,13 @@ def _sample(data):
 
 def template(data, digest):
     required, seen = _sample(data)
-    # Never prefill human labels with the model's own answers.
+    # Include only the location as a visual aid, never the model's answers.
+    locations = {(s["frame"], g["id"]): [s.get("court_x"), s.get("court_y")]
+                 for g in data["track_samples"] for s in g["samples"] if s["frame"] in required}
     return dict(scouting_sha256=digest, cuadros=[
-        dict(frame=f, revisado=False,
-             jugadoras=[dict(track_id=t, lado=None, dorsal=None) for t in sorted(seen[f])])
+        dict(frame=f, cuadro_video=f+3600, revisado=False,
+             jugadoras=[dict(track_id=t, posicion_m=locations[f, t], lado=None, dorsal=None)
+                        for t in sorted(seen[f])])
         for f in sorted(required)])
 
 
@@ -42,6 +45,7 @@ def evaluate(data, reference):
     for snapshot in reference["cuadros"]:
         frame = snapshot["frame"]
         if (type(frame) is not int or not 0 <= frame < 1800 or frame in checked
+                or snapshot.get("cuadro_video", frame+3600) != frame+3600
                 or snapshot.get("revisado") is not True or not isinstance(snapshot["jugadoras"], list)):
             raise ValueError("Cuadro inválido, repetido o sin revisar")
         checked.add(frame)

@@ -79,7 +79,10 @@ class TestBenchmarkPlayers(unittest.TestCase):
 
     def test_visual_evidence(self):
         _, data = fixture()
+        data["track_samples"][0]["samples"][0].update(court_x=4, court_y=7)
         ref = validator.template(data, "test")
+        self.assertEqual(ref["cuadros"][0]["cuadro_video"], 3600)
+        self.assertEqual(ref["cuadros"][0]["jugadoras"][0]["posicion_m"], [4, 7])
         with self.assertRaises(ValueError):
             validator.evaluate(data, ref)
         for frame in ref["cuadros"]:
