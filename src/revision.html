@@ -343,6 +343,10 @@ function show(i){
   index=(i+cases.length)%cases.length;
   const c=current();
   $("title").textContent="T"+c.id+" · "+(c.side?"Lado "+c.side:"Sin lado")+" · "+stamp(c.start)+" – "+stamp(c.end)+" · "+c.n+" muestras";
+  if(c.player_status){
+    const label=c.player_id?(c.player_id+(c.player_status==="confirmed"?"":" (provisional)")):"sin ID";
+    $("title").textContent+=" · ID inicial "+label;
+  }
   $("why").textContent=reasons[c.reason]||c.reason;
   $("reads").textContent=(c.number?"Propuesta #"+c.number:"Sin propuesta")+" · "+(c.reads.map(([f,n])=>"#"+n+" en F"+f).join(", ")||"Sin lecturas locales");
   summary();media(c);editor();

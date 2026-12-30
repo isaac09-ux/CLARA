@@ -281,6 +281,7 @@ def write_review(out, metrics, images, clips=None, *, tracks=None):
     review = metrics["human_review"]
     samples = {g["id"]: [s["frame"] for s in g["samples"]] for g in metrics["track_samples"]}
     scopes = {t["id"]: _scope(t) for t in metrics["tracks"]}
+    rows = {t["id"]: t for t in metrics["tracks"]}
     size = metrics.get("frame_size_px")
     cases = []
     for c in review["cases"]:
@@ -289,7 +290,9 @@ def write_review(out, metrics, images, clips=None, *, tracks=None):
         if reason == "mixed" and len({n for f, n in c["reads"]}) <= 1:
             reason = "inherited"  # Support existing exports without changing their digest.
         boxes = _rectangles(tracks[c["id"]], size) if tracks is not None else {}
+        row = rows[c["id"]]
         cases.append(dict(c, reason=reason, frames=frames, scope=scopes[c["id"]], rects=boxes,
+                          player_id=row.get("player_id"), player_status=row.get("player_status"),
                           gap=_gap(frames, c["reads"], metrics.get("stride", 1))))
     fixed = [dict(id=t["id"], scope=scopes[t["id"]], frames=samples[t["id"]],
                   number=t["identity"]["number"])
@@ -492,6 +495,9 @@ def adjudicate(raw, decisions):
                   changes=list(changed.values()), excluded_ids=sorted(excluded),
                   pending_ids=sorted(i for i, c in cases.items() if c["pending"] and i not in changed),
                   reviewed_samples=counts, aggregates_source="original_run")
+    if "player_registry" in data:
+        from player_registry import rebuild
+        rebuild(data)
     return data
 
 

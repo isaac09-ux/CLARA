@@ -285,14 +285,14 @@ def _strip_bool_flags(argv, flags):
     return [tok for tok in argv if tok not in flags]
 
 
-def _measure_stage1(dest, wall_s, compact):
+def _measure_stage1(dest, wall_s, compact, *, identify=False):
     summary, data = _measure(dest, 1, wall_s, False, trt_batch=4)
     progress = _read(dest / "progress.json")
     counters = summary["timing"]["vballnet_counters"]
     if not (
         summary["frames"] == 1800 and 59.9 <= data["fps"] <= 60.1
         and data["frame_size_px"] == [1920, 1080]
-        and data["calibrated"] and data["run"]["modelos"]["ocr"]["habilitado"] is False
+        and data["calibrated"] and data["run"]["modelos"]["ocr"]["habilitado"] is identify
         and progress["player_tracker"] == "bytetrack" and not summary["multi_gpu"]
         and progress["yolo_trt"] and summary["yolo_trt_rect"] and summary["yolo_fp16_requested"] is True
         and summary["yolo_static_hw"] == [736, 1280] and summary["yolo_trt_batch"] == 4
@@ -303,7 +303,7 @@ def _measure_stage1(dest, wall_s, compact):
         and progress["vballnet_compact_batches"] == (448 if compact else 0)
         and summary["annotation_s"] == 0 and summary["timing"]["loop_wall_s"] > 0
     ):
-        raise ValueError(f"{dest}: perfil de etapa 1 incompleto, caché o fallback de motor")
+        raise ValueError(f"{dest}: perfil de etapa {3 if identify else 1} incompleto, caché o fallback de motor")
     summary.update({k: progress[k] for k in (
         "yolo_forward_s", "yolo_assoc_s", "vballnet_compact_windows", "vballnet_compact_batches"
     )})
@@ -380,10 +380,16 @@ def main(argv):
     import torch
 
     stage1 = "--bench-etapa1" in argv
-    argv = _strip_bool_flags(argv, {"--bench-etapa1"})
+    stage3 = "--bench-etapa3" in argv
+    if stage1 and stage3:
+        raise SystemExit("Elige una sola etapa")
+    argv = _strip_bool_flags(argv, {"--bench-etapa1", "--bench-etapa3"})
     args = lucia_pipeline._build_argparser().parse_args(argv)
     if not torch.cuda.is_available() or "L4" not in torch.cuda.get_device_name(0).split():
         raise SystemExit("Esta comparación requiere una NVIDIA L4.")
+    if stage3:
+        from scripts.gcp import benchmark_players
+        return benchmark_players.run(sys.modules[__name__], argv, args, torch)
     use_trt_candidate = bool(
         args.yolo_trt_rect or args.yolo_trt_batch > 1
         or args.vballnet_trt or args.vballnet_batch > 1

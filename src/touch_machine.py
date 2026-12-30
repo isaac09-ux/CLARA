@@ -428,6 +428,10 @@ def _player_pos_at_frame(frame, samples, max_gap):
 
 def _check_contact_evidence(touches, data):
     """Never award an interpolated or disputed touch as an individual stat."""
+    if "player_registry" in data:
+        from player_registry import bind_touch_players
+        bind_touch_players(data, touches)
+        return
     if "tracking_continuity" not in data:
         return
     rows = {int(row["id"]): row for row in data.get("tracks", [])}
@@ -520,8 +524,9 @@ def label_touches_geometricos(touches, court_size, net_y=None):
         n += 1
         if len(rally) > 1:
             segundo = rally[1]
-            if (segundo.get("track_id") is not None
-                    and segundo.get("track_id") != primero.get("track_id")):
+            key = "player_id" if "player_id" in segundo or "player_id" in primero else "track_id"
+            if (segundo.get(key) is not None and segundo.get(key) != primero.get(key)
+                    and (key == "track_id" or primero.get(key) is not None)):
                 segundo["label"] = "reception"
                 segundo["label_source"] = "heuristic_pos"
                 n += 1
@@ -529,17 +534,22 @@ def label_touches_geometricos(touches, court_size, net_y=None):
 
 
 def _finalize_rally(touches_in_rally, rid, fps):
-    by_player = defaultdict(int)
-    for t in touches_in_rally:
-        if t["track_id"] is not None:
-            by_player[t["track_id"]] += 1
+    if any("player_id" in t for t in touches_in_rally):
+        from player_registry import touch_counts
+        counts = touch_counts(touches_in_rally)
+    else:
+        by_player = defaultdict(int)
+        for t in touches_in_rally:
+            if t["track_id"] is not None:
+                by_player[t["track_id"]] += 1
+        counts = {"touches_by_player": dict(by_player)}
     return {
         "id": rid,
         "start_frame": touches_in_rally[0]["frame"],
         "end_frame": touches_in_rally[-1]["frame"],
         "duration_s": round((touches_in_rally[-1]["frame"] - touches_in_rally[0]["frame"]) / fps, 2),
         "n_touches": len(touches_in_rally),
-        "touches_by_player": dict(by_player),
+        **counts,
         "touches": touches_in_rally,
     }
 
@@ -799,7 +809,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     touches = attribute_touches(touches, tracks, ball_by_frame,
                                 court_size=court_size, fps=fps)
     attributed = sum(1 for t in touches if t["track_id"] is not None)
-    print(f"▸ toques atribuidos:  {attributed} / {len(touches)}")
+    print(f"▸ toques con trayectoria candidata:  {attributed} / {len(touches)}")
 
     # ─── Rescate en PÍXELES (--attribution pixel-rescue, opt-in) ───
     # Solo toques huérfanos; propone por balón→silueta en píxeles y el gate
@@ -826,7 +836,7 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     # MAX_ATTRIBUTION_DIST_M es laxo y cuela toques fantasma en scrambles.
     # touch_gate verifica EN PÍXELES que el balón tocó el cuerpo de la jugadora
     # atribuida (keypoints+bbox de raw_tracks.json) y DESATRIBUYE lo imposible.
-    # Opt-in por presencia de raw_tracks.json — sin él el resultado no cambia.
+    # Con registro, un contacto sin validación espacial no recibe crédito individual.
     gate_summary = None
     if gate:
         rt_path = _find_raw_tracks(scouting_path, raw_tracks)
@@ -974,6 +984,11 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
                    if not any(lo <= t["frame"] <= hi for lo, hi in pauses)]
     data["touch_machine_version"] = VERSION
     data["touches"] = touches
+    if "player_registry" in data:
+        from player_registry import touch_counts
+        data.update(touch_counts(touches))
+        credited = sum(data["touches_by_player"].values())
+        print(f"▸ toques con jugadora confirmada: {credited} / {len(touches)}")
     if fuse_diag is not None:
         data["touch_audio_fusion_version"] = touch_audio_fusion.VERSION
         data["touch_audio_fusion"] = fuse_diag
@@ -1054,13 +1069,14 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
 
     # Resumen por jugadora
     by_player = defaultdict(int)
+    key = "player_id" if "player_registry" in data else "track_id"
     for t in touches:
-        if t["track_id"] is not None:
-            by_player[t["track_id"]] += 1
+        if t.get(key) is not None:
+            by_player[t[key]] += 1
     if by_player:
         print("\n┌─ Toques por jugadora ────────")
         for tid, n in sorted(by_player.items(), key=lambda kv: -kv[1]):
-            print(f"│  track {tid}:  {n} toques")
+            print(f"│  {key} {tid}:  {n} toques")
         print("└──────────────────────────────")
 
     return data

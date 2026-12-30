@@ -363,6 +363,8 @@ def _build_scouting_report(
             "avg_speed_m_per_s": speed,
             "reliability": track_entry.get("reliability"),
         }
+        if "player_id" in track_entry:
+            entry.update(player_id=track_entry["player_id"], player_status=track_entry["player_status"])
         if track_entry.get("avg_img_pos_px") is not None:
             entry["avg_img_pos_px"] = track_entry["avg_img_pos_px"]
         if track_entry.get("pose_stats") is not None:
@@ -411,6 +413,13 @@ def _build_scouting_report(
     # Conteo por equipo
     tactical["n_left_players"] = len(left_tracks)
     tactical["n_right_players"] = len(right_tracks)
+    if "player_registry" in data:
+        # Keep the legacy track-keyed metrics, expose distinct confirmed IDs separately.
+        report["player_registry"] = data["player_registry"]
+        for label, rows in (("left", left_tracks), ("right", right_tracks)):
+            tactical[f"n_{label}_confirmed_players"] = len({
+                t["player_id"] for t in rows.values() if t.get("player_status") == "confirmed"
+            })
     tactical["n_rallies"] = n_rallies
     tactical["quality_score"] = data.get("quality_score")
 

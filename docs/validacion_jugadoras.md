@@ -1,0 +1,48 @@
+# Cómo validar los IDs del clip de etapa 3
+
+El ensayo mide 1,800 cuadros a 60 FPS. El cuadro 0 del clip es el 3,600 del video preprocesado. El último es el 5,399. Usa esta prueba para un intervalo sin cambio de cancha. La referencia usa el lado y el dorsal dentro del intervalo.
+
+## Qué significa el resultado
+
+- `passed_technical` exige el objetivo de 24 FPS en el bucle, una salida íntegra, vectores de apariencia y el perfil de OCR sin errores ni limitación de solicitudes. El informe indica por separado el mínimo de 21 FPS, los FPS tras el postprocesado y los del proceso completo.
+- `cobertura_tramos` y `cobertura_observaciones` son fracciones entre 0 y 1. La segunda pondera cada combinación observada de trayectoria y cuadro. Ambas incluyen en el denominador las identidades provisionales, dudosas o sin resolver. Las jugadoras que el detector omitió requieren inspección visual. El histograma de ocupación incluye cuadros vacíos.
+- La regla inicial es conservadora. Una medición técnicamente válida con cobertura completa queda en `pendiente_revision` y devuelve código 0 para permitir continuar con la revisión. Si falla la medición o falta cobertura, queda rechazada y devuelve un código distinto de cero. En ambos casos el archivo original conserva `passed=false`.
+- Solo en el informe revisado puede aparecer `passed=true`. Requiere también una muestra completa sin errores, omisiones, detecciones sobrantes, dorsales desconocidos ni cambios o fusiones de ID incorrectos. La aprobación se limita a las observaciones revisadas. Un denominador de cero en regresos significa que ese caso sigue sin evaluarse.
+
+## Revisión independiente en Cloud Shell
+
+Después de una ejecución con esta versión, desde la raíz del repositorio, descarga los dos JSON de la misma corrida. El primer bloque solo lee los resultados guardados.
+
+```bash
+(
+  set -eu
+  vm=$(cat "$HOME/.clara_etapa3.ultima")
+  proyecto=${PROJECT_ID:-$(gcloud config get-value project)}
+  base="gs://${BUCKET:-clara-scouting-$proyecto}/benchmarks/$vm"
+  dir="$HOME/revision-$vm"
+  mkdir "$dir"
+  mkdir "$dir/con_ocr"
+  gcloud storage cp "$base/benchmark.json" "$dir/benchmark.json"
+  gcloud storage cp "$base/con_ocr/scouting_data.json" "$dir/con_ocr/scouting_data.json"
+  python3 scripts/gcp/validate_players.py "$dir" --plantilla "$dir/referencia.json"
+)
+```
+
+La plantilla incluye un cuadro por segundo y los extremos de cada trayectoria. Se pueden añadir cuadros de cruces, ausencias y regresos. El campo `cuadro_video` indica el cuadro en el video preprocesado y `posicion_m` permite ubicar la trayectoria en la cancha. La plantilla deja los dorsales y lados en blanco para que se revisen de forma independiente. Para cada cuadro, incluso si está vacío, completar lo siguiente.
+
+1. Registrar cada jugadora visible una sola vez con `lado` A o B, `dorsal` entero del 1 al 99 y `track_id` de la caja. Dejar `dorsal` en `null` si la identificación es incierta.
+2. Añadir una entrada con `track_id` en `null` para cada jugadora omitida. Quitar la entrada si la caja era una detección falsa. El validador cuenta las cajas retiradas como sobrantes.
+3. Marcar `revisado` en `true` después de verificar el cuadro. Conservar la huella de la corrida. Mantener el archivo de revisión fuera del repositorio.
+
+```bash
+dir="$HOME/revision-$(cat "$HOME/.clara_etapa3.ultima")"
+python3 scripts/gcp/validate_players.py "$dir" --referencia "$dir/referencia.json"
+```
+
+El validador funciona sin GPU, OpenCV ni llamadas al OCR. Crea `benchmark.validated.json` sin sobrescribir archivos. Si se requiere una segunda revisión, conservar el informe anterior con otro nombre. El código de salida es 0 al aprobar, 1 al rechazar y 2 si la entrada es inválida. Una referencia solo sirve para el archivo de trayectorias con el que se creó.
+
+La precisión es la fracción de coincidencias exactas de lado y dorsal entre las asignaciones confirmadas con etiqueta conocida. Las omisiones, abstenciones y etiquetas desconocidas se muestran aparte. Un cambio de ID compara observaciones confirmadas consecutivas de una misma jugadora. Una fusión incorrecta ocurre si el mismo ID se atribuye a varias jugadoras. Un regreso entre tramos es correcto si conserva el ID y ambos extremos coinciden con la revisión.
+
+## Estadísticas de contacto
+
+Con registro de jugadoras, `touches_by_player` usa los IDs confirmados del video y `touches_by_track` conserva el desglose físico. Se exige un veredicto espacial `real`, balón observado y muestra de la trayectoria en ese cuadro. Sin evidencia suficiente el evento se conserva sin crédito individual. Al desactivar la comprobación espacial o si faltan los datos necesarios para hacerla, los contactos quedan sin atribución individual. Si la única duda era la identidad, una revisión posterior permite recuperar el toque al confirmar la jugadora y verificar de nuevo la evidencia. Los archivos antiguos sin registro mantienen el conteo por trayectoria. Los datos de movimiento del informe táctico siguen separados por trayectoria.

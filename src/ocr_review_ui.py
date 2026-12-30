@@ -328,6 +328,9 @@ def apply_human_reviews(
             id_map, tracks_meta, fps=updated.get("fps")
         )
 
+    if "player_registry" in updated:
+        from player_registry import rebuild
+        rebuild(updated)
     return updated
 
 

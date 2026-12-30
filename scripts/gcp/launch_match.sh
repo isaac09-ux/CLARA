@@ -97,6 +97,10 @@ if [[ "${SPOT_CHECKPOINT:-0}" == 1 ]]; then
   VM_NAME="${VM_NAME,,}"
 fi
 if [[ "${BENCHMARK_L4:-0}" == 1 ]]; then
+  if [[ -n "${CLARA_BENCHMARK_NAME:-}" ]]; then
+    [[ "$CLARA_BENCHMARK_NAME" =~ ^clara-ids-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$ ]] || exit 2
+    VM_NAME="$CLARA_BENCHMARK_NAME"
+  fi
   OUTPUT_PREFIX="benchmarks/${VM_NAME}"
   STARTUP_GCS="gs://${BUCKET}/${OUTPUT_PREFIX}/startup_clara.sh"
   gcloud storage ls "gs://${BUCKET}/preproc/${MATCH_ID}_clara.mp4" >/dev/null

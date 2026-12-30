@@ -36,6 +36,15 @@ class TestQualityScore(unittest.TestCase):
             total_samples=200, expected_tracks=6, half_court=True)
         self.assertTrue(bd["tracks"].startswith("30/30"))
 
+    def test_relevos_no_son_sobredeteccion(self):
+        tracks = {i: [{"frame": f + 100*(i//6)} for f in range(100)] for i in range(12)}
+        _, bd = clara.compute_quality_score(tracks, {}, 0, {}, 200, 6, True)
+        self.assertTrue(bd["tracks"].startswith("30/30"))
+        # Una detección repetida de la misma trayectoria tampoco suma otra persona.
+        tracks[0] *= 2
+        _, bd = clara.compute_quality_score(tracks, {}, 0, {}, 200, 6, True)
+        self.assertTrue(bd["tracks"].startswith("30/30"))
+
     def test_sobre_deteccion_tanquea_tracks(self):
         # 48 tracks para 6 jugadoras: el bug viejo daba 30/30. Ahora debe ser bajo.
         tracks = {i: mk_track(30) for i in range(48)}

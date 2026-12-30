@@ -5424,6 +5424,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             for tid, ss in filtered.items()
         ]
 
+    if identifier is not None:
+        # Match-local labels only, after all splits and physical merges.
+        from player_registry import rebuild
+        registry = rebuild(metrics)
+        confirmed = sum(p["status"] == "confirmed" for p in registry["players"])
+        print(f"[ID] {confirmed} identidades confirmadas · "
+              f"{len(registry['unresolved_track_ids'])} trayectorias sin ID")
+
     # ─── Topdowns ───
     # El topdown es un mapa del PISO: sólo tiene sentido con calibración y con
     # balones cerca del piso, donde su proyección a cancha es fiable. Los
@@ -5716,14 +5724,17 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
     denominador correcto para la tasa de balón. Si no se pasa, cae a
     total_samples (compatibilidad)."""
     breakdown = {}
-    # Simetrico: premia ACERTAR el numero de jugadoras, no tener "muchas".
-    # 48 tracks para 6 jugadoras es tracking roto (espectadores/fragmentos),
-    # no 30/30. Penaliza sobre-deteccion tanto como sub-deteccion. La vieja
-    # `len/expected*30` topada daba 30/30 a cualquier conteo >= esperado.
-    n_tr = len(tracks)
-    track_ratio = min(n_tr, expected_tracks) / max(n_tr, expected_tracks, 1)
+    # Medir ocupación simultánea en cuadros observados. Las sustituciones
+    # y los cortes correctos aumentan el total de tramos sin añadir jugadoras.
+    # La continuidad se mide aparte. Esto no verifica la identidad individual.
+    per_frame = Counter()
+    for samples in tracks.values():
+        per_frame.update({s["frame"] for s in samples})
+    track_ratio = sum(min(n, expected_tracks) / max(n, expected_tracks, 1)
+                      for n in per_frame.values()) / max(len(per_frame), 1)
     track_pts = int(round(30 * track_ratio))
-    breakdown["tracks"] = f"{track_pts}/30 ({n_tr} de {expected_tracks})"
+    breakdown["tracks"] = (f"{track_pts}/30 (objetivo {expected_tracks} simultáneas, "
+                           f"{len(per_frame)} cuadros observados)")
 
     expected_zones = 6 if half_court else 12
     valid_zone_keys = (VALID_HALF_COURT_ZONES if half_court
@@ -5794,7 +5805,7 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
     #     sobre-segmentacion. OJO: peak/n no separa rotacion de fragmentacion
     #     (ambas inflan n); el desempate real es el re-ID por apariencia (--vit).
     #     La sub-deteccion la cubren la submetrica `tracks` y `zonas`, no esta.
-    if tracks and total_samples > 0:
+    if per_frame and total_samples > 0:
         lengths = sorted((len(s) for s in tracks.values()), reverse=True)
         top = lengths[:expected_tracks]
         persist_ratio = (sum(top) / len(top)) / total_samples
@@ -5803,10 +5814,6 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
         # de cuantas tracks coexisten por frame (robusto a picos de 1 frame por
         # doble deteccion). Anclar contra el #IDs totales mide que fraccion esta
         # justificada por presencia real, sin hardcodear 6v6.
-        per_frame = Counter()
-        for samples in tracks.values():
-            for s in samples:
-                per_frame[s["frame"]] += 1
         occ = sorted(per_frame.values())
         peak_occupancy = occ[min(len(occ) - 1, int(round(0.95 * (len(occ) - 1))))]
         consol_score = min(1.0, peak_occupancy / max(len(tracks), 1))
