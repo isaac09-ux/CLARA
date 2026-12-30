@@ -39,7 +39,7 @@ class TestContinuity(unittest.TestCase):
 
     def test_split_only_with_local_evidence(self):
         def colors(video, windows):
-            for lo, hi, ss, dest in windows:
+            for lo, hi, ss, dest, _ in windows:
                 if ss is self.tracks[5]:
                     dest.update({f: (175,)*3 if f < 831 else (30,)*3 for f in range(lo, hi+1)})
 
@@ -238,6 +238,54 @@ class TestContinuity(unittest.TestCase):
             events = identity_switch.detect({900: track(0, 210)}, {900: self.labels[11]}, 60., 1, video)
             self.assertEqual(events[900]["cut"], 97)
 
+    def test_partial_digit_requires_a_distinct_predecessor_and_stable_local_color(self):
+        import numpy as np
+
+        def player(start, stop, frag, offset):
+            return [dict(frame=f, _fragment=frag, bbox=[offset, 0, offset+40, 100],
+                         _torso_xy=[offset+20, 35]) for f in range(start, stop)]
+
+        labels = {61: identity([(5, 28), (22, 28)], False), 90: identity([(110, 8)], False)}
+        tracks = {61: player(0, 40, 61, 40), 90: player(25, 65, 90, 110)+player(110, 155, 90, 42)}
+
+        def run(mode):
+            def measure(video, windows):
+                for lo, hi, samples, dest, extractor in windows:
+                    for s in samples:
+                        f = s["frame"]
+                        if mode == "missing" and f == 113:
+                            continue
+                        frame = np.full((110, 200, 3), 110, dtype=np.uint8)
+                        x = s["bbox"][0]
+                        if x != 110 or mode == "same":
+                            frame[90:100, x+10:x+30] = [20, 210, 110]
+                        if mode == "floor" and f >= 110:
+                            frame[90:100, :] = [20, 210, 110]
+                        if mode == "only_flash" and f > 110:
+                            frame[:] = 110
+                        dest[f] = extractor(frame, s)
+
+            with patch.object(identity_switch, "_colors", measure):
+                return identity_switch.detect(tracks, labels, 60., 1, "synthetic")
+
+        event = run("distinct")[90]
+        self.assertEqual((event["cut"], event["reason"], event["supporting_track"]),
+                         (110, "return_appearance", 61))
+        self.assertEqual(event["missing"], [65, 109])
+        for mode in ("missing", "same", "floor", "only_flash"):
+            self.assertFalse(run(mode), mode)
+        self.assertFalse(identity_switch.detect(tracks, labels, 60., 1))
+        labels[61] = identity([(5, 29), (22, 29)], False)
+        self.assertFalse(run("different number"))
+        labels[61] = identity([(5, 28), (22, 28)], False)
+        tracks[62] = player(0, 40, 62, 45)
+        self.assertFalse(run("rival"))
+
+    def test_no_split_across_long_occlusion_with_consistent_number(self):
+        samples = track(0, 59)+track(100, 160, jump=100)
+        labels = identity([(12, 6), (58, 6), (100, 6), (142, 6)], mixed=False)
+        self.assertEqual(identity_switch.detect({100: samples}, {100: labels}, 60., 1), {})
+
 
     def test_replay_numeric_inputs_roundtrip_without_video(self):
         import io
@@ -249,7 +297,7 @@ class TestContinuity(unittest.TestCase):
         import replay_etapa3
 
         def measure(video, windows):
-            for lo, hi, ss, dest in windows:
+            for lo, hi, ss, dest, _ in windows:
                 if ss is self.tracks[5]:
                     dest.update({f: (170,)*3 if f < 799 else (10,)*3 for f in range(lo, hi+1)})
 
@@ -288,9 +336,15 @@ class TestContinuity(unittest.TestCase):
         report = replay_etapa3.score({29: dict(start=830, end=887, cut=887),
                                        11: dict(start=24, end=121, cut=None)})
         self.assertTrue(report[29]["exacto"])
-        self.assertTrue(report[21]["exacto"])
+        self.assertFalse(report[21]["exacto"])
         self.assertFalse(report[11]["exacto"])
         self.assertFalse(report[5]["exacto"])
+        observed = {5: (785, 830), 11: (74, 121), 29: (844, 887), 21: (401, 454)}
+        predictions = {tid: dict(start=a, end=b, cut=b) for tid, (a, b) in observed.items()}
+        self.assertTrue(all(r["exacto"] for r in replay_etapa3.score(predictions).values()))
+        for f in (75, 85, 97, 112, 124):
+            predictions[11]["cut"] = f
+            self.assertFalse(replay_etapa3.score(predictions)[11]["exacto"])
 
 
 class TestQuota(unittest.TestCase):

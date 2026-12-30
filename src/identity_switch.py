@@ -1,10 +1,11 @@
-"""Localize changes between contradictory jersey readings, after inference.
+"""Localize possible identity changes after inference.
 
 Only a physical boundary can split a track. OCR frames bracket the search and
 never define the cut by themselves. The same functions work on archived data.
 """
 from itertools import groupby
 from math import dist
+from operator import itemgetter
 from statistics import median
 
 from fragment_review import readings
@@ -77,6 +78,27 @@ def _torso(frame, sample):
     return cv2.mean(roi)[:3]
 
 
+def _foot_profile(frame, sample):
+    """Hue fractions at the bottom of a box and in the adjacent background."""
+    import numpy as np
+    x, y, r, b = map(int, sample["bbox"])
+    pad, h = (r-x)//2, round(.10*(b-y))
+    if pad < 8 or h < 6 or x < pad or r+pad > frame.shape[1] or b > frame.shape[0] or b < h:
+        return None
+    band = frame[b-h:b]
+
+    def hues(patch):
+        blue, green, red = patch.reshape(-1, 3).astype(float).T
+        chroma = np.maximum.reduce([blue, green, red]) - np.minimum.reduce([blue, green, red])
+        angles = np.arctan2(blue-green, red-green)
+        counts = np.histogram(angles[chroma >= 30], bins=24, range=(-np.pi, np.pi))[0]
+        return (counts + np.roll(counts, -1)) / len(blue)
+
+    inside = hues(band[:, x:r])
+    surround = hues(np.concatenate((band[:, x-pad:x], band[:, r:r+pad]), axis=1))
+    return [inside.tolist(), surround.tolist()]
+
+
 def _colors(video, windows):
     """One decoder, only for bounded conflicts. Reject misaligned seeks."""
     import cv2
@@ -84,20 +106,30 @@ def _colors(video, windows):
     try:
         if not capture.isOpened():
             return
-        for lo, hi, samples, colors in sorted(windows, key=lambda w: w[0]):
+        # A concurrent pair needs two measurements of the same frames.
+        # Seek and decode only once for both boxes.
+        by_interval = itemgetter(0, 1)
+        for (lo, hi), group in groupby(sorted(windows, key=by_interval), key=by_interval):
             if not capture.set(cv2.CAP_PROP_POS_FRAMES, lo):
                 continue
             if abs(capture.get(cv2.CAP_PROP_POS_FRAMES) - lo) > .1:
                 continue
-            boxes = {s["frame"]: s for s in samples if lo <= s["frame"] <= hi and s.get("bbox")}
+            work = {}
+            tasks = list(group)
+            for _, _, samples, colors, measure in tasks:
+                for s in samples:
+                    if lo <= s["frame"] <= hi and s.get("bbox"):
+                        work.setdefault(s["frame"], []).append((s, colors, measure))
             for f in range(lo, hi+1):
                 if not capture.grab():
-                    colors.clear()
+                    for _, _, _, colors, _ in tasks:
+                        colors.clear()
                     break
-                if f in boxes:
+                if f in work:
                     ok, frame = capture.retrieve()
                     if ok:
-                        colors[f] = _torso(frame, boxes[f])
+                        for sample, colors, measure in work[f]:
+                            colors[f] = measure(frame, sample)
     finally:
         capture.release()
 
@@ -326,19 +358,104 @@ def _corroborate_return(tid, event, tracks, identities, fps, stride):
     event.update(cut=first, reason=reason, reappearance=event.pop("review_gap"))
 
 
-def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
+def _partial_return(tid, tracks, identities, fps, stride):
+    """Look for a single possible predecessor of a partial reading after a long gap."""
+    votes = readings(identities[tid].get("per_image") or ())
+    if len(votes) != 1 or votes[0][1] >= 10:
+        return None
+    first, digit = votes[0]
+    samples = tracks[tid]
+    i = next((j for j, s in enumerate(samples) if s["frame"] == first), -1)
+    if i < 5 or i+5 > len(samples):
+        return None
+    before, after = samples[i-5:i], samples[i:i+5]
+    last = before[-1]["frame"]
+    if not .5*fps <= first-last-stride <= fps or before[-1]["_fragment"] != after[0]["_fragment"]:
+        return None
+
+    def continuous(part):
+        return (len(part) == 5 and all(s.get("bbox") and torso_center(s) for s in part)
+                and all(b["frame"]-a["frame"] == stride and a["_fragment"] == b["_fragment"]
+                        for a, b in zip(part, part[1:])))
+
+    if not continuous(before) or not continuous(after):
+        return None
+    lookup = {s["frame"]: s for s in samples[:i]}
+    possible = None
+    for other, ss in tracks.items():
+        if not ss or other == tid or not first-2*fps <= ss[-1]["frame"] < before[0]["frame"]:
+            continue
+        source = ss[-5:]
+        if not continuous(source) or not all(s["frame"] in lookup for s in source):
+            continue
+        concurrent = [lookup[s["frame"]] for s in source]
+        if not continuous(concurrent) or concurrent[-1]["_fragment"] != before[0]["_fragment"]:
+            continue
+        # The two tracks must be distinct at the same time, before either disappears.
+        if any(max(s["bbox"][0], t["bbox"][0]) < min(s["bbox"][2], t["bbox"][2])
+               for s, t in zip(source, concurrent)):
+            continue
+        a, b = source[-1], after[0]
+        heights = [s["bbox"][3]-s["bbox"][1] for s in (a, b)]
+        if (min(heights) < .8*max(heights)
+                or dist(torso_center(a), torso_center(b)) > .5*min(heights)):
+            continue
+        if possible is not None:
+            return None
+        possible = other, source, concurrent, before, after
+    if possible:
+        other = possible[0]
+        ident = identities.get(other) or {}
+        support = readings(ident.get("per_image") or ())
+        times = {s["frame"] for s in tracks[other]}
+        if (not ident.get("mixed_identities") and len(support) >= 2
+                and len({v for _, v in support}) == 1
+                and all(f in times and _partial(digit, n) for f, n in support)):
+            return possible
+    return None
+
+
+def _foot_event(tid, candidate, profiles):
+    """Require the same distinctive color in both positive groups and neither control."""
+    other, source, concurrent, before, after = candidate
+    groups = [[profiles.get(k, {}).get(s["frame"]) for s in part]
+              for k, part in ((other, source), (tid, after), (tid, concurrent), (tid, before))]
+    if not all(v and len(v) == 2 and all(len(band) == 24 for band in v) for group in groups for v in group):
+        return None
+    positive, negative = groups[0]+groups[1], groups[2]+groups[3]
+    # Background can disqualify a match. Only pixels inside the earlier
+    # player's box can show that she was already wearing the same color.
+    if not any(all(.12 <= box[j] <= 1. and 0 <= bg[j] <= .05 for box, bg in positive)
+               and all(0 <= box[j] <= .03 for box, _ in negative)
+               for j in range(24)):
+        return None
+    last, first = before[-1]["frame"], after[0]["frame"]
+    return dict(start=last, end=first, cut=first, reason="return_appearance",
+                supporting_track=other, missing=[last+1, first-1])
+
+
+def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None, foot_colors=None):
     """Map pre-merge IDs to a cut or review interval, preserving source tracks.
 
-    With video, optionally record the measured colors in shirt_colors.
-    Without video, use that same mapping to replay the numeric evidence.
+    With video, optionally record measured features in shirt_colors and
+    foot_colors. Without video, use those mappings to replay the evidence.
     """
-    events, colors, windows = {}, {}, []
+    events, colors, windows, partial = {}, {}, [], {}
+    profiles = {} if video or foot_colors is None else foot_colors
     for tid, ident in identities.items():
         if not ident or tid not in tracks:
             continue
         samples = tracks[tid]
         event = _candidate(samples, ident)
         if not event:
+            candidate = _partial_return(tid, tracks, identities, fps, stride)
+            if candidate:
+                partial[tid] = candidate
+                if video:
+                    other, source, concurrent, before, after = candidate
+                    for k, part in ((other, source), (tid, concurrent), (tid, before), (tid, after)):
+                        windows.append((part[0]["frame"], part[-1]["frame"], part,
+                                        profiles.setdefault(k, {}), _foot_profile))
             continue
         events[tid] = event
         if event["cut"] is not None:
@@ -347,7 +464,7 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
         if video and event["end"] - event["start"] <= 4*fps:
             pad = max(3*stride, round(.1*fps))
             windows.append((max(0, event["start"]-pad), min(samples[-1]["frame"], event["end"]+pad),
-                            samples, colors[tid]))
+                            samples, colors[tid], _torso))
     if windows:
         import cv2
         try:
@@ -356,8 +473,15 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None):
             print(f"[ID] Sin lectura de color. Se usará solo la geometría ({exc}).")
             for values in colors.values():
                 values.clear()
+            profiles.clear()
     if video and shirt_colors is not None:
         shirt_colors.update(colors)
+    if video and foot_colors is not None:
+        foot_colors.update(profiles)
+    for tid, candidate in partial.items():
+        event = _foot_event(tid, candidate, profiles)
+        if event:
+            events[tid] = event
     for tid in colors:
         _locate(tracks[tid], events[tid], fps, stride, colors[tid])
         if "review_gap" in events[tid]:

@@ -15,7 +15,10 @@ from identity_switch import detect, torso_center  # noqa: E402
 # Solo para la evaluación de este clip. Los cortes nunca se pasan al detector.
 CLIP = "c487008c6ed7449766e2a6b271a91d6a5f78d329216a391b89409ad38e0ecb31"
 RUN = "clara-ocr-20261229-023036-069273"
-LABELS = {5: 831, 11: 73, 29: 887, 21: None}
+# Primera revisión y segunda revisión con cajas superpuestas. Se cuenta desde
+# cero y se marca la primera muestra observada de la segunda jugadora.
+ORIGINAL_LABELS = {5: 831, 11: 73, 29: 887, 21: None}
+LABELS = {5: 830, 11: 121, 29: 887, 21: 454}
 
 
 def reconstruct(data, raw):
@@ -47,11 +50,13 @@ def score(events):
         prediction = events.get(tid, {})
         cut = prediction.get("cut")
         results[tid] = {
-            "esperado": expected, "corte": cut, "motivo": prediction.get("reason", "sin_cambio"),
+            "esperado": expected, "corte": cut, "motivo": prediction.get("reason", "sin_corte_detectado"),
             "intervalo": [prediction["start"], prediction["end"]] if prediction else None,
             "error_cuadros": cut-expected if cut is not None and expected is not None else None,
             "exacto": cut == expected and (expected is not None or not prediction),
         }
+        if prediction.get("supporting_track") is not None:
+            results[tid]["trayectoria_de_apoyo"] = prediction["supporting_track"]
         hint = prediction.get("review_gap") or prediction.get("reappearance")
         if hint:
             key = "revision_sugerida" if cut is None else "evidencia_reaparicion"
@@ -68,7 +73,7 @@ def score(events):
     return results
 
 
-def save_signals(path, tracks, identities, colors, fps, stride):
+def save_signals(path, tracks, identities, colors, fps, stride, foot_colors=None):
     """Only numeric detector inputs. No video, individual joints, OCR prose or labels."""
     rows = {}
     for tid, samples in tracks.items():
@@ -79,15 +84,16 @@ def save_signals(path, tracks, identities, colors, fps, stride):
             mixed=bool(ident.get("mixed_identities")), votes=votes,
             samples=[[s["frame"], s["_fragment"], s["bbox"], torso_center(s),
                       colors.get(tid, {}).get(s["frame"])] for s in samples])
-    payload = json.dumps(dict(version=1, clip_sha256=CLIP, run=RUN, fps=fps,
-                              stride=stride, tracks=rows), allow_nan=False, separators=(",", ":"))
+    payload = json.dumps(dict(version=2, clip_sha256=CLIP, run=RUN, fps=fps,
+                              stride=stride, tracks=rows, foot_colors=foot_colors or {}),
+                         allow_nan=False, separators=(",", ":"))
     with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
         out.write(payload)
 
 
 def replay_signals(path):
     data = json.loads(path.read_bytes())
-    if (data.get("version") != 1 or data.get("clip_sha256") != CLIP or data.get("run") != RUN
+    if (data.get("version") not in (1, 2) or data.get("clip_sha256") != CLIP or data.get("run") != RUN
             or data["stride"] != 1 or not abs(data["fps"]-60) <= .1):
         raise ValueError("Las señales no corresponden a la prueba de etapa 3")
     tracks, identities, colors = {}, {}, {}
@@ -99,7 +105,12 @@ def replay_signals(path):
             tracks[tid].append(dict(frame=f, _fragment=fragment, bbox=box, _torso_xy=center))
             if mean is not None:
                 colors[tid][f] = mean
-    return evaluate(tracks, identities, data["fps"], data["stride"], colors=colors)
+    foot = {}
+    if data["version"] == 2:
+        foot = {int(k): {int(f): v for f, v in group.items()} for k, group in data["foot_colors"].items()}
+    else:
+        print("Señales v1 sin color del calzado. Los casos que lo necesiten quedarán pendientes.", file=sys.stderr)
+    return evaluate(tracks, identities, data["fps"], data["stride"], colors=colors, foot_colors=foot)
 
 
 def replay(folder, video, save=None):
@@ -131,23 +142,36 @@ def print_misses(report, tracks, colors):
         print(f"T{tid} [cuadro, BGR del torso] {json.dumps(snippet)}", file=sys.stderr)
 
 
-def evaluate(tracks, identities, fps, stride, video=None, save=None, colors=None):
+def evaluate(tracks, identities, fps, stride, video=None, save=None, colors=None, foot_colors=None):
     if not LABELS.keys() <= tracks.keys() or any(not tracks[t] for t in LABELS):
         raise ValueError("Faltan casos revisados")
     if colors is None:
         colors = {}
+    if foot_colors is None:
+        foot_colors = {}
     start = time.perf_counter()
-    events = detect(tracks, identities, fps, stride, video, shirt_colors=colors)
+    events = detect(tracks, identities, fps, stride, video, shirt_colors=colors, foot_colors=foot_colors)
     elapsed = time.perf_counter()-start
     if save is not None:
-        save_signals(save, tracks, identities, colors, fps, stride)
+        save_signals(save, tracks, identities, colors, fps, stride, foot_colors)
         print(f"Señales guardadas en {save}", file=sys.stderr)
     report = score(events)
+    for tid, row in report.items():
+        cut = row["corte"]
+        if cut is not None:
+            frames = [s["frame"] for s in tracks[tid]]
+            if cut not in frames or cut <= frames[0]:
+                raise ValueError(f"T{tid} no tiene un corte entre dos muestras observadas")
+            prev = frames[frames.index(cut)-1]
+            row["ultimo_anterior"] = prev
+            row["sin_muestras"] = [prev+1, cut-1] if cut-prev > 1 else None
     passed = all(row["exacto"] for row in report.values())
     if not passed:
         print_misses(report, tracks, colors)
-    pending = [t for t, e in events.items() if e["cut"] is None]
+    pending = sorted({t for t, e in events.items() if e["cut"] is None}
+                     | {t for t, row in report.items() if row["esperado"] is not None and row["corte"] is None})
     print(json.dumps(dict(coinciden_cuatro=passed, fuente="video" if video else "senales",
+                          referencia="primera_muestra_observada_v2", marcas_originales=ORIGINAL_LABELS,
                           exactos=sum(r["exacto"] for r in report.values()), pendientes_de_corte=pending,
                           casos=report,
                           otros_eventos_sin_etiqueta={t: e for t, e in events.items() if t not in LABELS},
