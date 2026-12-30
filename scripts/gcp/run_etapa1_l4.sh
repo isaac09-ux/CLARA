@@ -4,6 +4,11 @@
 # Los tiempos de YOLO (entrada, red y retorno), asociación (NMS + ByteTrack)
 # y VBallNet se solapan. Para decidir, usar loop_wall_s y los FPS de bucle.
 set -euo pipefail
+stage=etapa1
+if [[ "${1:-}" == "--etapa3" ]]; then
+  stage=etapa3
+  shift
+fi
 if [[ $# != 1 || ! "$1" =~ ^--(comprobar|ejecutar)$ ]]; then
   echo "Uso: bash scripts/gcp/run_etapa1_l4.sh --comprobar | --ejecutar" >&2
   exit 2
@@ -12,13 +17,16 @@ cd "$(dirname "$0")/../.."
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project)}"
 [[ -n "$PROJECT_ID" && "$PROJECT_ID" != "(unset)" ]] || { echo 'Falta PROJECT_ID' >&2; exit 2; }
 export PROJECT_ID BUCKET="${BUCKET:-clara-scouting-$PROJECT_ID}"
+if [[ "$stage" == etapa3 ]]; then
+  export ZONE="${ZONE:-us-west1-b}"
+fi
 export REGION="${REGION:-us-central1}" REPO="${REPO:-clara-repo}" ZONE="${ZONE:-us-west1-a}"
 export MACHINE_TYPE=g2-standard-8 MAX_RUN_DURATION=45m BENCHMARK_L4=1 SPOT_CHECKPOINT=0 OUTPUT_SUFFIX=""
 match=smoke_20261010
 model=balon/VballNetV4c_seq9_grayscale_20260908_213829.onnx
 cal=${match}_cal.json
 sha="$(git rev-parse HEAD)"
-export IMAGE_TAG="etapa1-${sha:0:12}"
+export IMAGE_TAG="${stage}-${sha:0:12}"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 git archive "$sha" -- src scripts lucia_pipeline.py video_preprocessor.py match_report.py \
@@ -31,10 +39,18 @@ zones="preferencia $ZONE, respaldo multizona"
 if [[ -z "${FALLBACK_ZONES-default}" ]]; then
   zones="solo $ZONE, respaldo desactivado"
 fi
-echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · 4 pasadas de 1800 cuadros"
+if [[ "$stage" == etapa3 ]]; then
+  test -f scripts/gcp/benchmark_players.py && test -f src/player_registry.py || exit 2
+  echo "Etapa 3 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · segundos 60 a 90 · 1800 cuadros"
+else
+  echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · 4 pasadas de 1800 cuadros"
+fi
 if [[ "$1" == --comprobar ]]; then
   echo "Entradas disponibles. Sin build ni reserva de GPU."
   exit 0
+fi
+if [[ "$stage" == etapa3 ]]; then
+  echo "Una pasada con SigLIP y Vertex AI de pago (Gemini Helium). Límite de la VM de 45 min."
 fi
 image_uri="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/clara:$IMAGE_TAG"
 existing_digest="$(gcloud artifacts docker images describe "$image_uri" --project="$PROJECT_ID" --format='value(image_summary.digest)' 2>/dev/null || true)"
@@ -45,12 +61,21 @@ else
   echo "Reutilizando imagen ya compilada $image_uri ($existing_digest)."
 fi
 args=(
-  --bench-etapa1 --mode scouting --no-annotate --imgsz 1280 --min-track-samples 60
+  "--bench-$stage" --mode scouting --no-annotate --imgsz 1280 --min-track-samples 60
   --pose yolo --person-model yolo26x-pose.pt --player-tracker bytetrack
   --yolo-half --yolo-trt --yolo-trt-rect --yolo-trt-batch 4
   --ball-detector vballnet --vballnet-model "/mnt/scratch/modelos/$model"
   --vballnet-trt --vballnet-batch 4 --vballnet-pred-step 1
   --calibration "/mnt/scratch/modelos/$cal"
 )
+if [[ "$stage" == etapa3 ]]; then
+  args+=(--vit --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
+  export CLARA_BENCHMARK_NAME="clara-ids-$(date -u +%Y%m%d-%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
+  echo "Resultado en gs://$BUCKET/benchmarks/$CLARA_BENCHMARK_NAME/benchmark.json"
+fi
 bash scripts/gcp/launch_match.sh "$match" "" "" "" "${args[*]}"
+if [[ "$stage" == etapa3 ]]; then
+  printf '%s\n' "$CLARA_BENCHMARK_NAME" > "$HOME/.clara_etapa3.ultima"
+  echo "Al terminar usa bash ~/CLARA/scripts/gcp/run_etapa3_l4.sh --resultado"
+fi
 echo 'Consulta benchmark.json en la carpeta de salida indicada arriba.'

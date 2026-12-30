@@ -5424,6 +5424,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             for tid, ss in filtered.items()
         ]
 
+    if identifier is not None:
+        # Match-local labels only, after all splits and physical merges.
+        from player_registry import rebuild
+        registry = rebuild(metrics)
+        confirmed = sum(p["status"] == "confirmed" for p in registry["players"])
+        print(f"[ID] {confirmed} identidades confirmadas · "
+              f"{len(registry['unresolved_track_ids'])} trayectorias sin ID")
+
     # ─── Topdowns ───
     # El topdown es un mapa del PISO: sólo tiene sentido con calibración y con
     # balones cerca del piso, donde su proyección a cancha es fiable. Los
