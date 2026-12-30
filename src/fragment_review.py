@@ -99,15 +99,33 @@ def _pieces(ss, ident, fps, stride, width):
     return spans
 
 
-def partition(tracks, identities, meta, origins, fps, stride, width, net, confirmed):
+def partition(tracks, identities, meta, origins, fps, stride, width, net, confirmed,
+              *, switches=None, switches_only=False):
     """Split before identity stitch. All measured samples survive exactly once."""
     new, ids, metadata, source = {}, {}, {}, {}
     next_id = max([0, *tracks, *origins, *origins.values()]) + 1
     for tid in sorted(tracks):
         ident = identities.get(tid) or {}
         ss = sorted(tracks[tid], key=lambda s: s["frame"])
-        pieces = _pieces(ss, ident, fps, stride, width)
-        primary = max(range(len(pieces)), key=lambda k: (pieces[k][1] is None, len(pieces[k][0])))
+        event = (switches or {}).get(tid)
+        if event:
+            cut = event["cut"]
+            if cut is None:
+                pieces = [(ss, "mixed")]
+            else:
+                pieces = [([s for s in ss if s["frame"] < cut], "switch"),
+                          ([s for s in ss if s["frame"] >= cut], "switch")]
+                if not all(part for part, _ in pieces):
+                    raise ValueError("Corte fuera de las muestras observadas")
+        elif switches_only:
+            new[tid], metadata[tid], source[tid] = ss, meta[tid], tid
+            if tid in identities:
+                ids[tid] = identities[tid]
+            continue
+        else:
+            pieces = _pieces(ss, ident, fps, stride, width)
+        primary = 0 if event else max(range(len(pieces)), key=lambda k: (
+            pieces[k][1] is None, len(pieces[k][0])))
         for k, (part, reason) in enumerate(pieces):
             id_ = tid if k == primary else next_id
             if k != primary:
@@ -152,6 +170,17 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
                                    ident.get("mixed_identities") or reason in ("mixed", "switch"))),
                                needs_review=True, auto_merge_eligible=False,
                                review_reason=reason or "weak", review_status="pending")
+            if event:
+                # A localization does not validate either dorsal. Never reuse
+                # the parent's confidence, appearance, or global proposal.
+                info.update(team=None, team_sep=0.)
+                if net is None and not info.get("side"):
+                    info.update(identity_scope=None, scope_stable=False)
+                current.update(continuity_pending=True, confidence=0., weight=0., votes=0,
+                               confirmed_frames=0, second_choice=None, distinct_numbers=values,
+                               identity_scope=info.get("identity_scope"),
+                               scope_stable=bool(info.get("scope_stable")),
+                               proposed_number=values[0] if len(values) == 1 else None)
             new[id_], ids[id_], metadata[id_], source[id_] = part, current, info, tid
     return new, ids, metadata, source
 

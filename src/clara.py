@@ -4686,6 +4686,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     }
     source_tids_by_tid = {tid: [tid] for tid in filtered}
     identity_merge_aliases = {}
+    switch_events = {}
+    switch_seconds = 0.
     identities = {}
     ocr_stitch_candidates = []
     if identifier is not None:
@@ -4740,16 +4742,31 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         finally:
             identifier.close()
 
-        if human_review:
+        # Resolve conflicting jersey histories outside the inference loop.
+        # Keep all measured observations. Never infer the incoming number.
+        import identity_switch
+        _switch_start = time.perf_counter()
+        switch_events = identity_switch.detect(filtered, identities, fps, stride, video_path)
+        if human_review or switch_events:
             import fragment_review
             from jersey_id import confirmed_dorsal
             _original_ocr = identities
             filtered, identities, _tracks_meta, _review_sources = fragment_review.partition(
                 filtered, identities, _tracks_meta, origins, fps, stride,
-                court_w if calibrated else None, _stitch_net_y, confirmed_dorsal)
+                court_w if calibrated else None, _stitch_net_y, confirmed_dorsal,
+                switches=switch_events, switches_only=not human_review)
+            for parent, event in switch_events.items():
+                event["segments"] = [i for i, original in _review_sources.items() if parent == original]
             physical_filtered = dict(filtered)
-            teams = {i: teams[t] for i, t in _review_sources.items() if t in teams}
-            track_emb = {i: track_emb[t] for i, t in _review_sources.items() if t in track_emb}
+            teams = {i: teams[t] for i, t in _review_sources.items()
+                     if t in teams and t not in switch_events}
+            track_emb = {i: track_emb[t] for i, t in _review_sources.items()
+                         if t in track_emb and t not in switch_events}
+        switch_seconds = time.perf_counter() - _switch_start
+        if switch_events:
+            split_count = sum(e["cut"] is not None for e in switch_events.values())
+            print(f"[ID] {split_count} cortes y {len(switch_events)-split_count} intervalos "
+                  f"pendientes en {switch_seconds:.3f} s")
 
         # Post-OCR identity merging (determinista, sin inventar movimiento).
         if identities and filtered:
@@ -5192,6 +5209,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "tracking_continuity": {
             "enabled": crossings is not None,
             "fragments_before_stitch": fragments_before_stitch,
+            "identity_switches": switch_events,
+            "identity_switch_s": round(switch_seconds, 4),
             "ambiguous_samples_excluded": disputed,
             "raw_partitions": partitions,
             "low_conf_dive_boxes": dive_boxes,

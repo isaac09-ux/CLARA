@@ -66,6 +66,7 @@ import cv2
 import numpy as np
 
 from spot_checkpoint import CheckpointError
+from ocr_quota import QuotaGate, throttled
 
 # Default Vertex AI configuration (Paid Tier ONLY — never Free Tier).
 DEFAULT_ID_MODEL = "gemini-helium"
@@ -2008,6 +2009,7 @@ class JerseyIdentifier:
         self.last_stitch_candidates: list[dict[str, Any]] = []
         self.last_resolve_stats: dict[str, Any] = {}
         self._stats_lock = threading.Lock()
+        self._quota = QuotaGate()
 
     def _ensure_harvest_dir(self) -> Path:
         if self._harvest_dir is None:
@@ -2315,8 +2317,8 @@ class JerseyIdentifier:
             if response is not None:
                 self._bump_resolve_stat("checkpoint_hits")
                 return _normalize_helium_payload(response, crops)
-        self._bump_resolve_stat("requests")
-        response = self._call_helium(crops, stage, budget)
+        response = self._quota.call(
+            lambda: self._call_helium(crops, stage, budget), stage, self._bump_resolve_stat)
         parsed = _normalize_helium_payload(response, crops)
         if journal is not None:
             journal.save_response(key, response)
@@ -2371,9 +2373,10 @@ class JerseyIdentifier:
                 raise
             except Exception as exc:
                 self._bump_resolve_stat("failures")
-                msg = str(exc)
-                if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "RATE" in msg.upper():
+                if throttled(exc):
                     self._bump_resolve_stat("throttling")
+                    # A quota failure is not evidence that more PNGs are needed.
+                    return self._unresolved_track_result(f"Error en Pass 1: {exc}")
                 parsed = {
                     "number": None,
                     "second_choice": None,
@@ -2441,9 +2444,9 @@ class JerseyIdentifier:
                         raise
                     except Exception as exc:
                         self._bump_resolve_stat("failures")
-                        msg = str(exc)
-                        if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "RATE" in msg.upper():
+                        if throttled(exc):
                             self._bump_resolve_stat("throttling")
+                            parsed.update(needs_review=True, auto_merge_eligible=False)
                         parsed["reason"] = (
                             (parsed.get("reason") or "") + f" | Error en Pass 2: {exc}"
                         ).strip(" |")
@@ -2553,6 +2556,15 @@ class JerseyIdentifier:
             "escalations": 0,
             "failures": 0,
             "throttling": 0,
+            "rate_limit_events": 0,
+            "retry_requests": 0,
+            "retry_recoveries": 0,
+            "cooldown_skips": 0,
+            "cooldown_worker_ms": 0,
+            "pass1_worker_ms": 0,
+            "pass2_worker_ms": 0,
+            "pass1_requests": 0,
+            "pass2_requests": 0,
             "prep_failures": 0,
             "latency_ms": 0.0,
         }
