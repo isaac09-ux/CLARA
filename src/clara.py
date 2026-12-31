@@ -183,8 +183,16 @@ def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None)
             "(auto-cal / MIRA) o corrige el cal.json.")
     if m.get("reprojection_error_px") is not None:
         extra = f", interior={m['interior']}" if "interior" in m else ""
+        if m.get("marked_max_residual_px") is not None:
+            extra += f", marcas_max={m['marked_max_residual_px']}px"
         print(f"[cal] gate geométrico OK — reproyección "
               f"{m['reprojection_error_px']}px{extra}")
+    if m.get("marked_residual_warn"):
+        print(
+            f"⚠ [cal] residual elevado en marca '{m.get('marked_worst_point')}' "
+            f"({m.get('marked_max_residual_px')}px, RMS={m.get('marked_rms_px')}px) "
+            "— corre `python src/cal_diagnose.py` para revisar ese clic."
+        )
     if m.get("interior_warn"):
         if cal.get("half_court", False):
             print("⚠ [cal] alineación de líneas interiores BAJA en MEDIA cancha — "
@@ -199,11 +207,17 @@ def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None)
 def refit_homography_from_marks(cal):
     """Re-estima la homografía EN PYTHON (cv2, error geométrico) desde los
     clics reales del usuario, si la cal los trae con su coordenada de cancha
-    (marked_points[].court_px — MIRA >= 2026-07-12). Se adopta SOLO si baja
-    el RMS de reproyección; si no mejora o faltan datos, la cal queda igual.
-    Con 4 puntos el ajuste es exacto en ambos lados (no cambia nada); la
-    ganancia real es con 5+ puntos, donde el DLT algebraico de JS reparte el
-    error distinto que el refinamiento LM de cv2."""
+    (marked_points[].court_px — MIRA >= 2026-07-12).
+
+    Evalúa tanto el ajuste en espacio topdown (`findHomography(src, dst, 0)`)
+    como el ajuste MLE en espacio imagen (`inv(findHomography(dst, src, 0))`,
+    que pondera por igual el ruido isotrópico de clic en píxeles en lugar de
+    sobre-ponderar las marcas lejanas). Valida preservación de orientación
+    (`det(J) > 0`), adopta el mejor candidato que reduce el error, y sincroniza
+    las esquinas extrapoladas de `pixel_corners` (las NO marcadas a mano) con
+    la nueva H para que `ball_valid_region`, el gate y `diagnostic.png` queden
+    consistentes.
+    """
     marks = cal.get("marked_points") or []
     pares = [(m["pixel"], m["court_px"]) for m in marks
              if isinstance(m, dict) and m.get("pixel") and m.get("court_px")]
@@ -211,56 +225,215 @@ def refit_homography_from_marks(cal):
         return cal
     src = np.array([p for p, _ in pares], dtype=np.float64)
     dst = np.array([c for _, c in pares], dtype=np.float64)
+    cs = cal.get("court_size_m")
+    ppm = cal.get("pixels_per_meter")
 
-    def _rms(H):
+    def _dst_rms(H_mat):
         proy = cv2.perspectiveTransform(
-            src.reshape(-1, 1, 2), np.asarray(H, dtype=np.float64)
+            src.reshape(-1, 1, 2), np.asarray(H_mat, dtype=np.float64)
         ).reshape(-1, 2)
         return float(np.sqrt(((proy - dst) ** 2).sum(axis=1).mean()))
 
+    def _img_rms(H_mat):
+        Hinv = np.linalg.inv(np.asarray(H_mat, dtype=np.float64))
+        proy = cv2.perspectiveTransform(
+            dst.reshape(-1, 1, 2), Hinv
+        ).reshape(-1, 2)
+        return float(np.sqrt(((proy - src) ** 2).sum(axis=1).mean()))
+
+    def _orientation_ok(H_mat):
+        if cs and len(cs) == 2 and ppm and float(ppm) > 0:
+            ok, _, _ = court_constants.check_court_orientation_and_horizon(H_mat, cs, ppm)
+            return ok
+        return True
+
     try:
-        rms_orig = _rms(cal["homography_matrix"])
-        H_py, _ = cv2.findHomography(src, dst, 0)   # LSQ + refinamiento LM
-        if H_py is None:
-            return cal
-        rms_py = _rms(H_py)
-    except (cv2.error, ValueError, KeyError):
+        H_orig = np.asarray(cal["homography_matrix"], dtype=np.float64)
+        rms_orig = _dst_rms(H_orig)
+        img_rms_orig = _img_rms(H_orig)
+    except (cv2.error, ValueError, KeyError, np.linalg.LinAlgError):
         return cal
-    if rms_py < rms_orig:
-        cal["homography_matrix_original"] = cal["homography_matrix"]
-        cal["homography_matrix"] = H_py.tolist()
-        cal["refit"] = {"por": "cv2.findHomography+LM", "n_puntos": len(pares),
-                        "rms_antes": round(rms_orig, 2),
-                        "rms_despues": round(rms_py, 2)}
-        print(f"[cal] H re-ajustada en PYTHON (cv2/LM, {len(pares)} puntos): "
-              f"RMS {rms_orig:.2f} → {rms_py:.2f} px de cancha")
+
+    candidates = []
+    # Candidato 1: LM directo en espacio topdown (histórico).
+    try:
+        H_dst, _ = cv2.findHomography(src, dst, 0)
+        if H_dst is not None and np.all(np.isfinite(H_dst)) and _orientation_ok(H_dst):
+            candidates.append(("cv2.findHomography+LM(dst)", H_dst,
+                               _img_rms(H_dst), _dst_rms(H_dst)))
+    except (cv2.error, ValueError, np.linalg.LinAlgError):
+        pass
+
+    # Candidato 2: LM en espacio imagen (MLE para ruido de clic en px).
+    try:
+        H_c2i, _ = cv2.findHomography(dst, src, 0)
+        if H_c2i is not None and np.all(np.isfinite(H_c2i)):
+            H_img = np.linalg.inv(H_c2i)
+            if abs(H_img[2, 2]) > 1e-12:
+                H_img = H_img / H_img[2, 2]
+            if np.all(np.isfinite(H_img)) and _orientation_ok(H_img):
+                candidates.append(("cv2.findHomography+LM(img)", H_img,
+                                   _img_rms(H_img), _dst_rms(H_img)))
+    except (cv2.error, ValueError, np.linalg.LinAlgError):
+        pass
+
+    if not candidates:
+        return cal
+
+    # Preferir el candidato con menor RMS en espacio imagen que no empeore el
+    # RMS en cancha respecto a H_orig (mantiene mejora estricta en ambos planos).
+    better_both = [
+        c for c in candidates
+        if c[3] < rms_orig and c[2] <= img_rms_orig + 1e-6
+    ]
+    pool_cands = better_both or [c for c in candidates if c[3] < rms_orig]
+    if not pool_cands:
+        return cal
+    method_name, H_best, img_rms_best, dst_rms_best = min(
+        pool_cands, key=lambda c: (c[2], c[3])
+    )
+
+    cal["homography_matrix_original"] = cal["homography_matrix"]
+    cal["homography_matrix"] = H_best.tolist()
+
+    # Sincronizar esquinas EXTRAPOLADAS en pixel_corners con la nueva H_best:
+    # las esquinas marcadas manualmente se conservan intactas; las no marcadas
+    # se re-proyectan con H_best⁻¹ para no dejar pixel_corners congelados del JS.
+    updated_corners = []
+    pc = cal.get("pixel_corners")
+    if (isinstance(pc, list) and len(pc) == 4
+            and isinstance(cs, (list, tuple)) and len(cs) == 2
+            and ppm and float(ppm) > 0):
+        try:
+            Hinv_best = np.linalg.inv(H_best)
+            canon_px = court_constants.canonical_corners(float(cs[1])) * float(ppm)
+            marked_cpx = [np.asarray(c, dtype=np.float64) for _, c in pares]
+            new_pc = [list(c) for c in pc]
+            for idx_c in range(4):
+                c_pt = canon_px[idx_c]
+                was_marked = any(
+                    float(np.hypot(c_pt[0] - mc[0], c_pt[1] - mc[1])) <= 1.5
+                    for mc in marked_cpx
+                )
+                if not was_marked:
+                    w_i = float(
+                        Hinv_best[2, 0] * c_pt[0]
+                        + Hinv_best[2, 1] * c_pt[1]
+                        + Hinv_best[2, 2]
+                    )
+                    if np.isfinite(w_i) and abs(w_i) > 1e-12:
+                        px_n = float(
+                            Hinv_best[0, 0] * c_pt[0]
+                            + Hinv_best[0, 1] * c_pt[1]
+                            + Hinv_best[0, 2]
+                        ) / w_i
+                        py_n = float(
+                            Hinv_best[1, 0] * c_pt[0]
+                            + Hinv_best[1, 1] * c_pt[1]
+                            + Hinv_best[1, 2]
+                        ) / w_i
+                        if np.isfinite(px_n) and np.isfinite(py_n):
+                            new_pc[idx_c] = [int(round(px_n)), int(round(py_n))]
+                            updated_corners.append(idx_c)
+            if updated_corners:
+                cal["pixel_corners_original"] = pc
+                cal["pixel_corners"] = new_pc
+        except np.linalg.LinAlgError:
+            pass
+
+    cal["refit"] = {
+        "por": method_name,
+        "n_puntos": len(pares),
+        "rms_antes": round(rms_orig, 2),
+        "rms_despues": round(dst_rms_best, 2),
+        "img_rms_antes": round(img_rms_orig, 2),
+        "img_rms_despues": round(img_rms_best, 2),
+        "esquinas_extrapoladas_actualizadas": updated_corners,
+    }
+    print(f"[cal] H re-ajustada en PYTHON ({method_name}, {len(pares)} puntos): "
+          f"RMS cancha {rms_orig:.2f} → {dst_rms_best:.2f} px · "
+          f"imagen {img_rms_orig:.2f} → {img_rms_best:.2f} px")
     return cal
 
 
-def project(H, x, y):
+def project(H, x, y, *, w_sign=None):
     """Proyecta un solo punto usando la homografía H (numpy 3x3).
-    Optimizado con aritmética directa para evitar el overhead de cv2 y la
-    re-conversión de H a np.array en cada llamada."""
+    Valida denominador proyectivo (singularidad, NaN/Inf y signo opuesto al
+    plano de cancha ⇒ punto sobre el horizonte / detrás de la cámara).
+    Devuelve (None, None) si el punto no es proyectable — nunca (0.0, 0.0)."""
     w = H[2, 0] * x + H[2, 1] * y + H[2, 2]
-    # `w != w` cacha NaN (homografía degenerada/NaN) SIN el overhead de np.isfinite
-    # en este hot-path. Sin esto, una H con NaN propaga court_x/court_y=NaN en
-    # silencio aguas abajo (is_in_court devuelve False para NaN, pero otros usos
-    # del coord no lo detectan). abs(w)<1e-9 ya cubría el denominador proyectivo ~0.
-    if w != w or abs(w) < 1e-9:
-        return (0.0, 0.0)
-    return (
-        (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / w,
-        (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / w
-    )
+    if w != w or abs(w) < 1e-9 or not np.isfinite(w):
+        return (None, None)
+    if w_sign is not None and (w * w_sign) <= 0.0:
+        return (None, None)
+    u = (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / w
+    v = (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / w
+    if not (np.isfinite(u) and np.isfinite(v)):
+        return (None, None)
+    return (float(u), float(v))
 
 
-def project_batch(H, pts):
-    """Proyecta múltiples puntos (N, 2) usando la homografía H.
-    Vectorizado en OpenCV para máximo rendimiento en lotes."""
+def project_batch(H, pts, *, w_sign=None):
+    """Proyecta múltiples puntos (N, 2) usando la homografía H en float64.
+    Puntos sobre el horizonte (w * w_sign <= 0) o singulares (|w| < 1e-9)
+    devuelven (NaN, NaN) en lugar de explotar o envolver detrás de cámara."""
     if len(pts) == 0:
-        return np.empty((0, 2))
-    pts_arr = np.asarray(pts, dtype=np.float32).reshape(-1, 1, 2)
-    return cv2.perspectiveTransform(pts_arr, H).reshape(-1, 2)
+        return np.empty((0, 2), dtype=np.float64)
+    arr = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    Hm = np.asarray(H, dtype=np.float64)
+    x = arr[:, 0]
+    y = arr[:, 1]
+    w = Hm[2, 0] * x + Hm[2, 1] * y + Hm[2, 2]
+    bad = (~np.isfinite(w)) | (np.abs(w) < 1e-9)
+    if w_sign is not None:
+        bad |= (w * float(w_sign)) <= 0.0
+    safe_w = np.where(bad, 1.0, w)
+    u = (Hm[0, 0] * x + Hm[0, 1] * y + Hm[0, 2]) / safe_w
+    v = (Hm[1, 0] * x + Hm[1, 1] * y + Hm[1, 2]) / safe_w
+    out = np.column_stack((u, v))
+    out[bad] = np.nan
+    return out
+
+
+def _player_ground_point(box, kp_xy=None, kp_conf=None, idx=0,
+                         min_ankle_conf=0.45):
+    """Estima el punto de contacto con el piso (px) de una jugadora.
+
+    Cuando la pose COCO-17 trae tobillos confiables (15/16) en el tercio
+    inferior de una postura de pie, usa el centro horizontal de los tobillos
+    (inmune a brazos extendidos lateralmente) combinado con el borde inferior
+    de la pisada (`y2`). Si los tobillos faltan, están ocluidos o la caja es
+    una plancha horizontal (`w > 1.15 * h`), cae limpiamente a `((x1+x2)/2, y2)`.
+    """
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    bw = max(0.0, x2 - x1)
+    bh = max(0.0, y2 - y1)
+    default_pt = ((x1 + x2) * 0.5, y2)
+    if (kp_xy is None or kp_conf is None or bh <= 1.0 or bw <= 1.0
+            or bw > 1.15 * bh or idx < 0
+            or idx >= min(len(kp_xy), len(kp_conf))):
+        return default_pt
+    pts = kp_xy[idx]
+    confs = kp_conf[idx]
+    if min(len(pts), len(confs)) <= 16:
+        return default_pt
+    y_floor_band = y1 + 0.65 * bh
+    x_pad = 0.10 * bw
+    ankles = []
+    for k in (15, 16):
+        c = float(confs[k])
+        ax, ay = float(pts[k][0]), float(pts[k][1])
+        if (c >= min_ankle_conf
+                and np.isfinite(ax) and np.isfinite(ay)
+                and (x1 - x_pad) <= ax <= (x2 + x_pad)
+                and y_floor_band <= ay <= (y2 + 0.05 * bh)):
+            ankles.append((ax, ay))
+    if not ankles:
+        return default_pt
+    foot_x = float(sum(a[0] for a in ankles) / len(ankles))
+    # Conserva y2 (suela) si está cerca del tobillo más bajo; si los tobillos
+    # están bien resueltos, mantiene anclaje vertical exacto sin inventar altura.
+    return (foot_x, y2)
 
 
 class HomographyHistory:
@@ -471,28 +644,39 @@ class InferenceWorker:
 
 class InferencePool:
     def __init__(self, max_detections=64):
-        """Pre-asignación de matrices para evitar picos de Garbage Collector."""
-        self.pts_buffer = np.zeros((max_detections, 1, 2), dtype=np.float32)
-        self.out_buffer = np.zeros((max_detections, 1, 2), dtype=np.float32)
+        """Pre-asignación de buffers float64 para proyección sin asignación por cuadro."""
+        self.pts_buffer = np.zeros((max_detections, 2), dtype=np.float64)
+        self.out_buffer = np.zeros((max_detections, 2), dtype=np.float64)
 
-    def project_fast(self, H, pts):
-        """Versión zero-copy de project_batch."""
+    def project_fast(self, H, pts, *, w_sign=None):
+        """Versión zero-copy y horizon-safe de project_batch en float64."""
         n = len(pts)
         if n == 0:
-            return np.empty((0, 2), dtype=np.float32)
+            return np.empty((0, 2), dtype=np.float64)
         if n > len(self.pts_buffer):
-            return project_batch(H, pts)
-        
-        self.pts_buffer[:n, 0, :] = pts
-        cv2.perspectiveTransform(self.pts_buffer[:n], H.astype(np.float32), 
-                                 dst=self.out_buffer[:n])
-        return self.out_buffer[:n].reshape(-1, 2)
+            return project_batch(H, pts, w_sign=w_sign)
+
+        self.pts_buffer[:n, :] = pts
+        x = self.pts_buffer[:n, 0]
+        y = self.pts_buffer[:n, 1]
+        w = H[2, 0] * x + H[2, 1] * y + H[2, 2]
+        bad = (~np.isfinite(w)) | (np.abs(w) < 1e-9)
+        if w_sign is not None:
+            bad |= (w * float(w_sign)) <= 0.0
+        safe_w = np.where(bad, 1.0, w)
+        self.out_buffer[:n, 0] = (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / safe_w
+        self.out_buffer[:n, 1] = (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / safe_w
+        if np.any(bad):
+            self.out_buffer[:n][bad] = np.nan
+        return self.out_buffer[:n]
 
 
 def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
                        net_y=0.0):
-    if (x_m < -margin or x_m > court_w + margin or
-        y_m < -margin or y_m > court_h + margin):
+    if (x_m is None or y_m is None
+            or x_m != x_m or y_m != y_m
+            or x_m < -margin or x_m > court_w + margin
+            or y_m < -margin or y_m > court_h + margin):
         return None
     x_m = max(0, min(court_w, x_m))
     y_m = max(0, min(court_h, y_m))
@@ -512,13 +696,28 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
                 ("L", False): 5, ("M", False): 6, ("R", False): 1}
         return f"A{zmap[(col, front)]}"
 
-    if y_m <= court_h / 2:
-        side, local_y = "A", y_m
+    # Cancha completa: respeta net_y explícito si cae estrictamente dentro de
+    # (0, court_h); si es 0/None (calibraciones viejas) cae al centro court_h/2.
+    split_y = (
+        float(net_y)
+        if (net_y is not None and net_y == net_y and 0.0 < float(net_y) < float(court_h))
+        else float(court_h) / 2.0
+    )
+    attack_dist = float(court_h) / 6.0  # 3 m desde la red en cancha de 18 m
+    if y_m <= split_y:
+        side = "A"
+        front = (
+            y_m > court_h / 3
+            if abs(split_y - court_h / 2.0) < 1e-9
+            else (split_y - y_m) < attack_dist
+        )
     else:
-        side, local_y = "B", court_h - y_m
-    # local_y mide desde el fondo (0) hasta la red (court_h/2). La línea de
-    # ataque FIVB está a 3 m de la red = 6 m del fondo = court_h/3 (cancha 18 m).
-    front = local_y > court_h / 3
+        side = "B"
+        front = (
+            (court_h - y_m) > court_h / 3
+            if abs(split_y - court_h / 2.0) < 1e-9
+            else (y_m - split_y) < attack_dist
+        )
     col = "L" if x_m < court_w / 3 else ("M" if x_m < 2 * court_w / 3 else "R")
     if side == "A":
         zmap = {("L", True): 4, ("M", True): 3, ("R", True): 2,
@@ -530,50 +729,39 @@ def zone_for_court_pos(x_m, y_m, court_w, court_h, half_court=False, margin=0.0,
 
 
 def is_in_court(cx, cy, cw, ch, margin=0.5):
-    return (cx is not None and cy is not None and
-            -margin <= cx <= cw + margin and -margin <= cy <= ch + margin)
+    return (cx is not None and cy is not None
+            and cx == cx and cy == cy
+            and -margin <= cx <= cw + margin and -margin <= cy <= ch + margin)
 
 
 def court_roi_polygon(H, court_w, court_h, ppm, margin_m=2.0):
     """Polígono de la zona de juego en PÍXELES DE IMAGEN (no en cancha).
 
-    is_in_court() filtra en coords proyectadas, pero el público detrás de la
-    línea de fondo y el equipo del lado lejano (en media cancha) se PROYECTAN
-    dentro del rango numérico de la cancha — la homografía extiende el plano
-    del piso, así que gente parada en ese plano cae en coords [0..court].
-    Por eso is_in_court() no los descarta.
-
-    Este polígono trabaja en el espacio donde esa gente SÍ está separada: la
-    imagen. Tomamos las 4 esquinas de la cancha (expandidas margin_m metros
-    para no recortar jugadoras que persiguen balones fuera de línea o sacan
-    desde atrás del fondo), las llevamos de metros → topdown(px) → imagen con
-    H^-1. El margen se expande EN METROS (uniforme en cancha) y luego se
-    proyecta, así respeta la perspectiva: cerca de cámara el margen se ve
-    grande, lejos se ve chico — que es justo lo que se quiere.
-
-    Devuelve un np.array (4,2) int32 listo para cv2.pointPolygonTest /
-    cv2.polylines, o None si H no es invertible.
-
-    Nota media cancha: un margen grande sobre la red (borde court_h) puede
-    readmitir al equipo del lado lejano. Verifica el polígono en
-    diagnostic.png y baja --roi-margin si se cuela gente del fondo.
+    Recorta el rectángulo expandido contra el semiplano frente a la cámara
+    (`w_inv * sign(w_center) >= eps`) antes de proyectar con H⁻¹, evitando que
+    en cámaras bajas/oblicuas una esquina expandida detrás de la cámara produzca
+    un polígono retorcido ('moño') que rompa cv2.pointPolygonTest.
     """
     try:
         Hinv = np.linalg.inv(np.array(H, dtype=np.float64))
     except np.linalg.LinAlgError:
         return None
-    m = margin_m
-    # esquinas de cancha expandidas, en metros
-    corners_m = np.array([
+    m = float(margin_m)
+    # esquinas de cancha expandidas, en topdown(px)
+    corners_px = np.array([
         [-m,            -m],
         [court_w + m,   -m],
         [court_w + m,    court_h + m],
         [-m,             court_h + m],
-    ], dtype=np.float64)
-    # metros -> topdown(px) -> imagen(px)
-    topdown = (corners_m * ppm).reshape(-1, 1, 2).astype(np.float32)
-    img_pts = cv2.perspectiveTransform(topdown, Hinv.astype(np.float32))
-    return img_pts.reshape(-1, 2).astype(np.int32)
+    ], dtype=np.float64) * float(ppm)
+    center_px = np.array([0.5 * court_w * float(ppm), 0.5 * court_h * float(ppm)],
+                         dtype=np.float64)
+    img_pts = court_constants.clip_court_polygon_to_front_of_camera(
+        Hinv, corners_px, center_px
+    )
+    if img_pts is None or len(img_pts) < 3:
+        return None
+    return np.round(img_pts).astype(np.int32)
 
 
 def point_in_polygon(px, py, polygon):
@@ -1230,6 +1418,7 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
                                   verbose, use_cache=use_cache,
                                   cache_path=cache_path, device=device,
                                   pred_step=pred_step)
+    _vb_w_sign = court_constants.court_w_sign(H, (court_w, court_h), ppm)
     out = []
     n_malformed = 0
     for d in raw:
@@ -1253,15 +1442,15 @@ def detect_balls_vballnet(video_path, model_path, H, ppm,
             if rejected_counts is not None:
                 rejected_counts[f"ball_{status}"] += 1
             continue
-        cx_m, cy_m = project(H, d["x"], d["y"])
+        cx_m, cy_m = project(H, d["x"], d["y"], w_sign=_vb_w_sign)
         out.append({
             "frame": d["frame"],
             # Posición en PÍXELES — la verdad principal del balón (la
             # proyección a cancha sólo es fiable cerca del piso).
             "img_x": float(d["x"]),
             "img_y": float(d["y"]),
-            "court_x": float(cx_m) / ppm,
-            "court_y": float(cy_m) / ppm,
+            "court_x": float(cx_m) / ppm if cx_m is not None else None,
+            "court_y": float(cy_m) / ppm if cy_m is not None else None,
             "conf": d["confidence"],
             # area/peak del heatmap (señal de deformación; None en cache viejo).
             "area": d.get("area"),
@@ -1817,7 +2006,7 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
                     min_points=3, court_h=18.0, half_court=False,
                     frame_w=None, min_speed_frac_per_s=0.09,
                     min_window_span_frac=0.055, active_window_s=0.6,
-                    pause_intervals=None):
+                    pause_intervals=None, net_y=None):
     """Agrupa las detecciones de balon en rallies (periodos de juego continuo).
 
     Idea: entre rallies el balon esta quieto/sostenido o rebotando lento. Cuando
@@ -1885,8 +2074,9 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
             sx, sy = first_ok["court_x"], first_ok["court_y"]
             # El saque nace detras de una linea de fondo. En cancha completa la
             # y de inicio dice quien saco; en media cancha solo vemos un lado.
-            side = ("A" if half_court else
-                    "A" if sy <= court_h / 2 else "B")
+            split_net = _effective_net_y(court_h, net_y, half_court)
+            side = ("A" if (half_court or split_net is None) else
+                    "A" if sy <= split_net else "B")
             serve_pos = [round(sx, 2), round(sy, 2)]
         else:
             side, serve_pos = None, None
@@ -3114,7 +3304,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # ya salió de scope) para que el tracking arranque con la GPU limpia — clave
         # en GPUs de 8 GB, donde calibración + tracking no deben sumar.
         device_utils.free_torch_memory()
-        H = np.array(cal["homography_matrix"])
+        H = np.array(cal["homography_matrix"], dtype=np.float64)
         # Calibración ADAPTABLE (--track-court): la cancha es un plano; si la cámara
         # se mueve, seguimos puntos del piso por flujo óptico y actualizamos H frame
         # a frame (court_tracker.CourtTracker). Así la cal SIGUE a la cámara sin
@@ -3123,6 +3313,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _court_tracker = None
         court_w, court_h = cal["court_size_m"]
         ppm = cal["pixels_per_meter"]
+        H_w_sign = court_constants.court_w_sign(H, (court_w, court_h), ppm)
         half_court = cal.get("half_court", False)
         court_horizon_y = cal.get("court_horizon_y", None)
         # Borde donde está la red (metros). En media cancha define qué extremo es
@@ -3147,6 +3338,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _court_tracker = None
         court_w, court_h = None, None
         ppm = None
+        H_w_sign = None
         half_court = False
         court_horizon_y = None
         net_y = None
@@ -3890,6 +4082,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _vball_flushed_holder.append((list(_flushed or ()), time.perf_counter() - _t0))
 
     homography_history = HomographyHistory(H_base) if (calibrated and track_court) else None
+    _w_sign_cache = {}
+
+    def _w_sign_for_H(H_mat):
+        if H_mat is H_base or H_mat is H:
+            return court_constants.court_w_sign(H_mat, (court_w, court_h), ppm) if track_court else H_w_sign
+        key = id(H_mat)
+        if key not in _w_sign_cache:
+            _w_sign_cache[key] = court_constants.court_w_sign(H_mat, (court_w, court_h), ppm)
+        return _w_sign_cache[key]
 
     def _append_vball_detection(det, *, record_raw=True):
         if record_raw:
@@ -3901,8 +4102,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 homography_history.get(det["frame"])
                 if homography_history is not None else H
             )
-            cx_m, cy_m = project(_h_det, det["x"], det["y"])
-            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+            cx_m, cy_m = project(_h_det, det["x"], det["y"], w_sign=_w_sign_for_H(_h_det))
+            if cx_m is not None and cy_m is not None:
+                bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+            else:
+                bx_m, by_m = None, None
         else:
             bx_m, by_m = None, None
         ball_detections.append({
@@ -4047,12 +4251,29 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             # chico). El tracker sigue anclado a keyframes, así que saltarse
             # frames intermedios no acumula deriva extra.
             if track_court:
+                _exclude_boxes = None
+                if r.boxes is not None and len(r.boxes) > 0:
+                    _r_cls = r.boxes.cls.int().cpu().tolist()
+                    _r_xyxy = r.boxes.xyxy.cpu().numpy()
+                    _exclude_boxes = [
+                        _r_xyxy[idx_b] for idx_b, cls_b in enumerate(_r_cls) if cls_b == 0
+                    ]
                 if _court_tracker is None:
                     from court_tracker import CourtTracker
+                    _ct_init_params = inspect.signature(CourtTracker.__init__).parameters
+                    _ct_kw = (
+                        {"exclude_boxes": _exclude_boxes}
+                        if "exclude_boxes" in _ct_init_params else {}
+                    )
                     _court_tracker = CourtTracker(frame_img, H_base, court_w,
-                                                  court_h, ppm)
+                                                  court_h, ppm, **_ct_kw)
                 if frame_idx % 2 == 0:
-                    H = _court_tracker.update(frame_img)
+                    _ct_upd_params = inspect.signature(_court_tracker.update).parameters
+                    if "exclude_boxes" in _ct_upd_params:
+                        H = _court_tracker.update(frame_img, exclude_boxes=_exclude_boxes)
+                    else:
+                        H = _court_tracker.update(frame_img)
+                    H_w_sign = court_constants.court_w_sign(H, (court_w, court_h), ppm)
                 if homography_history is not None:
                     homography_history.record(frame_idx, H)
 
@@ -4128,8 +4349,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         cx = (x1 + x2) / 2.0
                         cy = (y1 + y2) / 2.0
                         if calibrated:
-                            cx_m, cy_m = project(_h_ball, cx, cy)
-                            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                            cx_m, cy_m = project(
+                                _h_ball, cx, cy, w_sign=_w_sign_for_H(_h_ball)
+                            )
+                            if cx_m is not None and cy_m is not None:
+                                bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                            else:
+                                bx_m, by_m = None, None
                         else:
                             bx_m, by_m = None, None
                         _ball_yolo_accepted_candidates += 1
@@ -4159,8 +4385,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     cx = (x1 + x2) / 2.0
                     cy = (y1 + y2) / 2.0
                     if calibrated:
-                        cx_m, cy_m = project(_h_ball_rf, cx, cy)
-                        bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                        cx_m, cy_m = project(
+                            _h_ball_rf, cx, cy, w_sign=_w_sign_for_H(_h_ball_rf)
+                        )
+                        if cx_m is not None and cy_m is not None:
+                            bx_m, by_m = float(cx_m) / ppm, float(cy_m) / ppm
+                        else:
+                            bx_m, by_m = None, None
                     else:
                         bx_m, by_m = None, None
                     ball_detections.append({
@@ -4179,20 +4410,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 ids = (r.boxes.id.int().cpu().tolist()
                        if r.boxes.id is not None else [None] * len(cls))
 
-                # Optimización Fase 3: Proyección fast (Memory Pooling)
-                projected = None
-                if calibrated:
-                    pts_to_project = []
-                    for c, box in zip(cls, xyxy):
-                        x1, y1, x2, y2 = box
-                        cx = (x1 + x2) / 2.0
-                        gy = y2 if c == 0 else (y1 + y2) / 2.0
-                        pts_to_project.append([cx, gy])
-
-                    projected = pool.project_fast(H, pts_to_project)
-
                 # Pose de una pasada (YOLO26x-pose GPU o RF-DETR): desempacado CPU
                 # UNA sola vez por frame e indexado con el índice crudo `i` de `r.boxes`.
+                # Se extrae ANTES de proyectar para poder anclar el punto de pie con
+                # tobillos confiables (inmune a brazos extendidos lateralmente).
                 if pose_mode in ("yolo", "rfdetr") and samples_processed % pose_stride == 0:
                     _t0_pose_cpu = time.perf_counter()
                     yolo_kp_xy, yolo_kp_conf = _extract_frame_yolo_keypoints(r)
@@ -4200,12 +4421,32 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 else:
                     yolo_kp_xy, yolo_kp_conf = (None, None)
 
+                # Optimización Fase 3: Proyección fast horizon-safe (Memory Pooling)
+                projected = None
+                ground_pts = None
+                if calibrated:
+                    ground_pts = []
+                    for i_p, (c, box) in enumerate(zip(cls, xyxy)):
+                        if c == 0:
+                            gx, gy = _player_ground_point(
+                                box, yolo_kp_xy, yolo_kp_conf, i_p
+                            )
+                        else:
+                            x1, y1, x2, y2 = box
+                            gx, gy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                        ground_pts.append([gx, gy])
+
+                    projected = pool.project_fast(H, ground_pts, w_sign=H_w_sign)
+
                 for i, (c, box, conf, tid) in enumerate(zip(cls, xyxy, confs, ids)):
                     x1, y1, x2, y2 = box
                     if calibrated:
                         cx_m, cy_m = projected[i]
-                        court_x = float(cx_m) / ppm
-                        court_y = float(cy_m) / ppm
+                        if np.isfinite(cx_m) and np.isfinite(cy_m):
+                            court_x = float(cx_m) / ppm
+                            court_y = float(cy_m) / ppm
+                        else:
+                            court_x, court_y = None, None
                     else:
                         court_x, court_y = None, None
 
@@ -4235,8 +4476,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         if status != "ok":
                             rejected_counts[status] += 1
                             continue
-                        cx = (x1 + x2) / 2.0
-                        if not point_in_polygon(cx, y2, roi_poly):
+                        if ground_pts is not None:
+                            foot_x, foot_y = ground_pts[i]
+                        else:
+                            foot_x, foot_y = (x1 + x2) / 2.0, y2
+                        if not point_in_polygon(foot_x, foot_y, roi_poly):
                             rejected_counts["fg_outside_roi"] += 1
                             continue
                         sample = {
@@ -4551,9 +4795,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     homography_history.get(d["frame"])
                     if homography_history is not None else H
                 )
-                cx_m, cy_m = project(_h_f, d["img_x"], d["img_y"])
-                d["court_x"] = float(cx_m) / ppm
-                d["court_y"] = float(cy_m) / ppm
+                cx_m, cy_m = project(
+                    _h_f, d["img_x"], d["img_y"], w_sign=_w_sign_for_H(_h_f)
+                )
+                if cx_m is not None and cy_m is not None:
+                    d["court_x"] = float(cx_m) / ppm
+                    d["court_y"] = float(cy_m) / ppm
+                else:
+                    d["court_x"] = None
+                    d["court_y"] = None
             else:
                 d["court_x"] = None
                 d["court_y"] = None
@@ -5023,6 +5273,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         ball_trajectory_dense, recon_summary = reconstruct_trajectory(
             ball_clean, fps, H, ppm, frame_w=W,
             H_for_frame=(homography_history.get if homography_history is not None else None),
+            court_size_m=((court_w, court_h) if calibrated else None),
         )
 
         # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
@@ -5030,7 +5281,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             [p for p in ball_clean if not p.get("is_interpolated")], fps, W)
         rallies, play_summary = segment_rallies(
             ball_clean, fps, court_h=court_h or 18.0, half_court=half_court,
-            frame_w=W, pause_intervals=pause_intervals)
+            frame_w=W, pause_intervals=pause_intervals, net_y=net_y)
         play_counts = _mark_ball_play(ball_clean, rallies, pause_intervals)
         print(f"[Ball play] frames medidos={play_counts} · pausas={len(pause_intervals)}")
         _post_breakdown["ball_post_s"] = time.perf_counter() - _t_ball_post0
@@ -5669,9 +5920,31 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _render_jobs.append(_render_topdowns)
 
     if save_diagnostic:
+        _diag_H = (
+            homography_history.get(_diag_mid_idx)
+            if (homography_history is not None and _diag_mid_idx >= 0)
+            else H
+        )
+        _diag_roi = (
+            court_roi_polygon(_diag_H, court_w, court_h, ppm, roi_margin_m)
+            if (calibrated and use_roi and _diag_H is not None)
+            else roi_poly
+        )
+        _diag_cal = cal
+        if (calibrated and homography_history is not None and _diag_H is not None
+                and H_base is not None and not np.array_equal(_diag_H, H_base)
+                and cal and cal.get("pixel_corners")):
+            try:
+                _M_0_to_mid = np.linalg.inv(np.asarray(_diag_H, np.float64)) @ np.asarray(H_base, np.float64)
+                _pc0 = np.asarray(cal["pixel_corners"], dtype=np.float64).reshape(-1, 1, 2)
+                _pc_mid = cv2.perspectiveTransform(_pc0, _M_0_to_mid).reshape(-1, 2)
+                if np.all(np.isfinite(_pc_mid)):
+                    _diag_cal = {**cal, "pixel_corners": np.round(_pc_mid).astype(int).tolist()}
+            except (np.linalg.LinAlgError, cv2.error, ValueError):
+                pass
         _render_jobs.append(lambda: save_diagnostic_frame(
-            video_path, cal, rejected_counts,
-            out / "diagnostic.png", H, ppm, roi_poly=roi_poly,
+            video_path, _diag_cal, rejected_counts,
+            out / "diagnostic.png", _diag_H, ppm, roi_poly=_diag_roi,
             filtered_tracks=filtered, ball_detections=ball_clean,
             calibrated=calibrated, cached_frame=_diag_mid_frame,
         ))
@@ -7572,6 +7845,15 @@ def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
         if hor is not None:
             cv2.line(frame, (0, int(hor)), (Wf, int(hor)),
                      (60, 156, 220), 1, cv2.LINE_AA)
+        elif calibrated and H is not None:
+            vline = court_constants.vanishing_line_y(H, Wf)
+            if vline is not None and (0.0 <= vline[0] <= Hf or 0.0 <= vline[1] <= Hf):
+                cv2.line(
+                    frame,
+                    (0, int(round(vline[0]))),
+                    (Wf, int(round(vline[1]))),
+                    (60, 156, 220), 1, cv2.LINE_AA,
+                )
 
         # En modo sin calibración: dibujar trayectoria de balón detectada y
         # puntos de pie de los tracks limpios + guía del borde inferior FG (96%).

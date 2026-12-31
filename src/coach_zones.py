@@ -46,11 +46,29 @@ def zones_at(x, y, court_size=(9, 18), half_court=False, net_y=None):
         front = y < h / 3
         middle = y < 2 * h / 3
     else:
-        side = "A" if y <= h / 2 else "B"
+        split_y = float(net_y) if (_finite(net_y) and 0.0 < float(net_y) < float(h)) else h / 2.0
+        side = "A" if y <= split_y else "B"
+        attack_dist = h / 6.0
         if side == "B":
-            x, y = w - x, h - y
-        front = y > h / 3
-        middle = y > h / 6
+            x = w - x
+            if math.isclose(split_y, h / 2.0, abs_tol=1e-9):
+                y_loc = h - y
+                front = y_loc > h / 3
+                middle = y_loc > h / 6
+            else:
+                d_net = y - split_y
+                back_span = max(h - split_y - attack_dist, 1e-9)
+                front = d_net < attack_dist
+                middle = (not front) and (d_net < attack_dist + 0.5 * back_span)
+        else:
+            if math.isclose(split_y, h / 2.0, abs_tol=1e-9):
+                front = y > h / 3
+                middle = y > h / 6
+            else:
+                d_net = split_y - y
+                back_span = max(split_y - attack_dist, 1e-9)
+                front = d_net < attack_dist
+                middle = (not front) and (d_net < attack_dist + 0.5 * back_span)
     col = 0 if x < w / 3 else (1 if x < 2 * w / 3 else 2)
     # At column boundaries, B's existing six-zone convention chooses the
     # column in original image coordinates before mirroring its number.

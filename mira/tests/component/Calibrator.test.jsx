@@ -280,3 +280,44 @@ describe("Calibrator — input ppm robusto", () => {
     expect(Number(ppmInput.value)).toBe(40);
   });
 });
+
+describe("Calibrator — bloqueo de exportación en espejo o marcas colineales", () => {
+  test("bloquea Exportar cal.json cuando las 4 marcas salen espejeadas", async () => {
+    installImageMock({ w: 1000, h: 600 });
+    const { container } = render(<Calibrator />);
+    const input = container.querySelector('input[type="file"]');
+    fireEvent.change(input, {
+      target: { files: [new File(["x"], "frame.png", { type: "image/png" })] },
+    });
+    await waitFor(() =>
+      expect(screen.getByText("1000 × 600")).toBeInTheDocument()
+    );
+
+    // Cambiar a Fondo (profundo) para marcar las 4 esquinas con 1↔2 y 4↔3 intercambiados (espejo).
+    fireEvent.click(screen.getByRole("button", { name: /Fondo \(profundo\)/i }));
+    const canvas = container.querySelector("canvas.court-canvas");
+    canvas.getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 600,
+    });
+    // Orden del catálogo: cercana_izq, cercana_der, lejana_der, lejana_izq.
+    // Clics espejeados: izq en x=800 y der en x=200.
+    const clicks = [
+      [800, 500],
+      [200, 500],
+      [250, 150],
+      [750, 150],
+    ];
+    for (const [x, y] of clicks) {
+      fireEvent.mouseDown(canvas, { clientX: x, clientY: y });
+      fireEvent.mouseUp(window);
+    }
+
+    expect(await screen.findByText(/ESPEJEADA/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Exportar cal\.json/i })
+    ).toBeDisabled();
+  });
+});

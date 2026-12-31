@@ -78,13 +78,22 @@ def _net_geometry(data):
     court_len, court_w = max(a, b), min(a, b)
     if court_w <= 0 or court_len / court_w < 1.5:
         return None
+    raw_net = data.get("net_y")
+    if raw_net is None:
+        raw_net = (data.get("calibration") or {}).get("net_y")
+    try:
+        ny = float(raw_net) if raw_net is not None else None
+    except (TypeError, ValueError):
+        ny = None
+    if ny is not None and 0.0 < ny < court_len:
+        return ny, court_len
     return court_len / 2.0, court_len   # red a la mitad del eje largo (y)
 
 
 def _court_side(court_y, net_y, court_len, margin=2.0):
-    """('near'|'far', y) según el lado de la red, o (None, None) si court_y es
-    implausible (fuera de cancha ± margin) — la proyección del balón aéreo a piso
-    es basura, así que solo confiamos en court_y dentro de límites."""
+    """('far'|'near', y) según el lado de la red (convención canónica CLARA:
+    y=0 línea de fondo lejana, y=court_len línea cercana), o (None, None) si
+    court_y es implausible (fuera de cancha ± margin)."""
     if court_y is None:
         return None, None
     try:
@@ -93,7 +102,7 @@ def _court_side(court_y, net_y, court_len, margin=2.0):
         return None, None
     if not (-margin <= y <= court_len + margin):
         return None, None
-    return ("near" if y < net_y else "far"), y
+    return ("far" if y < net_y else "near"), y
 
 
 def _geo_refine(seq, i, sides, ys, net_y):

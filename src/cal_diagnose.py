@@ -68,7 +68,17 @@ def _court_px(s, t, ppm, court_l):
 def per_point_residuals(cal):
     """Lista de (nombre, residual_px, [px,py]_clicado, [px,py]_predicho) para
     cada marca, ordenada de mayor residual a menor. El residual mide qué tan
-    lejos cae la marca de donde la H la predice (H⁻¹ del punto de cancha)."""
+    lejos cae la marca de donde la H la predice (H⁻¹ del punto de cancha).
+
+    Prefiere `marked_points[].court_px` (MIRA >= 2026-07-12) porque funciona
+    para TODAS las vistas (frontal, esquina, lateral, media-izq/der/far/near)
+    sin depender de tablas fijas. Solo cae a las tablas frontales legadas si
+    el cal.json es viejo y carece de `marked_points[].court_px`.
+    """
+    mp_eval = cc.evaluate_marked_points_residuals(cal)
+    if mp_eval is not None:
+        return mp_eval["per_point"]
+
     H = np.asarray(cal["homography_matrix"], np.float64)
     try:
         Hinv = np.linalg.inv(H)
@@ -105,14 +115,34 @@ def coverage(cal):
     señal que detecta el caso 'malla detrás de la cancha': puntos amontonados en
     el centro → perímetro extrapolado. Devuelve dict o None si no hay marcas.
 
-    Usa marked_points (lo que el usuario clicó); si falta (cal viejo), cae a
-    reference_points — pero entonces NO ve las esquinas clicadas, así que avisa.
-    NO usa pixel_corners: ahí las esquinas no marcadas van extrapoladas y
-    mentirían 'cancha completa' siempre.
+    Si `marked_points[].court_px` está presente, mide directamente el rango
+    normalizado sobre el plano de cancha [0..court_w] × [0..court_l], así que
+    funciona en vistas frontales, esquina, laterales y media cancha rotada.
     """
+    mp = cal.get("marked_points")
+    cs = cal.get("court_size_m")
+    ppm = cal.get("pixels_per_meter")
+    if (mp and isinstance(cs, (list, tuple)) and len(cs) == 2
+            and ppm and float(ppm) > 0):
+        cpx_pts = [
+            m["court_px"] for m in mp
+            if isinstance(m, dict)
+            and isinstance(m.get("court_px"), (list, tuple))
+            and len(m["court_px"]) == 2
+        ]
+        if cpx_pts:
+            cw_px = float(cs[0]) * float(ppm)
+            ch_px = float(cs[1]) * float(ppm)
+            ss = [float(p[0]) / cw_px for p in cpx_pts]
+            # t=0 cercana (y=ch_px) -> t=1 lejana (y=0)
+            ts = [1.0 - (float(p[1]) / ch_px) for p in cpx_pts]
+            return {
+                "t_span": max(ts) - min(ts), "min_t": min(ts), "max_t": max(ts),
+                "s_span": max(ss) - min(ss), "n": len(cpx_pts), "has_mp": True,
+            }
+
     half = bool(cal.get("half_court", False))
     st = _ST_HALF if half else _ST_FULL
-    mp = cal.get("marked_points")
     if mp:
         names = [m["name"] for m in mp if m.get("name") in st]
     else:
@@ -135,14 +165,16 @@ def main():
     a = ap.parse_args()
 
     cal = json.loads(Path(a.cal).read_text(encoding="utf-8"))
+    mp = cal.get("marked_points") or []
     n_ref = len(cal.get("reference_points", []))
-    n_marks = 4 + n_ref
+    n_marks = len(mp) if mp else (4 + n_ref)
     fs = cal.get("frame_shape") or [None, None]
     print(f"cal: {a.cal}")
-    print(f"  marcas: {n_marks}  (4 esquinas + {n_ref} internos)  "
+    print(f"  marcas: {n_marks}  "
           f"·  {'LSQ (findHomography)' if n_marks > 4 else 'exacta (4 pts)'}")
     print(f"  frame_shape: {fs}  ·  ppm={cal.get('pixels_per_meter')}  "
-          f"·  half_court={cal.get('half_court', False)}")
+          f"·  half_court={cal.get('half_court', False)}"
+          + (f"  ·  net_side={cal['net_side']}" if cal.get("net_side") else ""))
 
     # Gate oficial.
     frame = None
@@ -158,6 +190,17 @@ def main():
     print(f"\n  GATE: {'PASA' if ok else 'FALLA — ' + reason}")
     print(f"  reproyección (máx 4 esquinas): {err} px  "
           f"·  umbral: {round(max_reproj, 1) if max_reproj else 'n/a'} px")
+    if "jacobian_det" in metrics:
+        det_j = metrics["jacobian_det"]
+        print(f"  orientación (detJ centro): {det_j}  "
+              f"({'OK propia' if det_j > 0 else '⚠ ESPEJEADA/REFLEJADA'})")
+    if fs and fs[1]:
+        vline = cc.vanishing_line_y(cal["homography_matrix"], fs[1])
+        if vline is not None:
+            print(f"  línea de horizonte (y en x=0..W): {vline[0]:.1f}..{vline[1]:.1f} px")
+    if "marked_max_residual_px" in metrics:
+        print(f"  marcas reales: máx={metrics['marked_max_residual_px']} px "
+              f"({metrics.get('marked_worst_point')}), RMS={metrics.get('marked_rms_px')} px")
     if "interior" in metrics:
         print(f"  alineación líneas: interior={metrics['interior']} "
               f"boundary={metrics.get('boundary')}"

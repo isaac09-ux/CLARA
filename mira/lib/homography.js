@@ -71,12 +71,31 @@ export function computeHomography(src, dst) {
 
 /**
  * Proyecta un punto (x,y) a través de una homografía H.
+ * Devuelve [NaN, NaN] si el denominador proyectivo es singular (~0).
  * @returns {[number,number]}
  */
 export function projectPoint(H, x, y) {
   const w = H[2][0] * x + H[2][1] * y + H[2][2];
+  if (!Number.isFinite(w) || Math.abs(w) < 1e-12) {
+    return [NaN, NaN];
+  }
   const u = (H[0][0] * x + H[0][1] * y + H[0][2]) / w;
   const v = (H[1][0] * x + H[1][1] * y + H[1][2]) / w;
+  return [u, v];
+}
+
+/**
+ * Proyecta (x,y) con H verificando además el signo de w respecto a un punto de
+ * referencia (para evitar envolver segmentos que cruzan detrás de cámara).
+ * Devuelve null si el punto es singular o cae al otro lado del plano focal.
+ */
+export function projectPointFront(H, x, y, wSign) {
+  const w = H[2][0] * x + H[2][1] * y + H[2][2];
+  if (!Number.isFinite(w) || Math.abs(w) < 1e-9) return null;
+  if (wSign != null && w * wSign <= 0) return null;
+  const u = (H[0][0] * x + H[0][1] * y + H[0][2]) / w;
+  const v = (H[1][0] * x + H[1][1] * y + H[1][2]) / w;
+  if (!Number.isFinite(u) || !Number.isFinite(v)) return null;
   return [u, v];
 }
 
@@ -654,17 +673,20 @@ export function buildCalibration({
   });
 
   // reference_points: marcas que NO son esquina (campo aditivo; no rompe el
-  // esquema actual que CLARA ya lee).
+  // esquema actual que CLARA ya lee). court_m deriva DIRECTO de courtPointUV/ppm
+  // para coincidir al 100% con marked_points.court_px y la convención canónica
+  // de CLARA en todas las vistas (frontal, esquina, lateral y media-rotada).
   const reference_points = marks
     .filter((m) => byId[m.id] && byId[m.id].corner === null)
     .map((m) => {
       const rp = byId[m.id];
+      const cuv = courtPointUV(halfCourt, ppm, rp.s, rp.t, netSide);
       return {
         name: rp.id,
         label: rp.label,
         court_m: [
-          Math.round(rp.s * courtW * 100) / 100,
-          Math.round(rp.t * courtH * 100) / 100,
+          Math.round((cuv[0] / ppm) * 100) / 100,
+          Math.round((cuv[1] / ppm) * 100) / 100,
         ],
         pixel: [Math.round(m.x), Math.round(m.y)],
       };
