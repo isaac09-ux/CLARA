@@ -384,12 +384,18 @@ def main(argv):
     if stage1 and stage3:
         raise SystemExit("Elige una sola etapa")
     argv = _strip_bool_flags(argv, {"--bench-etapa1", "--bench-etapa3"})
+    # Exclusivo del benchmark. No enviar la huella a lucia_pipeline.py.
+    hashes = [t.split("=", 1)[1] for t in argv if t.startswith("--bench-cal-sha256=")]
+    if hashes and (not stage3 or len(hashes) != 1 or "--track-court" not in argv):
+        raise SystemExit("Huella de calibración fuera de etapa 3 dinámica o repetida")
+    argv = [t for t in argv if not t.startswith("--bench-cal-sha256=")]
     args = lucia_pipeline._build_argparser().parse_args(argv)
     if not torch.cuda.is_available() or "L4" not in torch.cuda.get_device_name(0).split():
         raise SystemExit("Esta comparación requiere una NVIDIA L4.")
     if stage3:
         from scripts.gcp import benchmark_players
-        return benchmark_players.run(sys.modules[__name__], argv, args, torch)
+        return benchmark_players.run(sys.modules[__name__], argv, args, torch,
+                                     expected_cal_sha=hashes[0] if hashes else None)
     use_trt_candidate = bool(
         args.yolo_trt_rect or args.yolo_trt_batch > 1
         or args.vballnet_trt or args.vballnet_batch > 1

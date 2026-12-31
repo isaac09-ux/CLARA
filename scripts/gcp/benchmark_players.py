@@ -122,12 +122,43 @@ MIN_OCR_WORKERS = 4
 MAX_OCR_WORKERS = 16
 
 
-def summarize(summary, data, *, expected_workers=None):
+def _court_report(data, dynamic, expected_sha, issues):
+    record = data["run"].get("calibracion") or {}
+    gate = record.get("gate_score") or {}
+    sha = record.get("artefacto_sha256")
+    tracking = data.get("court_tracking") or {}
+    metrics = data.get("ball_metrics") or {}
+    snapshots = metrics.get("homography_snapshots")
+    actual = data.get("track_court", False)
+    signed = data.get("run_signature", {}).get("params", {}).get("track_court", False)
+    if actual is not dynamic or signed is not dynamic:
+        issues.append("El modo de seguimiento de cancha difiere del solicitado")
+    if dynamic:
+        if not (data.get("calibrated") is True and expected_sha and sha == expected_sha
+                and gate.get("track_court") is True and gate.get("reference_frame") == 0):
+            issues.append("No se verificó la calibración inicial de la cancha")
+        if gate.get("marked_residual_warn") or record.get("visual_qc") is False:
+            issues.append("Revisar marcas o validación visual de la calibración")
+        if gate.get("interior_error") or "interior" not in gate or gate.get("interior_warn") is not False:
+            issues.append("Revisar alineación inicial de las líneas de cancha")
+        # Cuadro 0 de ancla, luego los pares 2 a 1798. Una cámara fija puede tener una sola H.
+        if not (tracking.get("updates") == tracking.get("accepted") == 899
+                and tracking.get("held") == 0 and tracking.get("lost") is False
+                and type(snapshots) is int and 1 <= snapshots <= 900
+                and metrics.get("moving_camera_homography_corrected") is True):
+            issues.append("Seguimiento de cancha incompleto o con actualizaciones descartadas")
+    return dict(solicitada="dinámica" if dynamic else "fija", track_court=actual,
+                artefacto_sha256=sha, gate_score=gate, visual_qc=record.get("visual_qc"),
+                homografias=snapshots, seguimiento=tracking)
+
+
+def summarize(summary, data, *, expected_workers=None, track_court=False, expected_cal_sha=None):
     from src.radio_embedder import RADIO_MODEL, RADIO_REVISION, RADIO_DIM, RADIO_HW
     counts = audit(data)
     stats = data["ocr_resolve_stats"] or {}
     ocr = data["run"]["modelos"]["ocr"]
     issues = []
+    court = _court_report(data, track_court, expected_cal_sha, issues)
     workers = stats.get("max_workers")
     workers_ok = (
         type(workers) is int
@@ -163,7 +194,7 @@ def summarize(summary, data, *, expected_workers=None):
     fps = 1800 / summary["timing"]["loop_wall_s"]
     post_breakdown = summary["timing"].get("post_loop_breakdown_s")
     return dict(**counts, cobertura_completa=counts["cobertura_observaciones"] == 1,
-                apariencia=visual, estadisticas_apariencia=performance,
+                calibracion=court, apariencia=visual, estadisticas_apariencia=performance,
                 recuperacion_visual=(data.get("tracking_continuity") or {}).get("appearance_recovery"),
                 incidencias=issues, estadisticas_ocr=stats, calidad_interna=summary["quality"],
                 desglose_post_s=dict(post_breakdown) if isinstance(post_breakdown, dict) else {},
@@ -172,7 +203,7 @@ def summarize(summary, data, *, expected_workers=None):
                 objetivo_bucle_24=fps >= 24, exactitud_ids="pendiente de revisión visual")
 
 
-def run(bench, argv, args, torch):
+def run(bench, argv, args, torch, *, expected_cal_sha=None):
     from src.radio_embedder import RADIO_MODEL
     if not (args.vit_model == RADIO_MODEL and torch.cuda.device_count() == 1
             and args.video == argv[0] and args.skip_preprocess
@@ -186,11 +217,15 @@ def run(bench, argv, args, torch):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report = dict(mode="etapa3_ids", git_sha=os.environ.get("CLARA_GIT_SHA"), passed=False,
-                  vcpus_visibles=os.cpu_count(),
+                  vcpus_visibles=os.cpu_count(), track_court_solicitado=args.track_court,
                   passed_technical=False, estado_calidad="sin_medicion",
                   criterio="24 FPS, OCR e integridad, cobertura completa y revisión visual de la muestra",
                   intervalo_s=[60, 90])
     try:
+        if args.track_court:
+            report["calibracion_sha256_esperado"] = expected_cal_sha
+            if not args.calibration or not expected_cal_sha or bench._digest(Path(args.calibration)) != expected_cal_sha:
+                raise ValueError("La calibración de la VM no coincide con la validada al lanzar la etapa 3")
         with tempfile.TemporaryDirectory() as folder:
             clip = Path(folder) / "clip.mp4"
             print("[etapa3] Extrayendo 1800 cuadros sin pérdida", flush=True)
@@ -207,7 +242,8 @@ def run(bench, argv, args, torch):
             subprocess.run(cmd, check=True, env=dict(os.environ, CLARA_VBALLNET_COMPACT="1"))
             summary, data = bench._measure_stage1(dest, time.perf_counter()-start, True, identify=True)
             result = report["resumen"] = summarize(
-                summary, data, expected_workers=args.id_max_workers
+                summary, data, expected_workers=args.id_max_workers,
+                track_court=args.track_court, expected_cal_sha=expected_cal_sha,
             )
             report["scouting_sha256"] = bench._digest(dest / "scouting_data.json")
             report["passed_technical"] = result["objetivo_bucle_24"] and not result["incidencias"]

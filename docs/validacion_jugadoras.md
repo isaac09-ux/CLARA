@@ -18,6 +18,26 @@ Este comando inicia una ejecución de pago con una VM Spot de hasta 45 minutos y
 ZONE=us-west1-b bash scripts/gcp/run_etapa3_l4.sh --ejecutar --vcpus 24
 ```
 
+### Seguimiento de la cancha si se mueve la cámara
+
+Para el mismo clip de 60 a 90 s, agrega `--track-court` en ambas llamadas. Si se omite, sigue vigente la calibración fija. La primera orden comprueba entradas. La segunda inicia la VM y el OCR de pago.
+
+```bash
+bash scripts/gcp/run_etapa3_l4.sh --comprobar --vcpus 32 --track-court
+```
+
+```bash
+ZONE=us-west1-b bash scripts/gcp/run_etapa3_l4.sh --ejecutar --vcpus 32 --track-court
+```
+
+Cada llamada lee `modelos/smoke_20261010_cal.json` y valida su estructura, escala, tamaño y orientación en Cloud Shell. La VM compara la huella SHA-256 con la de la llamada a `--ejecutar` antes de extraer el clip. La comprobación previa no ve las líneas del video. El cuadro 0 del clip debe corresponder a la vista de la calibración. Si la cámara ya se movió antes del segundo 60, revisa la alineación inicial. El seguimiento estima cambios posteriores respecto a esa vista.
+
+En `resumen.calibracion`, revisa `gate_score` y `seguimiento`. El cuadro 0 sirve de ancla. Hay 899 actualizaciones previstas en los cuadros pares del 2 al 1798. El seguimiento exige el porcentaje configurado de coincidencias de RANSAC (45 % por omisión), excluye las cajas de las jugadoras y conserva el último ajuste válido si falta evidencia. Una cámara fija puede dar una sola homografía distinta. `held` cuenta actualizaciones descartadas, `reasons` explica los motivos y `wall_s` mide el tiempo de seguimiento dentro del bucle.
+
+En esta prueba conservadora, una actualización descartada, una advertencia de alineación o marcas o la falta de evidencia de seguimiento impiden aprobar el control técnico. Esto permite revisar el resultado sin aprobar automáticamente la precisión de las posiciones ni de los IDs.
+
+### Consultar el resultado
+
 Al terminar, consulta el valor `vcpus_visibles` que observó el proceso, `gpu_count` y los FPS del bucle y del proceso completo.
 
 ```bash

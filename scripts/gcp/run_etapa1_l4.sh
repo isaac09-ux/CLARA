@@ -6,14 +6,28 @@
 set -euo pipefail
 stage=etapa1
 vcpus=8
+track_court=0
 if [[ "${1:-}" == "--etapa3" ]]; then
   stage=etapa3
-  shift
-  if [[ $# == 3 && "$2" == --vcpus ]]; then
-    vcpus="$3"
-    [[ "$vcpus" =~ ^(8|16|24|32)$ ]] || { echo "Usa --vcpus 8, 16, 24 o 32" >&2; exit 2; }
-    set -- "$1"
-  fi
+  mode="${2:-}"
+  [[ "$mode" == --comprobar || "$mode" == --ejecutar ]] || exit 2
+  shift 2
+  cpu_set=0
+  while (( $# )); do
+    case "$1" in
+      --vcpus)
+        [[ "$cpu_set" == 0 && "${2:-}" =~ ^(8|16|24|32)$ ]] || { echo "Usa --vcpus 8, 16, 24 o 32 una sola vez" >&2; exit 2; }
+        vcpus="$2"
+        cpu_set=1
+        shift 2 ;;
+      --track-court)
+        [[ "$track_court" == 0 ]] || { echo "--track-court repetido" >&2; exit 2; }
+        track_court=1
+        shift ;;
+      *) echo "Opción de etapa 3 inválida: $1" >&2; exit 2 ;;
+    esac
+  done
+  set -- "$mode"
 fi
 if [[ $# != 1 || ! "$1" =~ ^--(comprobar|ejecutar)$ ]]; then
   echo "Uso: bash scripts/gcp/run_etapa1_l4.sh --comprobar | --ejecutar" >&2
@@ -77,6 +91,14 @@ if [[ "$stage" == etapa3 ]]; then
   id_workers="${ID_MAX_WORKERS:-16}"
   [[ "$id_workers" =~ ^([4-9]|1[0-6])$ ]] || { echo "Usa ID_MAX_WORKERS entre 4 y 16" >&2; exit 2; }
   args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers "$id_workers" --gcp-project "$PROJECT_ID" --gcp-location global)
+  if (( track_court )); then
+    cal_sha="$(gcloud storage cat "gs://$BUCKET/modelos/$cal" | python3 scripts/gcp/check_court_calibration.py)"
+    [[ "$cal_sha" =~ ^[0-9a-f]{64}$ ]] || exit 2
+    args+=(--track-court "--bench-cal-sha256=$cal_sha")
+    echo "Calibración dinámica · $cal · SHA-256 $cal_sha"
+  else
+    echo "Calibración fija · $cal"
+  fi
   echo "Opciones del benchmark: ${args[*]}"
 fi
 if [[ "$1" == --comprobar ]]; then

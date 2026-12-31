@@ -174,7 +174,8 @@ class TestBenchmarkPlayers(unittest.TestCase):
         with TemporaryDirectory() as temp:
             home = Path(temp)
             repo = home / "CLARA"
-            for name in ("scripts/gcp/launch_match.sh", "scripts/gcp/startup_clara.sh",
+            for name in ("scripts/gcp/check_court_calibration.py",
+                         "scripts/gcp/launch_match.sh", "scripts/gcp/startup_clara.sh",
                          "scripts/gcp/run_etapa1_l4.sh", "scripts/gcp/run_etapa3_l4.sh",
                          "scripts/gcp/benchmark_players.py", "src/player_registry.py",
                          "scripts/gcp/Dockerfile.etapa3", "src/radio_embedder.py"):
@@ -188,6 +189,8 @@ class TestBenchmarkPlayers(unittest.TestCase):
                 subprocess.run(["git", *flags], cwd=repo, check=True)
             fake = home/"gcloud"
             fake.write_text('#!/bin/bash\necho "$*" >> "$HOME/log"\n')
+            with fake.open("a") as handle:
+                handle.write('if [[ "$*" == "storage cat gs://bucket/modelos/smoke_20261010_cal.json" ]]; then cat "$HOME/cal.json"; fi\n')
             fake.chmod(0o755)
             env = dict(os.environ, HOME=temp, PROJECT_ID="demo", BUCKET="bucket", ZONE="us-west1-b",
                        MACHINE_TYPE="g2-standard-24", CLARA_VISIBLE_CORES="7",
@@ -216,9 +219,105 @@ class TestBenchmarkPlayers(unittest.TestCase):
                     self.assertIn("--provisioning-model=SPOT", vm)
                     self.assertIn(vm.split("|EXTRA_ARGS=")[1].split("|")[0], check.stdout)
 
+    def test_dynamic_launch_validates_and_pins_calibration(self):
+        with self.simulated_launch() as (home, repo, env, cmd):
+            cal = home / "cal.json"
+            cal.write_text(json.dumps(dict(court_size_m=[9, 18], pixels_per_meter=40,
+                                           homography_matrix=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])))
+            digest = bench._digest(cal)
+            check = subprocess.run(cmd + ["--comprobar", "--track-court", "--vcpus", "32"],
+                                   check=True, cwd=repo, env=env, text=True, capture_output=True)
+            self.assertIn("Calibración dinámica", check.stdout)
+            self.assertIn(digest, check.stdout)
+            self.assertTrue(all(x.startswith("storage ") for x in (home/"log").read_text().splitlines()))
+            subprocess.run(cmd + ["--ejecutar", "--vcpus", "32", "--track-court"],
+                           check=True, cwd=repo, env=env, capture_output=True)
+            vm, = [x for x in (home/"log").read_text().splitlines() if x.startswith("compute instances create")]
+            flags = vm.split("|EXTRA_ARGS=")[1].split("|")[0].split()
+            self.assertEqual(flags.count("--track-court"), 1)
+            self.assertIn("--bench-cal-sha256=" + digest, flags)
+            flags[flags.index("--calibration")+1] = str(cal)
+            cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
+                                   get_device_name=lambda _: "NVIDIA L4")
+            summary, data = fixture()
+            self._dynamic(data, digest)
+
+            def simulate(command, **kw):
+                parsed = lucia_pipeline._build_argparser().parse_args(command[2:])
+                self.assertTrue(parsed.track_court)
+                self.assertEqual(parsed.calibration, str(cal))
+                (Path(parsed.out)/"scouting_data.json").write_text(json.dumps(data))
+
+            with patch.dict(sys.modules, torch=SimpleNamespace(cuda=cuda)), \
+                    patch.object(players, "extract", lambda _, path: path.touch()), \
+                    patch.object(subprocess, "run", simulate), \
+                    patch.object(bench, "_measure_stage1", return_value=(summary, data)):
+                argv = ["input.mp4", "--skip-preprocess", "--device", "cuda", *flags, "--out", str(home/"ok")]
+                self.assertEqual(bench.main(argv), 0)
+                report = json.loads((home/"ok"/"benchmark.json").read_text())
+                self.assertTrue(report["passed_technical"])
+                self.assertFalse(report["passed"])
+                self.assertTrue(report["resumen"]["calibracion"]["track_court"])
+                cal.write_text("{}")
+                with patch.object(players, "extract") as extract:
+                    self.assertEqual(bench.main(argv[:-1]+[str(home/"wrong")]), 1)
+                    extract.assert_not_called()
+                self.assertIn("no coincide", json.loads((home/"wrong"/"benchmark.json").read_text())["error"])
+
+    @staticmethod
+    def _dynamic(d, sha):
+        d.update(calibrated=True, track_court=True, court_tracking=dict(
+            updates=899, accepted=899, held=0, lost=False, wall_s=.5),
+            ball_metrics=dict(homography_snapshots=1, moving_camera_homography_corrected=True))
+        d["run_signature"]["params"]["track_court"] = True
+        d["run"]["calibracion"] = dict(artefacto_sha256=sha, gate_score=dict(
+            track_court=True, reference_frame=0, interior=.77, interior_warn=False))
+
+    def test_dynamic_report_rejects_missing_or_degraded_tracking(self):
+        summary, data = fixture()
+        sha = "a"*64
+        self._dynamic(data, sha)
+        self.assertTrue(players.summarize(summary, data)["incidencias"])
+        for key, field, value in [
+                ((), "track_court", False), ((), "calibrated", False), ((), "court_tracking", {}),
+                (("run_signature", "params"), "track_court", False),
+                (("run", "calibracion"), "artefacto_sha256", "b"*64),
+                (("run", "calibracion", "gate_score"), "interior_warn", True),
+                (("ball_metrics",), "homography_snapshots", 0),
+                (("court_tracking",), "accepted", 898), (("court_tracking",), "held", 1),
+                (("court_tracking",), "lost", True)]:
+            d = deepcopy(data)
+            block = d
+            for name in key:
+                block = block[name]
+            block[field] = value
+            with self.subTest(field=field):
+                self.assertTrue(players.summarize(summary, d, track_court=True, expected_cal_sha=sha)["incidencias"])
+
+    def test_invalid_calibration_stops_before_build(self):
+        from scripts.gcp.check_court_calibration import check
+        valid = dict(court_size_m=[9, 18], pixels_per_meter=40,
+                     homography_matrix=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        check(json.dumps(dict(valid, homography_matrix=[[-1, 0, 0], [0, -1, 0], [0, 0, -1]])).encode())
+        for bad in (dict(homography_matrix=[[1, 2, 3]]*3), dict(homography_matrix=[]),
+                    dict(homography_matrix=[[-1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+                    dict(homography_matrix=[[1, 0, 0], [0, 1, 0], [0, .01, 1]]),
+                    dict(half_court=True), dict(pixels_per_meter=float("nan")),
+                    dict(court_size_m=[9, 9]), dict(frame_size_px=[1280, 720]), dict(pixel_corners=[])):
+            with self.assertRaises(ValueError):
+                check(json.dumps(dict(valid, **bad)).encode())
+        with self.simulated_launch() as (home, repo, env, cmd):
+            (home / "cal.json").write_text("{}")
+            result = subprocess.run(cmd + ["--ejecutar", "--track-court"], cwd=repo, env=env,
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Calibración inválida", result.stderr)
+            self.assertTrue(all(x.startswith("storage ") for x in (home/"log").read_text().splitlines()))
+
     def test_invalid_cpu_requests_do_not_launch(self):
         with self.simulated_launch() as (home, repo, env, cmd):
-            for flags in (["--ejecutar", "--vcpus", "48"], ["--ejecutar", "--vcpus"],
+            for flags in (["--ejecutar", "--track-court", "--track-court"], ["--resultado", "--track-court"],
+                          ["--ejecutar", "--vcpus", "48"], ["--ejecutar", "--vcpus"],
                           ["--resultado", "--vcpus", "24"], ["--ejecutar", "--cpu", "24"],
                           ["--ejecutar", "--vcpus", "24", "--vcpus", "32"]):
                 result = subprocess.run(cmd + flags, cwd=repo, env=env, capture_output=True)

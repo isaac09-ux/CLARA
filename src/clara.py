@@ -165,8 +165,10 @@ def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None)
         raise RuntimeError(
             f"Calibración inválida ({source}): court_size_m debe ser "
             "[ancho, largo] en metros (p.ej. [9, 18]).")
-    if not isinstance(cal["pixels_per_meter"], (int, float)) or \
-            cal["pixels_per_meter"] <= 0:
+    if not all(type(v) in (int, float) and np.isfinite(v) and v > 0 for v in cs):
+        raise RuntimeError(f"Calibración inválida ({source}): court_size_m requiere medidas finitas positivas.")
+    if (type(cal["pixels_per_meter"]) not in (int, float)
+            or not np.isfinite(cal["pixels_per_meter"]) or cal["pixels_per_meter"] <= 0):
         raise RuntimeError(
             f"Calibración inválida ({source}): pixels_per_meter debe ser > 0.")
 
@@ -2168,7 +2170,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      rfdetr_imgsz=None,
                      ball_imgsz=None, ball_classes=None, player_tracker="bytetrack",
                      human_review=False, yolo_trt_rect=False, yolo_trt_batch=1,
-                     vballnet_trt=False, vballnet_batch=1, yolo_input_dtype=None, appearance=None):
+                     vballnet_trt=False, vballnet_batch=1, yolo_input_dtype=None, appearance=None,
+                     track_court=False):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -2177,6 +2180,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
          "vballnet_threshold": vballnet_threshold,
          "stride": stride, "vballnet_stride": vballnet_stride,
          "ball_conf": ball_conf, "person_conf": person_conf}
+    if track_court:
+        p["track_court"] = True
     if appearance:
         p["appearance"] = dict(appearance)
     if human_review:
@@ -3278,8 +3283,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         gate_frame, max_reproj = None, None
         try:
             _gc = cv2.VideoCapture(video_path)
-            _gc.set(cv2.CAP_PROP_POS_FRAMES,
-                    max(0, int(_gc.get(cv2.CAP_PROP_FRAME_COUNT)) // 2))
+            # En modo dinámico el ancla de la H inicial es el primer cuadro del clip.
+            if not track_court:
+                _gc.set(cv2.CAP_PROP_POS_FRAMES,
+                        max(0, int(_gc.get(cv2.CAP_PROP_FRAME_COUNT)) // 2))
             _ok, gate_frame = _gc.read()
             _gc.release()
             if not _ok:
@@ -3299,6 +3306,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # basura silenciosos en el marco de coordenadas equivocado.
         cal_gate = validate_calibration(cal, source=cal_src, frame=gate_frame,
                                         max_reproj_px=max_reproj)
+        if track_court:
+            cal_gate.update(track_court=True, reference_frame=0)
         # Fin de la fase de calibración. Suelta la VRAM que reservaron SAM3 /
         # LocateAnything (el caching allocator de torch la retiene aunque el modelo
         # ya salió de scope) para que el tracking arranque con la GPU limpia — clave
@@ -4081,6 +4090,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _flushed = vballnet_predictor.flush()
         _vball_flushed_holder.append((list(_flushed or ()), time.perf_counter() - _t0))
 
+    _court_seconds = 0.0
     homography_history = HomographyHistory(H_base) if (calibrated and track_court) else None
     _w_sign_cache = {}
 
@@ -4250,14 +4260,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             # medible de geometría (OPTIMIZACIONES.md #8, cazada en hardware
             # chico). El tracker sigue anclado a keyframes, así que saltarse
             # frames intermedios no acumula deriva extra.
-            if track_court:
+            _court_boxes = None
+            if track_court and frame_idx % 2 == 0:
+                _court_start = time.perf_counter()
                 _exclude_boxes = None
-                if r.boxes is not None and len(r.boxes) > 0:
+                if r.boxes is not None:
                     _r_cls = r.boxes.cls.int().cpu().tolist()
                     _r_xyxy = r.boxes.xyxy.cpu().numpy()
-                    _exclude_boxes = [
-                        _r_xyxy[idx_b] for idx_b, cls_b in enumerate(_r_cls) if cls_b == 0
-                    ]
+                    _court_boxes = (_r_cls, _r_xyxy)
+                    _exclude_boxes = [box for c, box in zip(_r_cls, _r_xyxy) if c == 0]
                 if _court_tracker is None:
                     from court_tracker import CourtTracker
                     _ct_init_params = inspect.signature(CourtTracker.__init__).parameters
@@ -4267,15 +4278,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     )
                     _court_tracker = CourtTracker(frame_img, H_base, court_w,
                                                   court_h, ppm, **_ct_kw)
-                if frame_idx % 2 == 0:
                     _ct_upd_params = inspect.signature(_court_tracker.update).parameters
+                    print("[cal] Seguimiento dinámico · ancla 0 · actualización cada 2 cuadros", flush=True)
+                else:
                     if "exclude_boxes" in _ct_upd_params:
                         H = _court_tracker.update(frame_img, exclude_boxes=_exclude_boxes)
                     else:
                         H = _court_tracker.update(frame_img)
                     H_w_sign = court_constants.court_w_sign(H, (court_w, court_h), ppm)
-                if homography_history is not None:
-                    homography_history.record(frame_idx, H)
+                homography_history.record(frame_idx, H)
+                _court_seconds += time.perf_counter() - _court_start
 
             # 2. Fusión Fase 2: VballNet (si no hay cache) — soporta 0, 1 o múltiples resultados
             ball_boxes = None
@@ -4404,8 +4416,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
             valid_persons = []
             if r.boxes is not None:
-                cls = r.boxes.cls.int().cpu().tolist()
-                xyxy = r.boxes.xyxy.cpu().numpy()
+                if _court_boxes is not None:
+                    cls, xyxy = _court_boxes
+                else:
+                    cls = r.boxes.cls.int().cpu().tolist()
+                    xyxy = r.boxes.xyxy.cpu().numpy()
                 confs = r.boxes.conf.cpu().tolist()
                 ids = (r.boxes.id.int().cpu().tolist()
                        if r.boxes.id is not None else [None] * len(cls))
@@ -5529,6 +5544,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
          for b in ball_clean),
         key=lambda b: b["frame"])
 
+    _court_stats = None
+    if _court_tracker is not None and hasattr(_court_tracker, "stats"):
+        _court_stats = dict(_court_tracker.stats(), wall_s=round(_court_seconds, 6))
+        print(f"[cal] Seguimiento de cancha · {_court_stats}", flush=True)
     import run_signature
     _sig_models = {
         "vballnet": vballnet_model,
@@ -5574,7 +5593,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 vballnet_pred_step=vballnet_pred_step,
                 ball_imgsz=ball_imgsz,
                 ball_classes=ball_classes, player_tracker=player_tracker,
-                human_review=human_review, appearance=appearance)),
+                human_review=human_review, appearance=appearance, track_court=track_court)),
         **({"appearance_stats": {"valid_crops": int(vit_valid_crops),
                                  "embedding_s": round(vit_seconds, 6),
                                  "device": str(vit_dev),
@@ -5590,6 +5609,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "frame_size_px": [int(W), int(Hf)],
         "calibrated": calibrated,
         "track_court": bool(track_court),
+        **({"court_tracking": _court_stats} if _court_stats is not None else {}),
         "annotate": bool(annotate),
         "pixels_per_meter": ppm,
         "stride": stride,
@@ -5634,7 +5654,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "vballnet_eligible_frames": _vball_eligible_frames,
             "vballnet_distinct_real_detections": int(_vball_distinct_real_dets),
             "vballnet_cache_hit": bool(_vball_cache_hit),
-            "moving_camera_homography_corrected": bool(calibrated and track_court),
+            "moving_camera_homography_corrected": bool(
+                calibrated and track_court and (_court_stats is None or
+                                                (_court_stats["accepted"] and not _court_stats["held"]))),
             "ball_region_per_frame": bool(_ball_region_per_frame),
             "homography_snapshots": (
                 homography_history.snapshot_count
