@@ -496,6 +496,7 @@ def ingest_match(
     player_tracker: str = "bytetrack",
     reid_model: str | None = None,
     human_review: bool = False,
+    set_boundaries: str | list[int] | None = None,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -690,6 +691,7 @@ def ingest_match(
             vit=vit,
             vit_model=vit_model,
             identify=identify, human_review=human_review,
+            set_boundaries=set_boundaries,
             roster_path=roster_path,
             id_model=id_model,
             gcp_project=gcp_project,
@@ -900,6 +902,8 @@ Ejemplos:
     p.add_argument("--vit-model", default=RADIO_MODEL, help=f"Modelo para --vit (default {RADIO_MODEL})")
     p.add_argument("--human-review", action="store_true",
                    help="Con --identify, separar tramos dudosos y generar revision.html")
+    p.add_argument("--set-boundaries", default=None,
+                   help="Cuadros separados por comas de cambio de set o lado de cancha (ej. 36000,72000).")
     p.add_argument("--identify", action="store_true",
                    help="Identificar números de jersey post-stitch con Vertex AI Gemini Helium.")
     p.add_argument("--id-model", default="gemini-helium",
@@ -1030,6 +1034,7 @@ def main() -> None:
             vit=args.vit,
             vit_model=args.vit_model,
             identify=args.identify, human_review=args.human_review,
+            set_boundaries=args.set_boundaries,
             roster_path=args.roster,
             id_model=args.id_model,
             gcp_project=args.gcp_project,

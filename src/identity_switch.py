@@ -18,13 +18,14 @@ def _partial(a, b):
     return small < 10 <= big and str(small) in str(big)
 
 
-def _candidate(samples, identity):
+def _candidate_transitions(samples, identity):
+    """Return 1 or more bracketed identity transitions (supports 2 or 3+ players)."""
     votes = readings(identity.get("per_image") or ())
     if len(votes) < 3 or len({f for f, _ in votes}) != len(votes):
-        return None
+        return []
     frames = {s["frame"] for s in samples}
     if not all(f in frames for f, _ in votes):
-        return None
+        return []
     mixed = identity.get("mixed_identities")
     # A join between two different fragments can be undone even if the
     # incoming player has only one vote. Never award a number from it.
@@ -37,18 +38,47 @@ def _candidate(samples, identity):
             left = [(f, n) for f, n in votes if f < cut]
             right = [(f, n) for f, n in votes if f >= cut]
             a, b = {n for _, n in left}, {n for _, n in right}
-            if a.isdisjoint(b) and any(not _partial(i, j) for i in a for j in b):
+            if a and b and a.isdisjoint(b) and any(not _partial(i, j) for i in a for j in b):
                 seams.append(dict(start=left[-1][0], end=right[0][0], cut=cut, reason="fragment"))
         if len(seams) == 1:
-            return seams[0]
+            return seams
     groups = [(n, list(g)) for n, g in groupby(votes, key=lambda v: v[1])]
-    if len(groups) != 2 or min(len(g) for _, g in groups) < 2:
-        return None
-    (a, left), (b, right) = groups
-    if _partial(a, b) and not mixed:
-        return None
-    lo, hi = left[-1][0], right[0][0]
-    return dict(start=lo, end=hi, cut=None, reason="unresolved")
+    if len(groups) < 2:
+        return []
+    if len(groups) == 2:
+        if min(len(g) for _, g in groups) < 2:
+            return []
+        (a, left), (b, right) = groups
+        if _partial(a, b) and not mixed:
+            return []
+        lo, hi = left[-1][0], right[0][0]
+        return [dict(start=lo, end=hi, cut=None, reason="unresolved")]
+
+    # Multi-switch (3+ player runs such as A -> B -> C or A -> B -> A):
+    # each consecutive pair of supported runs with >= 2 readings forms an
+    # independent transition interval (or fragment seam inside that interval).
+    transitions = []
+    supported = [(n, g) for n, g in groups if len(g) >= 2]
+    for (a, left), (b, right) in zip(supported, supported[1:]):
+        if a == b or (_partial(a, b) and not mixed):
+            continue
+        lo, hi = left[-1][0], right[0][0]
+        local_seams = [
+            curr["frame"]
+            for prev, curr in zip(samples, samples[1:])
+            if lo <= prev["frame"] < curr["frame"] <= hi
+            and prev["_fragment"] != curr["_fragment"]
+        ]
+        if mixed and len(local_seams) == 1:
+            transitions.append(dict(start=lo, end=hi, cut=local_seams[0], reason="fragment"))
+        else:
+            transitions.append(dict(start=lo, end=hi, cut=None, reason="unresolved"))
+    return transitions
+
+
+def _candidate(samples, identity):
+    transitions = _candidate_transitions(samples, identity)
+    return transitions[0] if len(transitions) == 1 else None
 
 
 def torso_center(sample):
@@ -468,17 +498,19 @@ def _foot_event(tid, candidate, profiles):
 def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None, foot_colors=None):
     """Map pre-merge IDs to a cut or review interval, preserving source tracks.
 
+    Supports both 2-player switches (exact legacy event shape) and 3+ player
+    multi-switches (adds sorted `cuts` and per-transition details).
     With video, optionally record measured features in shirt_colors and
     foot_colors. Without video, use those mappings to replay the evidence.
     """
-    events, colors, windows, partial = {}, {}, [], {}
+    events, multi_transitions, colors, windows, partial = {}, {}, {}, [], {}
     profiles = {} if video or foot_colors is None else foot_colors
     for tid, ident in identities.items():
         if not ident or tid not in tracks:
             continue
         samples = tracks[tid]
-        event = _candidate(samples, ident)
-        if not event:
+        transitions = _candidate_transitions(samples, ident)
+        if not transitions:
             candidate = _partial_return(tid, tracks, identities, fps, stride)
             if candidate:
                 partial[tid] = candidate
@@ -488,14 +520,27 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None, fo
                         windows.append((part[0]["frame"], part[-1]["frame"], part,
                                         profiles.setdefault(k, {}), _foot_profile))
             continue
-        events[tid] = event
-        if event["cut"] is not None:
-            continue
-        colors[tid] = {} if video or shirt_colors is None else shirt_colors.get(tid, {})
-        if video and event["end"] - event["start"] <= 4*fps:
-            pad = max(3*stride, round(.1*fps))
-            windows.append((max(0, event["start"]-pad), min(samples[-1]["frame"], event["end"]+pad),
-                            samples, colors[tid], _torso))
+        if len(transitions) == 1:
+            event = transitions[0]
+            events[tid] = event
+            if event["cut"] is not None:
+                continue
+            colors[tid] = {} if video or shirt_colors is None else shirt_colors.get(tid, {})
+            if video and event["end"] - event["start"] <= 4*fps:
+                pad = max(3*stride, round(.1*fps))
+                windows.append((max(0, event["start"]-pad), min(samples[-1]["frame"], event["end"]+pad),
+                                samples, colors[tid], _torso))
+        else:
+            multi_transitions[tid] = transitions
+            needs_color = any(tr["cut"] is None for tr in transitions)
+            if needs_color:
+                colors[tid] = {} if video or shirt_colors is None else shirt_colors.get(tid, {})
+                if video:
+                    pad = max(3*stride, round(.1*fps))
+                    for tr in transitions:
+                        if tr["cut"] is None and tr["end"] - tr["start"] <= 4*fps:
+                            windows.append((max(0, tr["start"]-pad), min(samples[-1]["frame"], tr["end"]+pad),
+                                            samples, colors[tid], _torso))
     if windows:
         import cv2
         try:
@@ -514,7 +559,25 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None, fo
         if event:
             events[tid] = event
     for tid in colors:
-        _locate(tracks[tid], events[tid], fps, stride, colors[tid])
-        if "review_gap" in events[tid]:
-            _corroborate_return(tid, events[tid], tracks, identities, fps, stride)
+        if tid in events:
+            _locate(tracks[tid], events[tid], fps, stride, colors[tid])
+            if "review_gap" in events[tid]:
+                _corroborate_return(tid, events[tid], tracks, identities, fps, stride)
+    for tid, transitions in multi_transitions.items():
+        col_map = colors.get(tid, {})
+        for tr in transitions:
+            if tr["cut"] is None:
+                _locate(tracks[tid], tr, fps, stride, col_map)
+                if "review_gap" in tr:
+                    _corroborate_return(tid, tr, tracks, identities, fps, stride)
+        cuts = sorted({int(tr["cut"]) for tr in transitions if tr.get("cut") is not None})
+        reasons = [tr["reason"] for tr in transitions if tr.get("cut") is not None]
+        events[tid] = dict(
+            start=transitions[0]["start"],
+            end=transitions[-1]["end"],
+            cut=(cuts[0] if cuts else None),
+            cuts=cuts,
+            reason=("multi:" + "+".join(reasons) if reasons else "unresolved"),
+            transitions=transitions,
+        )
     return events

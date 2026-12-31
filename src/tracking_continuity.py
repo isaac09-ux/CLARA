@@ -206,3 +206,186 @@ def supported_floor_pose(xy, scores, index, box):
         if dx >= .18 * width and dx > dy:
             return True
     return False
+
+
+def filter_sideline_staff_outliers(
+    filtered,
+    track_emb,
+    court_w,
+    court_h,
+    *,
+    max_cosine=0.82,
+    outside_frac_thresh=0.70,
+):
+    """Identify sideline non-players/staff using BOTH geometry AND appearance.
+
+    A real player diving outside the sideline wears a team uniform (C-RADIO
+    cosine >= 0.94 against in-court teammates). A coach/staff member in street
+    clothes standing outside the sideline (`x < 0` or `x > court_w`) exhibits
+    both outside-sideline location and a strong appearance gap (`< 0.82`).
+    Never removes any track when fewer than 2 strictly in-court tracks have
+    embeddings.
+    """
+    if not filtered or not track_emb or not court_w or not court_h:
+        return {}
+    cw, ch = float(court_w), float(court_h)
+    in_court_vecs = []
+    outside_candidates = []
+    for tid, samples in filtered.items():
+        vec = track_emb.get(tid)
+        if vec is None or not samples:
+            continue
+        xs = [s["court_x"] for s in samples if s.get("court_x") is not None]
+        ys = [s["court_y"] for s in samples if s.get("court_y") is not None]
+        if not xs or not ys:
+            continue
+        xs_s = sorted(xs)
+        ys_s = sorted(ys)
+        med_x = xs_s[len(xs_s) // 2]
+        med_y = ys_s[len(ys_s) // 2]
+        out_side = sum(1 for x in xs if x < 0.0 or x > cw) / len(xs)
+        if 0.0 <= med_x <= cw and 0.0 <= med_y <= ch and out_side < 0.30:
+            norm = hypot(*vec) if len(vec) <= 4 else float(sum(float(v) * float(v) for v in vec) ** 0.5)
+            if norm > 1e-6:
+                in_court_vecs.append([float(v) / norm for v in vec])
+        elif med_x < 0.0 or med_x > cw or out_side >= outside_frac_thresh:
+            outside_candidates.append((tid, vec, med_x, med_y, out_side))
+
+    if len(in_court_vecs) < 2 or not outside_candidates:
+        return {}
+
+    excluded = {}
+    for tid, vec, med_x, med_y, out_side in outside_candidates:
+        norm = float(sum(float(v) * float(v) for v in vec) ** 0.5)
+        if norm <= 1e-6:
+            continue
+        unit = [float(v) / norm for v in vec]
+        best_sim = max(sum(a * b for a, b in zip(unit, ref)) for ref in in_court_vecs)
+        if best_sim < float(max_cosine):
+            excluded[tid] = {
+                "max_cosine": round(best_sim, 4),
+                "med_x": round(float(med_x), 2),
+                "med_y": round(float(med_y), 2),
+                "outside_frac": round(float(out_side), 3),
+            }
+    return excluded
+
+
+def detect_side_change_epochs(
+    filtered,
+    teams,
+    team_sep,
+    net_y,
+    fps,
+    *,
+    half_court=False,
+    set_boundaries=None,
+    window_s=10.0,
+    min_team_sep=0.15,
+):
+    """Detect court side-change epochs (set boundaries / side switches).
+
+    Combines explicit manual `set_boundaries` (frame indices) with automatic
+    sustained side-swap detection when appearance teams are separated
+    (`team_sep >= min_team_sep`). When no side swap occurs (single set or short
+    clip), returns empty boundaries and `orientation_epoch=None` per track so
+    scopes remain `side:A` / `side:B` without unnecessary epoch suffixes.
+    """
+    boundaries = sorted({int(b) for b in (set_boundaries or ()) if int(b) > 0})
+
+    if (
+        not half_court
+        and net_y is not None
+        and teams
+        and float(team_sep or 0.0) >= float(min_team_sep)
+        and fps
+        and fps > 0
+        and filtered
+    ):
+        win_frames = max(1, int(round(float(window_s) * float(fps))))
+        # Vote per time window: +1 if team 'A' is on side A (or team 'B' on side B),
+        # -1 if swapped (team 'A' on side B or team 'B' on side A).
+        win_votes = defaultdict(lambda: [0, 0])  # win_idx -> [normal_tracks, swapped_tracks]
+        for tid, samples in filtered.items():
+            tlbl = teams.get(tid)
+            if tlbl not in ("A", "B") or not samples:
+                continue
+            by_win = defaultdict(list)
+            for s in samples:
+                cy = s.get("court_y")
+                if cy is not None:
+                    by_win[int(s["frame"]) // win_frames].append(float(cy))
+            for w_idx, ys in by_win.items():
+                if len(ys) < 3:
+                    continue
+                ys.sort()
+                side = "A" if ys[len(ys) // 2] <= float(net_y) else "B"
+                if side == tlbl:
+                    win_votes[w_idx][0] += 1
+                else:
+                    win_votes[w_idx][1] += 1
+
+        orientations = []
+        for w_idx in sorted(win_votes):
+            n_norm, n_swap = win_votes[w_idx]
+            tot = n_norm + n_swap
+            if tot < 3:
+                continue
+            if n_norm / tot >= 0.75:
+                orientations.append((w_idx, 0))
+            elif n_swap / tot >= 0.75:
+                orientations.append((w_idx, 1))
+
+        # Require >= 2 consecutive windows in the opposite orientation to declare a side swap.
+        cur_orient = orientations[0][1] if orientations else None
+        run_orient = None
+        run_start_win = None
+        run_len = 0
+        for w_idx, orient in orientations[1:]:
+            if orient == cur_orient:
+                run_orient = None
+                run_start_win = None
+                run_len = 0
+            else:
+                if orient == run_orient:
+                    run_len += 1
+                else:
+                    run_orient = orient
+                    run_start_win = w_idx
+                    run_len = 1
+                if run_len >= 2:
+                    b_frame = int(run_start_win * win_frames)
+                    if not any(abs(b_frame - prev_b) < win_frames for prev_b in boundaries):
+                        boundaries.append(b_frame)
+                    cur_orient = orient
+                    run_orient = None
+                    run_start_win = None
+                    run_len = 0
+        boundaries.sort()
+
+    if not boundaries:
+        return [], {tid: {"orientation_epoch": None, "side_change_detected": False} for tid in filtered}
+
+    def _epoch_of(frame):
+        ep = 0
+        for b in boundaries:
+            if frame >= b:
+                ep += 1
+            else:
+                break
+        return ep
+
+    per_track = {}
+    for tid, samples in filtered.items():
+        if not samples:
+            per_track[tid] = {"orientation_epoch": None, "side_change_detected": False}
+            continue
+        f_min = min(int(s["frame"]) for s in samples)
+        f_max = max(int(s["frame"]) for s in samples)
+        ep_min = _epoch_of(f_min)
+        ep_max = _epoch_of(f_max)
+        if ep_min != ep_max:
+            per_track[tid] = {"orientation_epoch": None, "side_change_detected": True}
+        else:
+            per_track[tid] = {"orientation_epoch": ep_min, "side_change_detected": False}
+    return boundaries, per_track
