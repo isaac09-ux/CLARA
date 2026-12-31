@@ -48,7 +48,7 @@ Con NumPy, SciPy y OpenCV puedes comprobar el mismo punto de partida del interva
 python3 src/cal_diagnose.py smoke_20261010_cal.json --video smoke_20261010_clara.mp4 --frame-index 3600
 ```
 
-El diagnóstico separa el archivo original del reajuste que usa CLARA. Sin video también puedes contrastar cada clic con las demás marcas. Una discrepancia grande orienta la revisión visual. Puede deberse a la perspectiva, la lente o varias marcas. El diagnóstico deja intacto el archivo.
+El diagnóstico separa el archivo original del reajuste que usa CLARA. El reajuste de puntos requiere reducir el RMS en cancha sin aumentar el RMS de imagen, tanto en modo fijo como dinámico. Sin video también puedes contrastar cada clic con las demás marcas. Una discrepancia grande orienta la revisión visual. Puede deberse a la perspectiva, la lente o varias marcas. El diagnóstico deja intacto el archivo.
 
 Con `--track-court` y marcas reales, CLARA prueba el ajuste conjunto una vez en el cuadro inicial. El campo `gate_score.points_lines` incluye las predicciones `leave_one_out`, la marca sugerida en `review` cuando hay evidencia y la decisión. Se ajustan clics y segmentos de al menos tres lados. Los segmentos interiores quedan fuera del ajuste. `held_rms_px` compara la base y el candidato sobre esos mismos segmentos en píxeles.
 

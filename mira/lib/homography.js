@@ -691,8 +691,8 @@ export function buildCalibration({
   const H = solveHomography(src, dst);
   const Hinv = invert3x3(H);
 
-  // pixel_corners en winding CANÓNICO [TL,TR,BR,BL] = lejana_izq, lejana_der,
-  // cercana_der, cercana_izq — el MISMO orden que canonical_corners del gate de
+  // pixel_corners en orden canónico de cancha [TL,TR,BR,BL]. La esquina
+  // de imagen correspondiente depende de la vista. Mismo orden que el de
   // CLARA y que los generadores SAM/keypoints. (El orden inverso de
   // setup_calibration lo rechaza el gate de reproyección, que solo tolera
   // rotación cíclica, no reflexión.) Si la esquina se marcó, usa el píxel real;

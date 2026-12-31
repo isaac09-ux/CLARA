@@ -132,17 +132,16 @@ def refit_homography_from_marks(cal):
     if not candidates:
         return cal
 
-    # Preferir el candidato con menor RMS en espacio imagen que no empeore el
-    # RMS en cancha respecto a H_orig (mantiene mejora estricta en ambos planos).
+    # Una mejora en cancha solo es admisible si conserva o mejora el RMS
+    # de imagen. En vistas oblicuas los dos criterios pueden contradecirse.
     better_both = [
         c for c in candidates
         if c[3] < rms_orig and c[2] <= img_rms_orig + 1e-6
     ]
-    pool_cands = better_both or [c for c in candidates if c[3] < rms_orig]
-    if not pool_cands:
+    if not better_both:
         return cal
     method_name, H_best, img_rms_best, dst_rms_best = min(
-        pool_cands, key=lambda c: (c[2], c[3])
+        better_both, key=lambda c: (c[2], c[3])
     )
 
     cal["homography_matrix_original"] = cal["homography_matrix"]

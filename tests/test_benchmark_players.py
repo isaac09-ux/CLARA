@@ -299,7 +299,10 @@ class TestBenchmarkPlayers(unittest.TestCase):
         valid = dict(court_size_m=[9, 18], pixels_per_meter=40,
                      homography_matrix=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])
         check(json.dumps(dict(valid, homography_matrix=[[-1, 0, 0], [0, -1, 0], [0, 0, -1]])).encode())
+        check(json.dumps(dict(valid, frame_shape=[1080, 1920])).encode())
         for bad in (dict(homography_matrix=[[1, 2, 3]]*3), dict(homography_matrix=[]),
+                    dict(frame_shape=[1920, 1080]), dict(frame_shape=None),
+                    dict(frame_shape=[720, 1280], frame_size_px=[1920, 1080]),
                     dict(homography_matrix=[[-1, 0, 0], [0, 1, 0], [0, 0, 1]]),
                     dict(homography_matrix=[[1, 0, 0], [0, 1, 0], [0, .01, 1]]),
                     dict(half_court=True), dict(pixels_per_meter=float("nan")),

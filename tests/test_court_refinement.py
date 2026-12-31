@@ -164,3 +164,38 @@ def test_mira_exports_pass_python_geometry_in_all_views():
         assert ok, reason
         assert metrics["marked_max_residual_px"] == metrics["reprojection_error_px"] == 0
         assert len(cal["marked_points"]) == 4
+
+
+def test_painted_lines_can_improve_a_self_consistent_four_click_fit():
+    cal, segments, frame = scene(shift=1)
+    # Los cuatro clics y la H coinciden, pero están una fila bajo la pintura.
+    cal["marked_points"] = cal["marked_points"][:4]
+    for mark, corner in zip(cal["marked_points"], cal["pixel_corners"]):
+        mark["pixel"][1] += 1
+        corner[1] += 1
+    chosen, audit = run_trial(cal, segments, frame)
+    assert audit["decision"] == "accepted"
+    assert audit["held_rms_px"][1] < .75
+    assert audit["marked_rms_px"][1] <= .5
+    assert chosen["pixel_corners"] == cal["pixel_corners"]
+
+
+def test_point_refit_never_trades_worse_click_accuracy_for_topdown_gain():
+    cal, _, _ = scene(0)
+    # Perspectiva fuerte y errores repartidos de manera desigual.
+    court = np.array([m["court_px"] for m in cal["marked_points"]])
+    inverse = np.array([[1., .2, 100], [.1, 2., 30], [0., .003, 1.]])
+    image = cr._projection(inverse, court)
+    image[-1] += [14., 6.]
+    for m, xy in zip(cal["marked_points"], image):
+        m["pixel"] = xy.tolist()
+    h_top = cv2.findHomography(image, court, 0)[0]
+    h_img = np.linalg.inv(cv2.findHomography(court, image, 0)[0])
+    # Entre los dos óptimos, cualquiera de los extremos degrada un plano.
+    base = (h_top / h_top[2, 2] + h_img / h_img[2, 2]) / 2
+    cal["homography_matrix"] = base.tolist()
+    assert cr._rms(cr._projection(h_top, image) - court) < cr._rms(cr._projection(base, image) - court)
+    assert (cr._rms(cr._projection(np.linalg.inv(h_top), court) - image)
+            > cr._rms(cr._projection(np.linalg.inv(base), court) - image))
+    result = cr.refit_homography_from_marks(cal)
+    assert "refit" not in result
