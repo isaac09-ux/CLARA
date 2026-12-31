@@ -7,6 +7,7 @@ set -euo pipefail
 stage=etapa1
 vcpus=8
 track_court=0
+cal_source_sha=''
 if [[ "${1:-}" == "--etapa3" ]]; then
   stage=etapa3
   mode="${2:-}"
@@ -20,6 +21,12 @@ if [[ "${1:-}" == "--etapa3" ]]; then
         vcpus="$2"
         cpu_set=1
         shift 2 ;;
+      --cal-seis)
+        [[ -z "$cal_source_sha" && "${2:-}" =~ ^[0-9a-f]{64}$ ]] || {
+          echo "Usa --cal-seis con el SHA-256 del JSON original" >&2; exit 2;
+        }
+        cal_source_sha="$2"
+        shift 2 ;;
       --track-court)
         [[ "$track_court" == 0 ]] || { echo "--track-court repetido" >&2; exit 2; }
         track_court=1
@@ -27,6 +34,10 @@ if [[ "${1:-}" == "--etapa3" ]]; then
       *) echo "Opción de etapa 3 inválida: $1" >&2; exit 2 ;;
     esac
   done
+  if [[ -n "$cal_source_sha" && "$track_court" != 1 ]]; then
+    echo "--cal-seis requiere --track-court" >&2
+    exit 2
+  fi
   set -- "$mode"
 fi
 if [[ $# != 1 || ! "$1" =~ ^--(comprobar|ejecutar)$ ]]; then
@@ -57,10 +68,24 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 git archive "$sha" -- src scripts lucia_pipeline.py video_preprocessor.py match_report.py \
   Dockerfile.gcp cloudbuild.yaml .dockerignore | tar -x -C "$work"
+if [[ -n "$cal_source_sha" ]]; then
+  git show "$sha:mira/lib/homography.js" > "$work/scripts/gcp/mira-homography.mjs"
+fi
 cd "$work"
 for item in "preproc/${match}_clara.mp4" "modelos/$model" "modelos/$cal"; do
   gcloud storage ls "gs://$BUCKET/$item" >/dev/null
 done
+if [[ -n "$cal_source_sha" ]]; then
+  # El JSON se mantiene fuera del contexto de Cloud Build.
+  trial_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$work" "$trial_dir"' EXIT
+  gcloud storage cat "gs://$BUCKET/modelos/$cal" > "$trial_dir/source.json"
+  python3 scripts/gcp/check_court_calibration.py < "$trial_dir/source.json" >/dev/null
+  node scripts/gcp/cal_seis.mjs "$cal_source_sha" < "$trial_dir/source.json" > "$trial_dir/candidate.json"
+  cal_sha="$(python3 scripts/gcp/check_court_calibration.py < "$trial_dir/candidate.json")"
+  [[ "$cal_sha" =~ ^[0-9a-f]{64}$ ]] || exit 2
+  cal="${match}_cal_6_${cal_sha}.json"
+fi
 zones="preferencia $ZONE, respaldo multizona"
 if [[ -z "${FALLBACK_ZONES-default}" ]]; then
   zones="solo $ZONE, respaldo desactivado"
@@ -92,7 +117,9 @@ if [[ "$stage" == etapa3 ]]; then
   [[ "$id_workers" =~ ^([4-9]|1[0-6])$ ]] || { echo "Usa ID_MAX_WORKERS entre 4 y 16" >&2; exit 2; }
   args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers "$id_workers" --gcp-project "$PROJECT_ID" --gcp-location global)
   if (( track_court )); then
-    cal_sha="$(gcloud storage cat "gs://$BUCKET/modelos/$cal" | python3 scripts/gcp/check_court_calibration.py)"
+    if [[ -z "$cal_source_sha" ]]; then
+      cal_sha="$(gcloud storage cat "gs://$BUCKET/modelos/$cal" | python3 scripts/gcp/check_court_calibration.py)"
+    fi
     [[ "$cal_sha" =~ ^[0-9a-f]{64}$ ]] || exit 2
     args+=(--track-court "--bench-cal-sha256=$cal_sha")
     echo "Calibración dinámica · $cal · SHA-256 $cal_sha"
@@ -106,6 +133,12 @@ if [[ "$1" == --comprobar ]]; then
   exit 0
 fi
 if [[ "$stage" == etapa3 ]]; then
+  if [[ -n "$cal_source_sha" ]]; then
+    # Si otra ejecución ya publicó la misma copia, cotejar los bytes igualmente.
+    gcloud storage cp --no-clobber "$trial_dir/candidate.json" "gs://$BUCKET/modelos/$cal"
+    stored="$(gcloud storage cat "gs://$BUCKET/modelos/$cal" | python3 scripts/gcp/check_court_calibration.py)"
+    [[ "$stored" == "$cal_sha" ]] || { echo "La copia de seis cruces no coincide" >&2; exit 2; }
+  fi
   echo "Una pasada con NVIDIA C-RADIOv4-SO400M y Vertex AI de pago (Gemini Helium). Límite de la VM de 45 min."
 fi
 image_uri="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/clara:$IMAGE_TAG"

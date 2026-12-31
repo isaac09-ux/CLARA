@@ -54,6 +54,26 @@ Con `--track-court` y marcas reales, CLARA prueba el ajuste conjunto una vez en 
 
 Solo `accepted` sustituye la matriz en memoria. Requiere bajar el error de control al menos 0.25 px sin empeorar una línea individual más de 0.25 px, conservar la alineación interior y exterior, limitar el aumento del RMS de marcas a 0.5 px y el movimiento de los extremos a 12 px. Se mantienen los controles geométricos y las alertas anteriores. Una mejora parcial con `review_required` o `no_validated_gain` conserva el reajuste de partida. La validación de identidades y la revisión visual siguen aparte.
 
+### Repetir el ensayo con seis intersecciones
+
+En la toma de esquina del smoke, la opción `--cal-seis` recibe la huella del JSON original de ocho marcas. Requiere `--track-court` y Node en Cloud Shell. Conserva las dos esquinas cercanas y los cuatro cruces de las líneas de ataque con las bandas. Descarta los dos centros solo en la copia del ensayo. Mantiene los filtros de personas, la escala y la posición de la red.
+
+```bash
+original=5396baaf10ce98c481d886ed7100e04ff04c9d0eaeb8317ba26d8d7c67781ca6
+opciones=(--vcpus 32 --track-court --cal-seis "$original")
+bash scripts/gcp/run_etapa3_l4.sh --comprobar "${opciones[@]}"
+```
+
+La comprobación vuelve a calcular la matriz con MIRA desde el commit activo, sin subir archivos ni crear recursos. Si la huella del original cambió, revisa la calibración que hay en el bucket. Un error bajo en los seis clics por sí solo no demuestra que la proyección sea correcta en el fondo lejano.
+
+Para iniciar la prueba de pago en la misma sesión, tras revisar las marcas y la salida anterior, usa
+
+```bash
+ZONE=us-west1-b bash scripts/gcp/run_etapa3_l4.sh --ejecutar "${opciones[@]}"
+```
+
+Solo `--ejecutar` publica `modelos/smoke_20261010_cal_6_<sha256>.json` sin sobrescribir objetos. Comprueba su huella antes del build y otra vez en la VM. Para volver al ensayo anterior, omite `--cal-seis` y su huella.
+
 ### Consultar el resultado
 
 Al terminar, consulta el valor `vcpus_visibles` que observó el proceso, `gpu_count` y los FPS del bucle y del proceso completo.
