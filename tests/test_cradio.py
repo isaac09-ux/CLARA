@@ -47,8 +47,34 @@ class TestRadio(unittest.TestCase):
         with patch.object(radio, "RadioEmbedder", side_effect=ImportError("test")), self.assertRaises(ImportError):
             radio.make_embedder(radio.RADIO_MODEL, "cuda")
 
-    @unittest.skipUnless(os.getenv("CLARA_RADIO_SMOKE") == "1" or os.getenv("GITHUB_ACTIONS") == "true",
-                         "requires the NVIDIA checkpoint")
+    def test_exact_checkpoint_and_strict_loading(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "config.json").write_text(json.dumps(dict(version="c-radio_v4-so400m", patch_size=16)))
+            fetch = Mock(return_value=tmp)
+            loader = Mock()
+            model = Mock()
+            model.get_nearest_supported_resolution.return_value = radio.RADIO_HW
+            vendor = SimpleNamespace(RADIOConfig=Mock(), RADIOModel=Mock(return_value=model))
+            hub = SimpleNamespace(snapshot_download=fetch)
+            with patch.dict(sys.modules, {"_clara_radio_" + radio.RADIO_REVISION: vendor,
+                                          "huggingface_hub": hub,
+                                          "safetensors.torch": SimpleNamespace(load_model=loader)}):
+                self.assertIs(radio._load_radio(), model)
+                fetch.assert_called_once_with(repo_id="nvidia/C-RADIOv4-SO400M",
+                                              revision="c0457f5dc26ca145f954cd4fc5bb6114e5705ad8",
+                                              allow_patterns=["*.py", "config.json", "model.safetensors"])
+                loader.assert_called_once_with(model, str(path / "model.safetensors"), strict=True)
+                model.get_nearest_supported_resolution.return_value = (512, 512)
+                with self.assertRaises(ValueError):
+                    radio._load_radio()
+
+    @unittest.skipUnless(os.getenv("CLARA_RADIO_SMOKE") == "1", "requires the NVIDIA checkpoint")
     def test_official_weights_on_cpu(self):
         import torch
         old = torch.get_num_threads()
