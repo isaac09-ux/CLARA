@@ -141,8 +141,8 @@ def _court_report(data, dynamic, expected_sha, issues):
             issues.append("Revisar marcas o validación visual de la calibración")
         if gate.get("interior_error") or "interior" not in gate or gate.get("interior_warn") is not False:
             issues.append("Revisar alineación inicial de las líneas de cancha")
-        # Cuadro 0 de ancla, luego los pares 2 a 1798. Una cámara fija puede tener una sola H.
-        if not (tracking.get("updates") == tracking.get("accepted") == 899
+        # 900 controles, incluido el ancla 0, y luego los pares 2 a 1798. Una cámara fija puede tener una sola H.
+        if not (tracking.get("updates") == tracking.get("accepted") == 900
                 and tracking.get("held") == 0 and tracking.get("lost") is False
                 and type(snapshots) is int and 1 <= snapshots <= 900
                 and metrics.get("moving_camera_homography_corrected") is True):

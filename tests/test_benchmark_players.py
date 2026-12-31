@@ -267,7 +267,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
     @staticmethod
     def _dynamic(d, sha):
         d.update(calibrated=True, track_court=True, court_tracking=dict(
-            updates=899, accepted=899, held=0, lost=False, wall_s=.5),
+            updates=900, accepted=900, held=0, lost=False, wall_s=.5),
             ball_metrics=dict(homography_snapshots=1, moving_camera_homography_corrected=True))
         d["run_signature"]["params"]["track_court"] = True
         d["run"]["calibracion"] = dict(artefacto_sha256=sha, gate_score=dict(
@@ -284,7 +284,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
                 (("run", "calibracion"), "artefacto_sha256", "b"*64),
                 (("run", "calibracion", "gate_score"), "interior_warn", True),
                 (("ball_metrics",), "homography_snapshots", 0),
-                (("court_tracking",), "accepted", 898), (("court_tracking",), "held", 1),
+                (("court_tracking",), "accepted", 899), (("court_tracking",), "held", 1),
                 (("court_tracking",), "lost", True)]:
             d = deepcopy(data)
             block = d

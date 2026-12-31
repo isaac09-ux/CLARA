@@ -165,10 +165,12 @@ def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None)
         raise RuntimeError(
             f"Calibración inválida ({source}): court_size_m debe ser "
             "[ancho, largo] en metros (p.ej. [9, 18]).")
-    if not all(type(v) in (int, float) and np.isfinite(v) and v > 0 for v in cs):
+    if not all(isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool)
+               and np.isfinite(v) and v > 0 for v in cs):
         raise RuntimeError(f"Calibración inválida ({source}): court_size_m requiere medidas finitas positivas.")
-    if (type(cal["pixels_per_meter"]) not in (int, float)
-            or not np.isfinite(cal["pixels_per_meter"]) or cal["pixels_per_meter"] <= 0):
+    ppm = cal["pixels_per_meter"]
+    if (not isinstance(ppm, (int, float, np.integer, np.floating)) or isinstance(ppm, bool)
+            or not np.isfinite(ppm) or ppm <= 0):
         raise RuntimeError(
             f"Calibración inválida ({source}): pixels_per_meter debe ser > 0.")
 
@@ -4280,12 +4282,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                                   court_h, ppm, **_ct_kw)
                     _ct_upd_params = inspect.signature(_court_tracker.update).parameters
                     print("[cal] Seguimiento dinámico · ancla 0 · actualización cada 2 cuadros", flush=True)
+                # Incluye el cuadro 0 para mantener la cadencia del historial de
+                # proyección que consumen las detecciones tardías y la caché.
+                if "exclude_boxes" in _ct_upd_params:
+                    H = _court_tracker.update(frame_img, exclude_boxes=_exclude_boxes)
                 else:
-                    if "exclude_boxes" in _ct_upd_params:
-                        H = _court_tracker.update(frame_img, exclude_boxes=_exclude_boxes)
-                    else:
-                        H = _court_tracker.update(frame_img)
-                    H_w_sign = court_constants.court_w_sign(H, (court_w, court_h), ppm)
+                    H = _court_tracker.update(frame_img)
+                H_w_sign = court_constants.court_w_sign(H, (court_w, court_h), ppm)
                 homography_history.record(frame_idx, H)
                 _court_seconds += time.perf_counter() - _court_start
 
