@@ -55,6 +55,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import shutil
 import tempfile
 import threading
@@ -266,28 +267,18 @@ class TorsoExtraction:
     quality_score: float
 
 
-def extract_torso_variants(
-    frame: np.ndarray,
+def _compute_torso_boxes(
+    frame_h: int,
+    frame_w: int,
     bbox: list[float] | tuple[float, float, float, float],
     pose: dict[str, Any] | None = None,
     *,
     min_crop_px: int = 18,
     min_shoulder_aspect: float = 0.24,
-    min_blur_var: float = 25.0,
     check_quality: bool = True,
-) -> TorsoExtraction | None:
-    """Extract privacy-safe tight & wide-margin torso crops from a player detection.
-
-    Filters out:
-      - Collapsed side profiles (low shoulder-width / torso-height aspect).
-      - Arm occlusions (elbows/wrists crossing the inner torso box).
-      - Heavy motion blur (Laplacian variance below `min_blur_var`).
-      - Faces: top crop boundary is strictly below the COCO nose keypoint
-        (index 0) whenever visible, for BOTH tight and wide variants.
-    """
-    if frame is None or frame.ndim < 2:
-        return None
-    H, W = frame.shape[:2]
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], float, bool] | None:
+    """Compute privacy-safe tight & wide torso boxes from geometry/pose (zero pixel reads)."""
+    H, W = int(frame_h), int(frame_w)
     x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
     bw, bh = x2 - x1, y2 - y1
     if bw < 8.0 or bh < 12.0:
@@ -370,16 +361,27 @@ def extract_torso_variants(
     wide_box = _clamp_box(pad_x=0.38, pad_top=0.12, pad_bot=0.18)
     if wide_box is None:
         wide_box = tight_box
+    return tight_box, wide_box, shoulder_aspect, pose_used
 
-    tx1, ty1, tx2, ty2 = tight_box
-    wx1, wy1, wx2, wy2 = wide_box
-    tight_bgr = frame[ty1:ty2, tx1:tx2]
-    wide_bgr = frame[wy1:wy2, wx1:wx2]
 
+def _finalize_torso_extraction(
+    tight_bgr: np.ndarray,
+    wide_bgr: np.ndarray,
+    tight_box: tuple[int, int, int, int],
+    wide_box: tuple[int, int, int, int],
+    shoulder_aspect: float,
+    pose_used: bool,
+    *,
+    min_blur_var: float = 25.0,
+    check_quality: bool = True,
+    copy_crops: bool = True,
+) -> TorsoExtraction | None:
+    """Compute blur/quality metrics and wrap tight + wide crops into TorsoExtraction."""
     blur_var = _laplacian_blur_var(tight_bgr)
     if check_quality and blur_var < min_blur_var:
         return None
 
+    tx1, ty1, tx2, ty2 = tight_box
     torso_min_side = min(ty2 - ty1, tx2 - tx1)
     # Composite quality score: sharpness + native size + pose clarity + openness.
     sharp_term = min(1.0, math.log1p(max(0.0, blur_var)) / math.log1p(600.0))
@@ -389,8 +391,8 @@ def extract_torso_variants(
     quality = round(0.45 * sharp_term + 0.30 * size_term + 0.25 * aspect_term + pose_bonus, 4)
 
     return TorsoExtraction(
-        tight_bgr=tight_bgr.copy(),
-        wide_bgr=wide_bgr.copy(),
+        tight_bgr=(tight_bgr.copy() if copy_crops else tight_bgr),
+        wide_bgr=(wide_bgr.copy() if copy_crops else wide_bgr),
         tight_box=tight_box,
         wide_box=wide_box,
         blur_var=round(blur_var, 2),
@@ -398,6 +400,52 @@ def extract_torso_variants(
         torso_min_side=int(torso_min_side),
         pose_used=pose_used,
         quality_score=quality,
+    )
+
+
+def extract_torso_variants(
+    frame: np.ndarray,
+    bbox: list[float] | tuple[float, float, float, float],
+    pose: dict[str, Any] | None = None,
+    *,
+    min_crop_px: int = 18,
+    min_shoulder_aspect: float = 0.24,
+    min_blur_var: float = 25.0,
+    check_quality: bool = True,
+) -> TorsoExtraction | None:
+    """Extract privacy-safe tight & wide-margin torso crops from a player detection.
+
+    Filters out:
+      - Collapsed side profiles (low shoulder-width / torso-height aspect).
+      - Arm occlusions (elbows/wrists crossing the inner torso box).
+      - Heavy motion blur (Laplacian variance below `min_blur_var`).
+      - Faces: top crop boundary is strictly below the COCO nose keypoint
+        (index 0) whenever visible, for BOTH tight and wide variants.
+    """
+    if frame is None or frame.ndim < 2:
+        return None
+    H, W = frame.shape[:2]
+    computed = _compute_torso_boxes(
+        H, W, bbox, pose=pose,
+        min_crop_px=min_crop_px,
+        min_shoulder_aspect=min_shoulder_aspect,
+        check_quality=check_quality,
+    )
+    if computed is None:
+        return None
+    tight_box, wide_box, shoulder_aspect, pose_used = computed
+    tx1, ty1, tx2, ty2 = tight_box
+    wx1, wy1, wx2, wy2 = wide_box
+    return _finalize_torso_extraction(
+        frame[ty1:ty2, tx1:tx2],
+        frame[wy1:wy2, wx1:wx2],
+        tight_box,
+        wide_box,
+        shoulder_aspect,
+        pose_used,
+        min_blur_var=min_blur_var,
+        check_quality=check_quality,
+        copy_crops=True,
     )
 
 
@@ -1965,6 +2013,7 @@ class JerseyIdentifier:
         spill_root: str | Path | None = None,
         client: Any = None,
         call_fn: Callable[[list[PreparedCrop], int, int], dict[str, Any]] | None = None,
+        async_harvest: bool = False,
     ):
         self.roster: dict[int, str] = load_roster(roster_path) if roster_path is not None else {}
         self.model = str(model or DEFAULT_ID_MODEL).strip()
@@ -2010,6 +2059,17 @@ class JerseyIdentifier:
         self.last_resolve_stats: dict[str, Any] = {}
         self._stats_lock = threading.Lock()
         self._quota = QuotaGate()
+        self._async_harvest = bool(async_harvest)
+        self._harvest_q: queue.Queue | None = None
+        self._harvest_worker: threading.Thread | None = None
+        if self._async_harvest:
+            self._harvest_q = queue.Queue(maxsize=256)
+            self._harvest_worker = threading.Thread(
+                target=self._run_harvest_worker,
+                name="clara-ocr-harvest",
+                daemon=True,
+            )
+            self._harvest_worker.start()
 
     def _ensure_harvest_dir(self) -> Path:
         if self._harvest_dir is None:
@@ -2021,8 +2081,55 @@ class JerseyIdentifier:
             )
         return self._harvest_dir
 
+    def _run_harvest_worker(self) -> None:
+        q = self._harvest_q
+        assert q is not None
+        while True:
+            item = q.get()
+            try:
+                if item is None:
+                    return
+                tid_int, fidx, payload = item
+                next_ok = self._next_eligible_frame.get(tid_int)
+                if next_ok is not None and fidx < next_ok:
+                    continue
+                ext = None
+                if payload is not None:
+                    tight_bgr, wide_bgr, tight_box, wide_box, shoulder_aspect, pose_used = payload
+                    ext = _finalize_torso_extraction(
+                        tight_bgr,
+                        wide_bgr,
+                        tight_box,
+                        wide_box,
+                        shoulder_aspect,
+                        pose_used,
+                        min_blur_var=self.min_blur_var,
+                        check_quality=True,
+                        copy_crops=False,
+                    )
+                self._commit_harvest_result(tid_int, fidx, ext)
+            finally:
+                q.task_done()
+
+    def flush_harvest(self) -> None:
+        """Wait for any pending background harvest tasks to finish in strict FIFO order."""
+        q = getattr(self, "_harvest_q", None)
+        worker = getattr(self, "_harvest_worker", None)
+        if q is not None and worker is not None and worker.is_alive():
+            q.join()
+
+    def _stop_harvest_worker(self) -> None:
+        q = getattr(self, "_harvest_q", None)
+        worker = getattr(self, "_harvest_worker", None)
+        self._harvest_q = None
+        self._harvest_worker = None
+        if q is not None and worker is not None and worker.is_alive():
+            q.put(None)
+            worker.join()
+
     def close(self) -> None:
         """Delete temporary spilled native crops and clear all harvested/gating metadata."""
+        self._stop_harvest_worker()
         self._candidates.clear()
         self._fragment_last_frame.clear()
         self._next_eligible_frame.clear()
@@ -2130,6 +2237,7 @@ class JerseyIdentifier:
         Called after the final observe(). Crops inside an unresolved overlap
         must not vote for either fragment, even when the same tracker ID persists.
         """
+        self.flush_harvest()
         for raw_tid, intervals in partitions.items():
             for cand in self._candidates.pop(raw_tid, []):
                 for lo, hi, frag in intervals:
@@ -2149,6 +2257,7 @@ class JerseyIdentifier:
         """Lazily sample up to `max_samples` existing native tight torso crops
         near the outgoing ('tail') or incoming ('head') end of `raw_tid` and
         return a CPU Lab median descriptor `(L*, a*, b*)`, or None if unknown."""
+        self.flush_harvest()
         if self._harvest_dir is None:
             return None
         cands = self._candidates.get(int(raw_tid))
@@ -2175,45 +2284,7 @@ class JerseyIdentifier:
             round(float(np.median(arr[:, 2])), 3),
         )
 
-    def observe(
-        self,
-        tid: int,
-        frame: np.ndarray,
-        bbox: list[float] | tuple[float, float, float, float],
-        pose: dict[str, Any] | None = None,
-        frame_idx: int | None = None,
-    ) -> bool:
-        """Harvest a pose-guided torso candidate during tracking (CPU-only, zero OCR).
-
-        Gates work per raw track ID via `next_eligible_frame` BEFORE calling
-        `extract_torso_variants()` so skipped calls do not read pixels, check
-        pose, score quality, do I/O, or extend deadlines. Accepted tight/wide
-        native BGR crops are spilled as uncompressed `.npy` (`allow_pickle=False`)
-        under the temporary harvest directory; PNG preparation is deferred until
-        post-stitch resolution. On spill write failure, both partial files are
-        removed, existing candidates are preserved, a bounded retry cooldown is
-        applied, and `spill_write_failures` is incremented.
-        """
-        tid_int = int(tid)
-        if frame_idx is None:
-            fidx = self._fallback_frame_counter.get(tid_int, 0)
-            self._fallback_frame_counter[tid_int] = fidx + 1
-        else:
-            fidx = int(frame_idx)
-
-        next_ok = self._next_eligible_frame.get(tid_int)
-        if next_ok is not None and fidx < next_ok:
-            return False
-
-        ext = extract_torso_variants(
-            frame,
-            bbox,
-            pose=pose,
-            min_crop_px=self.min_crop_px,
-            min_shoulder_aspect=self.min_shoulder_aspect,
-            min_blur_var=self.min_blur_var,
-            check_quality=True,
-        )
+    def _commit_harvest_result(self, tid_int: int, fidx: int, ext: TorsoExtraction | None) -> bool:
         if ext is None:
             self._next_eligible_frame[tid_int] = fidx + self._harvest_retry_frames
             self._record_rejected_only(tid_int, fidx)
@@ -2248,6 +2319,77 @@ class JerseyIdentifier:
                 cands, self.max_candidates_per_fragment, harvest_dir=self._harvest_dir
             )
         return True
+
+    def observe(
+        self,
+        tid: int,
+        frame: np.ndarray,
+        bbox: list[float] | tuple[float, float, float, float],
+        pose: dict[str, Any] | None = None,
+        frame_idx: int | None = None,
+    ) -> bool:
+        """Harvest a pose-guided torso candidate during tracking (CPU-only, zero OCR).
+
+        Gates work per raw track ID via `next_eligible_frame` BEFORE calling
+        `extract_torso_variants()` so skipped calls do not read pixels, check
+        pose, score quality, do I/O, or extend deadlines. Accepted tight/wide
+        native BGR crops are spilled as uncompressed `.npy` (`allow_pickle=False`)
+        under the temporary harvest directory; PNG preparation is deferred until
+        post-stitch resolution. On spill write failure, both partial files are
+        removed, existing candidates are preserved, a bounded retry cooldown is
+        applied, and `spill_write_failures` is incremented.
+        """
+        tid_int = int(tid)
+        if frame_idx is None:
+            fidx = self._fallback_frame_counter.get(tid_int, 0)
+            self._fallback_frame_counter[tid_int] = fidx + 1
+        else:
+            fidx = int(frame_idx)
+
+        next_ok = self._next_eligible_frame.get(tid_int)
+        if next_ok is not None and fidx < next_ok:
+            return False
+
+        q = getattr(self, "_harvest_q", None)
+        worker = getattr(self, "_harvest_worker", None)
+        if q is not None and worker is not None and worker.is_alive():
+            if frame is None or frame.ndim < 2:
+                q.put((tid_int, fidx, None))
+                return True
+            H, W = frame.shape[:2]
+            computed = _compute_torso_boxes(
+                H, W, bbox, pose=pose,
+                min_crop_px=self.min_crop_px,
+                min_shoulder_aspect=self.min_shoulder_aspect,
+                check_quality=True,
+            )
+            if computed is None:
+                q.put((tid_int, fidx, None))
+                return True
+            tight_box, wide_box, shoulder_aspect, pose_used = computed
+            tx1, ty1, tx2, ty2 = tight_box
+            wx1, wy1, wx2, wy2 = wide_box
+            payload = (
+                frame[ty1:ty2, tx1:tx2].copy(),
+                frame[wy1:wy2, wx1:wx2].copy(),
+                tight_box,
+                wide_box,
+                shoulder_aspect,
+                pose_used,
+            )
+            q.put((tid_int, fidx, payload))
+            return True
+
+        ext = extract_torso_variants(
+            frame,
+            bbox,
+            pose=pose,
+            min_crop_px=self.min_crop_px,
+            min_shoulder_aspect=self.min_shoulder_aspect,
+            min_blur_var=self.min_blur_var,
+            check_quality=True,
+        )
+        return self._commit_harvest_result(tid_int, fidx, ext)
 
     def _call_helium(
         self,
@@ -2511,6 +2653,7 @@ class JerseyIdentifier:
     ) -> dict[int, list[CropCandidate]]:
         """Merge raw-fragment candidates into stitched survivor track buckets,
         intersecting with each survivor's retained frames when provided."""
+        self.flush_harvest()
         aliases = aliases or {}
         merged: dict[int, list[CropCandidate]] = defaultdict(list)
         for raw_tid, cands in self._candidates.items():
@@ -2549,6 +2692,7 @@ class JerseyIdentifier:
         Returns `(identities_by_tid, ocr_stitch_candidates)`.
         """
         t0 = time.perf_counter()
+        self.flush_harvest()
         self.last_resolve_stats = {
             "max_workers": self.max_workers,
             "tracks_total": 0,

@@ -388,7 +388,7 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
     from contextlib import nullcontext
 
     pending = deque()
-    max_inflight = 2 if (group_size > 1 or finish_track is not None) else 1
+    max_inflight = 3 if (group_size > 1 or finish_track is not None) else 1
     assoc_ctx = (
         ThreadPoolExecutor(1, thread_name_prefix="clara-assoc")
         if finish_track is not None else nullcontext(None)
@@ -3349,11 +3349,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     pose_enabled = (pose_mode in ("yolo", "rfdetr"))
 
-    # Embeddings de apariencia (ViT) para re-ID/cosido y equipo. Pesado en CPU:
-    # se acota a VIT_MAX_OBS muestras por track (suficiente para la mediana).
+    # Embeddings de apariencia (ViT / C-RADIOv4) para re-ID/cosido y equipo.
+    # Durante el bucle solo se capturan recortes espaciados (cero contención GPU);
+    # la inferencia corre en lotes grandes tras crossings.partition() sobre la GPU libre.
     vit_embedder = None
     appearance = None
+    appearance_buf = None
     vit_seconds = 0.0
+    vit_valid_crops = 0
     if vit:
         vit_dev = aux_device if gpu_plan["multi_gpu"] else device_utils.pick_torch_device()
         try:
@@ -3366,7 +3369,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if vit_embedder is not None:
             appearance = (vit_embedder.identity() if vit_model == RADIO_MODEL else
                           dict(nombre=vit_model, descriptor=type(vit_embedder).__name__))
-    vit_obs = defaultdict(int)
+            from appearance_buffer import AppearanceBuffer
+            from radio_embedder import prepare_crop as _radio_prepare_crop
+            appearance_buf = AppearanceBuffer(
+                fps=float(fps),
+                pre_resize_fn=(_radio_prepare_crop if vit_model == RADIO_MODEL else None),
+            )
     VIT_MAX_OBS = 20
 
     # Identificación por número de jersey (Vertex AI Gemini Helium post-stitch).
@@ -3392,6 +3400,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 gcp_location=gcp_location,
                 max_workers=id_max_workers,
                 fps=float(fps),
+                async_harvest=True,
             )
             print(f"[•] Identificación de jersey: Vertex AI {identifier.model} "
                   f"(location={identifier.gcp_location} · "
@@ -4260,30 +4269,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             "conf": conf,
                         })
 
-                # ─── Embeddings de apariencia (ViT) ───
-                if vit_embedder and valid_persons:
-                    todo = [(tid, s, bb) for (tid, s, bb) in valid_persons
-                            if vit_obs[tid] < VIT_MAX_OBS]
-                    if todo:
-                        _t0_vit = time.perf_counter()
-                        crops = [frame_img[max(0, int(b[1])):max(0, int(b[3])),
-                                           max(0, int(b[0])):max(0, int(b[2]))]
-                                 for (_, _, b) in todo]
-                        try:
-                            embs = vit_embedder.embed_batch(crops)
-                            if len(embs) != len(todo):
-                                raise ValueError("Cantidad de vectores distinta a la de recortes")
-                            for (tid, s, _), emb in zip(todo, embs):
-                                if np.any(emb):
-                                    s["vit_emb"] = emb
-                                    vit_obs[tid] += 1
-                        except Exception as e:
-                            if vit_model == RADIO_MODEL:
-                                raise RuntimeError(f"C-RADIO falló en el cuadro {actual_frame}: {e}") from e
-                            if samples_processed % 50 == 0:
-                                print(f"⚠ ViT error frame {actual_frame}: {e}")
-                        finally:
-                            vit_seconds += time.perf_counter() - _t0_vit
+                # ─── Captura ligera de recortes de apariencia (diferida post-bucle, cero contención GPU) ───
+                if appearance_buf is not None and valid_persons:
+                    for tid, _s, bb in valid_persons:
+                        appearance_buf.observe(tid, actual_frame, frame_img, bb)
 
                 # ─── Cosecha de recortes de torso (cero OCR / cero impacto GPU) ───
                 if identifier and valid_persons:
@@ -4321,6 +4310,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _t_vball_s += _dt_flush
             for det in _flushed_dets:
                 _append_vball_detection(det, record_raw=True)
+    except BaseException:
+        if appearance_buf is not None:
+            appearance_buf.close()
+        if vit_embedder is not None and hasattr(vit_embedder, "close"):
+            vit_embedder.close()
+        if identifier is not None:
+            identifier.close()
+        raise
     finally:
         inference.close()
         reader.stop()
@@ -4585,6 +4582,25 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # y el límite de velocidad descarta saltos imposibles en huecos cortos.
     # En raw_tracks.json de v4, pasar de 5 a 8 s con un tope de 6 m redujo
     # los tracks de 31 a 21 sin bajar peak95 (9). Con 10 s y 7.5 m bajó a 8.
+    # Extracción de apariencia diferida en lotes grandes sobre GPU dedicada
+    # (tras crossings.partition: cubre 100% de los fragmentos, incluidos los
+    # nacidos tras un cruce, y omite cuadros ambiguos descartados).
+    if vit_embedder is not None and appearance_buf is not None:
+        try:
+            vit_valid_crops, vit_seconds = appearance_buf.flush(
+                vit_embedder,
+                raw_tracks,
+                origins=origins,
+                max_obs_per_track=VIT_MAX_OBS,
+                strict=(vit_model == RADIO_MODEL),
+            )
+            print(f"[•] Apariencia ({vit_model}): {vit_valid_crops} recortes en "
+                  f"{vit_seconds:.2f}s (post-bucle)")
+        finally:
+            appearance_buf.close()
+            if hasattr(vit_embedder, "close"):
+                vit_embedder.close()
+
     # Embeddings de apariencia por track (mediana) para el gate de cosido.
     track_emb_pre = {}
     if vit_embedder:
@@ -4701,8 +4717,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     switch_seconds = 0.
     identities = {}
     ocr_stitch_candidates = []
+    _ocr_pool = None
+    _ocr_future = None
+    _tracks_meta = {}
     if identifier is not None:
-        _tracks_meta = {}
         for tid, samples in filtered.items():
             if calibrated:
                 _ys = np.array([s["court_y"] for s in samples])
@@ -4731,14 +4749,226 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 "scope_stable": _scope_stable,
                 "frames": {int(s["frame"]) for s in samples},
             }
-        try:
-            identities, ocr_stitch_candidates = identifier.resolve(
-                aliases=stitch_aliases,
-                tracks_meta=_tracks_meta,
-                crops_out_dir=(out / "ocr_crops" if save_ocr_crops else None),
-                out_root=out,
-                fps=float(fps),
+        # Lanzar Vertex AI OCR en segundo plano para solapar su espera de red
+        # con el filtrado/reconstrucción/rallies del balón (100% independientes).
+        _ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clara-ocr-resolve")
+        _ocr_future = _ocr_pool.submit(
+            identifier.resolve,
+            aliases=stitch_aliases,
+            tracks_meta=_tracks_meta,
+            crops_out_dir=(out / "ocr_crops" if save_ocr_crops else None),
+            out_root=out,
+            fps=float(fps),
+        )
+
+    # ─── Filtrado de balón: en PÍXELES contra el polígono de cancha ───
+    # El balón vuela encima del piso; proyectarlo por la homografía del piso
+    # da coords de cancha falsas (un balón aéreo "aterriza" fuera de las
+    # líneas, e is_in_court lo mataba — se perdía ~96% de lo detectado).
+    # Se filtra con el píxel del balón contra la cancha-en-imagen estirada
+    # hacia arriba. court_x/court_y se conservan: son fiables cuando el balón
+    # está cerca del piso (para saber en qué zona cayó la jugada).
+    try:
+        _ball_region_per_frame = False
+        if not calibrated:
+            ball_clean = list(ball_detections)
+            ball_filter_mode = "uncalibrated_image_only"
+        else:
+            ball_region = ball_valid_region(cal, Hf, W)
+            if ball_region is not None:
+                if homography_history is not None:
+                    _region_cache = {}
+                    ball_clean = []
+                    for b in ball_detections:
+                        _h_b = homography_history.get(b["frame"])
+                        _hk = id(_h_b)
+                        if _hk not in _region_cache:
+                            _region_cache[_hk] = ball_valid_region_for_homography(
+                                cal, Hf, W, H_base, _h_b
+                            )
+                        if point_in_polygon(b["img_x"], b["img_y"], _region_cache[_hk]):
+                            ball_clean.append(b)
+                    _ball_region_per_frame = True
+                else:
+                    ball_clean = [b for b in ball_detections
+                                  if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
+                ball_filter_mode = "pixel_polygon"
+            else:
+                # Calibración sin pixel_corners (cal viejo): cae al filtro anterior.
+                print("⚠ cal.json sin pixel_corners — balón filtrado por proyección "
+                      "(modo previo). Recalibra con MIRA para el filtro en píxeles.")
+                ball_clean = [b for b in ball_detections
+                              if is_in_court(b["court_x"], b["court_y"],
+                                             court_w, court_h, margin=2)]
+                ball_filter_mode = "court_projection_fallback"
+        ball_before_tracking = len(ball_clean)
+        # max_gap escala con el stride del DETECTOR DE BALÓN activo: vballnet corre
+        # a vballnet_stride (típicamente 1), no al stride de personas — usar el de
+        # personas inflaba la tolerancia de hueco y podía pegar tracks ajenos.
+        ball_stride = vballnet_stride if ball_detector == "vballnet" else stride
+        ball_clean = filter_ball_tracks(ball_clean, stride=ball_stride, frame_w=W)
+        ball_isolated_dropped = ball_before_tracking - len(ball_clean)
+        if ball_isolated_dropped > 0:
+            rejected_counts["ball_isolated"] = ball_isolated_dropped
+
+        # Frames únicos con detección de balón limpia. ball_frames_oncourt cuenta
+        # SOLO detecciones REALES (no interpoladas por Kalman): el recall y el score
+        # se miden sobre lo REALMENTE detectado, no sobre la trayectoria rellenada.
+        # Los frames interpolados van aparte (ball_interpolated_frames) para explicar
+        # la densidad de la trayectoria sin inflar la tasa.
+        _ball_real_final_frames = {int(b["frame"]) for b in ball_clean
+                                   if not b.get("is_interpolated", False)}
+        ball_frames_oncourt = len(_ball_real_final_frames)
+        ball_interpolated_frames = len({int(b["frame"]) for b in ball_clean
+                                        if b.get("is_interpolated", False)})
+        # Denominador honesto: frames que el detector de balón REALMENTE evaluó.
+        # Se conserva exactamente igual para mantener el significado histórico de
+        # ball_detection_rate y compute_quality_score.
+        if ball_detector == "vballnet":
+            ball_frames_evaluated = max(1, total_frames // max(vballnet_stride, 1))
+            _admitted_seq = list(range(0, total_frames, max(1, int(vballnet_stride))))
+            _eligible_frame_set = (
+                set(_admitted_seq[4:-4]) if len(_admitted_seq) >= 9 else set()
             )
+            _ball_eligible_frames_count = (
+                _vball_eligible_frames
+                if _vball_eligible_frames is not None
+                else len(_eligible_frame_set)
+            )
+        else:
+            ball_frames_evaluated = max(1, samples_processed)
+            _eligible_frame_set = set(range(0, total_frames, max(1, int(stride))))
+            _ball_eligible_frames_count = int(samples_processed)
+        _ball_eligible_real_unique = len(_ball_real_final_frames & _eligible_frame_set)
+        _whole_video_real_cov = (
+            round(ball_frames_oncourt / total_frames, 4) if total_frames > 0 else None
+        )
+        _eligible_real_cov = (
+            round(_ball_eligible_real_unique / _ball_eligible_frames_count, 4)
+            if (_ball_eligible_frames_count is not None and _ball_eligible_frames_count > 0)
+            else None
+        )
+
+        # Telemetría estructurada del detector YOLO de balón (dedicado o clase 32 compartida)
+        _ball_yolo_meta_block = None
+        _ball_yolo_timing = None
+        if ball_detector == "yolo":
+            if ball_model is not None:
+                _by_calls = int(_ball_yolo_calls)
+                _by_acc_frames = len(_ball_yolo_accepted_frames)
+                _by_misses = max(0, _by_calls - _by_acc_frames)
+                _b_pred = getattr(ball_model, "predictor", None)
+                _b_dev_eff = str(getattr(_b_pred, "device", _ball_yolo_device))
+                _b_fp16_attr = getattr(getattr(_b_pred, "model", None), "fp16", None)
+                if _is_ball_yolo_trt:
+                    _b_prec_eff, _ = _yolo_trt_input(ball_model, False)
+                elif isinstance(_b_fp16_attr, bool):
+                    _b_prec_eff = "fp16" if _b_fp16_attr else "fp32"
+                else:
+                    _b_prec_eff = _ball_yolo_precision
+                _ball_yolo_meta_block = {
+                    "mode": "dedicated_model",
+                    "model_name": Path(str(ball_model_path)).name,
+                    "model_sha256": _ball_yolo_sha256,
+                    "model_bytes": _ball_yolo_bytes,
+                    "task": (_ball_yolo_info["task"] if _ball_yolo_info else "detect"),
+                    "class_ids": (_ball_yolo_info["class_ids"] if _ball_yolo_info else None),
+                    "class_names": (
+                        {str(k): v for k, v in _ball_yolo_info["class_names"].items()}
+                        if _ball_yolo_info else {}
+                    ),
+                    "class_mapping_source": (
+                        _ball_yolo_info["mapping_source"] if _ball_yolo_info else None
+                    ),
+                    "imgsz": int(_eff_ball_imgsz),
+                    "device": _b_dev_eff,
+                    "precision": _b_prec_eff,
+                    "backend": _ball_yolo_backend,
+                    "conf_threshold": float(ball_conf),
+                    "stride": int(stride),
+                    "calls": _by_calls,
+                    "candidate_count": int(_ball_yolo_candidates),
+                    "accepted_candidates": int(_ball_yolo_accepted_candidates),
+                    "accepted_real_frame_count": int(_by_acc_frames),
+                    "miss_frames": int(_by_misses),
+                }
+                _by_total_ms = float(_t_ball_yolo_s) * 1000.0
+                _ball_yolo_timing = {
+                    "calls": _by_calls,
+                    "total_ms": round(_by_total_ms, 1),
+                    "ms_per_frame": round(_by_total_ms / max(1, int(_frames_read)), 2),
+                    "ms_per_call": round(_by_total_ms / max(1, _by_calls), 2),
+                }
+            else:
+                _by_calls = int(samples_processed)
+                _by_acc_frames = len(_ball_yolo_accepted_frames)
+                _by_misses = max(0, _by_calls - _by_acc_frames)
+                _shared_sha, _shared_bytes = _hash_file_sha256_and_size(_yolo_ckpt)
+                _pm_pred = getattr(person_model, "predictor", None)
+                _pm_dev_eff = str(getattr(_pm_pred, "device", yolo_device))
+                _pm_task = str(
+                    getattr(person_model, "task", None)
+                    or ("pose" if pose_mode == "yolo" else "detect")
+                ).lower()
+                _pm_names = _normalize_yolo_names(person_model)
+                _pm_has_ball32 = (32 in _pm_names) or (_pm_task == "detect" and not _pm_names)
+                _ball_yolo_meta_block = {
+                    "mode": "shared_person_model",
+                    "model_name": Path(str(_yolo_ckpt)).name,
+                    "model_sha256": _shared_sha,
+                    "model_bytes": _shared_bytes,
+                    "task": _pm_task,
+                    "class_ids": ([32] if _pm_has_ball32 else []),
+                    "class_names": ({"32": _pm_names[32]} if 32 in _pm_names else {}),
+                    "class_mapping_source": (
+                        "coco_sports_ball_class32"
+                        if _pm_has_ball32 else "shared_model_lacks_ball_class"
+                    ),
+                    "imgsz": int(eff_imgsz),
+                    "device": _pm_dev_eff,
+                    "precision": _yolo_input if _eff_yolo_trt else ("fp16" if _eff_yolo_half else "fp32"),
+                    "backend": ("tensorrt" if _eff_yolo_trt else "pytorch"),
+                    "conf_threshold": float(ball_conf),
+                    "stride": int(stride),
+                    "calls": _by_calls,
+                    "candidate_count": int(_ball_yolo_candidates),
+                    "accepted_candidates": int(_ball_yolo_accepted_candidates),
+                    "accepted_real_frame_count": int(_by_acc_frames),
+                    "miss_frames": int(_by_misses),
+                }
+
+        # ─── Reconstrucción de trayectoria del balón (rellena huecos) ───
+        # VballNet detecta ~1 de cada 3 frames; entre dos contactos el balón vuela
+        # en arco, así que los frames perdidos se reconstruyen ajustando el vuelo
+        # en espacio de imagen (img_x/img_y) y reproyectando a cancha. Los puntos
+        # interpolados van marcados (interp=True) y NO cuentan para el recall ni el
+        # score — esto sólo densifica la trayectoria para zonas/tempo/visualización.
+        ball_trajectory_dense, recon_summary = reconstruct_trajectory(
+            ball_clean, fps, H, ppm, frame_w=W,
+            H_for_frame=(homography_history.get if homography_history is not None else None),
+        )
+
+        # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
+        pause_intervals = _ball_pauses(
+            [p for p in ball_clean if not p.get("is_interpolated")], fps, W)
+        rallies, play_summary = segment_rallies(
+            ball_clean, fps, court_h=court_h or 18.0, half_court=half_court,
+            frame_w=W, pause_intervals=pause_intervals)
+        play_counts = _mark_ball_play(ball_clean, rallies, pause_intervals)
+        print(f"[Ball play] frames medidos={play_counts} · pausas={len(pause_intervals)}")
+    except BaseException:
+        if _ocr_future is not None:
+            _ocr_future.cancel()
+        if _ocr_pool is not None:
+            _ocr_pool.shutdown(wait=False)
+        if identifier is not None:
+            identifier.close()
+        raise
+
+    if identifier is not None:
+        try:
+            assert _ocr_future is not None
+            identities, ocr_stitch_candidates = _ocr_future.result()
             _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
             _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
             print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
@@ -4751,6 +4981,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             identities = {}
             ocr_stitch_candidates = []
         finally:
+            if _ocr_pool is not None:
+                _ocr_pool.shutdown(wait=True)
             identifier.close()
 
         # Resolve conflicting jersey histories outside the inference loop.
@@ -4847,201 +5079,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 print(f"[•] Stitch por identidad OCR: {len(physical_filtered)} → {len(filtered)} "
                       f"tracks ({len(identity_merge_aliases)} fragmentos unidos, "
                       f"{len(ocr_stitch_candidates)} sugerencias restantes)")
-
-    # ─── Filtrado de balón: en PÍXELES contra el polígono de cancha ───
-    # El balón vuela encima del piso; proyectarlo por la homografía del piso
-    # da coords de cancha falsas (un balón aéreo "aterriza" fuera de las
-    # líneas, e is_in_court lo mataba — se perdía ~96% de lo detectado).
-    # Se filtra con el píxel del balón contra la cancha-en-imagen estirada
-    # hacia arriba. court_x/court_y se conservan: son fiables cuando el balón
-    # está cerca del piso (para saber en qué zona cayó la jugada).
-    _ball_region_per_frame = False
-    if not calibrated:
-        ball_clean = list(ball_detections)
-        ball_filter_mode = "uncalibrated_image_only"
-    else:
-        ball_region = ball_valid_region(cal, Hf, W)
-        if ball_region is not None:
-            if homography_history is not None:
-                _region_cache = {}
-                ball_clean = []
-                for b in ball_detections:
-                    _h_b = homography_history.get(b["frame"])
-                    _hk = id(_h_b)
-                    if _hk not in _region_cache:
-                        _region_cache[_hk] = ball_valid_region_for_homography(
-                            cal, Hf, W, H_base, _h_b
-                        )
-                    if point_in_polygon(b["img_x"], b["img_y"], _region_cache[_hk]):
-                        ball_clean.append(b)
-                _ball_region_per_frame = True
-            else:
-                ball_clean = [b for b in ball_detections
-                              if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
-            ball_filter_mode = "pixel_polygon"
-        else:
-            # Calibración sin pixel_corners (cal viejo): cae al filtro anterior.
-            print("⚠ cal.json sin pixel_corners — balón filtrado por proyección "
-                  "(modo previo). Recalibra con MIRA para el filtro en píxeles.")
-            ball_clean = [b for b in ball_detections
-                          if is_in_court(b["court_x"], b["court_y"],
-                                         court_w, court_h, margin=2)]
-            ball_filter_mode = "court_projection_fallback"
-    ball_before_tracking = len(ball_clean)
-    # max_gap escala con el stride del DETECTOR DE BALÓN activo: vballnet corre
-    # a vballnet_stride (típicamente 1), no al stride de personas — usar el de
-    # personas inflaba la tolerancia de hueco y podía pegar tracks ajenos.
-    ball_stride = vballnet_stride if ball_detector == "vballnet" else stride
-    ball_clean = filter_ball_tracks(ball_clean, stride=ball_stride, frame_w=W)
-    ball_isolated_dropped = ball_before_tracking - len(ball_clean)
-    if ball_isolated_dropped > 0:
-        rejected_counts["ball_isolated"] = ball_isolated_dropped
-
-    # Frames únicos con detección de balón limpia. ball_frames_oncourt cuenta
-    # SOLO detecciones REALES (no interpoladas por Kalman): el recall y el score
-    # se miden sobre lo REALMENTE detectado, no sobre la trayectoria rellenada.
-    # Los frames interpolados van aparte (ball_interpolated_frames) para explicar
-    # la densidad de la trayectoria sin inflar la tasa.
-    _ball_real_final_frames = {int(b["frame"]) for b in ball_clean
-                               if not b.get("is_interpolated", False)}
-    ball_frames_oncourt = len(_ball_real_final_frames)
-    ball_interpolated_frames = len({int(b["frame"]) for b in ball_clean
-                                    if b.get("is_interpolated", False)})
-    # Denominador honesto: frames que el detector de balón REALMENTE evaluó.
-    # Se conserva exactamente igual para mantener el significado histórico de
-    # ball_detection_rate y compute_quality_score.
-    if ball_detector == "vballnet":
-        ball_frames_evaluated = max(1, total_frames // max(vballnet_stride, 1))
-        _admitted_seq = list(range(0, total_frames, max(1, int(vballnet_stride))))
-        _eligible_frame_set = (
-            set(_admitted_seq[4:-4]) if len(_admitted_seq) >= 9 else set()
-        )
-        _ball_eligible_frames_count = (
-            _vball_eligible_frames
-            if _vball_eligible_frames is not None
-            else len(_eligible_frame_set)
-        )
-    else:
-        ball_frames_evaluated = max(1, samples_processed)
-        _eligible_frame_set = set(range(0, total_frames, max(1, int(stride))))
-        _ball_eligible_frames_count = int(samples_processed)
-    _ball_eligible_real_unique = len(_ball_real_final_frames & _eligible_frame_set)
-    _whole_video_real_cov = (
-        round(ball_frames_oncourt / total_frames, 4) if total_frames > 0 else None
-    )
-    _eligible_real_cov = (
-        round(_ball_eligible_real_unique / _ball_eligible_frames_count, 4)
-        if (_ball_eligible_frames_count is not None and _ball_eligible_frames_count > 0)
-        else None
-    )
-
-    # Telemetría estructurada del detector YOLO de balón (dedicado o clase 32 compartida)
-    _ball_yolo_meta_block = None
-    _ball_yolo_timing = None
-    if ball_detector == "yolo":
-        if ball_model is not None:
-            _by_calls = int(_ball_yolo_calls)
-            _by_acc_frames = len(_ball_yolo_accepted_frames)
-            _by_misses = max(0, _by_calls - _by_acc_frames)
-            _b_pred = getattr(ball_model, "predictor", None)
-            _b_dev_eff = str(getattr(_b_pred, "device", _ball_yolo_device))
-            _b_fp16_attr = getattr(getattr(_b_pred, "model", None), "fp16", None)
-            if _is_ball_yolo_trt:
-                _b_prec_eff, _ = _yolo_trt_input(ball_model, False)
-            elif isinstance(_b_fp16_attr, bool):
-                _b_prec_eff = "fp16" if _b_fp16_attr else "fp32"
-            else:
-                _b_prec_eff = _ball_yolo_precision
-            _ball_yolo_meta_block = {
-                "mode": "dedicated_model",
-                "model_name": Path(str(ball_model_path)).name,
-                "model_sha256": _ball_yolo_sha256,
-                "model_bytes": _ball_yolo_bytes,
-                "task": (_ball_yolo_info["task"] if _ball_yolo_info else "detect"),
-                "class_ids": (_ball_yolo_info["class_ids"] if _ball_yolo_info else None),
-                "class_names": (
-                    {str(k): v for k, v in _ball_yolo_info["class_names"].items()}
-                    if _ball_yolo_info else {}
-                ),
-                "class_mapping_source": (
-                    _ball_yolo_info["mapping_source"] if _ball_yolo_info else None
-                ),
-                "imgsz": int(_eff_ball_imgsz),
-                "device": _b_dev_eff,
-                "precision": _b_prec_eff,
-                "backend": _ball_yolo_backend,
-                "conf_threshold": float(ball_conf),
-                "stride": int(stride),
-                "calls": _by_calls,
-                "candidate_count": int(_ball_yolo_candidates),
-                "accepted_candidates": int(_ball_yolo_accepted_candidates),
-                "accepted_real_frame_count": int(_by_acc_frames),
-                "miss_frames": int(_by_misses),
-            }
-            _by_total_ms = float(_t_ball_yolo_s) * 1000.0
-            _ball_yolo_timing = {
-                "calls": _by_calls,
-                "total_ms": round(_by_total_ms, 1),
-                "ms_per_frame": round(_by_total_ms / max(1, int(_frames_read)), 2),
-                "ms_per_call": round(_by_total_ms / max(1, _by_calls), 2),
-            }
-        else:
-            _by_calls = int(samples_processed)
-            _by_acc_frames = len(_ball_yolo_accepted_frames)
-            _by_misses = max(0, _by_calls - _by_acc_frames)
-            _shared_sha, _shared_bytes = _hash_file_sha256_and_size(_yolo_ckpt)
-            _pm_pred = getattr(person_model, "predictor", None)
-            _pm_dev_eff = str(getattr(_pm_pred, "device", yolo_device))
-            _pm_task = str(
-                getattr(person_model, "task", None)
-                or ("pose" if pose_mode == "yolo" else "detect")
-            ).lower()
-            _pm_names = _normalize_yolo_names(person_model)
-            _pm_has_ball32 = (32 in _pm_names) or (_pm_task == "detect" and not _pm_names)
-            _ball_yolo_meta_block = {
-                "mode": "shared_person_model",
-                "model_name": Path(str(_yolo_ckpt)).name,
-                "model_sha256": _shared_sha,
-                "model_bytes": _shared_bytes,
-                "task": _pm_task,
-                "class_ids": ([32] if _pm_has_ball32 else []),
-                "class_names": ({"32": _pm_names[32]} if 32 in _pm_names else {}),
-                "class_mapping_source": (
-                    "coco_sports_ball_class32"
-                    if _pm_has_ball32 else "shared_model_lacks_ball_class"
-                ),
-                "imgsz": int(eff_imgsz),
-                "device": _pm_dev_eff,
-                "precision": _yolo_input if _eff_yolo_trt else ("fp16" if _eff_yolo_half else "fp32"),
-                "backend": ("tensorrt" if _eff_yolo_trt else "pytorch"),
-                "conf_threshold": float(ball_conf),
-                "stride": int(stride),
-                "calls": _by_calls,
-                "candidate_count": int(_ball_yolo_candidates),
-                "accepted_candidates": int(_ball_yolo_accepted_candidates),
-                "accepted_real_frame_count": int(_by_acc_frames),
-                "miss_frames": int(_by_misses),
-            }
-
-    # ─── Reconstrucción de trayectoria del balón (rellena huecos) ───
-    # VballNet detecta ~1 de cada 3 frames; entre dos contactos el balón vuela
-    # en arco, así que los frames perdidos se reconstruyen ajustando el vuelo
-    # en espacio de imagen (img_x/img_y) y reproyectando a cancha. Los puntos
-    # interpolados van marcados (interp=True) y NO cuentan para el recall ni el
-    # score — esto sólo densifica la trayectoria para zonas/tempo/visualización.
-    ball_trajectory_dense, recon_summary = reconstruct_trajectory(
-        ball_clean, fps, H, ppm, frame_w=W,
-        H_for_frame=(homography_history.get if homography_history is not None else None),
-    )
-
-    # ─── Segmentación de rallies / saques (heurística sobre el balón) ───
-    pause_intervals = _ball_pauses(
-        [p for p in ball_clean if not p.get("is_interpolated")], fps, W)
-    rallies, play_summary = segment_rallies(
-        ball_clean, fps, court_h=court_h or 18.0, half_court=half_court,
-        frame_w=W, pause_intervals=pause_intervals)
-    play_counts = _mark_ball_play(ball_clean, rallies, pause_intervals)
-    print(f"[Ball play] frames medidos={play_counts} · pausas={len(pause_intervals)}")
 
     # ─── Score de calidad ───
     # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
@@ -5140,9 +5177,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 ball_imgsz=ball_imgsz,
                 ball_classes=ball_classes, player_tracker=player_tracker,
                 human_review=human_review, appearance=appearance)),
-        **({"appearance_stats": {"valid_crops": sum(vit_obs.values()),
+        **({"appearance_stats": {"valid_crops": int(vit_valid_crops),
                                  "embedding_s": round(vit_seconds, 6),
-                                 "device": str(vit_dev)}} if appearance else {}),
+                                 "device": str(vit_dev),
+                                 "phase": "post_loop"}} if appearance else {}),
         "video": Path(video_path).name,
         "total_frames": int(total_frames),
         "duration_s": round(total_frames / fps, 1),

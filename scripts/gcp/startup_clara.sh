@@ -60,8 +60,38 @@ fi
 VM_ZONE_FULL="$(meta instance/zone)"
 VM_ZONE="${VM_ZONE_FULL##*/}"
 TRT_ENGINES_LOCAL="${SCRATCH}/modelos/engines"
+HF_CACHE_LOCAL="${SCRATCH}/cache/hf"
+NUMBA_CACHE_LOCAL="${SCRATCH}/cache/numba"
 ENGINES_SYNCED=0
+CACHES_SYNCED=0
 ENGINE_WATCHER_PID=""
+
+sync_runtime_caches_to_gcs() {
+  if [[ "${CACHES_SYNCED}" == 1 || -z "${BUCKET}" ]]; then
+    return 0
+  fi
+  local synced_any=0
+  if [[ "${EXTRA_ARGS}" == *"--vit"* && -d "${HF_CACHE_LOCAL}" ]] && [[ -n "$(ls -A "${HF_CACHE_LOCAL}" 2>/dev/null)" ]]; then
+    log "Sincronizando cache HuggingFace ${HF_CACHE_LOCAL}/ -> gs://${BUCKET}/cache/hf/..."
+    if gcloud storage rsync -r --preserve-symlinks "${HF_CACHE_LOCAL}/" "gs://${BUCKET}/cache/hf/" --quiet 2>/dev/null \
+      || gcloud storage rsync -r "${HF_CACHE_LOCAL}/" "gs://${BUCKET}/cache/hf/" --quiet; then
+      synced_any=1
+    else
+      log "AVISO: no se pudo subir cache HuggingFace a gs://${BUCKET}/cache/hf/."
+    fi
+  fi
+  if [[ -d "${NUMBA_CACHE_LOCAL}" ]] && [[ -n "$(ls -A "${NUMBA_CACHE_LOCAL}" 2>/dev/null)" ]]; then
+    log "Sincronizando cache Numba ${NUMBA_CACHE_LOCAL}/ -> gs://${BUCKET}/cache/numba/..."
+    if gcloud storage rsync -r "${NUMBA_CACHE_LOCAL}/" "gs://${BUCKET}/cache/numba/" --quiet; then
+      synced_any=1
+    else
+      log "AVISO: no se pudo subir cache Numba a gs://${BUCKET}/cache/numba/."
+    fi
+  fi
+  if [[ "${synced_any}" == 1 ]]; then
+    CACHES_SYNCED=1
+  fi
+}
 
 sync_trt_engines_to_gcs() {
   if [[ "${ENGINES_SYNCED}" == 1 ]]; then
@@ -119,6 +149,7 @@ cleanup() {
   rm -rf "${SECRETS_DIR}"
 
   sync_trt_engines_to_gcs || true
+  sync_runtime_caches_to_gcs || true
 
   if [[ -n "${BUCKET}" && -n "${MATCH_ID}" && -f "${LOG_FILE}" ]]; then
     gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/${OUTPUT_PREFIX}/logs/run.log" --quiet || true
@@ -168,6 +199,7 @@ mkdir -p \
   "${SCRATCH}/modelos/panns_data" \
   "${SCRATCH}/tmp" \
   "${SCRATCH}/cache/hf" \
+  "${SCRATCH}/cache/numba" \
   "${SCRATCH}/cache/torch" \
   "${SCRATCH}/cache/ultralytics"
 
@@ -314,6 +346,15 @@ mkdir -p "${SCRATCH}/modelos/panns_data" "${TRT_ENGINES_LOCAL}"
 log "Sincronizando cache de engines TensorRT gs://${BUCKET}/modelos/engines/ -> ${TRT_ENGINES_LOCAL}/..."
 gcloud storage rsync -r "gs://${BUCKET}/modelos/engines/" "${TRT_ENGINES_LOCAL}/" --quiet || \
   log "AVISO: gs://${BUCKET}/modelos/engines/ vacio o inexistente; se exportara en runtime si aplica."
+if [[ "${EXTRA_ARGS}" == *"--vit"* ]]; then
+  log "Sincronizando cache HuggingFace gs://${BUCKET}/cache/hf/ -> ${HF_CACHE_LOCAL}/..."
+  (gcloud storage rsync -r --preserve-symlinks "gs://${BUCKET}/cache/hf/" "${HF_CACHE_LOCAL}/" --quiet 2>/dev/null \
+    || gcloud storage rsync -r "gs://${BUCKET}/cache/hf/" "${HF_CACHE_LOCAL}/" --quiet) || \
+    log "AVISO: gs://${BUCKET}/cache/hf/ vacio o inexistente; se descargara desde HuggingFace."
+  log "Sincronizando cache Numba gs://${BUCKET}/cache/numba/ -> ${NUMBA_CACHE_LOCAL}/..."
+  gcloud storage rsync -r "gs://${BUCKET}/cache/numba/" "${NUMBA_CACHE_LOCAL}/" --quiet || \
+    log "AVISO: gs://${BUCKET}/cache/numba/ vacio o inexistente; se compilara en runtime."
+fi
 
 # Construir volumenes y variables exactas esperadas por CLARA (WORKDIR=/app)
 DOCKER_BASE_ARGS=(
@@ -326,7 +367,8 @@ DOCKER_BASE_ARGS=(
   -v "${SCRATCH}/modelos/panns_data:/root/panns_data"
   -e "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video"
   -e "CLARA_TRT_CACHE_DIR=/mnt/scratch/modelos/engines"
-  -e "HF_HOME=${SCRATCH}/cache/hf"
+  -e "HF_HOME=${HF_CACHE_LOCAL}"
+  -e "NUMBA_CACHE_DIR=${NUMBA_CACHE_LOCAL}"
   -e "TORCH_HOME=${SCRATCH}/cache/torch"
   -e "CLARA_TMP_DIR=${SCRATCH}/tmp"
   -e "YOLO_CONFIG_DIR=${SCRATCH}/cache/ultralytics"

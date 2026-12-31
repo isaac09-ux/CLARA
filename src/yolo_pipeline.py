@@ -553,6 +553,8 @@ class CudaBatchedYoloPoseAdapter:
         self._letterbox: LetterBox | None = None
         self._upload: torch.Tensor | None = None
         self._upload_np: np.ndarray | None = None
+        self._bgr_gpu: torch.Tensor | None = None
+        self._input_gpu: torch.Tensor | None = None
         self._prep_pool: ThreadPoolExecutor | None = None
         if self.batch_size > 1:
             self._prep_pool = ThreadPoolExecutor(
@@ -625,6 +627,16 @@ class CudaBatchedYoloPoseAdapter:
                 pin_memory=use_pin,
             )
             self._upload_np = self._upload.numpy()
+            self._bgr_gpu = torch.empty(
+                buf_shape,
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self._input_gpu = torch.empty(
+                (self.batch_size, 3, self.static_hw[0], self.static_hw[1]),
+                dtype=(torch.float16 if self.fp16 else torch.float32),
+                device=self.device,
+            )
         return self.static_hw
 
     def _prepare_batch_tensor(self, chunk: list[np.ndarray]) -> torch.Tensor:
@@ -632,7 +644,11 @@ class CudaBatchedYoloPoseAdapter:
         if not (1 <= n <= self.batch_size):
             raise ValueError(f"Tamaño de sub-lote inválido: {n} (B={self.batch_size})")
         self._ensure_static_buffers(chunk[0].shape[:2])
-        assert self._letterbox is not None and self._upload is not None and self._upload_np is not None
+        assert (
+            self._letterbox is not None and self._upload is not None
+            and self._upload_np is not None and self._bgr_gpu is not None
+            and self._input_gpu is not None
+        )
 
         lb = self._letterbox
         dst = self._upload_np
@@ -649,11 +665,10 @@ class CudaBatchedYoloPoseAdapter:
         if n < self.batch_size:
             dst[n:] = 0
 
-        bgr = self._upload.to(self.device, non_blocking=(self.device.type == "cuda"))
-        x = bgr.permute(0, 3, 1, 2).flip(1).contiguous()
-        x = x.half() if self.fp16 else x.float()
-        x.div_(255.0)
-        return x
+        self._bgr_gpu.copy_(self._upload, non_blocking=(self.device.type == "cuda"))
+        self._input_gpu.copy_(self._bgr_gpu.permute(0, 3, 1, 2).flip(1))
+        self._input_gpu.div_(255.0)
+        return self._input_gpu
 
     def warmup(self, frame_shape: tuple[int, int, int]) -> bool:
         """Calienta el engine TensorRT/CUDA con la forma estática exacta `[B, 3, H_net, W_net]`."""

@@ -280,9 +280,34 @@ def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES):
             import umap  # type: ignore[import]
             from sklearn.cluster import KMeans
             X = np.stack(pts).astype(np.float32)
+            X_umap = X
+            if X.shape[1] > 128 and X.shape[0] > 4:
+                # Reducción PCA rápida antes de UMAP kNN en 1 hilo sobre embeddings
+                # de alta dimensión (ej. 2,304 canales de C-RADIOv4). El gate de
+                # separación sigue evaluándose sobre los vectores originales.
+                n_samples, n_dims = X.shape
+                n_comp = int(min(64, n_samples - 1, n_dims))
+                if n_comp >= 3:
+                    Xc = X - X.mean(axis=0, keepdims=True)
+                    if n_samples <= n_dims:
+                        gram = Xc @ Xc.T
+                        evals, evecs = np.linalg.eigh(gram)
+                        top_vals = np.maximum(evals[-n_comp:][::-1], 0.0)
+                        top_vecs = evecs[:, -n_comp:][:, ::-1]
+                        X_umap = (top_vecs * np.sqrt(top_vals)).astype(np.float32, copy=False)
+                    else:
+                        try:
+                            from sklearn.decomposition import PCA
+                            X_umap = PCA(
+                                n_components=n_comp, svd_solver="randomized", random_state=42
+                            ).fit_transform(X).astype(np.float32, copy=False)
+                        except ImportError:
+                            cov = Xc.T @ Xc
+                            _, evecs = np.linalg.eigh(cov)
+                            X_umap = (Xc @ evecs[:, -n_comp:][:, ::-1]).astype(np.float32, copy=False)
             n_neighbors = int(min(15, max(2, len(pts) - 1)))
             proj = umap.UMAP(n_components=3, n_neighbors=n_neighbors,
-                             random_state=42).fit_transform(X)
+                             random_state=42).fit_transform(X_umap)
             lab = KMeans(n_clusters=2, n_init=10,
                          random_state=0).fit_predict(proj)
             # Voto por mayoría: equipo del track = cluster más visto en sus recortes.
