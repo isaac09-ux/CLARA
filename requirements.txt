@@ -32,6 +32,7 @@ supervision>=0.29
 # ViT appearance embeddings (--vit).
 # NVIDIA C-RADIOv4-SO400M + alternativa explícita SigLIP.
 timm>=1.0.20,<2
+einops==0.8.2
 huggingface-hub>=1.0
 safetensors>=0.5
 setuptools>=70

@@ -159,7 +159,8 @@ class TestBenchmarkPlayers(unittest.TestCase):
             repo = home / "CLARA"
             for name in ("scripts/gcp/launch_match.sh", "scripts/gcp/startup_clara.sh",
                          "scripts/gcp/run_etapa1_l4.sh", "scripts/gcp/run_etapa3_l4.sh",
-                         "scripts/gcp/benchmark_players.py", "src/player_registry.py"):
+                         "scripts/gcp/benchmark_players.py", "src/player_registry.py",
+                         "scripts/gcp/Dockerfile.etapa3", "src/radio_embedder.py"):
                 (repo/name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(ROOT/name, repo/name)
             for name in ("Dockerfile.gcp", "cloudbuild.yaml", ".dockerignore", "lucia_pipeline.py",
@@ -179,6 +180,12 @@ class TestBenchmarkPlayers(unittest.TestCase):
             subprocess.run(cmd + ["--ejecutar"], check=True, cwd=repo, env=env)
             subprocess.run(cmd + ["--resultado"], check=True, cwd=repo, env=env)
             calls = (home/"log").read_text().splitlines()
+            build, = [x for x in calls if x.startswith("builds submit")]
+            self.assertIn("_DOCKERFILE=scripts/gcp/Dockerfile.etapa3", build)
+            docker = (repo/"scripts/gcp/Dockerfile.etapa3").read_text()
+            self.assertIn("einops==0.8.2", docker)
+            self.assertIn("--no-deps", docker)
+            self.assertIn("check_gpu_stack.py", docker)
             vm, = [x for x in calls if x.startswith("compute instances create")]
             self.assertIn("--max-run-duration=45m", vm)
             self.assertIn("--machine-type=g2-standard-8", vm)
