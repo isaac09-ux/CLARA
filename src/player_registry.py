@@ -97,12 +97,12 @@ def _motion(left, right, stride, fps):
             and max(residual(a[0], a[-1], b[0]), residual(b[-1], b[0], a[-1])) <= .35)
 
 
-def _visual_pairs(rows, samples, evidence, fps, stride):
+def _visual_pairs(rows, samples, evidence, fps, stride, trace=None):
     """Consider both temporal directions. A rival without a vector also vetoes."""
     if not isfinite(fps) or fps <= 0 or stride <= 0:
         return
     provisional = {t for t, (_, _, kind) in evidence.items() if kind == "provisional"}
-    if not any(rows[t].get("appearance_embedding") for t in provisional):
+    if trace is None and not any(rows[t].get("appearance_embedding") for t in provisional):
         return
     starts = sorted((ss[0]["frame"], t) for t, ss in samples.items() if ss)
     frames = [f for f, _ in starts]
@@ -117,23 +117,31 @@ def _visual_pairs(rows, samples, evidence, fps, stride):
             if _motion(ss, samples[u], stride, fps):
                 outgoing[t].append(u)
                 incoming[u].append(t)
+            elif trace is not None:
+                trace[t, u] = "movimiento_o_muestras"
     for t, options in sorted(outgoing.items()):
-        if len(options) != 1:
-            continue
-        u = options[0]
-        if incoming[u] != [t] or evidence[t][0] != evidence[u][0]:
-            continue
-        if any(rows[t].get(k) != rows[u].get(k) for k in ("side", "team")):
-            continue
-        # No transitive appearance chains, even if each local pair looks plausible.
-        if incoming[t] or outgoing[u]:
-            continue
-        left, right = (_unit(rows[i].get("appearance_embedding")) for i in (t, u))
-        if not left or len(left) != len(right):
-            continue
-        cosine = fsum(a*b for a, b in zip(left, right))
-        if cosine >= .95:
-            yield t, u, cosine
+        for u in options:
+            if len(options) != 1 or incoming[u] != [t]:
+                reason = "rival"
+            elif evidence[t][0] != evidence[u][0]:
+                reason = "ambito"
+            elif any(rows[t].get(k) != rows[u].get(k) for k in ("side", "team")):
+                reason = "lado_o_equipo"
+            elif incoming[t] or outgoing[u]:
+                # No transitive appearance chains, even for plausible local pairs.
+                reason = "cadena"
+            else:
+                left, right = (_unit(rows[i].get("appearance_embedding")) for i in (t, u))
+                if not left or len(left) != len(right):
+                    reason = "vector_invalido"
+                else:
+                    cosine = fsum(a*b for a, b in zip(left, right))
+                    if cosine >= .95:
+                        yield t, u, cosine
+                        continue
+                    reason = "similitud"
+            if trace is not None:
+                trace[t, u] = reason
 
 
 def _coexist(members, samples):
@@ -148,7 +156,7 @@ def _coexist(members, samples):
     return False
 
 
-def rebuild(data):
+def rebuild(data, *, visual_trace=None):
     """Replace the derived registry from scratch, including after splits and exclusions."""
     rows = {r["id"]: r for r in data["tracks"]}
     groups = {g["id"]: g for g in data["track_samples"]}
@@ -188,7 +196,8 @@ def rebuild(data):
     # confirmation never propagates across a purely visual link, even indirectly.
     suggestions = []
     targets = {p["player_id"]: p for p in players if p["status"] == "confirmed"}
-    for t, u, similarity in _visual_pairs(rows, samples, evidence, data.get("fps", 0), data.get("stride", 1)):
+    for t, u, similarity in _visual_pairs(rows, samples, evidence, data.get("fps", 0),
+                                          data.get("stride", 1), visual_trace):
         if evidence[t][2] == evidence[u][2] == "provisional":
             # Do not undo a physical split of the same original track.
             if ({span[0] for span in rows[t].get("raw_spans") or []}
@@ -199,18 +208,28 @@ def rebuild(data):
         unknown, known = (t, u) if evidence[t][2] == "provisional" else (u, t)
         pid, status = assigned.get(known, (None, None))
         if status != "confirmed" or not rows[unknown].get("side"):
+            if visual_trace is not None:
+                visual_trace[t, u] = "sin_confirmacion_o_lado"
             continue
         # Check the entire confirmed identity, not just the adjacent track.
         members = targets[pid]["track_ids"]
         if (_coexist([unknown, *members], samples)
                 or any(rows[m].get(k) != rows[unknown].get(k)
                        for m in members for k in ("side", "team"))):
+            if visual_trace is not None:
+                visual_trace[t, u] = "otro_tramo_incompatible"
             continue
         suggestions.append(dict(provisional_track_id=unknown, confirmed_track_id=known,
                                 candidate_player_id=pid, cosine=round(similarity, 6),
                                 end_frame=samples[t][-1]["frame"], start_frame=samples[u][0]["frame"]))
     # Competing proposals to different segments of one player cancel each other.
     counts = Counter(s["candidate_player_id"] for s in suggestions)
+    if visual_trace is not None:
+        for link in suggestions:
+            t, u = link["provisional_track_id"], link["confirmed_track_id"]
+            if samples[t][0]["frame"] > samples[u][0]["frame"]:
+                t, u = u, t
+            visual_trace[t, u] = "propuesta" if counts[link["candidate_player_id"]] == 1 else "competencia"
     for t in sorted(rows):
         if t not in assigned:
             assign([t], evidence[t][2])

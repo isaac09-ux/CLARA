@@ -1,7 +1,7 @@
 """Recover missing appearance evidence after physical splits, before identity merges.
 
 The original per-ID sampler, team clustering and raw export are untouched.
-Only selected observed boxes are read back from the same video, in frame order.
+Reuse per-frame evidence where possible. Only read missing boxes from the video.
 """
 from collections import Counter, defaultdict
 from math import isfinite
@@ -102,7 +102,21 @@ def recover(video, tracks, scene, identities, embeddings, model, fps, stride,
 
     missing = tracks.keys() - kept.keys() - set(excluded)
     plan = _plan(tracks, missing, scene, stride) if missing else {}
+    # A selected observation may already have its own descriptor from
+    # AppearanceBuffer.flush. Only trust the exact sample, never a parent median.
     features = defaultdict(list)
+    cached = {(tid, s["frame"]): s["vit_emb"] for tid in missing for s in tracks[tid]
+              if s["frame"] in plan and s.get("vit_emb") is not None}
+    to_read = defaultdict(list)
+    for frame, items in plan.items():
+        for tid, box in items:
+            vec = cached.get((tid, frame))
+            if (vec is not None and np.shape(vec) == (RADIO_DIM,)
+                    and np.isclose(np.linalg.norm(vec), 1., atol=.003)):
+                features[tid].append((frame, vec))
+            else:
+                to_read[frame].append((tid, box))
+    reused = sum(map(len, features.values()))
     batch = []
     inference_s = 0.
 
@@ -119,8 +133,8 @@ def recover(video, tracks, scene, identities, embeddings, model, fps, stride,
             features[tid].append((frame, vec))
         batch.clear()
 
-    if plan:
-        for item in _read(video, plan, fps):
+    if to_read:
+        for item in _read(video, to_read, fps):
             batch.append(item)
             if len(batch) == MAX_BATCH:
                 flush()
@@ -131,6 +145,7 @@ def recover(video, tracks, scene, identities, embeddings, model, fps, stride,
     for tid, observations in features.items():
         if len(observations) != 3:
             continue
+        observations.sort(key=lambda pair: pair[0])
         vectors = np.stack([v for _, v in observations])
         if (vectors @ vectors.T).min() < .95:
             continue
@@ -141,5 +156,6 @@ def recover(video, tracks, scene, identities, embeddings, model, fps, stride,
             frames[tid] = [f for f, _ in observations]
     return kept, dict(requested=len(missing), recovered=len(frames), frames_by_track=frames,
                       excluded=excluded, unavailable=sorted(missing - frames.keys()),
-                      valid_crops=sum(map(len, features.values())), embedding_s=round(inference_s, 6),
+                      reused_crops=reused, valid_crops=sum(map(len, features.values()))-reused,
+                      embedding_s=round(inference_s, 6),
                       wall_s=round(perf_counter()-start, 6))

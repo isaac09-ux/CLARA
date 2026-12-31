@@ -169,6 +169,24 @@ class TestAppearanceBufferAndRadio(unittest.TestCase):
 
 
 class TestAsyncOcrHarvestParity(unittest.TestCase):
+    def test_async_failure_drains_queue_and_refuses_partial_ocr(self):
+        import threading
+        identifier = jersey_id.JerseyIdentifier(async_harvest=True)
+        self.addCleanup(identifier.close)
+        worker = identifier._harvest_worker
+        finished = threading.Event()
+        with patch.object(identifier, "_commit_harvest_result", side_effect=ValueError("bad crop")) as commit:
+            for i in range(12):
+                identifier.observe(7, None, [0, 0, 12, 20], frame_idx=i)
+            threading.Thread(target=lambda: (identifier._harvest_q.join(), finished.set()), daemon=True).start()
+            self.assertTrue(finished.wait(timeout=3), "La cola quedó bloqueada")
+            with self.assertRaisesRegex(RuntimeError, "asíncrona") as ctx:
+                identifier.merge_post_stitch_candidates()
+            self.assertIsInstance(ctx.exception.__cause__, ValueError)
+            self.assertEqual(commit.call_count, 1)
+        identifier.close()
+        self.assertFalse(worker.is_alive())
+
     def test_async_harvest_matches_sync_bit_for_bit(self):
         with TemporaryDirectory() as tmp:
             sync_id = jersey_id.JerseyIdentifier(

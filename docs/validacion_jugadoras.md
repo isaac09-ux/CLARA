@@ -40,6 +40,22 @@ Para comprobar los pesos sin video ni Vertex AI, usar un entorno de pruebas con 
 CLARA_RADIO_SMOKE=1 python3 -m unittest discover -s tests -p test_cradio.py
 ```
 
+## Comprobar el corte de T23 y las asociaciones visuales
+
+Desde la raíz del repositorio en Cloud Shell, este comando lee solo `benchmark.json` y `con_ocr/scouting_data.json`. No arranca una VM, descarga video ni solicita otra lectura OCR.
+
+```bash
+python3 scripts/gcp/check_t23.py --run clara-ids-20261231-031705-b5e51c
+```
+
+También se puede indicar `--carpeta RUTA` con la misma estructura local. Sin argumentos se usa la última ejecución de etapa 3. La prueba comprueba la huella del JSON, el clip de 60 a 90 s y las coordenadas de cuatro observaciones de referencia. Localiza el cruce aunque cambien los IDs. El último cuadro observado antes del hueco es el 557 y el primero posterior es el 584. No se rellena el intervalo.
+
+- El código 0 exige un corte guardado que coincida con la referencia y mantenga separados y pendientes los dos dorsales. El código 1 indica que la salida guardada no coincide. El 2 señala un problema con los datos o la referencia. En la ejecución anterior `clara-ids-20261231-014505-85202f`, el corte recalculado sobre el hueco se informa aparte y no cuenta como un acierto guardado.
+- `provisionales` resume por tramo lo que ocurre al compararlo con cada tramo confirmado. Primero cuentan los intervalos solapados y los huecos de más de 0.25 s. Para los demás pares se registra el primer filtro que impide la propuesta o se marca `propuesta`. `revision` ordena los tramos dudosos por observaciones e incluye el recuento de lecturas legibles por dorsal.
+- Una propuesta exige continuidad de movimiento en ambos sentidos, el mismo lado, equipo y ámbito, y similitud coseno de al menos 0.95. Se descartan rivales, cadenas y coincidencias incompatibles con otros tramos de la misma jugadora. Una propuesta nunca transfiere un dorsal, un ID confirmado ni un toque.
+
+Tras separar una trayectoria mixta, cada tramo recuperable usa tres observaciones contiguas propias. Se reutiliza el vector del cuadro exacto si está disponible. Se excluyen los cruces pendientes y los recortes con solapamiento fuerte. `recuperacion_visual` informa de los cuadros usados antes de la fusión por dorsal, los recortes reutilizados y los nuevos. `desglose_post_s.appearance_recovery_s` incluye la lectura y la inferencia de recuperación. Es el mismo tiempo que `recuperacion_visual.wall_s` y se cuenta una sola vez.
+
 ## Qué significa el resultado
 
 - `passed_technical` exige el objetivo de 24 FPS en el bucle, una salida íntegra, vectores de apariencia y el perfil de OCR sin errores ni limitación de solicitudes. El informe indica por separado el mínimo de 21 FPS, los FPS tras el postprocesado y los del proceso completo.
