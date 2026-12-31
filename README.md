@@ -21,7 +21,7 @@ CLARA processes match video into structured scouting data: player tracks, ball t
 
 ## What CLARA does
 
-- **Player detection & tracking**: YOLO26 (`yolo26m.pt` / `yolo26x-pose.pt`) + ByteTrack with FPS-scaled occlusion buffers, net-barrier + velocity-gated track stitching (`stitch_tracks`), and optional appearance embeddings (`--vit`, SigLIP / DINOv2).
+- **Player detection & tracking**: YOLO26 (`yolo26m.pt` / `yolo26x-pose.pt`) + ByteTrack with FPS-scaled occlusion buffers, net-barrier + velocity-gated track stitching (`stitch_tracks`), and optional appearance embeddings (`--vit`, [NVIDIA C-RADIOv4-SO400M](docs/validacion_jugadoras.md) by default).
 - **Pose estimation (`--pose`, COCO-17)**:
   - **`yolo`** (sole/default GPU pose+skeleton backend; default in `lucia_pipeline.py --mode scouting`): single-pass `yolo26x-pose.pt` with `--yolo-half` (FP16), cached TensorRT FP16 engine (`--yolo-trt`), and batched CUDA Graph groups (`--yolo-group-size`), with clean GPU inference + CPU tracking/post-processing split (`pose_cpu` telemetry).
   - **`rfdetr`** (opt-in native PyTorch FP32): RF-DETR Keypoint Preview (`--imgsz 576` or `888`) preserving COCO-17 alignment across ByteTrack confidence splits.
@@ -278,7 +278,7 @@ CLARA/
 │   ├── court_tracker.py          — optical-flow homography tracking (--track-court)
 │   ├── court_keypoints.py / court_segmentation.py / sam_court_calibration.py — auto-calibration
 │   ├── detections_adapter.py     — annotated video writer (h264_nvenc / supervision)
-│   ├── team_classifier.py / vit_processor.py — SigLIP + UMAP + KMeans appearance branch
+│   ├── radio_embedder.py / team_classifier.py — C-RADIOv4 + UMAP + KMeans for appearance
 │   ├── device_utils.py           — mandatory GPU+CPU dispatch (CUDA / ROCm / DirectML / MPS / OpenVINO)
 │   ├── run_provenance.py / run_signature.py — deterministic run regime & SHA-256 provenance
 │   ├── clara_report.py           — HTML scouting report generator

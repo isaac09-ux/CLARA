@@ -32,10 +32,9 @@ supervision>=0.29
 # ViT appearance embeddings (--vit).
 # NVIDIA C-RADIOv4-SO400M + alternativa explícita SigLIP.
 timm>=1.0.20,<2
-einops>=0.8
 huggingface-hub>=1.0
 safetensors>=0.5
-setuptools>=70,<82
+setuptools>=70
 transformers>=5.1.0
 # El tokenizer de SigLIP (rama "color" de equipos) requiere SentencePiece; sin
 # él, `SiglipTokenizer` lanza y el ViT/equipos no carga (cae a side-only).

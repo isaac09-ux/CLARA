@@ -35,6 +35,7 @@ from video_preprocessor import prepare_for_clara, get_video_info
 # ── Módulos internos de CLARA ─────────────────────────────────────────────────
 import device_utils
 import player_tracking
+from radio_embedder import RADIO_MODEL
 
 # Configurar logging con el mismo formato que el resto del proyecto
 logging.basicConfig(
@@ -465,7 +466,7 @@ def ingest_match(
     pose_stride: int = 1,
     # ── Apariencia / Identificación ───────────────────────────────────────
     vit: bool = False,
-    vit_model: str = "google/siglip-base-patch16-224",
+    vit_model: str = RADIO_MODEL,
     identify: bool = False,
     roster_path: str | None = None,
     id_model: str = "gemini-helium",
@@ -896,7 +897,7 @@ Ejemplos:
 
     # ── Apariencia / Identificación ───────────────────────────────────────
     p.add_argument("--vit", action="store_true", help="Embeddings de apariencia (ViT).")
-    p.add_argument("--vit-model", default="google/siglip-base-patch16-224")
+    p.add_argument("--vit-model", default=RADIO_MODEL, help=f"Modelo para --vit (default {RADIO_MODEL})")
     p.add_argument("--human-review", action="store_true",
                    help="Con --identify, separar tramos dudosos y generar revision.html")
     p.add_argument("--identify", action="store_true",

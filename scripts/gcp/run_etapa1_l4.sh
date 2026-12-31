@@ -50,7 +50,7 @@ if [[ "$1" == --comprobar ]]; then
   exit 0
 fi
 if [[ "$stage" == etapa3 ]]; then
-  echo "Una pasada con SigLIP y Vertex AI de pago (Gemini Helium). Límite de la VM de 45 min."
+  echo "Una pasada con NVIDIA C-RADIOv4-SO400M y Vertex AI de pago (Gemini Helium). Límite de la VM de 45 min."
 fi
 image_uri="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/clara:$IMAGE_TAG"
 existing_digest="$(gcloud artifacts docker images describe "$image_uri" --project="$PROJECT_ID" --format='value(image_summary.digest)' 2>/dev/null || true)"
@@ -69,7 +69,7 @@ args=(
   --calibration "/mnt/scratch/modelos/$cal"
 )
 if [[ "$stage" == etapa3 ]]; then
-  args+=(--vit --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
+  args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
   export CLARA_BENCHMARK_NAME="clara-ids-$(date -u +%Y%m%d-%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
   echo "Resultado en gs://$BUCKET/benchmarks/$CLARA_BENCHMARK_NAME/benchmark.json"
 fi

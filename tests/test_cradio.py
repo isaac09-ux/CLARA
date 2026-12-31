@@ -55,9 +55,15 @@ class TestRadio(unittest.TestCase):
         self.addCleanup(torch.set_num_threads, old)
         torch.set_num_threads(min(old, 4))
         model = radio.make_embedder(radio.RADIO_MODEL, "cpu")
+        self.assertEqual(model.identity()["revision"], radio.RADIO_REVISION)
+        self.assertEqual(model.identity()["precision"], "fp32")
         crop = np.random.default_rng(73).integers(0, 256, (72, 40, 3), dtype=np.uint8)
         features = model.embed_batch([crop, None, crop, np.zeros_like(crop)])
         self.assertEqual(features.shape, (4, radio.RADIO_DIM))
         np.testing.assert_allclose(np.linalg.norm(features, axis=1), [1, 0, 1, 1], atol=1e-5)
         np.testing.assert_allclose(features[0], features[2], atol=1e-5)
         self.assertLess(float(features[0] @ features[3]), .9999)
+        from vit_processor import aggregate_track_embeddings
+        tracks = {7: [{"vit_emb": v} for v in features[:3]]}
+        actual = aggregate_track_embeddings(tracks)[7]
+        np.testing.assert_allclose(actual, features[0], atol=1e-5)
