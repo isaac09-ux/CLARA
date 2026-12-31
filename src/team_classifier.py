@@ -1,34 +1,10 @@
 """
-team_classifier.py — Rama "color" de equipos, repartida iGPU+CPU.
+Agrupación de equipos a partir de vectores de apariencia.
 
-Implementa la receta de roboflow/sports (SigLIP → UMAP → KMeans) para agrupar a
-las jugadoras en DOS equipos por apariencia, pero con el reparto iGPU+CPU que
-exige CLARA (filosofía device_utils.py: la iGPU corre la red, la CPU el resto;
-y cuando se puede, AMBAS a la vez):
-
-  • SigLIP (extract_features) es lo PESADO y se reparte DE VERDAD: dos workers en
-    paralelo —uno en la iGPU (xpu/mps/cuda) y otro en la CPU—, cada uno con su
-    copia del modelo, jalando lotes de una COLA compartida. El device más rápido
-    jala más lotes → auto-balanceo, ambos trabajan a la vez. Sin iGPU: un solo
-    worker en CPU. (Reparto a nivel inferencia.)
-  • UMAP(3) + KMeans(2) corren en CPU (umap-learn/sklearn no usan GPU). Esa es la
-    parte del reparto que le toca a la CPU. (Reparto a nivel pipeline.)
-
-El GATE de CLARA (team_sep) NO cambia: sigue decidiendo si confiar en el color o
-caer a `side` (geometría). La separación se mide SIEMPRE en espacio coseno
-(centroides de los dos grupos) × balance, así el umbral del gate (0.15) sigue
-valiendo: el clip de un solo color (negro) da separación ≈ 0 → el gate cae a
-`side` aunque SigLIP haya corrido.
-
-Degradación con gracia (como todo motor opcional de CLARA): si faltan
-umap/sklearn, cae al 2-means esférico de vit_processor; si falta
-transformers/SigLIP, ViTEmbedder (DINOv2) sigue siendo el embebedor. Un install
-pelado nunca rompe.
-
-Patrón espejo de vit_processor.ViTEmbedder: import perezoso de transformers,
-device explícito, inferencia por lote, fallo con mensaje claro si falta el
-paquete. embed_batch tiene la MISMA firma que ViTEmbedder.embed_batch, así es un
-reemplazo directo en el loop de clara.py.
+CLARA usa por defecto C-RADIOv4-SO400M en radio_embedder.py. Este módulo
+agrupa los vectores en CPU con UMAP y KMeans o con dos medias esféricas
+si faltan esas dependencias. CLARA evalúa la separación antes de usar los
+equipos. SiglipEmbedder conserva la ruta anterior para pruebas explícitas.
 """
 from collections import defaultdict
 

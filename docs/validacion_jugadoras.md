@@ -2,6 +2,22 @@
 
 El ensayo mide 1,800 cuadros a 60 FPS. El cuadro 0 del clip es el 3,600 del video preprocesado. El último es el 5,399. Usa esta prueba para un intervalo sin cambio de cancha. La referencia usa el lado y el dorsal dentro del intervalo.
 
+## Modelo de apariencia
+
+Con `--vit`, CLARA y LUCIA usan [NVIDIA C-RADIOv4-SO400M](https://huggingface.co/nvidia/C-RADIOv4-SO400M/tree/c0457f5dc26ca145f954cd4fc5bb6114e5705ad8). El modelo se carga dentro del proceso. En la primera ejecución se descarga la arquitectura publicada por NVIDIA y el archivo de pesos Safetensors de aproximadamente 1.72 GB. Hugging Face recibe la solicitud de descarga. La extracción utiliza los píxeles localmente. La lectura de dorsales sigue usando los recortes enviados a Vertex AI.
+
+La etapa 3 usa `scripts/gcp/Dockerfile.etapa3` sobre la base CUDA existente. Añade `einops` sin reinstalar PyTorch y comprueba las importaciones antes de reservar la VM. En otras imágenes anteriores de CLARA, actualizar las dependencias de la base para usar `--vit`.
+
+El ensayo de etapa 3 solicita este modelo de forma explícita y comprueba su revisión en el informe de ejecución y en la firma. Una carga fallida o un lote inválido interrumpe la ejecución. La alternativa anterior se puede seleccionar fuera del ensayo con `--vit --vit-model google/siglip-base-patch16-224`. Una ejecución sin `--vit` no descarga C-RADIO.
+
+Se emplean lotes de hasta ocho recortes de 256 por 144 píxeles, RGB en el intervalo [0, 1], sin recorte central. El descriptor global tiene 2,304 componentes. La L4 usa precisión mixta BF16 si está disponible. El informe separa `apariencia` de `estadisticas_apariencia`. El tiempo de extracción dentro del bucle incluye la preparación de recortes y la transferencia de los vectores. El tiempo del proceso incluye además la carga inicial. Comparar sobre el mismo clip la cobertura, los cambios de ID y las fusiones erróneas. Los umbrales de similitud anteriores siguen sujetos a revisión.
+
+Para comprobar los pesos sin video ni Vertex AI, usar un entorno de pruebas con las dependencias del proyecto. La suite normal no descarga el modelo. La siguiente prueba opcional procesa imágenes sintéticas en CPU y verifica también la agregación por trayectoria.
+
+```bash
+CLARA_RADIO_SMOKE=1 python3 -m unittest discover -s tests -p test_cradio.py
+```
+
 ## Qué significa el resultado
 
 - `passed_technical` exige el objetivo de 24 FPS en el bucle, una salida íntegra, vectores de apariencia y el perfil de OCR sin errores ni limitación de solicitudes. El informe indica por separado el mínimo de 21 FPS, los FPS tras el postprocesado y los del proceso completo.

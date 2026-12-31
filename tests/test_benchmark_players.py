@@ -1,5 +1,6 @@
 """CPU checks of launch isolation and the stage 3 report. No GCP credentials."""
 from copy import deepcopy
+import inspect
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 import lucia_pipeline
+import radio_embedder as radio
 from player_registry import rebuild
 from scripts.gcp import benchmark_l4 as bench, benchmark_players as players, validate_players as validator
 
@@ -22,11 +24,16 @@ def fixture():
     d = dict(fps=60, identify=True, id_model="gemini-helium", tracks=[], track_samples=[],
              run=dict(modelos=dict(ocr=dict(backend="vertex_ai", modelo="gemini-helium"))),
              ocr_resolve_stats=dict(max_workers=4, requests=2, failures=0, throttling=0, prep_failures=0))
+    visual = dict(nombre=radio.RADIO_MODEL, revision=radio.RADIO_REVISION, dim=radio.RADIO_DIM,
+                  input_hw=list(radio.RADIO_HW), descriptor="summary_l2", precision="bf16")
+    d["run"]["modelos"]["apariencia"] = dict(visual, habilitado=True)
+    d["run_signature"] = dict(params=dict(appearance=visual))
+    d["appearance_stats"] = dict(valid_crops=10, embedding_s=.08, device="cuda:0")
     for t, start in ((19, 0), (3, 30)):
         ss = [dict(frame=f) for f in range(start, start+5)]
         ident = dict(number=7, scope_stable=True, identity_scope="side:A", confidence=.97,
                      per_image=[dict(**s, legible=True, reading=7) for s in ss])
-        d["tracks"].append(dict(id=t, side="A", samples=5, identity=ident, appearance_embedding=[1, 0]))
+        d["tracks"].append(dict(id=t, side="A", samples=5, identity=ident, appearance_embedding=[1.] + [0.]*(radio.RADIO_DIM-1)))
         d["track_samples"].append(dict(id=t, samples=ss))
     rebuild(d)
     summary = dict(timing=dict(loop_wall_s=72.), quality=80, fps_final=21., fps_process=16.)
@@ -111,6 +118,32 @@ class TestBenchmarkPlayers(unittest.TestCase):
         with self.assertRaises(ValueError):
             validator.evaluate(data, ref)
 
+    def test_default_appearance_and_explicit_legacy_route(self):
+        parser = lucia_pipeline._build_argparser()
+        self.assertFalse(parser.parse_args(["clip.mp4"]).vit)
+        defaults = parser.parse_args(["clip.mp4", "--vit"])
+        self.assertEqual(defaults.vit_model, radio.RADIO_MODEL)
+        self.assertEqual(inspect.signature(lucia_pipeline.ingest_match).parameters["vit_model"].default,
+                         radio.RADIO_MODEL)
+        old = "google/siglip-base-patch16-224"
+        legacy = parser.parse_args(["clip.mp4", "--vit", "--vit-model", old])
+        with patch.dict(sys.modules, team_classifier=SimpleNamespace(SiglipEmbedder=lambda **kw: kw)):
+            self.assertEqual(radio.make_embedder(legacy.vit_model, "cpu")["model_name"], old)
+
+    def test_stage3_requires_actual_radio_output(self):
+        for key, value in (("nombre", "google/siglip-base-patch16-224"), ("revision", "main"),
+                           ("habilitado", False), ("dim", 768), ("descriptor", "cls")):
+            summary, data = fixture()
+            data["run"]["modelos"]["apariencia"][key] = value
+            self.assertTrue(players.summarize(summary, data)["incidencias"], key)
+        for vector in ([1, 0], [float("nan")]*radio.RADIO_DIM, [0.]*radio.RADIO_DIM):
+            summary, data = fixture()
+            data["tracks"][0]["appearance_embedding"] = vector
+            self.assertIn("Vector de apariencia inválido", players.summarize(summary, data)["incidencias"])
+        summary, data = fixture()
+        data["appearance_stats"]["device"] = "cpu"
+        self.assertTrue(players.summarize(summary, data)["incidencias"])
+
     def test_report_is_still_keyed_by_track(self):
         _, d = fixture()
         with TemporaryDirectory() as temp:
@@ -126,7 +159,8 @@ class TestBenchmarkPlayers(unittest.TestCase):
             repo = home / "CLARA"
             for name in ("scripts/gcp/launch_match.sh", "scripts/gcp/startup_clara.sh",
                          "scripts/gcp/run_etapa1_l4.sh", "scripts/gcp/run_etapa3_l4.sh",
-                         "scripts/gcp/benchmark_players.py", "src/player_registry.py"):
+                         "scripts/gcp/benchmark_players.py", "src/player_registry.py",
+                         "scripts/gcp/Dockerfile.etapa3", "src/radio_embedder.py"):
                 (repo/name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(ROOT/name, repo/name)
             for name in ("Dockerfile.gcp", "cloudbuild.yaml", ".dockerignore", "lucia_pipeline.py",
@@ -146,6 +180,12 @@ class TestBenchmarkPlayers(unittest.TestCase):
             subprocess.run(cmd + ["--ejecutar"], check=True, cwd=repo, env=env)
             subprocess.run(cmd + ["--resultado"], check=True, cwd=repo, env=env)
             calls = (home/"log").read_text().splitlines()
+            build, = [x for x in calls if x.startswith("builds submit")]
+            self.assertIn("_DOCKERFILE=scripts/gcp/Dockerfile.etapa3", build)
+            docker = (repo/"scripts/gcp/Dockerfile.etapa3").read_text()
+            self.assertIn("einops==0.8.2", docker)
+            self.assertIn("--no-deps", docker)
+            self.assertIn("check_gpu_stack.py", docker)
             vm, = [x for x in calls if x.startswith("compute instances create")]
             self.assertIn("--max-run-duration=45m", vm)
             self.assertIn("--machine-type=g2-standard-8", vm)
@@ -153,6 +193,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
             self.assertIn(":etapa3-", vm)
             self.assertEqual(calls[-1], "storage cat gs://bucket/benchmarks/"+vm.split()[3]+"/benchmark.json")
             flags = vm.split("|EXTRA_ARGS=")[1].split("|")[0].split()
+            self.assertEqual(flags[flags.index("--vit-model")+1], radio.RADIO_MODEL)
             out = home/"out"
             argv = ["input.mp4", "--skip-preprocess", "--device", "cuda", "--out", str(out), *flags]
             cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
@@ -168,6 +209,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
                 args = lucia_pipeline._build_argparser().parse_args(command[2:])
                 self.assertTrue(args.identify and args.vit and args.stride == 1 and args.no_vballnet_cache)
                 self.assertEqual(args.id_model, "gemini-helium")
+                self.assertEqual(args.vit_model, radio.RADIO_MODEL)
                 invocations.append(args.out)
                 (Path(args.out)/"scouting_data.json").write_text(json.dumps(fixture()[1]))
 

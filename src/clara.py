@@ -61,6 +61,7 @@ from ultralytics import YOLO
 
 import device_utils
 import player_tracking
+from radio_embedder import RADIO_MODEL, make_embedder
 from spot_checkpoint import Bucket, CheckpointError, Journal, image_identity
 import court_constants
 
@@ -1980,7 +1981,7 @@ def signature_params(ball_detector, vballnet_threshold, stride,
                      rfdetr_imgsz=None,
                      ball_imgsz=None, ball_classes=None, player_tracker="bytetrack",
                      human_review=False, yolo_trt_rect=False, yolo_trt_batch=1,
-                     vballnet_trt=False, vballnet_batch=1, yolo_input_dtype=None):
+                     vballnet_trt=False, vballnet_batch=1, yolo_input_dtype=None, appearance=None):
     """Params que entran a run_signature. Los campos NUEVOS solo aparecen
     cuando difieren de su default — así una corrida con defaults produce
     una firma byte-idéntica a la de versiones previas (contrato de
@@ -1989,6 +1990,8 @@ def signature_params(ball_detector, vballnet_threshold, stride,
          "vballnet_threshold": vballnet_threshold,
          "stride": stride, "vballnet_stride": vballnet_stride,
          "ball_conf": ball_conf, "person_conf": person_conf}
+    if appearance:
+        p["appearance"] = dict(appearance)
     if human_review:
         p["human_review"] = 1
     if player_tracker != "bytetrack":
@@ -2911,7 +2914,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         court_seg_model=None,
         court_sam=None,
         vit=False,
-        vit_model="google/siglip-base-patch16-224",
+        vit_model=RADIO_MODEL,
         identify=False,
         roster_path=None,
         id_model="gemini-helium",
@@ -3348,22 +3351,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Embeddings de apariencia (ViT) para re-ID/cosido y equipo. Pesado en CPU:
     # se acota a VIT_MAX_OBS muestras por track (suficiente para la mediana).
-    # El embebedor se elige por el nombre del modelo: SigLIP (rama "color" de
-    # roboflow/sports, repartida iGPU+CPU en team_classifier.py) o DINOv2/otro
-    # ViT (vit_processor.ViTEmbedder, token CLS). Ambos exponen embed_batch().
     vit_embedder = None
+    appearance = None
+    vit_seconds = 0.0
     if vit:
+        vit_dev = aux_device if gpu_plan["multi_gpu"] else device_utils.pick_torch_device()
         try:
-            vit_dev = aux_device if gpu_plan["multi_gpu"] else device_utils.pick_torch_device()
-            if "siglip" in vit_model.lower():
-                from team_classifier import SiglipEmbedder
-                vit_embedder = SiglipEmbedder(model_name=vit_model, device=vit_dev)
-            else:
-                from vit_processor import ViTEmbedder
-                vit_embedder = ViTEmbedder(model_name=vit_model, device=vit_dev)
+            vit_embedder = make_embedder(vit_model, vit_dev)
         except ImportError as e:
+            if vit_model == RADIO_MODEL:
+                raise RuntimeError(f"Faltan dependencias para {RADIO_MODEL}: {e}") from e
             print(f"⚠ ViT no disponible ({e}). pip install transformers")
             vit = False
+        if vit_embedder is not None:
+            appearance = (vit_embedder.identity() if vit_model == RADIO_MODEL else
+                          dict(nombre=vit_model, descriptor=type(vit_embedder).__name__))
     vit_obs = defaultdict(int)
     VIT_MAX_OBS = 20
 
@@ -3699,6 +3701,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         else:
             registro.modelo("pose", habilitado=False)
 
+        if appearance:
+            registro.modelo("apariencia", **appearance)
         if identifier is not None:
             registro.modelo(
                 "ocr", nombre=f"vertex_ai({identifier.model})",
@@ -4261,17 +4265,25 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     todo = [(tid, s, bb) for (tid, s, bb) in valid_persons
                             if vit_obs[tid] < VIT_MAX_OBS]
                     if todo:
-                        crops = [frame_img[int(b[1]):int(b[3]), int(b[0]):int(b[2])]
+                        _t0_vit = time.perf_counter()
+                        crops = [frame_img[max(0, int(b[1])):max(0, int(b[3])),
+                                           max(0, int(b[0])):max(0, int(b[2]))]
                                  for (_, _, b) in todo]
                         try:
                             embs = vit_embedder.embed_batch(crops)
+                            if len(embs) != len(todo):
+                                raise ValueError("Cantidad de vectores distinta a la de recortes")
                             for (tid, s, _), emb in zip(todo, embs):
                                 if np.any(emb):
                                     s["vit_emb"] = emb
                                     vit_obs[tid] += 1
                         except Exception as e:
+                            if vit_model == RADIO_MODEL:
+                                raise RuntimeError(f"C-RADIO falló en el cuadro {actual_frame}: {e}") from e
                             if samples_processed % 50 == 0:
                                 print(f"⚠ ViT error frame {actual_frame}: {e}")
+                        finally:
+                            vit_seconds += time.perf_counter() - _t0_vit
 
                 # ─── Cosecha de recortes de torso (cero OCR / cero impacto GPU) ───
                 if identifier and valid_persons:
@@ -4611,9 +4623,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    net_y=_stitch_net_y)
     n_stitched = fragments_before_stitch - len(raw_tracks)
 
-    # Equipo por apariencia (rama "color" del gate): SigLIP → UMAP → KMeans
-    # (receta roboflow/sports) sobre los recortes ya cosidos, repartido iGPU+CPU
-    # en team_classifier.py. Cae al 2-means esférico si faltan umap/sklearn. El
+    # Equipo por apariencia. Los descriptores de los recortes pasan a UMAP y
+    # KMeans en CPU en team_classifier.py. Cae al 2-means esférico si faltan umap/sklearn. El
     # GATE no cambia: team_sep decide más abajo si confiar en el color o usar
     # `side` (geometría) — el clip de un solo color da separación baja → side.
     track_emb, teams, team_sep = {}, {}, 0.0
@@ -5128,7 +5139,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 vballnet_pred_step=vballnet_pred_step,
                 ball_imgsz=ball_imgsz,
                 ball_classes=ball_classes, player_tracker=player_tracker,
-                human_review=human_review)),
+                human_review=human_review, appearance=appearance)),
+        **({"appearance_stats": {"valid_crops": sum(vit_obs.values()),
+                                 "embedding_s": round(vit_seconds, 6),
+                                 "device": str(vit_dev)}} if appearance else {}),
         "video": Path(video_path).name,
         "total_frames": int(total_frames),
         "duration_s": round(total_frames / fps, 1),
@@ -7508,20 +7522,10 @@ if __name__ == "__main__":
                         "los demas fallan. Lento en CPU (~3-4 min/frame). Mismo "
                         "cal.json. Se usa como fallback final de la cadena.")
     p.add_argument("--vit", action="store_true",
-                   help="Embeddings de apariencia (HuggingFace ViT) por jugadora "
-                        "para FORTALECER el cosido/re-ID y asignar equipo A/B por "
-                        "apariencia. La rama 'color' de equipos usa SigLIP→UMAP→"
-                        "KMeans (receta roboflow/sports) repartida iGPU+CPU; el "
-                        "gate decide si confiar en el color o caer a 'side'. "
-                        "Usa GPU si puedes. Requiere 'pip install transformers' "
-                        "(+ umap-learn scikit-learn para el clustering fuerte).")
-    p.add_argument("--vit-model", default="google/siglip-base-patch16-224",
-                   help="Modelo de apariencia (HuggingFace). Default "
-                        "google/siglip-base-patch16-224 (SigLIP, receta "
-                        "roboflow/sports, reparto iGPU+CPU en 2 workers). Un "
-                        "modelo con 'siglip' en el nombre usa esa ruta; "
-                        "cualquier otro (p.ej. facebook/dinov2-small) usa el ViT "
-                        "de token CLS de vit_processor.")
+                   help="Extraer apariencia por jugadora para cosido, continuidad y asignación de equipo.")
+    p.add_argument("--vit-model", default=RADIO_MODEL,
+                   help=f"Modelo de apariencia con --vit. Predeterminado {RADIO_MODEL}. "
+                        "Alternativas explícitas: google/siglip-base-patch16-224 y facebook/dinov2-small.")
     p.add_argument("--device", default="auto",
                    help="El reparto GPU integrada + CPU es OBLIGATORIO y NO se "
                         "elige: la iGPU corre la inferencia y la CPU el resto. "

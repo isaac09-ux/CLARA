@@ -1,5 +1,6 @@
 """One isolated L4 measurement on frames 3600–5399. No accuracy claim without labels."""
 from collections import Counter
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -88,6 +89,7 @@ def audit(data):
 
 
 def summarize(summary, data):
+    from src.radio_embedder import RADIO_MODEL, RADIO_REVISION, RADIO_DIM, RADIO_HW
     counts = audit(data)
     stats = data["ocr_resolve_stats"] or {}
     ocr = data["run"]["modelos"]["ocr"]
@@ -101,8 +103,26 @@ def summarize(summary, data):
             issues.append(f"OCR {key} = {stats.get(key)}")
     if not counts["tramos_con_vector_visual"]:
         issues.append("Sin vectores de apariencia")
+    visual = data["run"]["modelos"].get("apariencia") or {}
+    performance = data.get("appearance_stats") or {}
+    recorded = data.get("run_signature", {}).get("params", {}).get("appearance") or {}
+    if (visual.get("habilitado") is not True or visual.get("nombre") != RADIO_MODEL
+            or visual.get("revision") != RADIO_REVISION or visual.get("dim") != RADIO_DIM
+            or visual.get("input_hw") != list(RADIO_HW) or visual.get("descriptor") != "summary_l2"
+            or visual.get("precision") not in ("bf16", "fp32")
+            or dict(recorded, habilitado=True) != visual
+            or not str(performance.get("device")).startswith("cuda")
+            or performance.get("valid_crops", 0) <= 0 or performance.get("embedding_s", 0) <= 0):
+        issues.append("No se verificó C-RADIOv4-SO400M en CUDA")
+    for row in data["tracks"]:
+        vector = row.get("appearance_embedding")
+        if vector is not None and (len(vector) != RADIO_DIM or not math.isclose(
+                math.hypot(*vector), 1.0, abs_tol=.003)):
+            issues.append("Vector de apariencia inválido")
+            break
     fps = 1800 / summary["timing"]["loop_wall_s"]
     return dict(**counts, cobertura_completa=counts["cobertura_observaciones"] == 1,
+                apariencia=visual, estadisticas_apariencia=performance,
                 incidencias=issues, estadisticas_ocr=stats, calidad_interna=summary["quality"],
                 fps_bucle=round(fps, 3), fps_tras_post=round(summary["fps_final"], 3),
                 fps_proceso=round(summary["fps_process"], 3), minimo_bucle_21=fps >= 21,
@@ -110,7 +130,9 @@ def summarize(summary, data):
 
 
 def run(bench, argv, args, torch):
-    if not (torch.cuda.device_count() == 1 and args.video == argv[0] and args.skip_preprocess
+    from src.radio_embedder import RADIO_MODEL
+    if not (args.vit_model == RADIO_MODEL and torch.cuda.device_count() == 1
+            and args.video == argv[0] and args.skip_preprocess
             and args.device == "cuda" and args.out and args.identify and args.vit and args.no_annotate
             and args.gcp_project and args.gcp_location == "global" and args.id_model == "gemini-helium"
             and args.id_max_workers == 4 and args.player_tracker == "bytetrack" and not args.human_review
@@ -135,7 +157,7 @@ def run(bench, argv, args, torch):
             cmd = [sys.executable, str(bench.ROOT / "lucia_pipeline.py"), str(clip), *flags,
                    "--out", str(dest), "--stride", "1", "--pose-stride", "1",
                    "--vballnet-stride", "1", "--no-vballnet-cache"]
-            print("[etapa3] Una pasada con apariencia y Gemini Helium", flush=True)
+            print("[etapa3] Una pasada con C-RADIOv4-SO400M y Gemini Helium", flush=True)
             start = time.perf_counter()
             subprocess.run(cmd, check=True, env=dict(os.environ, CLARA_VBALLNET_COMPACT="1"))
             summary, data = bench._measure_stage1(dest, time.perf_counter()-start, True, identify=True)

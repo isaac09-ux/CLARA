@@ -39,8 +39,12 @@ zones="preferencia $ZONE, respaldo multizona"
 if [[ -z "${FALLBACK_ZONES-default}" ]]; then
   zones="solo $ZONE, respaldo desactivado"
 fi
+dockerfile=Dockerfile.gcp
 if [[ "$stage" == etapa3 ]]; then
-  test -f scripts/gcp/benchmark_players.py && test -f src/player_registry.py || exit 2
+  dockerfile=scripts/gcp/Dockerfile.etapa3
+  for file in "$dockerfile" scripts/gcp/benchmark_players.py src/player_registry.py src/radio_embedder.py; do
+    test -s "$file" || { echo "Falta $file en el commit $sha" >&2; exit 2; }
+  done
   echo "Etapa 3 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · segundos 60 a 90 · 1800 cuadros"
 else
   echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · 4 pasadas de 1800 cuadros"
@@ -50,13 +54,13 @@ if [[ "$1" == --comprobar ]]; then
   exit 0
 fi
 if [[ "$stage" == etapa3 ]]; then
-  echo "Una pasada con SigLIP y Vertex AI de pago (Gemini Helium). Límite de la VM de 45 min."
+  echo "Una pasada con NVIDIA C-RADIOv4-SO400M y Vertex AI de pago (Gemini Helium). Límite de la VM de 45 min."
 fi
 image_uri="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/clara:$IMAGE_TAG"
 existing_digest="$(gcloud artifacts docker images describe "$image_uri" --project="$PROJECT_ID" --format='value(image_summary.digest)' 2>/dev/null || true)"
 if [[ "${FORCE_BUILD:-0}" == 1 || ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   gcloud builds submit . --project="$PROJECT_ID" --config=cloudbuild.yaml --timeout=20m \
-    --substitutions="_REGION=$REGION,_REPO=$REPO,_TAG=$IMAGE_TAG,_DOCKERFILE=Dockerfile.gcp,_BASE_TAG=base-cu13,_GIT_SHA=$sha"
+    --substitutions="_REGION=$REGION,_REPO=$REPO,_TAG=$IMAGE_TAG,_DOCKERFILE=${dockerfile},_BASE_TAG=base-cu13,_GIT_SHA=$sha"
 else
   echo "Reutilizando imagen ya compilada $image_uri ($existing_digest)."
 fi
@@ -69,7 +73,7 @@ args=(
   --calibration "/mnt/scratch/modelos/$cal"
 )
 if [[ "$stage" == etapa3 ]]; then
-  args+=(--vit --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
+  args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
   export CLARA_BENCHMARK_NAME="clara-ids-$(date -u +%Y%m%d-%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
   echo "Resultado en gs://$BUCKET/benchmarks/$CLARA_BENCHMARK_NAME/benchmark.json"
 fi
