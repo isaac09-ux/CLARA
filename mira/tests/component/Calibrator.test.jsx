@@ -321,3 +321,36 @@ describe("Calibrator — bloqueo de exportación en espejo o marcas colineales",
     ).toBeDisabled();
   });
 });
+
+test("en esquina se marcan cruces primero y se puede quitar un centro explícito", async () => {
+  installImageMock({ w: 1000, h: 600 });
+  const { container } = render(<Calibrator />);
+  fireEvent.change(container.querySelector('input[type="file"]'), {
+    target: { files: [new File(["x"], "frame.png", { type: "image/png" })] },
+  });
+  await screen.findByText("1000 × 600");
+  fireEvent.click(screen.getByRole("button", { name: /Esquina \(diagonal\)/i }));
+  const canvas = container.querySelector("canvas.court-canvas");
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 600 });
+  const click = (x, y) => {
+    fireEvent.mouseDown(canvas, { clientX: x, clientY: y });
+    fireEvent.mouseUp(window);
+  };
+  click(200, 500);
+  click(800, 500);
+  const selected = () => container.querySelector(".corner-row.sel .corner-num").textContent;
+  expect(selected()).toBe("Aev");
+  click(200, 350);
+  expect(selected()).toBe("Aes");
+  click(800, 350);
+  const center = screen.getByText("Medio del fondo VISIBLE").closest("li");
+  expect(center).toHaveTextContent("opcional");
+  fireEvent.click(center);
+  click(450, 500);
+  expect(await screen.findByText(/del centro estimado/i)).toBeInTheDocument();
+  fireEvent.click(center);
+  fireEvent.click(screen.getByRole("button", { name: /Quitar marca seleccionada/ }));
+  expect(screen.queryByText(/del centro estimado/i)).not.toBeInTheDocument();
+  expect(center).toHaveTextContent("opcional");
+  expect(container.querySelectorAll(".corner-row.done")).toHaveLength(4);
+});

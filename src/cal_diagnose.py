@@ -3,23 +3,14 @@
 cal_diagnose.py — diagnostica un cal.json de MIRA contra el gate geométrico de
 CLARA, con RESIDUAL POR PUNTO (no solo el máximo en las 4 esquinas).
 
-Motivación (flujo de >4 puntos):
-  Con exactamente 4 marcas la homografía es EXACTA (las esquinas reproyectan a 0).
-  Con 5+ marcas es por MÍNIMOS CUADRADOS (cv2.findHomography / DLT normalizado):
-  ya no ajusta exacto en ningún punto, así que el error de reproyección del gate
-  —que mide SOLO las 4 esquinas canónicas (court_constants.measure_reprojection_
-  error)— sube y, peor, NO te dice CUÁL marca está mal. Un solo click grueso mal
-  puesto se esparce por toda la H (el LSQ no rechaza outliers: MIRA usa el método
-  sin RANSAC).
-
-Este script proyecta CADA marca (4 esquinas + reference_points) por H⁻¹ desde su
-coordenada de espacio-cancha y reporta el residual en píxeles, ordenado de mayor
-a menor. El de arriba es el sospechoso de estar mal marcado. Además corre el gate
-oficial (validate_geometry) para el veredicto pasa/falla y el umbral del frame.
+Compara el archivo original con el reajuste de CLARA y contrasta cada
+marca con la predicción de las demás. Con imagen se evalúa también el
+ajuste de líneas de --track-court. No escribe el archivo ni aprueba la etapa.
 
 Uso:
     python src/cal_diagnose.py out/q200712_30s/cal_mira.json
     python src/cal_diagnose.py <cal.json> --frame mira/public/clara/frame.png
+    python src/cal_diagnose.py <cal.json> --video partido.mp4 --frame-index 3600
 """
 import argparse
 import json
@@ -156,10 +147,71 @@ def coverage(cal):
             "s_span": max(ss) - min(ss), "n": len(names), "has_mp": bool(mp)}
 
 
+def _read_frame(a, parser):
+    import cv2
+    if a.frame_index is not None and (not a.video or a.frame_index < 0):
+        parser.error("--frame-index requiere --video y un índice no negativo")
+    if a.video:
+        cap = cv2.VideoCapture(a.video)
+        try:
+            index = a.frame_index or 0
+            if index and not cap.set(cv2.CAP_PROP_POS_FRAMES, index):
+                parser.error(f"No se puede buscar el cuadro {index}")
+            ok, frame = cap.read()
+            if not ok or frame is None or abs(cap.get(cv2.CAP_PROP_POS_FRAMES) - (index + 1)) > .5:
+                parser.error(f"No se pudo verificar el cuadro {index} de {a.video}")
+            print(f"  Video {a.video} · cuadro {index}")
+            return frame
+        finally:
+            cap.release()
+    if a.frame:
+        frame = cv2.imread(a.frame)
+        if frame is None:
+            parser.error(f"No se pudo leer {a.frame}")
+        return frame
+    return None
+
+
+def _diagnose_dynamic(cal, frame, threshold):
+    from copy import deepcopy
+    from court_refinement import refine_calibration, refit_homography_from_marks
+
+    # Mismo orden que en clara.run. Nunca sustituir el JSON de entrada.
+    base = refit_homography_from_marks(deepcopy(cal))
+    ok, reason, metrics = cc.validate_geometry(base, frame=frame, max_reproj_px=threshold)
+    print(f"\n  Reajuste de CLARA · máximo {metrics.get('marked_max_residual_px')} px"
+          f" · RMS {metrics.get('marked_rms_px')} px")
+    if not ok:
+        print(f"  Geometría rechazada · {reason}")
+    _, report = refine_calibration(base, frame if ok else None, metrics, threshold)
+    audit = report["points_lines"]
+    for check in audit.get("leave_one_out", []):
+        message = f"  Sin {check['name']}"
+        if check["prediction"] is None:
+            print(message + " · faltan referencias independientes")
+        else:
+            print(message + f" · estima {check['prediction']} · distancia {check['error_px']} px"
+                  f" · RMS de las demás {check['other_rms_px']} px")
+    if ok:
+        print(f"  Puntos y líneas · {audit['decision']}")
+    if "held_rms_px" in audit:
+        before, after = audit["held_rms_px"]
+        print(f"  RMS de líneas reservadas · base {before} px · candidato {after} px")
+    if audit.get("detail"):
+        print(f"  Detalle · {audit['detail']}")
+    if audit.get("review"):
+        print(f"  Revisar {audit['review']} en el piso. Se conserva el clic original.")
+    if report.get("marked_residual_warn") or report.get("interior_warn"):
+        print("  Sigue pendiente la revisión de la calibración dinámica.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Diagnostica un cal.json vs el gate (residual por punto).")
     ap.add_argument("cal", help="ruta del cal.json (de MIRA)")
-    ap.add_argument("--frame", default=None,
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--video", help="video de referencia para comprobar las líneas")
+    ap.add_argument("--frame-index", type=int, help="cuadro del video, desde cero")
+    source.add_argument("--frame", default=None,
                     help="frame.png para el chequeo de alineación de líneas "
                          "(gate fuerte). Default: solo shape+reproyección.")
     a = ap.parse_args()
@@ -177,17 +229,17 @@ def main():
           + (f"  ·  net_side={cal['net_side']}" if cal.get("net_side") else ""))
 
     # Gate oficial.
-    frame = None
-    if a.frame and Path(a.frame).exists():
-        import cv2
-        frame = cv2.imread(a.frame)
-    max_reproj = None
-    if fs and fs[0] and fs[1]:
-        max_reproj = cc.reproj_threshold_px(fs)
+    frame = _read_frame(a, ap)
+    if frame is not None:
+        from court_refinement import compatible_frame
+        if not compatible_frame(cal, frame):
+            ap.error("El tamaño de la imagen no coincide con el de la calibración")
+        fs = frame.shape
+    max_reproj = cc.reproj_threshold_px(fs) if fs[0] and fs[1] else None
     ok, reason, metrics = cc.validate_geometry(cal, frame=frame,
                                                max_reproj_px=max_reproj)
     err = metrics.get("reprojection_error_px")
-    print(f"\n  GATE: {'PASA' if ok else 'FALLA — ' + reason}")
+    print(f"\n  GEOMETRÍA DEL ARCHIVO: {'PASA' if ok else 'FALLA — ' + reason}")
     print(f"  reproyección (máx 4 esquinas): {err} px  "
           f"·  umbral: {round(max_reproj, 1) if max_reproj else 'n/a'} px")
     if "jacobian_det" in metrics:
@@ -234,18 +286,13 @@ def main():
     if res is None:
         print("\n  (H no invertible — no se pueden medir residuales)")
         return
-    print(f"\n  RESIDUAL POR PUNTO (px, mayor→menor; el de arriba es el sospechoso):")
+    print("\n  RESIDUAL POR PUNTO DEL ARCHIVO (px, mayor a menor)")
     for name, resid, clicked, pred in res:
-        flag = "  <<< revisar" if resid > 8 else ""
+        flag = "  <<< revisar" if resid > 12 else ""
         print(f"    {name:22s} {resid:6.1f} px   "
               f"click={clicked}  pred={pred}{flag}")
-    worst = res[0]
-    if len(res) > 4 and worst[1] > 8:
-        print(f"\n  → '{worst[0]}' destaca ({worst[1]:.1f} px). Si el resto está "
-              f"bajo, esa marca está mal puesta: re-márcala o quítala.")
-    elif n_marks > 4:
-        print(f"\n  → todos los residuales están parejos/bajos: el LSQ está sano, "
-              f"las marcas son consistentes.")
+    if mp:
+        _diagnose_dynamic(cal, frame, max_reproj)
 
 
 if __name__ == "__main__":

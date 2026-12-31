@@ -11,6 +11,8 @@ import {
   courtPointUV,
   referencePoints,
   sensibilidadMarcas,
+  esPuntoMedio,
+  guiasDeCentro,
 } from "@/lib/homography";
 
 // Radio de captura para arrastrar una esquina (en px naturales de imagen)
@@ -106,6 +108,11 @@ export default function Calibrator({
   const sens = useMemo(
     () => sensibilidadMarcas(marks, catalog, halfCourt, netSide, ppm),
     [marks, catalog, halfCourt, netSide, ppm]
+  );
+
+  const guias = useMemo(
+    () => guiasDeCentro(marks, halfCourt, netSide, ppm),
+    [marks, halfCourt, netSide, ppm]
   );
 
   // Flag para evitar setState si la imagen termina de decodificar después
@@ -277,9 +284,9 @@ export default function Calibrator({
       // Si es nuevo, avanzar al siguiente punto sin marcar (marcado en orden).
       if (!wasMarked) {
         const nextUp = catalog.find(
-          (c) => c.id !== selectedId && !markById[c.id]
+          (c) => !esPuntoMedio(c.id) && c.id !== selectedId && !markById[c.id]
         );
-        if (nextUp) setSelectedId(nextUp.id);
+        setSelectedId(nextUp?.id ?? null);
       }
     }
   };
@@ -461,6 +468,22 @@ export default function Calibrator({
       }
     }
 
+    // Guías visuales sin captura de ratón. Nunca se agregan a marks.
+    for (const { x, y } of guias) {
+      ctx.beginPath();
+      ctx.moveTo(x, y - 9 * S);
+      ctx.lineTo(x + 9 * S, y);
+      ctx.lineTo(x, y + 9 * S);
+      ctx.lineTo(x - 9 * S, y);
+      ctx.closePath();
+      ctx.strokeStyle = "#111";
+      ctx.lineWidth = 5 * S;
+      ctx.stroke();
+      ctx.strokeStyle = "#ffc24a";
+      ctx.lineWidth = 2.5 * S;
+      ctx.stroke();
+    }
+
     // Marcas: esquinas en cálido, puntos internos en cian.
     marks.forEach((m) => {
       const r = refById[m.id];
@@ -493,7 +516,7 @@ export default function Calibrator({
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [imageLoaded, marks, halfCourt, netSide, ppm, selectedId, frameVersion]);
+  }, [imageLoaded, marks, halfCourt, netSide, ppm, selectedId, frameVersion, guias]);
 
   // ── Render de la lupa ────────────────────────────────────
   // Nota: durante el arrastre mantenemos la lupa visible — sigue siendo útil
@@ -899,6 +922,11 @@ export default function Calibrator({
               afina con las flechas (Shift = 10 px). Puedes arrastrar para
               corregir.
             </p>
+            <p className="muted tiny">
+              Prioriza los cruces de líneas en el piso. Marca un centro solo si
+              ves una referencia física. Los rombos ámbar son estimaciones y
+              quedan fuera del archivo.
+            </p>
             <CourtMap
               catalog={catalog}
               markById={markById}
@@ -932,12 +960,27 @@ export default function Calibrator({
                         ? `${Math.round(m.x)}, ${Math.round(m.y)}`
                         : isSel
                         ? "← marca este"
-                        : "—"}
+                        : esPuntoMedio(c.id) ? "opcional" : "—"}
                     </span>
                   </li>
                 );
               })}
             </ul>
+            {guias.filter((g) => g.delta > 12).map((g) => (
+              <p className="verify-span" role="alert" key={g.id}>
+                Revisa <strong>{g.label}</strong>. Tu clic está a {g.delta.toFixed(1)} px
+                del centro estimado ({Math.round(g.x)}, {Math.round(g.y)}).
+                Confirma la referencia en el piso antes de ajustar.
+              </p>
+            ))}
+            {selectedMarked && (
+              <button className="btn ghost" onClick={() => {
+                setMarks((prev) => prev.filter((m) => m.id !== selectedId));
+                setSelectedId(null);
+              }}>
+                Quitar marca seleccionada
+              </button>
+            )}
             {marks.length > 0 && (
               <button className="btn ghost" onClick={reset}>
                 Reiniciar puntos

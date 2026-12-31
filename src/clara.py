@@ -64,6 +64,7 @@ import player_tracking
 from radio_embedder import RADIO_MODEL, make_embedder
 from spot_checkpoint import Bucket, CheckpointError, Journal, image_identity
 import court_constants
+from court_refinement import refit_homography_from_marks, refine_calibration
 
 # Reconstrucción de trayectoria del balón (rellena los huecos de VballNet por
 # vuelo, en espacio de imagen). Módulo propio, sólo depende de numpy.
@@ -206,158 +207,6 @@ def validate_calibration(cal, source="cal.json", frame=None, max_reproj_px=None)
             print("⚠ [cal] alineación de líneas interiores BAJA — verifica el QC "
                   "(la cancha proyectada debe pegar con las líneas reales).")
     return m
-
-
-def refit_homography_from_marks(cal):
-    """Re-estima la homografía EN PYTHON (cv2, error geométrico) desde los
-    clics reales del usuario, si la cal los trae con su coordenada de cancha
-    (marked_points[].court_px — MIRA >= 2026-07-12).
-
-    Evalúa tanto el ajuste en espacio topdown (`findHomography(src, dst, 0)`)
-    como el ajuste MLE en espacio imagen (`inv(findHomography(dst, src, 0))`,
-    que pondera por igual el ruido isotrópico de clic en píxeles en lugar de
-    sobre-ponderar las marcas lejanas). Valida preservación de orientación
-    (`det(J) > 0`), adopta el mejor candidato que reduce el error, y sincroniza
-    las esquinas extrapoladas de `pixel_corners` (las NO marcadas a mano) con
-    la nueva H para que `ball_valid_region`, el gate y `diagnostic.png` queden
-    consistentes.
-    """
-    marks = cal.get("marked_points") or []
-    pares = [(m["pixel"], m["court_px"]) for m in marks
-             if isinstance(m, dict) and m.get("pixel") and m.get("court_px")]
-    if len(pares) < 5:
-        return cal
-    src = np.array([p for p, _ in pares], dtype=np.float64)
-    dst = np.array([c for _, c in pares], dtype=np.float64)
-    cs = cal.get("court_size_m")
-    ppm = cal.get("pixels_per_meter")
-
-    def _dst_rms(H_mat):
-        proy = cv2.perspectiveTransform(
-            src.reshape(-1, 1, 2), np.asarray(H_mat, dtype=np.float64)
-        ).reshape(-1, 2)
-        return float(np.sqrt(((proy - dst) ** 2).sum(axis=1).mean()))
-
-    def _img_rms(H_mat):
-        Hinv = np.linalg.inv(np.asarray(H_mat, dtype=np.float64))
-        proy = cv2.perspectiveTransform(
-            dst.reshape(-1, 1, 2), Hinv
-        ).reshape(-1, 2)
-        return float(np.sqrt(((proy - src) ** 2).sum(axis=1).mean()))
-
-    def _orientation_ok(H_mat):
-        if cs and len(cs) == 2 and ppm and float(ppm) > 0:
-            ok, _, _ = court_constants.check_court_orientation_and_horizon(H_mat, cs, ppm)
-            return ok
-        return True
-
-    try:
-        H_orig = np.asarray(cal["homography_matrix"], dtype=np.float64)
-        rms_orig = _dst_rms(H_orig)
-        img_rms_orig = _img_rms(H_orig)
-    except (cv2.error, ValueError, KeyError, np.linalg.LinAlgError):
-        return cal
-
-    candidates = []
-    # Candidato 1: LM directo en espacio topdown (histórico).
-    try:
-        H_dst, _ = cv2.findHomography(src, dst, 0)
-        if H_dst is not None and np.all(np.isfinite(H_dst)) and _orientation_ok(H_dst):
-            candidates.append(("cv2.findHomography+LM(dst)", H_dst,
-                               _img_rms(H_dst), _dst_rms(H_dst)))
-    except (cv2.error, ValueError, np.linalg.LinAlgError):
-        pass
-
-    # Candidato 2: LM en espacio imagen (MLE para ruido de clic en px).
-    try:
-        H_c2i, _ = cv2.findHomography(dst, src, 0)
-        if H_c2i is not None and np.all(np.isfinite(H_c2i)):
-            H_img = np.linalg.inv(H_c2i)
-            if abs(H_img[2, 2]) > 1e-12:
-                H_img = H_img / H_img[2, 2]
-            if np.all(np.isfinite(H_img)) and _orientation_ok(H_img):
-                candidates.append(("cv2.findHomography+LM(img)", H_img,
-                                   _img_rms(H_img), _dst_rms(H_img)))
-    except (cv2.error, ValueError, np.linalg.LinAlgError):
-        pass
-
-    if not candidates:
-        return cal
-
-    # Preferir el candidato con menor RMS en espacio imagen que no empeore el
-    # RMS en cancha respecto a H_orig (mantiene mejora estricta en ambos planos).
-    better_both = [
-        c for c in candidates
-        if c[3] < rms_orig and c[2] <= img_rms_orig + 1e-6
-    ]
-    pool_cands = better_both or [c for c in candidates if c[3] < rms_orig]
-    if not pool_cands:
-        return cal
-    method_name, H_best, img_rms_best, dst_rms_best = min(
-        pool_cands, key=lambda c: (c[2], c[3])
-    )
-
-    cal["homography_matrix_original"] = cal["homography_matrix"]
-    cal["homography_matrix"] = H_best.tolist()
-
-    # Sincronizar esquinas EXTRAPOLADAS en pixel_corners con la nueva H_best:
-    # las esquinas marcadas manualmente se conservan intactas; las no marcadas
-    # se re-proyectan con H_best⁻¹ para no dejar pixel_corners congelados del JS.
-    updated_corners = []
-    pc = cal.get("pixel_corners")
-    if (isinstance(pc, list) and len(pc) == 4
-            and isinstance(cs, (list, tuple)) and len(cs) == 2
-            and ppm and float(ppm) > 0):
-        try:
-            Hinv_best = np.linalg.inv(H_best)
-            canon_px = court_constants.canonical_corners(float(cs[1])) * float(ppm)
-            marked_cpx = [np.asarray(c, dtype=np.float64) for _, c in pares]
-            new_pc = [list(c) for c in pc]
-            for idx_c in range(4):
-                c_pt = canon_px[idx_c]
-                was_marked = any(
-                    float(np.hypot(c_pt[0] - mc[0], c_pt[1] - mc[1])) <= 1.5
-                    for mc in marked_cpx
-                )
-                if not was_marked:
-                    w_i = float(
-                        Hinv_best[2, 0] * c_pt[0]
-                        + Hinv_best[2, 1] * c_pt[1]
-                        + Hinv_best[2, 2]
-                    )
-                    if np.isfinite(w_i) and abs(w_i) > 1e-12:
-                        px_n = float(
-                            Hinv_best[0, 0] * c_pt[0]
-                            + Hinv_best[0, 1] * c_pt[1]
-                            + Hinv_best[0, 2]
-                        ) / w_i
-                        py_n = float(
-                            Hinv_best[1, 0] * c_pt[0]
-                            + Hinv_best[1, 1] * c_pt[1]
-                            + Hinv_best[1, 2]
-                        ) / w_i
-                        if np.isfinite(px_n) and np.isfinite(py_n):
-                            new_pc[idx_c] = [int(round(px_n)), int(round(py_n))]
-                            updated_corners.append(idx_c)
-            if updated_corners:
-                cal["pixel_corners_original"] = pc
-                cal["pixel_corners"] = new_pc
-        except np.linalg.LinAlgError:
-            pass
-
-    cal["refit"] = {
-        "por": method_name,
-        "n_puntos": len(pares),
-        "rms_antes": round(rms_orig, 2),
-        "rms_despues": round(dst_rms_best, 2),
-        "img_rms_antes": round(img_rms_orig, 2),
-        "img_rms_despues": round(img_rms_best, 2),
-        "esquinas_extrapoladas_actualizadas": updated_corners,
-    }
-    print(f"[cal] H re-ajustada en PYTHON ({method_name}, {len(pares)} puntos): "
-          f"RMS cancha {rms_orig:.2f} → {dst_rms_best:.2f} px · "
-          f"imagen {img_rms_orig:.2f} → {img_rms_best:.2f} px")
-    return cal
 
 
 def project(H, x, y, *, w_sign=None):
@@ -3309,6 +3158,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         cal_gate = validate_calibration(cal, source=cal_src, frame=gate_frame,
                                         max_reproj_px=max_reproj)
         if track_court:
+            if cal.get("marked_points"):
+                cal, cal_gate = refine_calibration(cal, gate_frame, cal_gate, max_reproj)
+                audit = cal_gate["points_lines"]
+                print(f"[cal] Puntos y líneas · {audit['decision']} · "
+                      f"revisar {audit.get('review') or 'sin sugerencia'}", flush=True)
             cal_gate.update(track_court=True, reference_frame=0)
         # Fin de la fase de calibración. Suelta la VRAM que reservaron SAM3 /
         # LocateAnything (el caching allocator de torch la retiene aunque el modelo
