@@ -40,6 +40,37 @@ Para comprobar los pesos sin video ni Vertex AI, usar un entorno de pruebas con 
 CLARA_RADIO_SMOKE=1 python3 -m unittest discover -s tests -p test_cradio.py
 ```
 
+## Comprobar el corte de T23 y las asociaciones visuales
+
+Desde la raíz del repositorio en Cloud Shell, este comando lee solo `benchmark.json` y `con_ocr/scouting_data.json`. No arranca una VM, descarga video ni solicita otra lectura OCR.
+
+```bash
+python3 scripts/gcp/check_t23.py --run clara-ids-20261231-031705-b5e51c
+```
+
+También se puede indicar `--carpeta RUTA` con la misma estructura local. Sin argumentos se usa la última ejecución de etapa 3. La prueba comprueba la huella del JSON, el clip de 60 a 90 s y las coordenadas de cuatro observaciones de referencia. Localiza el cruce aunque cambien los IDs. El último cuadro observado antes del hueco es el 557 y el primero posterior es el 584. No se rellena el intervalo.
+
+- El código 0 exige un corte guardado que coincida con la referencia y mantenga separadas las jugadoras. Se admiten los dorsales pendientes con lecturas en las anclas o una confirmación independiente tras el corte con dos cuadros legibles propios. El código 1 indica que la salida guardada no coincide. El 2 señala un problema con los datos o la referencia. En la ejecución anterior `clara-ids-20261231-014505-85202f`, el corte recalculado sobre el hueco se informa aparte y no cuenta como un acierto guardado.
+- Con `--solo-asociaciones` se omite la prueba de T23 y se conserva la verificación del clip y de las huellas. El código 0 en este modo solo indica que se pudo calcular el diagnóstico. `total_pares` y `motivos` resumen las comparaciones del registro reconstruido en memoria. El informe en Cloud Storage permanece intacto.
+- `provisionales` resume por tramo lo que ocurre al compararlo con cada tramo confirmado. Se registra el primer filtro que impide la propuesta o se marca `propuesta`. `revision` ordena los tramos dudosos por observaciones e incluye el recuento de lecturas legibles por dorsal.
+- `solapes` distingue los intervalos con cuadros comunes de los que se solapan por un hueco interno. `sin_simultaneidad` muestra para inspección los tramos confirmados del mismo lado, equipo y ámbito que no coinciden en ningún cuadro observado de esa identidad. El par de cuadros se presenta en orden provisional y confirmado. Se informa la distancia en metros y el coseno de los vectores guardados, incluso para huecos largos. Estos datos no participan en las decisiones de identidad.
+- Una propuesta exige continuidad de movimiento en ambos sentidos, el mismo lado, equipo y ámbito, y similitud coseno de al menos 0.95. Se descartan rivales, cadenas y coincidencias incompatibles con otros tramos de la misma jugadora. Una propuesta nunca transfiere un dorsal, un ID confirmado ni un toque.
+
+### Cómo comprobar una posible asociación
+
+CLARA estima la velocidad en cada eje con la mediana de las velocidades entre el cuadro del extremo y cada cuadro vecino. Conserva la posición observada en el extremo. Usa entre cinco y nueve observaciones consecutivas del mismo fragmento a cada lado según la duración del hueco. La separación observada debe caber en 0.15 m más 6 m/s por el tiempo transcurrido. El error de ajuste y las proyecciones en ambos sentidos tienen un límite de 0.35 m. Cada transición admite hasta 0.25 s, equivalentes a 15 cuadros a 60 FPS.
+
+Un tramo provisional puede caber entero dentro de una ausencia de una trayectoria confirmada. Se comprueban dos transiciones por separado. La entrada va desde la última observación anterior al hueco hasta el comienzo del provisional. La salida va desde el fin del provisional hasta la reaparición de la confirmada. Si falta evidencia en algún extremo o hay otra candidata viable, se descarta la asociación. La propuesta guarda ambos pares de cuadros y conserva las muestras y los IDs originales.
+
+Para repetir la evaluación sin inferencia, usar `--solo-asociaciones`. En `sin_simultaneidad[].movimiento`, cada transición contiene sus cuadros y el motivo de rechazo. Si se llegó a calcular la proyección, también se informan los errores de ida, vuelta y ajuste en metros. Un rechazo nulo solo acredita esa transición. Los demás filtros siguen activos.
+
+```bash
+python3 scripts/gcp/check_t23.py --solo-asociaciones --run clara-ids-20261231-031705-b5e51c |
+  jq -c '.propuestas_con_vectores_guardados, (.provisionales[] | select(.id == 21 or .id == 68) | {id, pares, sin_simultaneidad})'
+```
+
+Tras separar una trayectoria mixta, cada tramo recuperable usa tres observaciones contiguas propias. Se reutiliza el vector del cuadro exacto si está disponible. Se excluyen los cruces pendientes y los recortes con solapamiento fuerte. `recuperacion_visual` informa de los cuadros usados antes de la fusión por dorsal, los recortes reutilizados y los nuevos. `desglose_post_s.appearance_recovery_s` incluye la lectura y la inferencia de recuperación. Es el mismo tiempo que `recuperacion_visual.wall_s` y se cuenta una sola vez.
+
 ## Qué significa el resultado
 
 - `passed_technical` exige el objetivo de 24 FPS en el bucle, una salida íntegra, vectores de apariencia y el perfil de OCR sin errores ni limitación de solicitudes. El informe indica por separado el mínimo de 21 FPS, los FPS tras el postprocesado y los del proceso completo.

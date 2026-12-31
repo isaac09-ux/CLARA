@@ -3,7 +3,8 @@
 Only labels change. Do not interpolate, relabel a jersey or merge trajectories.
 This module also runs in the offline review CLI without OpenCV or a cloud client.
 """
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from statistics import median
 from collections import Counter, defaultdict
 from math import dist, fsum, hypot, isfinite
 
@@ -107,37 +108,126 @@ def _unit(values):
     return tuple(v/norm for v in values) if norm > 0 and isfinite(norm) else ()
 
 
-def _motion(left, right, stride, fps):
-    """Check both velocity projections in calibrated court metres across a short gap."""
-    a, b = left[-5:], right[:5]
-    if len(a) < 5 or len(b) < 5:
-        return False
-    for part in (a, b):
-        if any(t["frame"]-s["frame"] != stride or s.get("fragment") != t.get("fragment")
-               for s, t in zip(part, part[1:])):
-            return False
-        if any(s.get(k) is None or not isfinite(s[k]) for s in part for k in ("court_x", "court_y")):
-            return False
-
-    def point(s):
-        return s["court_x"], s["court_y"]
-
-    def residual(start, end, target):
-        dt = (target["frame"]-end["frame"])/(end["frame"]-start["frame"])
-        predicted = [x + (x-y)*dt for x, y in zip(point(end), point(start))]
-        return dist(predicted, point(target))
-
-    seconds = (b[0]["frame"]-a[-1]["frame"])/fps
-    return (dist(point(a[-1]), point(b[0])) <= .15 + seconds*6
-            and max(residual(a[0], a[-1], b[0]), residual(b[-1], b[0], a[-1])) <= .35)
+MAX_GAP_S = .25
+MAX_ERROR_M = .35
+WINDOW = 9
 
 
-def _visual_pairs(rows, samples, evidence, fps, stride):
+def _edge(samples, stride, reverse):
+    """Keep the contiguous part nearest the gap, within a single measured fragment."""
+    edge = []
+    for s in (reversed(samples) if reverse else samples):
+        if edge and ((s["frame"] - edge[-1]["frame"]) != (-stride if reverse else stride)
+                     or s.get("fragment") != edge[-1].get("fragment")):
+            break
+        if (s.get("ambiguous") or s.get("is_interpolated")
+                or any(s.get(k) is None or not isfinite(s[k]) for k in ("court_x", "court_y"))):
+            if len(edge) < 5:
+                return None, "sin_coordenadas"
+            break
+        edge.append(s)
+    if len(edge) < 5:
+        return None, "muestras_insuficientes" if len(samples) < 5 else "extremos_discontinuos"
+    return edge, None
+
+
+def _projection(edge, target):
+    """Median velocity from the actual boundary to each neighbour, in m/frame."""
+    times = [s["frame"] - edge[0]["frame"] for s in edge]
+    dt = target["frame"] - edge[0]["frame"]
+    axes = []
+    for key in ("court_x", "court_y"):
+        values = [s[key] for s in edge]
+        # Keep the observed endpoint. Adjusting both position and speed
+        # biases projections through a turn, especially over a short gap.
+        velocity = median((v-values[0])/t for v, t in zip(values[1:], times[1:]))
+        axes.append((values[0], velocity))
+    predicted = tuple(x + v*dt for x, v in axes)
+    fit = max(dist(_point(s), (x + v*t for x, v in axes)) for s, t in zip(edge, times))
+    return dist(predicted, _point(target)), fit
+
+
+def _point(s):
+    return s["court_x"], s["court_y"]
+
+
+def _motion_rejection(left, right, stride, fps, report=None):
+    """A fit cannot override an impossible observed jump or extrapolate a long gap."""
+    dt = right[0]["frame"] - left[-1]["frame"]
+    if report is not None:
+        report["cuadros"] = [left[-1]["frame"], right[0]["frame"]]
+    if dt <= 0:
+        return "intervalos_solapados"
+    if dt > MAX_GAP_S*fps:
+        return "hueco_largo"
+    # Match the fit horizon to the gap without reaching past a local turn.
+    width = max(5, min(WINDOW, 1 + int(dt//stride)))
+    a, error = _edge(left[-width:], stride, True)
+    if error:
+        return error
+    b, error = _edge(right[:width], stride, False)
+    if error:
+        return error
+    distance = dist(_point(a[0]), _point(b[0]))
+    if report is not None:
+        report["metros"] = round(distance, 4)
+    if distance > .15 + dt/fps*6:
+        return "desplazamiento"
+    forward, fit_a = _projection(a, b[0])
+    backward, fit_b = _projection(b, a[0])
+    errors = (forward, backward, fit_a, fit_b)
+    if report is not None:
+        report.update(error_ida_m=round(forward, 4), error_vuelta_m=round(backward, 4),
+                      error_ajuste_m=round(max(fit_a, fit_b), 4), muestras=[len(a), len(b)])
+    if not all(isfinite(v) and v <= MAX_ERROR_M for v in errors):
+        return "proyeccion"
+    return None
+
+
+def _gap_pairs(samples, confirmed, provisional, starts, frames, fps, stride, trace):
+    """Require one unique occupant of both ends of a single confirmed-track gap.
+
+    Index both starts and ends. A competing trajectory at either boundary vetoes
+    the proposal even if it has no descriptor. Never fill or interpolate samples.
+    """
+    ends = sorted((ss[-1]["frame"], t) for t, ss in samples.items() if ss)
+    times = [f for f, _ in ends]
+    limit = MAX_GAP_S*fps
+    for host in sorted(confirmed):
+        ss = samples[host]
+        for i in range(1, len(ss)):
+            last, first = ss[i-1]["frame"], ss[i]["frame"]
+            if first-last < 6*stride:
+                continue
+            # Only the two short boundary windows have to be inspected.
+            before = ss[max(0, i-WINDOW):i]
+            after = ss[i:i+WINDOW]
+            near_left = starts[bisect_right(frames, last):bisect_right(frames, last+limit)]
+            near_right = ends[bisect_left(times, first-limit):bisect_left(times, first)]
+            possible = {t for f, t in near_left if t in provisional and samples[t][-1]["frame"] < first}
+            possible &= {t for f, t in near_right}
+            if not possible:
+                continue
+            entry = {t: _motion_rejection(before, samples[t], stride, fps)
+                     for f, t in near_left if f < first and t != host}
+            exit_ = {t: _motion_rejection(samples[t], after, stride, fps)
+                     for f, t in near_right if f > last and t != host}
+            unique = (list(entry.values()).count(None) == list(exit_.values()).count(None) == 1)
+            for t in sorted(possible):
+                reason = entry[t] or exit_[t] or (None if unique else "rival")
+                if reason is not None:
+                    if trace is not None:
+                        trace[host, t] = reason
+                    continue
+                yield host, t, (last, first)
+
+
+def _visual_pairs(rows, samples, evidence, confirmed, fps, stride, trace=None):
     """Consider both temporal directions. A rival without a vector also vetoes."""
     if not isfinite(fps) or fps <= 0 or stride <= 0:
         return
     provisional = {t for t, (_, _, kind) in evidence.items() if kind == "provisional"}
-    if not any(rows[t].get("appearance_embedding") for t in provisional):
+    if not provisional or (trace is None and not any(rows[t].get("appearance_embedding") for t in provisional)):
         return
     starts = sorted((ss[0]["frame"], t) for t, ss in samples.items() if ss)
     frames = [f for f, _ in starts]
@@ -146,29 +236,47 @@ def _visual_pairs(rows, samples, evidence, fps, stride):
         if not ss:
             continue
         end = ss[-1]["frame"]
-        for _, u in starts[bisect_right(frames, end):bisect_right(frames, end+.25*fps)]:
+        for _, u in starts[bisect_right(frames, end):bisect_right(frames, end+MAX_GAP_S*fps)]:
             if t not in provisional and u not in provisional:
                 continue
-            if _motion(ss, samples[u], stride, fps):
+            reason = _motion_rejection(ss, samples[u], stride, fps)
+            if reason is None:
                 outgoing[t].append(u)
                 incoming[u].append(t)
-    for t, options in sorted(outgoing.items()):
-        if len(options) != 1:
-            continue
-        u = options[0]
-        if incoming[u] != [t] or evidence[t][0] != evidence[u][0]:
-            continue
-        if any(rows[t].get(k) != rows[u].get(k) for k in ("side", "team")):
-            continue
-        # No transitive appearance chains, even if each local pair looks plausible.
-        if incoming[t] or outgoing[u]:
-            continue
-        left, right = (_unit(rows[i].get("appearance_embedding")) for i in (t, u))
-        if not left or len(left) != len(right):
-            continue
-        cosine = fsum(a*b for a, b in zip(left, right))
-        if cosine >= .95:
-            yield t, u, cosine
+            elif trace is not None:
+                trace[t, u] = reason
+
+    # A nested candidate consumes both temporal ends. It cannot also extend
+    # another track, join two anonymous tracks, or compete with a second host.
+    gaps = list(_gap_pairs(samples, confirmed, provisional, starts, frames, fps, stride, trace))
+    busy = Counter(i for t, u, _ in gaps for i in (t, u))
+    pairs = [(t, u, None) for t, options in outgoing.items() for u in options]
+    for t, u, gap in sorted(pairs + gaps):
+        if gap is not None:
+            contested = (busy[t] != 1 or busy[u] != 1 or incoming[t] or incoming[u]
+                         or outgoing[t] or outgoing[u])
+        else:
+            contested = len(outgoing[t]) != 1 or incoming[u] != [t] or busy[t] or busy[u]
+        if contested:
+            reason = "rival"
+        elif evidence[t][0] != evidence[u][0]:
+            reason = "ambito"
+        elif any(rows[t].get(k) != rows[u].get(k) for k in ("side", "team")):
+            reason = "lado_o_equipo"
+        elif incoming[t] or outgoing[u]:
+            reason = "cadena"
+        else:
+            left, right = (_unit(rows[i].get("appearance_embedding")) for i in (t, u))
+            if not left or len(left) != len(right):
+                reason = "vector_invalido"
+            else:
+                cosine = fsum(a*b for a, b in zip(left, right))
+                if cosine >= .95:
+                    yield t, u, cosine, gap
+                    continue
+                reason = "similitud"
+        if trace is not None:
+            trace[t, u] = reason
 
 
 def _coexist(members, samples):
@@ -183,7 +291,7 @@ def _coexist(members, samples):
     return False
 
 
-def rebuild(data):
+def rebuild(data, *, visual_trace=None):
     """Replace the derived registry from scratch, including after splits and exclusions."""
     rows = {r["id"]: r for r in data["tracks"]}
     groups = {g["id"]: g for g in data["track_samples"]}
@@ -245,7 +353,9 @@ def rebuild(data):
     # confirmation never propagates across a purely visual link, even indirectly.
     suggestions = []
     targets = {p["player_id"]: p for p in players if p["status"] == "confirmed"}
-    for t, u, similarity in _visual_pairs(rows, samples, evidence, data.get("fps", 0), data.get("stride", 1)):
+    confirmed = {t for p in targets.values() for t in p["track_ids"]}
+    for t, u, similarity, gap in _visual_pairs(rows, samples, evidence, confirmed, data.get("fps", 0),
+                                               data.get("stride", 1), visual_trace):
         if evidence[t][2] == evidence[u][2] == "provisional":
             # Do not undo a physical split of the same original track.
             if ({span[0] for span in rows[t].get("raw_spans") or []}
@@ -256,18 +366,39 @@ def rebuild(data):
         unknown, known = (t, u) if evidence[t][2] == "provisional" else (u, t)
         pid, status = assigned.get(known, (None, None))
         if status != "confirmed" or not rows[unknown].get("side"):
+            if visual_trace is not None:
+                visual_trace[t, u] = "sin_confirmacion_o_lado"
             continue
         # Check the entire confirmed identity, not just the adjacent track.
         members = targets[pid]["track_ids"]
         if (_coexist([unknown, *members], samples)
                 or any(rows[m].get(k) != rows[unknown].get(k)
                        for m in members for k in ("side", "team"))):
+            if visual_trace is not None:
+                visual_trace[t, u] = "otro_tramo_incompatible"
             continue
-        suggestions.append(dict(provisional_track_id=unknown, confirmed_track_id=known,
-                                candidate_player_id=pid, cosine=round(similarity, 6),
-                                end_frame=samples[t][-1]["frame"], start_frame=samples[u][0]["frame"]))
+        if gap is not None:
+            # Never reverse a physical split of one raw track through a visual link.
+            raw = {span[0] for m in members for span in rows[m].get("raw_spans") or []}
+            if raw.intersection(span[0] for span in rows[unknown].get("raw_spans") or []):
+                if visual_trace is not None:
+                    visual_trace[t, u] = "origen_compartido"
+                continue
+        link = dict(provisional_track_id=unknown, confirmed_track_id=known,
+                    candidate_player_id=pid, cosine=round(similarity, 6),
+                    end_frame=gap[0] if gap else samples[t][-1]["frame"],
+                    start_frame=samples[u][0]["frame"])
+        if gap is not None:
+            link.update(return_end_frame=samples[u][-1]["frame"], return_start_frame=gap[1])
+        suggestions.append(link)
     # Competing proposals to different segments of one player cancel each other.
     counts = Counter(s["candidate_player_id"] for s in suggestions)
+    if visual_trace is not None:
+        for link in suggestions:
+            t, u = link["provisional_track_id"], link["confirmed_track_id"]
+            if samples[t][0]["frame"] > samples[u][0]["frame"]:
+                t, u = u, t
+            visual_trace[t, u] = "propuesta" if counts[link["candidate_player_id"]] == 1 else "competencia"
     for t in sorted(rows):
         if t not in assigned:
             assign([t], evidence[t][2])

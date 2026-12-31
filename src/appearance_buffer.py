@@ -176,7 +176,8 @@ class AppearanceBuffer:
         if (y2 - y1) < 8 or (x2 - x1) < 8:
             return False
 
-        crop = np.ascontiguousarray(frame_img[y1:y2, x1:x2])
+        # A full-width slice can already be contiguous and still share the decoder buffer.
+        crop = frame_img[y1:y2, x1:x2].copy()
         self._seen_count[tid_int] = seen + 1
         self._last_frame[tid_int] = fidx
         self._q.put(((tid_int, fidx), crop))

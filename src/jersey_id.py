@@ -2164,10 +2164,12 @@ class JerseyIdentifier:
         self._async_harvest = bool(async_harvest)
         self._harvest_q: queue.Queue | None = None
         self._harvest_worker: threading.Thread | None = None
+        self._harvest_error: BaseException | None = None
         if self._async_harvest:
             self._harvest_q = queue.Queue(maxsize=256)
             self._harvest_worker = threading.Thread(
                 target=self._run_harvest_worker,
+                args=(self._harvest_q,),
                 name="clara-ocr-harvest",
                 daemon=True,
             )
@@ -2183,14 +2185,14 @@ class JerseyIdentifier:
             )
         return self._harvest_dir
 
-    def _run_harvest_worker(self) -> None:
-        q = self._harvest_q
-        assert q is not None
+    def _run_harvest_worker(self, q: queue.Queue) -> None:
         while True:
             item = q.get()
             try:
                 if item is None:
                     return
+                if self._harvest_error is not None:
+                    continue
                 tid_int, fidx, payload = item
                 next_ok = self._next_eligible_frame.get(tid_int)
                 if next_ok is not None and fidx < next_ok:
@@ -2242,6 +2244,10 @@ class JerseyIdentifier:
                                 copy_crops=False,
                             )
                 self._commit_harvest_result(tid_int, fidx, ext, fallback_ext=fallback_ext)
+            except BaseException as exc:
+                # Drain queued items so put(), join() and close() cannot hang.
+                # Never resolve or publish the partial candidate set.
+                self._harvest_error = exc
             finally:
                 q.task_done()
 
@@ -2251,6 +2257,9 @@ class JerseyIdentifier:
         worker = getattr(self, "_harvest_worker", None)
         if q is not None and worker is not None and worker.is_alive():
             q.join()
+        error = getattr(self, "_harvest_error", None)
+        if error is not None:
+            raise RuntimeError("Falló la preparación asíncrona de recortes OCR") from error
 
     def _stop_harvest_worker(self) -> None:
         q = getattr(self, "_harvest_q", None)

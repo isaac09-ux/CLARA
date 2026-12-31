@@ -4564,6 +4564,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if samples_processed % 200 == 0:
                 pct = actual_frame / total_frames * 100
                 print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
+        # Surface async errors before exporting incomplete OCR evidence.
+        if identifier is not None:
+            identifier.flush_harvest()
         # Drenar cualquier resultado emitido por flush() en el mismo worker de balón
         # ANTES de cerrar el timer del bucle, calcular el raw hash o persistir caché.
         for _flushed_dets, _dt_flush in _vball_flushed_holder:
@@ -4869,6 +4872,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             )
             print(f"[•] Apariencia ({vit_model}): {vit_valid_crops} recortes en "
                   f"{vit_seconds:.2f}s (post-bucle)")
+        except BaseException:
+            if hasattr(vit_embedder, "close"):
+                vit_embedder.close()
+            raise
         finally:
             appearance_buf.close()
 
@@ -5390,6 +5397,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 track_emb, recovery_stats = recover(
                     video_path, filtered, raw_tracks, identities, track_emb,
                     vit_embedder, fps, stride, switch_events, _review_sources)
+                _post_breakdown["appearance_recovery_s"] = recovery_stats["wall_s"]
                 print(f"[C-RADIO] Recuperación de tramos: {recovery_stats['recovered']}/"
                       f"{recovery_stats['requested']} · {recovery_stats['wall_s']:.3f} s")
         finally:

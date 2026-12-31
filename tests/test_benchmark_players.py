@@ -238,6 +238,11 @@ class TestBenchmarkPlayers(unittest.TestCase):
             self.assertIn("einops==0.8.2", docker)
             self.assertIn("--no-deps", docker)
             self.assertIn("check_gpu_stack.py", docker)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            self.assertIn("_GIT_SHA=" + sha, build)
+            self.assertIn("CLARA_TRACKING_REVISION=${_GIT_SHA}", (ROOT / "cloudbuild.yaml").read_text())
+            self.assertIn("ARG CLARA_TRACKING_REVISION=", docker)
+            self.assertIn("ENV CLARA_GIT_SHA=${CLARA_TRACKING_REVISION}", docker)
             vm, = [x for x in calls if x.startswith("compute instances create")]
             self.assertIn("--max-run-duration=45m", vm)
             self.assertIn("--machine-type=g2-standard-8", vm)
