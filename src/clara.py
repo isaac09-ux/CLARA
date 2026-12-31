@@ -1344,17 +1344,14 @@ def _track_net_side(samples, from_tail, net_y, margin_m, window=5):
 
 
 def _write_raw_tracks(path, tracks):
-    """Conserva el JSON pre-cosido. Codifica por bloques para acotar la RAM."""
+    """Conserva el JSON pre-cosido. Codifica compacto en C por bloques para acotar RAM y latencia."""
     def clean(samples):
         return [{k: v for k, v in s.items() if k != "vit_emb"} if "vit_emb" in s else s
                 for s in samples]
 
     with open(path, "w", encoding="utf-8") as f:
-        if sum(map(len, tracks.values())) <= 50_000:
-            json.dump({str(tid): clean(ss) for tid, ss in tracks.items()}, f, indent=2)
-            return
-        # dumps usa el codificador C. dump recorre en Python cada coordenada
-        # de las 17 articulaciones de cada jugadora en cada cuadro.
+        # dumps usa el codificador C. dump(indent=2) recorre en Python cada
+        # coordenada de las 17 articulaciones (~7x más lento incluso en clips de 30s).
         f.write("{")
         for i, (tid, samples) in enumerate(tracks.items()):
             if i:
@@ -2855,7 +2852,8 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
                            vballnet_counters=None,
                            track_stage="yolo_track",
                            rf_ball_timing=None,
-                           ball_yolo_timing=None):
+                           ball_yolo_timing=None,
+                           post_loop_breakdown_s=None):
     """Construye el desglose ligero de tiempos por etapa (total_ms y ms_per_frame).
 
     Reparto GPU/CPU para esqueletos y jugadoras (`--pose yolo`):
@@ -2894,6 +2892,10 @@ def _format_timing_summary(frames_read, t_decode_s, t_yolo_s, t_vball_s,
         summary["vballnet_counters"] = dict(vballnet_counters)
     if ball_yolo_timing is not None:
         summary["ball_yolo"] = dict(ball_yolo_timing)
+    if post_loop_breakdown_s:
+        summary["post_loop_breakdown_s"] = {
+            str(k): round(float(v), 4) for k, v in post_loop_breakdown_s.items()
+        }
     return summary
 
 
@@ -4011,6 +4013,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         finish_track=(_run_yolo_assoc_timed if cuda_batched_pose else None),
         detect_ball_batch=ball_batch_step,
     )
+    _diag_mid_idx = (total_frames // 2) if (save_diagnostic and total_frames > 0) else -1
+    _diag_mid_frame = None
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
             if frame_idx != _prev_tracked_idx + 1:
@@ -4023,6 +4027,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _t_yolo_s += dt_yolo
             _replayed = journal is not None and frame_idx < journal.resume_at
             _yolo_calls += int(group_start or _replayed)
+            if frame_idx == _diag_mid_idx and frame_img is not None:
+                _diag_mid_frame = frame_img.copy()
 
             # 1. Cal adaptable: actualizar H con flujo óptico. A 60fps la cámara
             # se desplaza poco entre frames — trackear cada 2do frame (reusando
@@ -4330,6 +4336,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
+    _post_breakdown = {}
 
     _trt_precision = {}
     if _eff_yolo_trt:
@@ -4559,7 +4566,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     regime_fragment_lens = [len(s) for s in raw_tracks.values()]
     # Volcar los tracks crudos (pre-cosido) para poder iterar los parametros
     # de stitch offline sin re-trackear, que es la parte cara del pipeline.
+    _t_p0 = time.perf_counter()
+    _post_breakdown["ball_kalman_s"] = _t_p0 - _t0_post
     _write_raw_tracks(out / "raw_tracks.json", raw_tracks)
+    _t_p1 = time.perf_counter()
+    _post_breakdown["raw_tracks_s"] = _t_p1 - _t_p0
     origins = {tid: tid for tid in raw_tracks}
     partitions = {}
     disputed = 0
@@ -4578,6 +4589,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     for frag, ss in raw_tracks.items():
         for sample in ss:
             sample["_fragment"] = frag
+    _t_p2 = time.perf_counter()
+    _post_breakdown["crossings_s"] = _t_p2 - _t_p1
     # En cancha completa calibrada, la barrera de red evita unir lados opuestos
     # y el límite de velocidad descarta saltos imposibles en huecos cortos.
     # En raw_tracks.json de v4, pasar de 5 a 8 s con un tope de 6 m redujo
@@ -4606,6 +4619,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if vit_embedder:
         from vit_processor import aggregate_track_embeddings
         track_emb_pre = aggregate_track_embeddings(raw_tracks)
+    _t_p3 = time.perf_counter()
+    _post_breakdown["appearance_s"] = _t_p3 - _t_p2
     _stitch_net_y = _effective_net_y(court_h, net_y, half_court) if calibrated else None
     _pre_ocr_stitch_stats = None
     if identifier is not None:
@@ -4638,18 +4653,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                                    half_court=half_court,
                                    net_y=_stitch_net_y)
     n_stitched = fragments_before_stitch - len(raw_tracks)
+    _t_p4 = time.perf_counter()
+    _post_breakdown["stitch_s"] = _t_p4 - _t_p3
 
-    # Equipo por apariencia. Los descriptores de los recortes pasan a UMAP y
-    # KMeans en CPU en team_classifier.py. Cae al 2-means esférico si faltan umap/sklearn. El
-    # GATE no cambia: team_sep decide más abajo si confiar en el color o usar
-    # `side` (geometría) — el clip de un solo color da separación baja → side.
+    # Equipo por apariencia. Los descriptores de los recortes se agrupan en CPU
+    # (PCA + 2-means en NumPy puro por defecto; UMAP+KMeans opt-in) y caen al
+    # 2-means esférico si hay pocas muestras. El GATE no cambia: team_sep decide
+    # más abajo si confiar en el color o usar `side` (geometría).
     track_emb, teams, team_sep = {}, {}, 0.0
     if vit_embedder:
         from vit_processor import aggregate_track_embeddings
         from team_classifier import cluster_teams
         track_emb = aggregate_track_embeddings(raw_tracks)
         if len(track_emb) >= 2:
-            # Puntos para UMAP: una fila por recorte (no solo la mediana/track).
             samples_by_track = {
                 tid: [s["vit_emb"] for s in samples
                       if s.get("vit_emb") is not None and np.any(s["vit_emb"])]
@@ -4659,6 +4675,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             gate = "color" if team_sep >= 0.15 else "→ side (geometría)"
             print(f"[•] Equipos por apariencia: {vit_model} · {team_method} · "
                   f"separación={team_sep:.2f} · gate={gate}")
+    _t_p5 = time.perf_counter()
+    _post_breakdown["team_cluster_s"] = _t_p5 - _t_p4
 
     # ─── Filtrado de tracks ───
     # Configurable vía --min-track-samples (R1); default 15 = comportamiento
@@ -4768,6 +4786,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Se filtra con el píxel del balón contra la cancha-en-imagen estirada
     # hacia arriba. court_x/court_y se conservan: son fiables cuando el balón
     # está cerca del piso (para saber en qué zona cayó la jugada).
+    _t_ball_post0 = time.perf_counter()
     try:
         _ball_region_per_frame = False
         if not calibrated:
@@ -4956,6 +4975,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             frame_w=W, pause_intervals=pause_intervals)
         play_counts = _mark_ball_play(ball_clean, rallies, pause_intervals)
         print(f"[Ball play] frames medidos={play_counts} · pausas={len(pause_intervals)}")
+        _post_breakdown["ball_post_s"] = time.perf_counter() - _t_ball_post0
     except BaseException:
         if _ocr_future is not None:
             _ocr_future.cancel()
@@ -4966,6 +4986,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         raise
 
     if identifier is not None:
+        _t_ocr_wait0 = time.perf_counter()
         try:
             assert _ocr_future is not None
             identities, ocr_stitch_candidates = _ocr_future.result()
@@ -4984,6 +5005,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if _ocr_pool is not None:
                 _ocr_pool.shutdown(wait=True)
             identifier.close()
+        _post_breakdown["ocr_wait_s"] = time.perf_counter() - _t_ocr_wait0
 
         # Resolve conflicting jersey histories outside the inference loop.
         # Keep all measured observations. Never infer the incoming number.
@@ -5006,12 +5028,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             track_emb = {i: track_emb[t] for i, t in _review_sources.items()
                          if t in track_emb and t not in switch_events}
         switch_seconds = time.perf_counter() - _switch_start
+        _post_breakdown["identity_switch_s"] = switch_seconds
         if switch_events:
             split_count = sum(e["cut"] is not None for e in switch_events.values())
             print(f"[ID] {split_count} cortes y {len(switch_events)-split_count} intervalos "
                   f"pendientes en {switch_seconds:.3f} s")
 
         # Post-OCR identity merging (determinista, sin inventar movimiento).
+        _t_id_merge0 = time.perf_counter()
         if identities and filtered:
             from jersey_id import find_stitch_candidates as _find_ocr_stitch_cands
             id_merge = stitch_tracks_by_identity(
@@ -5079,8 +5103,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 print(f"[•] Stitch por identidad OCR: {len(physical_filtered)} → {len(filtered)} "
                       f"tracks ({len(identity_merge_aliases)} fragmentos unidos, "
                       f"{len(ocr_stitch_candidates)} sugerencias restantes)")
+        _post_breakdown["id_merge_s"] = time.perf_counter() - _t_id_merge0
 
     # ─── Score de calidad ───
+    _t_metrics_prep0 = time.perf_counter()
     # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
     # (RULESET, no geometría). NO sale de half_court: un 3v3 en media cancha con
     # ambas triadas en cuadro espera 6, no 3. Default (2 × 6) = 12 (retrocompat).
@@ -5484,42 +5510,66 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         print(f"[ID] {confirmed} identidades confirmadas · "
               f"{len(registry['unresolved_track_ids'])} trayectorias sin ID")
 
-    # ─── Topdowns ───
+    _post_breakdown["metrics_prep_s"] = time.perf_counter() - _t_metrics_prep0
+
+    # ─── Topdowns + diagnósticos en paralelo (FreeType en un hilo dedicado) ───
     # El topdown es un mapa del PISO: sólo tiene sentido con calibración y con
     # balones cerca del piso, donde su proyección a cancha es fiable. Los
     # balones aéreos siguen en ball_track (JSON) para la máquina de toques.
+    _t_render0 = time.perf_counter()
+    _render_jobs = []
     if calibrated:
         ball_floor = [b for b in ball_clean
                       if is_in_court(b["court_x"], b["court_y"],
                                      court_w, court_h, margin=1.0)]
-        save_topdown(filtered, ball_floor, court_w, court_h, ppm,
-                     out / "topdown.png", title="Total",
-                     metrics=metrics, half_court=half_court, net_y=net_y)
         first = {tid: [s for s in ss if s["frame"] < half_frame]
                  for tid, ss in filtered.items()}
         first = {k: v for k, v in first.items() if len(v) >= 5}
-        save_topdown(first, [b for b in ball_floor if b["frame"] < half_frame],
-                     court_w, court_h, ppm,
-                     out / "topdown_first_half.png", title="Primera mitad",
-                     half_court=half_court, net_y=net_y)
         second = {tid: [s for s in ss if s["frame"] >= half_frame]
                   for tid, ss in filtered.items()}
         second = {k: v for k, v in second.items() if len(v) >= 5}
-        save_topdown(second, [b for b in ball_floor if b["frame"] >= half_frame],
-                     court_w, court_h, ppm,
-                     out / "topdown_second_half.png", title="Segunda mitad",
-                     half_court=half_court, net_y=net_y)
+        ball_floor_first = [b for b in ball_floor if b["frame"] < half_frame]
+        ball_floor_second = [b for b in ball_floor if b["frame"] >= half_frame]
+
+        def _render_topdowns():
+            # Los 3 topdowns comparten _TOPDOWN_FONT_CACHE (FreeType no es thread-safe).
+            save_topdown(filtered, ball_floor, court_w, court_h, ppm,
+                         out / "topdown.png", title="Total",
+                         metrics=metrics, half_court=half_court, net_y=net_y)
+            save_topdown(first, ball_floor_first,
+                         court_w, court_h, ppm,
+                         out / "topdown_first_half.png", title="Primera mitad",
+                         half_court=half_court, net_y=net_y)
+            save_topdown(second, ball_floor_second,
+                         court_w, court_h, ppm,
+                         out / "topdown_second_half.png", title="Segunda mitad",
+                         half_court=half_court, net_y=net_y)
+
+        _render_jobs.append(_render_topdowns)
 
     if save_diagnostic:
-        save_diagnostic_frame(
+        _render_jobs.append(lambda: save_diagnostic_frame(
             video_path, cal, rejected_counts,
             out / "diagnostic.png", H, ppm, roi_poly=roi_poly,
             filtered_tracks=filtered, ball_detections=ball_clean,
-            calibrated=calibrated,
-        )
+            calibrated=calibrated, cached_frame=_diag_mid_frame,
+        ))
         if pose_enabled:
-            save_pose_sample(video_path, filtered,
-                              out / "pose_sample.png")
+            _render_jobs.append(lambda: save_pose_sample(
+                video_path, filtered, out / "pose_sample.png"
+            ))
+
+    if len(_render_jobs) == 1:
+        _render_jobs[0]()
+    elif len(_render_jobs) > 1:
+        with ThreadPoolExecutor(
+            max_workers=len(_render_jobs), thread_name_prefix="clara-render"
+        ) as _render_pool:
+            _render_futs = [_render_pool.submit(fn) for fn in _render_jobs]
+            for _rf in _render_futs:
+                _rf.result()
+    _diag_mid_frame = None
+    _post_breakdown["render_s"] = time.perf_counter() - _t_render0
 
     if journal is not None:
         metrics["checkpoint"] = {
@@ -5532,7 +5582,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "vballnet_replayed_forwards": max(0, journal.resume_at - 8),
             "benchmark_eligible": not journal.resume_at,
         }
-    _compact_scouting = sum(len(ss) for ss in filtered.values()) > 50_000
     _vball_timing_counters = (
         {
             "input_updates": int(_vball_calls),
@@ -5546,6 +5595,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     )
 
     def _write_scouting_json():
+        _t_json0 = time.perf_counter()
         metrics["timing"] = _format_timing_summary(
             _frames_read, _t_decode_s, _t_yolo_s, _t_vball_s,
             time.perf_counter() - _t0_post,
@@ -5557,12 +5607,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             loop_wall_s=_loop_s,
             vballnet_counters=_vball_timing_counters,
             ball_yolo_timing=_ball_yolo_timing,
+            post_loop_breakdown_s=_post_breakdown,
         )
+        # Codificador C compacto: ~7x más rápido que json.dump(indent=2) y ~60% menor en GCS.
+        payload = json.dumps(metrics, separators=(",", ":"))
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
-            if _compact_scouting:
-                json.dump(metrics, f, separators=(",", ":"))
-            else:
-                json.dump(metrics, f, indent=2)
+            f.write(payload)
+        _post_breakdown["scouting_json_s"] = time.perf_counter() - _t_json0
 
     _write_scouting_json()
 
@@ -5629,15 +5680,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         loop_wall_s=_loop_s,
         vballnet_counters=_vball_timing_counters,
         ball_yolo_timing=_ball_yolo_timing,
+        post_loop_breakdown_s=_post_breakdown,
     )
     if human_review:
         metrics["timing"]["annotation_s"] = round(_annotation_s, 3)
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
-            json.dump(metrics, f, separators=(",", ":"))
+            f.write(json.dumps(metrics, separators=(",", ":")))
         fragment_review.write_review(out, metrics, previews.images, tracks=filtered)
-    elif (birdseye or annotate) and not _compact_scouting:
+    elif birdseye or annotate:
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
-            json.dump(metrics, f, indent=2)
+            f.write(json.dumps(metrics, separators=(",", ":")))
     _elapsed_s = time.perf_counter() - _prog_t0
     _loop_fps = _frames_read / max(_loop_s, 1e-6)
     _end_fps = _frames_read / max(_elapsed_s, 1e-6)
@@ -7370,14 +7422,19 @@ def _draw_hud_box(frame, lines, x0=12, y0=12, font_scale=0.6, alpha=0.68):
 
 def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
                           roi_poly=None, filtered_tracks=None,
-                          ball_detections=None, calibrated=True):
-    cap = cv2.VideoCapture(video_path)
+                          ball_detections=None, calibrated=True,
+                          cached_frame=None):
+    cap = None
     try:
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
-        ok, frame = cap.read()
-        if not ok:
-            return
+        if cached_frame is not None:
+            frame = cached_frame.copy()
+        else:
+            cap = cv2.VideoCapture(video_path)
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
+            ok, frame = cap.read()
+            if not ok:
+                return
         Hf, Wf = frame.shape[:2]
         corners = cal.get("pixel_corners", []) if cal else []
         if corners:
@@ -7466,7 +7523,8 @@ def save_diagnostic_frame(video_path, cal, rejected_counts, path, H, ppm,
         _draw_hud_box(frame, hud_lines, x0=12, y0=12, font_scale=base_scale)
         cv2.imwrite(str(path), frame)
     finally:
-        cap.release()
+        if cap is not None:
+            cap.release()
 
 
 def save_pose_sample(video_path, filtered_tracks, path):

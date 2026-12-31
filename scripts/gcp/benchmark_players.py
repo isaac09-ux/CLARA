@@ -88,15 +88,25 @@ def audit(data):
                 sin_id=len(registry["unresolved_track_ids"]))
 
 
-def summarize(summary, data):
+MIN_OCR_WORKERS = 4
+MAX_OCR_WORKERS = 16
+
+
+def summarize(summary, data, *, expected_workers=None):
     from src.radio_embedder import RADIO_MODEL, RADIO_REVISION, RADIO_DIM, RADIO_HW
     counts = audit(data)
     stats = data["ocr_resolve_stats"] or {}
     ocr = data["run"]["modelos"]["ocr"]
     issues = []
+    workers = stats.get("max_workers")
+    workers_ok = (
+        type(workers) is int
+        and MIN_OCR_WORKERS <= workers <= MAX_OCR_WORKERS
+        and (expected_workers is None or workers == expected_workers)
+    )
     if not (data.get("identify") and ocr.get("backend") == "vertex_ai"
             and ocr.get("modelo") == data["id_model"] == "gemini-helium"
-            and stats.get("requests", 0) > 0 and stats.get("max_workers") == 4):
+            and stats.get("requests", 0) > 0 and workers_ok):
         issues.append("No se verificó Gemini Helium por Vertex")
     for key in ("failures", "throttling", "prep_failures"):
         if stats.get(key) != 0:
@@ -121,9 +131,11 @@ def summarize(summary, data):
             issues.append("Vector de apariencia inválido")
             break
     fps = 1800 / summary["timing"]["loop_wall_s"]
+    post_breakdown = summary["timing"].get("post_loop_breakdown_s")
     return dict(**counts, cobertura_completa=counts["cobertura_observaciones"] == 1,
                 apariencia=visual, estadisticas_apariencia=performance,
                 incidencias=issues, estadisticas_ocr=stats, calidad_interna=summary["quality"],
+                desglose_post_s=dict(post_breakdown) if isinstance(post_breakdown, dict) else {},
                 fps_bucle=round(fps, 3), fps_tras_post=round(summary["fps_final"], 3),
                 fps_proceso=round(summary["fps_process"], 3), minimo_bucle_21=fps >= 21,
                 objetivo_bucle_24=fps >= 24, exactitud_ids="pendiente de revisión visual")
@@ -135,7 +147,8 @@ def run(bench, argv, args, torch):
             and args.video == argv[0] and args.skip_preprocess
             and args.device == "cuda" and args.out and args.identify and args.vit and args.no_annotate
             and args.gcp_project and args.gcp_location == "global" and args.id_model == "gemini-helium"
-            and args.id_max_workers == 4 and args.player_tracker == "bytetrack" and not args.human_review
+            and MIN_OCR_WORKERS <= args.id_max_workers <= MAX_OCR_WORKERS
+            and args.player_tracker == "bytetrack" and not args.human_review
             and args.yolo_trt and args.yolo_trt_rect and args.vballnet_trt
             and args.yolo_trt_batch == args.vballnet_batch == 4 and args.vballnet_pred_step == 1):
         raise SystemExit("Se necesita el perfil de run_etapa3_l4.sh y una sola L4")
@@ -162,7 +175,9 @@ def run(bench, argv, args, torch):
             start = time.perf_counter()
             subprocess.run(cmd, check=True, env=dict(os.environ, CLARA_VBALLNET_COMPACT="1"))
             summary, data = bench._measure_stage1(dest, time.perf_counter()-start, True, identify=True)
-            result = report["resumen"] = summarize(summary, data)
+            result = report["resumen"] = summarize(
+                summary, data, expected_workers=args.id_max_workers
+            )
             report["scouting_sha256"] = bench._digest(dest / "scouting_data.json")
             report["passed_technical"] = result["objetivo_bucle_24"] and not result["incidencias"]
             report["estado_calidad"] = ("pendiente_revision" if report["passed_technical"]

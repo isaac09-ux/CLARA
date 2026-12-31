@@ -74,7 +74,9 @@ args=(
   --calibration "/mnt/scratch/modelos/$cal"
 )
 if [[ "$stage" == etapa3 ]]; then
-  args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
+  id_workers="${ID_MAX_WORKERS:-16}"
+  [[ "$id_workers" =~ ^([4-9]|1[0-6])$ ]] || { echo "Usa ID_MAX_WORKERS entre 4 y 16" >&2; exit 2; }
+  args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers "$id_workers" --gcp-project "$PROJECT_ID" --gcp-location global)
   echo "Opciones del benchmark: ${args[*]}"
 fi
 if [[ "$1" == --comprobar ]]; then

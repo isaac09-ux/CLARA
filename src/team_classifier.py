@@ -2,11 +2,15 @@
 Agrupación de equipos a partir de vectores de apariencia.
 
 CLARA usa por defecto C-RADIOv4-SO400M en radio_embedder.py. Este módulo
-agrupa los vectores en CPU con UMAP y KMeans o con dos medias esféricas
-si faltan esas dependencias. CLARA evalúa la separación antes de usar los
-equipos. SiglipEmbedder conserva la ruta anterior para pruebas explícitas.
+agrupa los vectores en CPU con PCA aleatorio + 2-means en NumPy puro (sin
+compilación JIT de Numba/UMAP), conservando UMAP+KMeans solo por opt-in
+(`method="umap"` o `CLARA_TEAM_CLUSTERER=umap`) y el fallback de dos medias
+esféricas cuando hay pocas muestras. CLARA evalúa siempre la separación coseno
+sobre los vectores originales antes de usar los equipos. SiglipEmbedder
+conserva la ruta anterior para pruebas explícitas.
 """
 from collections import defaultdict
+import os
 
 import numpy as np
 
@@ -242,27 +246,112 @@ def _nearest_label(tid, track_emb, labeled):
     return best_lab
 
 
-def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES):
-    """Asigna equipo A/B por apariencia. Receta roboflow (UMAP+KMeans) con fallback.
+def _randomized_pca_project(X, n_components=3, n_iter=4, seed=42):
+    """Proyección PCA determinista en tiempo lineal O(N*D) en NumPy puro.
+
+    Evita tanto el costo O(N^3) de `eigh(Xc @ Xc.T)` en partidos largos como la
+    compilación JIT en frío (~30+ s) de UMAP/Numba o el arranque de sklearn/loky.
+    """
+    n_samples, n_dims = X.shape
+    n_comp = int(min(n_components, n_samples - 1, n_dims))
+    if n_comp < 1:
+        return np.zeros((n_samples, 1), dtype=np.float32)
+
+    Xc = X - X.mean(axis=0, keepdims=True)
+    if float(np.linalg.norm(Xc)) < 1e-7:
+        return np.zeros((n_samples, n_comp), dtype=np.float32)
+
+    if n_dims <= n_comp:
+        proj = Xc[:, :n_comp].astype(np.float32, copy=False)
+    else:
+        rng = np.random.default_rng(seed)
+        k = int(min(n_comp + 5, n_samples, n_dims))
+        omega = rng.standard_normal((n_dims, k)).astype(np.float32)
+        Y = Xc @ omega
+        Q, _ = np.linalg.qr(Y, mode="reduced")
+        for _ in range(int(n_iter)):
+            Z = Xc.T @ Q
+            Qr, _ = np.linalg.qr(Z, mode="reduced")
+            Y = Xc @ Qr
+            Q, _ = np.linalg.qr(Y, mode="reduced")
+        B = Q.T @ Xc
+        Ub, S, _ = np.linalg.svd(B, full_matrices=False)
+        use = min(n_comp, Ub.shape[1], S.shape[0])
+        proj = ((Q @ Ub[:, :use]) * S[:use]).astype(np.float32, copy=False)
+
+    # Fija el signo de cada componente para determinismo entre plataformas LAPACK.
+    for j in range(proj.shape[1]):
+        idx = int(np.argmax(np.abs(proj[:, j])))
+        if proj[idx, j] < 0.0:
+            proj[:, j] = -proj[:, j]
+    return proj
+
+
+def _numpy_kmeans_2(proj, max_iter=25):
+    """2-means euclídeo determinista en NumPy puro (inicialización farthest-pair)."""
+    n = proj.shape[0]
+    if n < 2:
+        return np.zeros(n, dtype=int)
+    center = proj.mean(axis=0, keepdims=True)
+    d_mean = np.sum((proj - center) ** 2, axis=1)
+    if float(d_mean.max()) < 1e-12:
+        return np.zeros(n, dtype=int)
+    i0 = int(np.argmax(d_mean))
+    d0 = np.sum((proj - proj[i0]) ** 2, axis=1)
+    i1 = int(np.argmax(d0))
+    if i0 == i1 or float(d0[i1]) < 1e-12:
+        return np.zeros(n, dtype=int)
+
+    c = np.stack([proj[i0], proj[i1]]).astype(np.float32, copy=False)
+    lab = np.zeros(n, dtype=int)
+    for _ in range(int(max_iter)):
+        dist0 = np.sum((proj - c[0]) ** 2, axis=1)
+        dist1 = np.sum((proj - c[1]) ** 2, axis=1)
+        lab = (dist1 < dist0).astype(int)
+        new_c = np.empty_like(c)
+        for k in (0, 1):
+            mask = lab == k
+            new_c[k] = proj[mask].mean(axis=0) if np.any(mask) else c[k]
+        if np.allclose(new_c, c, atol=1e-6, rtol=1e-5):
+            break
+        c = new_c
+    return lab
+
+
+def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES,
+                  method=None):
+    """Asigna equipo A/B por apariencia con separación evaluada en espacio coseno.
 
     track_emb:        {tid: emb mediano L2-norm}  — para separación y fallback.
-    samples_by_track: {tid: [emb por muestra]}     — puntos (recortes) para UMAP.
+    samples_by_track: {tid: [emb por muestra]}     — puntos (recortes) por track.
+    method:           None/'auto'/'pca' (default rápido en NumPy puro: PCA(3) +
+                      2-means, ~10 ms, sin JIT Numba/UMAP), 'umap' (opt-in
+                      histórico UMAP+KMeans) o 'spherical' (2-means esférico).
+                      También configurable con `CLARA_TEAM_CLUSTERER`.
 
-    Devuelve ({tid: 'A'|'B'}, separation, method).
+    Devuelve ({tid: 'A'|'B'}, separation, method_used).
 
-    UMAP(n_components=3) + KMeans(2) sobre TODAS las muestras en CPU (como
-    roboflow/sports, que fitea sobre recortes de varios frames), luego voto por
-    mayoría a equipo por track. La separación se mide en espacio coseno (ver
-    _cosine_separation) para que el gate (team_sep ≥ 0.15) siga siendo válido.
-
-    Fallbacks: si faltan umap/sklearn o hay pocas muestras, 2-means esférico de
-    vit_processor sobre las medianas (comportamiento previo, sin regresión).
+    La separación se mide siempre sobre los embeddings originales en espacio
+    coseno (ver _cosine_separation) para que el gate (team_sep ≥ 0.15) siga
+    siendo válido. Con pocas muestras (< min_samples) cae a 2-means esférico.
     """
     from vit_processor import assign_teams as _spherical
 
     tids = list(track_emb.keys())
     if len(tids) < 2:
         return ({t: "A" for t in tids}, 0.0, "trivial")
+
+    chosen = (
+        method if method is not None
+        else os.environ.get("CLARA_TEAM_CLUSTERER", "pca")
+    )
+    chosen = str(chosen or "pca").strip().lower()
+    if chosen in ("", "auto", "pca+2means", "pca+kmeans"):
+        chosen = "pca"
+
+    if chosen in ("spherical", "spherical-2means"):
+        labels_str, sep = _spherical(track_emb)
+        return (labels_str, sep, "spherical-2means")
 
     # Reúne los puntos (un recorte = un punto) y su track dueño.
     pts, owner = [], []
@@ -274,62 +363,50 @@ def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES):
                 owner.append(tid)
 
     labels = None
-    method = "spherical-2means"
+    method_used = "spherical-2means"
     if len(pts) >= min_samples:
-        try:
-            import umap  # type: ignore[import]
-            from sklearn.cluster import KMeans
-            X = np.stack(pts).astype(np.float32)
-            X_umap = X
-            if X.shape[1] > 128 and X.shape[0] > 4:
-                # Reducción PCA rápida antes de UMAP kNN en 1 hilo sobre embeddings
-                # de alta dimensión (ej. 2,304 canales de C-RADIOv4). El gate de
-                # separación sigue evaluándose sobre los vectores originales.
-                n_samples, n_dims = X.shape
-                n_comp = int(min(64, n_samples - 1, n_dims))
-                if n_comp >= 3:
-                    Xc = X - X.mean(axis=0, keepdims=True)
-                    if n_samples <= n_dims:
-                        gram = Xc @ Xc.T
-                        evals, evecs = np.linalg.eigh(gram)
-                        top_vals = np.maximum(evals[-n_comp:][::-1], 0.0)
-                        top_vecs = evecs[:, -n_comp:][:, ::-1]
-                        X_umap = (top_vecs * np.sqrt(top_vals)).astype(np.float32, copy=False)
-                    else:
-                        try:
-                            from sklearn.decomposition import PCA
-                            X_umap = PCA(
-                                n_components=n_comp, svd_solver="randomized", random_state=42
-                            ).fit_transform(X).astype(np.float32, copy=False)
-                        except ImportError:
-                            cov = Xc.T @ Xc
-                            _, evecs = np.linalg.eigh(cov)
-                            X_umap = (Xc @ evecs[:, -n_comp:][:, ::-1]).astype(np.float32, copy=False)
-            n_neighbors = int(min(15, max(2, len(pts) - 1)))
-            proj = umap.UMAP(n_components=3, n_neighbors=n_neighbors,
-                             random_state=42).fit_transform(X_umap)
-            lab = KMeans(n_clusters=2, n_init=10,
-                         random_state=0).fit_predict(proj)
-            # Voto por mayoría: equipo del track = cluster más visto en sus recortes.
+        X = np.stack(pts).astype(np.float32)
+        if chosen == "umap":
+            try:
+                import umap  # type: ignore[import]
+                from sklearn.cluster import KMeans
+                X_umap = X
+                if X.shape[1] > 128 and X.shape[0] > 4:
+                    n_comp = int(min(64, X.shape[0] - 1, X.shape[1]))
+                    if n_comp >= 3:
+                        X_umap = _randomized_pca_project(X, n_components=n_comp)
+                n_neighbors = int(min(15, max(2, len(pts) - 1)))
+                proj = umap.UMAP(n_components=3, n_neighbors=n_neighbors,
+                                 random_state=42).fit_transform(X_umap)
+                lab = KMeans(n_clusters=2, n_init=10,
+                             random_state=0).fit_predict(proj)
+                votes = defaultdict(lambda: [0, 0])
+                for o, l in zip(owner, lab):
+                    votes[o][int(l)] += 1
+                labels = {t: (0 if v[0] >= v[1] else 1) for t, v in votes.items()}
+                method_used = "umap+kmeans"
+            except ImportError:
+                labels = None
+            except Exception as e:            # noqa: BLE001 — UMAP/KMeans inestables
+                print(f"⚠ [Team] UMAP/KMeans falló ({e}); 2-means esférico.")
+                labels = None
+        else:
+            proj = _randomized_pca_project(X, n_components=3)
+            lab = _numpy_kmeans_2(proj)
             votes = defaultdict(lambda: [0, 0])
             for o, l in zip(owner, lab):
                 votes[o][int(l)] += 1
             labels = {t: (0 if v[0] >= v[1] else 1) for t, v in votes.items()}
-            method = "umap+kmeans"
-        except ImportError:
-            labels = None                     # umap/sklearn no instalados
-        except Exception as e:                # noqa: BLE001 — UMAP/KMeans inestables
-            print(f"⚠ [Team] UMAP/KMeans falló ({e}); 2-means esférico.")
-            labels = None
+            method_used = "pca+2means"
 
     if labels is None:
         labels_str, sep = _spherical(track_emb)
         return (labels_str, sep, "spherical-2means")
 
-    # Completa tracks sin recortes válidos (UMAP no los cubrió) por vecino coseno.
+    # Completa tracks sin recortes válidos por vecino coseno.
     for t in tids:
         labels.setdefault(t, _nearest_label(t, track_emb, labels))
 
     sep = _cosine_separation(track_emb, labels)
     labels_str = {t: ("A" if labels[t] == 0 else "B") for t in tids}
-    return (labels_str, sep, method)
+    return (labels_str, sep, method_used)

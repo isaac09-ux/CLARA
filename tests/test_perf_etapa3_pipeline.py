@@ -267,7 +267,8 @@ class TestYoloReusableBuffers(unittest.TestCase):
 
 
 class TestTeamClassifierHighDimAndStartupCaches(unittest.TestCase):
-    def test_high_dim_radio_vectors_cluster_cleanly(self):
+    def test_high_dim_radio_vectors_cluster_cleanly_fast_numpy_and_umap_opt_in(self):
+        import time
         import types
         rng = np.random.default_rng(123)
         base_a = np.zeros(radio.RADIO_DIM, dtype=np.float32)
@@ -276,10 +277,10 @@ class TestTeamClassifierHighDimAndStartupCaches(unittest.TestCase):
         base_b[200:400] = 1.0
         track_emb = {}
         samples_by_track = {}
-        for tid in range(1, 13):
-            base = base_a if tid <= 6 else base_b
+        for tid in range(1, 25):
+            base = base_a if tid <= 12 else base_b
             pts = []
-            for _ in range(8):
+            for _ in range(40):
                 v = base + rng.normal(0.0, 0.05, size=radio.RADIO_DIM).astype(np.float32)
                 v /= np.linalg.norm(v)
                 pts.append(v)
@@ -287,6 +288,21 @@ class TestTeamClassifierHighDimAndStartupCaches(unittest.TestCase):
             m = np.median(np.stack(pts), axis=0)
             track_emb[tid] = (m / np.linalg.norm(m)).astype(np.float32)
 
+        # Default path: pure NumPy pca+2means on 960x2304, zero umap/sklearn imports.
+        t0 = time.perf_counter()
+        with patch.dict(sys.modules, {"umap": None, "sklearn": None, "sklearn.cluster": None}):
+            labels, sep, method = team_classifier.cluster_teams(track_emb, samples_by_track)
+        elapsed_s = time.perf_counter() - t0
+        self.assertEqual(method, "pca+2means")
+        self.assertLess(elapsed_s, 1.0)
+        self.assertGreater(sep, 0.5)
+        group_a = {labels[t] for t in range(1, 13)}
+        group_b = {labels[t] for t in range(13, 25)}
+        self.assertEqual(len(group_a), 1)
+        self.assertEqual(len(group_b), 1)
+        self.assertNotEqual(group_a, group_b)
+
+        # Explicit opt-in UMAP path still reduces 2304 -> 64 before UMAP.
         seen_shapes = []
         fake_umap = types.ModuleType("umap")
 
@@ -300,15 +316,14 @@ class TestTeamClassifierHighDimAndStartupCaches(unittest.TestCase):
 
         fake_umap.UMAP = _FakeUMAP
         with patch.dict(sys.modules, {"umap": fake_umap}):
-            labels, sep, method = team_classifier.cluster_teams(track_emb, samples_by_track)
-        self.assertEqual(method, "umap+kmeans")
-        self.assertEqual(seen_shapes, [(96, 64)])
-        self.assertGreater(sep, 0.5)
-        group_a = {labels[t] for t in range(1, 7)}
-        group_b = {labels[t] for t in range(7, 13)}
-        self.assertEqual(len(group_a), 1)
-        self.assertEqual(len(group_b), 1)
-        self.assertNotEqual(group_a, group_b)
+            labels_u, sep_u, method_u = team_classifier.cluster_teams(
+                track_emb, samples_by_track, method="umap"
+            )
+        self.assertEqual(method_u, "umap+kmeans")
+        self.assertEqual(seen_shapes, [(960, 64)])
+        self.assertGreater(sep_u, 0.5)
+        self.assertEqual(len({labels_u[t] for t in range(1, 13)}), 1)
+        self.assertEqual(len({labels_u[t] for t in range(13, 25)}), 1)
 
     def test_startup_clara_caches_hf_and_numba_for_vit_runs(self):
         script = (ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(encoding="utf-8")
@@ -317,6 +332,89 @@ class TestTeamClassifierHighDimAndStartupCaches(unittest.TestCase):
         self.assertIn('gs://${BUCKET}/cache/hf/', script)
         self.assertIn('gs://${BUCKET}/cache/numba/', script)
         self.assertIn('sync_runtime_caches_to_gcs', script)
+
+
+class TestPostLoopSpeedAndQuotaBurst(unittest.TestCase):
+    def test_quota_gate_16_worker_burst_recovers_from_429(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import ocr_quota
+
+        gate = ocr_quota.QuotaGate()
+        stats = {}
+        lock = threading.Lock()
+        first_fail = {"done": False}
+
+        def bump(key, delta=1):
+            with lock:
+                stats[key] = stats.get(key, 0) + delta
+
+        def fake_call(idx):
+            with lock:
+                if idx == 0 and not first_fail["done"]:
+                    first_fail["done"] = True
+                    err = RuntimeError("429 RESOURCE_EXHAUSTED")
+                    err.status_code = 429
+                    raise err
+            return idx
+
+        with patch.object(ocr_quota, "_delay", return_value=0.05):
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                futs = [
+                    pool.submit(gate.call, lambda i=i: fake_call(i), 1, bump)
+                    for i in range(16)
+                ]
+                results = [f.result() for f in futs]
+
+        self.assertEqual(results, list(range(16)))
+        self.assertEqual(stats.get("rate_limit_events"), 1)
+        self.assertEqual(stats.get("retry_requests"), 1)
+        self.assertEqual(stats.get("retry_recoveries"), 1)
+        self.assertEqual(stats.get("cooldown_skips", 0), 0)
+
+    def test_save_diagnostic_frame_uses_cached_frame_without_opening_video(self):
+        import clara
+
+        frame = _make_textured_frame(19, h=180, w=320)
+        with TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "diagnostic.png"
+            with patch.object(clara.cv2, "VideoCapture", side_effect=AssertionError("should not open video")):
+                clara.save_diagnostic_frame(
+                    "nonexistent.mp4",
+                    {"pixel_corners": [[10, 10], [300, 10], [300, 170], [10, 170]]},
+                    {"fg_occluder": 3},
+                    out_png,
+                    np.eye(3),
+                    40.0,
+                    cached_frame=frame,
+                )
+            self.assertTrue(out_png.is_file())
+            self.assertGreater(out_png.stat().st_size, 0)
+
+    def test_write_raw_tracks_compact_for_small_clips_and_timing_breakdown(self):
+        import json
+        import clara
+
+        sample = {"frame": 5, "bbox": [1.0, 2.0, 3.0, 4.0], "vit_emb": np.ones(4, dtype=np.float32)}
+        tracks = {7: [sample]}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw_tracks.json"
+            clara._write_raw_tracks(path, tracks)
+            raw = path.read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw)
+            parsed = json.loads(raw)
+            self.assertEqual(parsed, {"7": [{"frame": 5, "bbox": [1.0, 2.0, 3.0, 4.0]}]})
+            self.assertIn("vit_emb", sample)
+
+        summary = clara._format_timing_summary(
+            1800, 0.1, 20.0, 10.0, 45.0, 450, 1800,
+            loop_wall_s=33.7,
+            post_loop_breakdown_s={"team_cluster_s": 0.012345, "ocr_wait_s": 31.23456},
+        )
+        self.assertEqual(
+            summary["post_loop_breakdown_s"],
+            {"team_cluster_s": 0.0123, "ocr_wait_s": 31.2346},
+        )
 
 
 if __name__ == "__main__":

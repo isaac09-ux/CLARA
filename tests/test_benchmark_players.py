@@ -24,7 +24,7 @@ from scripts.gcp import benchmark_l4 as bench, benchmark_players as players, val
 def fixture():
     d = dict(fps=60, identify=True, id_model="gemini-helium", tracks=[], track_samples=[],
              run=dict(modelos=dict(ocr=dict(backend="vertex_ai", modelo="gemini-helium"))),
-             ocr_resolve_stats=dict(max_workers=4, requests=2, failures=0, throttling=0, prep_failures=0))
+             ocr_resolve_stats=dict(max_workers=16, requests=2, failures=0, throttling=0, prep_failures=0))
     visual = dict(nombre=radio.RADIO_MODEL, revision=radio.RADIO_REVISION, dim=radio.RADIO_DIM,
                   input_hw=list(radio.RADIO_HW), descriptor="summary_l2", precision="bf16")
     d["run"]["modelos"]["apariencia"] = dict(visual, habilitado=True)
@@ -37,18 +37,33 @@ def fixture():
         d["tracks"].append(dict(id=t, side="A", samples=5, identity=ident, appearance_embedding=[1.] + [0.]*(radio.RADIO_DIM-1)))
         d["track_samples"].append(dict(id=t, samples=ss))
     rebuild(d)
-    summary = dict(timing=dict(loop_wall_s=72.), quality=80, fps_final=21., fps_process=16.)
+    summary = dict(
+        timing=dict(loop_wall_s=72., post_loop_breakdown_s=dict(team_cluster_s=0.01, ocr_wait_s=28.5)),
+        quality=80, fps_final=21., fps_process=16.,
+    )
     return summary, d
 
 
 class TestBenchmarkPlayers(unittest.TestCase):
     def test_registry_integrity_and_scoring(self):
         s, d = fixture()
-        report = players.summarize(s, d)
+        report = players.summarize(s, d, expected_workers=16)
         self.assertEqual(report["ids_confirmados"], 1)
         self.assertEqual(report["fps_bucle"], 25.)
         self.assertEqual(report["fps_proceso"], 16.)
+        self.assertEqual(report["desglose_post_s"]["team_cluster_s"], 0.01)
         self.assertFalse(report["incidencias"])
+        self.assertIn(
+            "No se verificó Gemini Helium por Vertex",
+            players.summarize(s, d, expected_workers=12)["incidencias"],
+        )
+        for bad_workers in (0, 3, 17, True):
+            _, d_bad = fixture()
+            d_bad["ocr_resolve_stats"]["max_workers"] = bad_workers
+            self.assertIn(
+                "No se verificó Gemini Helium por Vertex",
+                players.summarize(s, d_bad)["incidencias"],
+            )
         d["ocr_resolve_stats"]["failures"] = 1
         s["timing"]["loop_wall_s"] = 80.
         report = players.summarize(s, d)
@@ -232,6 +247,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
             self.assertEqual(calls[-1], "storage cat gs://bucket/benchmarks/"+vm.split()[3]+"/benchmark.json")
             flags = vm.split("|EXTRA_ARGS=")[1].split("|")[0].split()
             self.assertEqual(flags[flags.index("--vit-model")+1], radio.RADIO_MODEL)
+            self.assertEqual(flags[flags.index("--id-max-workers")+1], "16")
             out = home/"out"
             argv = ["input.mp4", "--skip-preprocess", "--device", "cuda", "--out", str(out), *flags]
             cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,

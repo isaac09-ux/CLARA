@@ -120,37 +120,53 @@ class TestClusterTeams(unittest.TestCase):
         self.assertEqual(sep, 0.0)
         self.assertEqual(labels, {0: "A"})
 
-    def test_umap_kmeans_separates_two_colors(self):
+    def test_default_pca_2means_separates_two_colors_without_umap_or_sklearn(self):
         te, sbt = _two_color_tracks()
-        with deps():
+        with deps(umap="absent", sklearn="absent"):
             labels, sep, method = tc.cluster_teams(te, sbt)
-        self.assertEqual(method, "umap+kmeans")
+        self.assertEqual(method, "pca+2means")
         # Separación alta (coseno A·B = 0) -> el gate confía en el color.
         self.assertGreaterEqual(sep, 0.15)
-        # Los dos equipos reales caen en etiquetas DISTINTAS; dentro de cada
-        # equipo, la MISMA (el nombre A/B en sí es arbitrario del clustering).
         team1 = {labels[t] for t in (0, 1, 2)}
         team2 = {labels[t] for t in (3, 4, 5)}
         self.assertEqual(len(team1), 1)
         self.assertEqual(len(team2), 1)
         self.assertNotEqual(team1, team2)
 
-    def test_single_color_clip_low_separation_gate_falls_to_side(self):
-        # "Clip de negro": TODAS las jugadoras del mismo color. KMeans parte como
-        # sea, pero los centroides coseno son ~iguales -> separación ~0 -> el gate
-        # (team_sep >= 0.15) cae a `side` independientemente del modelo visual.
+    def test_default_single_color_clip_low_separation_gate_falls_to_side(self):
+        same = _norm([1, 0, 0, 0])
+        te = {i: same for i in range(6)}
+        sbt = {i: [same for _ in range(6)] for i in range(6)}
+        with deps(umap="absent", sklearn="absent"):
+            _, sep, method = tc.cluster_teams(te, sbt)
+        self.assertEqual(method, "pca+2means")
+        self.assertLess(sep, 0.15)
+
+    def test_umap_kmeans_opt_in_separates_two_colors(self):
+        te, sbt = _two_color_tracks()
+        with deps():
+            labels, sep, method = tc.cluster_teams(te, sbt, method="umap")
+        self.assertEqual(method, "umap+kmeans")
+        self.assertGreaterEqual(sep, 0.15)
+        team1 = {labels[t] for t in (0, 1, 2)}
+        team2 = {labels[t] for t in (3, 4, 5)}
+        self.assertEqual(len(team1), 1)
+        self.assertEqual(len(team2), 1)
+        self.assertNotEqual(team1, team2)
+
+    def test_umap_opt_in_single_color_clip_low_separation(self):
         same = _norm([1, 0, 0, 0])
         te = {i: same for i in range(6)}
         sbt = {i: [same for _ in range(6)] for i in range(6)}
         with deps():
-            _, sep, method = tc.cluster_teams(te, sbt)
+            _, sep, method = tc.cluster_teams(te, sbt, method="umap")
         self.assertEqual(method, "umap+kmeans")
         self.assertLess(sep, 0.15)
 
-    def test_fallback_when_umap_absent(self):
+    def test_umap_opt_in_fallback_when_umap_absent(self):
         te, sbt = _two_color_tracks()
         with deps(umap="absent"):
-            labels, sep, method = tc.cluster_teams(te, sbt)
+            labels, sep, method = tc.cluster_teams(te, sbt, method="umap")
         self.assertEqual(method, "spherical-2means")
         # Mismo resultado que el 2-means esférico directo (sin regresión).
         from vit_processor import assign_teams
@@ -158,14 +174,14 @@ class TestClusterTeams(unittest.TestCase):
         self.assertEqual(labels, exp_labels)
         self.assertAlmostEqual(sep, exp_sep, places=5)
 
-    def test_fallback_when_sklearn_absent(self):
+    def test_umap_opt_in_fallback_when_sklearn_absent(self):
         te, sbt = _two_color_tracks()
         with deps(sklearn="absent"):
-            _, _, method = tc.cluster_teams(te, sbt)
+            _, _, method = tc.cluster_teams(te, sbt, method="umap")
         self.assertEqual(method, "spherical-2means")
 
     def test_too_few_samples_uses_spherical(self):
-        # Menos de MIN_UMAP_SAMPLES recortes -> UMAP no es fiable -> esférico.
+        # Menos de MIN_UMAP_SAMPLES recortes -> cae a 2-means esférico.
         a, b = _norm([1, 0, 0, 0]), _norm([0, 1, 0, 0])
         te = {0: a, 1: b}
         sbt = {0: [a, a], 1: [b, b]}          # 4 muestras << 24
