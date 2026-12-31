@@ -30,16 +30,18 @@ scipy>=1.10.0
 supervision>=0.29
 
 # ViT appearance embeddings (--vit).
-# SigLIP (rama "color" de equipos, default de --vit) vive aquí (SiglipVisionModel).
+# NVIDIA C-RADIOv4-SO400M + alternativa explícita SigLIP.
+timm>=1.0.20,<2
+einops>=0.8
+huggingface-hub>=1.0
+safetensors>=0.5
+setuptools>=70,<82
 transformers>=5.1.0
 # El tokenizer de SigLIP (rama "color" de equipos) requiere SentencePiece; sin
 # él, `SiglipTokenizer` lanza y el ViT/equipos no carga (cae a side-only).
 sentencepiece>=0.1.99
 
-# Rama "color" de equipos: SigLIP → UMAP → KMeans (receta roboflow/sports).
-# Agrupa a las jugadoras en 2 equipos por apariencia. SigLIP (transformers,
-# arriba) extrae las features de los recortes REPARTIDO iGPU+CPU en 2 workers
-# (team_classifier.py); UMAP reduce a 3D y KMeans agrupa en 2 — ambos en CPU.
+# Equipos por apariencia. UMAP y KMeans usan CPU con cualquier descriptor.
 # OPCIONALES y con degradación: si faltan, la rama color cae al 2-means esférico
 # de vit_processor (sin UMAP) y CLARA sigue corriendo igual.
 umap-learn>=0.5.4
