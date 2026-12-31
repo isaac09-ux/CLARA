@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from fragment_review import readings  # noqa: E402
 from identity_switch import _candidate, _corroborate_return  # noqa: E402
-from player_registry import rebuild  # noqa: E402
+from player_registry import _scope, _unit, rebuild  # noqa: E402
 
 
 # Historical manual review of frames 4152, 4157, 4184 and 4196. Evaluation
@@ -52,24 +52,68 @@ def _replay(row, samples, event, fps, stride):
     return candidate["cut"]
 
 
+def _distances(t, u, rows, groups):
+    """Nearest observed endpoints for inspection only. No tracking decisions."""
+    left, right = groups[t], groups[u]
+    i = j = 0
+    best = None
+    while i < len(left) and j < len(right):
+        a, b = left[i], right[j]
+        diff = a["frame"] - b["frame"]
+        if best is None or abs(diff) < best[0]:
+            best = abs(diff), a, b
+        if diff < 0:
+            i += 1
+        else:
+            j += 1
+    delta, a, b = best
+    xy = [(s.get("court_x"), s.get("court_y")) for s in (a, b)]
+    meters = None
+    if all(v is not None and math.isfinite(v) for pt in xy for v in pt):
+        meters = round(math.dist(*xy), 3)
+    x, y = (_unit(rows[k].get("appearance_embedding")) for k in (t, u))
+    cos = None
+    if x and len(x) == len(y):
+        cos = round(math.fsum(a*b for a, b in zip(x, y)), 5)
+    return dict(id=u, cuadros=[a["frame"], b["frame"]], delta=delta, metros=meters, coseno=cos)
+
+
 def _audit_links(rows, groups, trace, fps):
     """Classify every provisional/confirmed pair, without emitting nearest matches."""
     known = [t for t, r in rows.items() if r["player_status"] == "confirmed"]
     audit = []
+    by_player = {}
+    for u in known:
+        by_player.setdefault(rows[u]["player_id"], []).append(u)
+    frames = {t: {s["frame"] for s in ss} for t, ss in groups.items()}
+    scopes = {t: _scope(r, r.get("identity") or {}) for t, r in rows.items()}
     for t, row in rows.items():
         if row["player_status"] != "provisional":
             continue
-        why = Counter()
+        why, overlap = Counter(), Counter()
+        inspect = []
         for u in known:
             a, b = sorted((t, u), key=lambda i: groups[i][0]["frame"])
             delta = groups[b][0]["frame"] - groups[a][-1]["frame"]
             if delta <= 0:
-                why["intervalos_solapados"] += 1
+                reason = "intervalos_solapados"
+                overlap["con_cuadros_comunes" if frames[t] & frames[u] else "sin_cuadros_comunes"] += 1
             elif delta > .25*fps:
-                why["hueco_largo"] += 1
+                reason = "hueco_largo"
             else:
-                why[trace[a, b]] += 1
-        audit.append(dict(id=t, lado=row.get("side"), observaciones=len(groups[t]), pares=dict(why)))
+                reason = trace[a, b]
+            why[reason] += 1
+            # Independent, offline-only inspection. Never publish a match.
+            members = by_player[rows[u]["player_id"]]
+            if (not row.get("side") or not scopes[t]
+                    or any(scopes[m] != scopes[t] or frames[m] & frames[t]
+                           or any(rows[m].get(k) != row.get(k) for k in ("side", "team"))
+                           for m in members)):
+                continue
+            inspect.append(dict(_distances(t, u, rows, groups), filtro=reason))
+        inspect.sort(key=lambda item: (item["delta"], item["id"]))
+        audit.append(dict(id=t, lado=row.get("side"), observaciones=len(groups[t]), pares=dict(why),
+                          solapes=dict(overlap), sin_simultaneidad=inspect))
     return sorted(audit, key=lambda r: (-r["observaciones"], r["id"]))
 
 
@@ -135,11 +179,13 @@ def check(report, payload, *, links_only=False):
                            lecturas=dict(Counter(n for _, n in numbers)),
                            motivo=identity.get("review_reason") or "pendiente"))
     details = _audit_links(rows, groups, trace, data["fps"])
-    totals = Counter()
+    totals, overlaps = Counter(), Counter()
     for item in details:
         totals.update(item["pares"])
+        overlaps.update(item["solapes"])
     result = dict(propuestas_con_vectores_guardados=suggestions,
-                  total_pares=sum(totals.values()), motivos=dict(totals), provisionales=details,
+                  total_pares=sum(totals.values()), motivos=dict(totals), solapes=dict(overlaps),
+                  provisionales=details,
                   revision=sorted(review, key=lambda r: (-r["observaciones"], r["id"])))
     if not links_only:
         result.update(_check_cut(data, rows, groups, saved, saved_ids))

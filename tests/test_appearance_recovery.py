@@ -388,6 +388,30 @@ class Suggestions(unittest.TestCase):
                 audit = check_t23._audit_links(rows, samples, trace, 60)
                 self.assertEqual(next(r["pares"] for r in audit if r["id"] == 2), {reason: 1})
 
+    def test_offline_audit_separates_holes_from_actual_coexistence(self):
+        # One confirmed track spans two runs, the provisional sits in its gap.
+        d = scenario((1, 0, 11), (2, 20, None), (3, 22, 12), (4, 80, 13))
+        ss = d["track_samples"][0]["samples"]
+        ss.extend([dict(s, frame=s["frame"]+40) for s in ss])
+        d["tracks"][3]["team"] = "A"
+        rows = {r["id"]: r for r in d["tracks"]}
+        samples = {g["id"]: g["samples"] for g in d["track_samples"]}
+        trace = {}
+        self.assertFalse(rebuild(d, visual_trace=trace)["appearance_suggestions"])
+        item, = check_t23._audit_links(rows, samples, trace, 60)
+        self.assertEqual(item["solapes"], {"con_cuadros_comunes": 1, "sin_cuadros_comunes": 1})
+        pair, = item["sin_simultaneidad"]
+        self.assertEqual([pair["id"], pair["cuadros"], pair["delta"], pair["coseno"]],
+                         [1, [20, 9], 11, 1.])
+        self.assertEqual(rows[2]["player_status"], "provisional")
+        # Another fragment of the same confirmed ID coexists with the provisional.
+        rows[3]["identity"]["number"] = 11
+        for vote in rows[3]["identity"]["per_image"]:
+            vote["reading"] = 11
+        rebuild(d, visual_trace={})
+        item, = check_t23._audit_links(rows, samples, {}, 60)
+        self.assertEqual(item["sin_simultaneidad"], [])
+
     def test_recovered_vectors_do_not_undo_protected_anonymous_split(self):
         d = scenario((70, 0, None), (72, 13, None))
         for row, ss in zip(d["tracks"], d["track_samples"]):
