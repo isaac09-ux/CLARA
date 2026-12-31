@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from fragment_review import readings  # noqa: E402
 from identity_switch import _candidate, _corroborate_return  # noqa: E402
-from player_registry import _scope, _unit, rebuild  # noqa: E402
+from player_registry import MAX_GAP_S, _motion_rejection, _scope, _unit, rebuild  # noqa: E402
 
 
 # Historical manual review of frames 4152, 4157, 4184 and 4196. Evaluation
@@ -78,7 +78,26 @@ def _distances(t, u, rows, groups):
     return dict(id=u, cuadros=[a["frame"], b["frame"]], delta=delta, metros=meters, coseno=cos)
 
 
-def _audit_links(rows, groups, trace, fps):
+def _boundaries(unknown, known, fps, stride):
+    """Inspect both sides independently, including the side that vetoed a gap."""
+    def edge(left, right):
+        result = {}
+        result["rechazo"] = _motion_rejection(left, right, stride, fps, result)
+        return result
+
+    if unknown[-1]["frame"] < known[0]["frame"]:
+        return {"directo": edge(unknown, known)}
+    if known[-1]["frame"] < unknown[0]["frame"]:
+        return {"directo": edge(known, unknown)}
+    # No observed frame is shared here. Interleaved trajectories may span
+    # several holes, in which case no single pair of boundaries is sufficient.
+    i = next((k for k, s in enumerate(known) if s["frame"] >= unknown[0]["frame"]), len(known))
+    if not 0 < i < len(known) or known[i]["frame"] <= unknown[-1]["frame"]:
+        return {"rechazo": "sin_hueco_unico_en_confirmado"}
+    return {"entrada": edge(known[:i], unknown), "salida": edge(unknown, known[i:])}
+
+
+def _audit_links(rows, groups, trace, fps, stride=1):
     """Classify every provisional/confirmed pair, without emitting nearest matches."""
     known = [t for t, r in rows.items() if r["player_status"] == "confirmed"]
     audit = []
@@ -96,21 +115,26 @@ def _audit_links(rows, groups, trace, fps):
             a, b = sorted((t, u), key=lambda i: groups[i][0]["frame"])
             delta = groups[b][0]["frame"] - groups[a][-1]["frame"]
             if delta <= 0:
-                reason = "intervalos_solapados"
+                reason = trace.get((a, b), "intervalos_solapados")
                 overlap["con_cuadros_comunes" if frames[t] & frames[u] else "sin_cuadros_comunes"] += 1
-            elif delta > .25*fps:
+            elif delta > MAX_GAP_S*fps:
                 reason = "hueco_largo"
             else:
                 reason = trace[a, b]
-            why[reason] += 1
             # Independent, offline-only inspection. Never publish a match.
             members = by_player[rows[u]["player_id"]]
             if (not row.get("side") or not scopes[t]
                     or any(scopes[m] != scopes[t] or frames[m] & frames[t]
                            or any(rows[m].get(k) != row.get(k) for k in ("side", "team"))
                            for m in members)):
+                why[reason] += 1
                 continue
-            inspect.append(dict(_distances(t, u, rows, groups), filtro=reason))
+            limits = _boundaries(groups[t], groups[u], fps, stride)
+            if reason == "intervalos_solapados":
+                reason = (limits.get("rechazo") or limits.get("entrada", {}).get("rechazo")
+                          or limits.get("salida", {}).get("rechazo") or reason)
+            why[reason] += 1
+            inspect.append(dict(_distances(t, u, rows, groups), filtro=reason, movimiento=limits))
         inspect.sort(key=lambda item: (item["delta"], item["id"]))
         audit.append(dict(id=t, lado=row.get("side"), observaciones=len(groups[t]), pares=dict(why),
                           solapes=dict(overlap), sin_simultaneidad=inspect))
@@ -178,7 +202,7 @@ def check(report, payload, *, links_only=False):
         review.append(dict(id=tid, lado=row.get("side"), observaciones=len(groups[tid]),
                            lecturas=dict(Counter(n for _, n in numbers)),
                            motivo=identity.get("review_reason") or "pendiente"))
-    details = _audit_links(rows, groups, trace, data["fps"])
+    details = _audit_links(rows, groups, trace, data["fps"], data["stride"])
     totals, overlaps = Counter(), Counter()
     for item in details:
         totals.update(item["pares"])

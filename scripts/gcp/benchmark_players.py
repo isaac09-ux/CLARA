@@ -78,6 +78,7 @@ def audit(data):
     if pending:
         raise ValueError("Faltan muestras")
     suggestions = registry.get("appearance_suggestions", [])
+    by_track = {g["id"]: g["samples"] for g in data["track_samples"]}
     for link in suggestions:
         a, b = link["provisional_track_id"], link["confirmed_track_id"]
         if (rows[a]["player_status"] != "provisional" or rows[b]["player_status"] != "confirmed"
@@ -86,6 +87,25 @@ def audit(data):
                 or rows[a].get("team") != rows[b].get("team")
                 or not .95 <= link["cosine"] <= 1):
             raise ValueError("Propuesta visual incompatible con los IDs")
+        # Independently verify the actual stored boundary frames and the whole
+        # candidate identity. No single endpoint may stand for an internal gap.
+        body, host = by_track[a], by_track[b]
+        if any((owners[b], s["frame"]) in seen for s in body):
+            raise ValueError("Propuesta visual con jugadoras simultáneas")
+        lo, hi = body[0]["frame"], body[-1]["frame"]
+        left = [s["frame"] for s in host if s["frame"] < lo]
+        right = [s["frame"] for s in host if s["frame"] > hi]
+        expected = []
+        if left:
+            expected.append((left[-1], lo))
+        if right:
+            expected.append((hi, right[0]))
+        saved = [(link.get("end_frame"), link.get("start_frame"))]
+        if "return_end_frame" in link or "return_start_frame" in link:
+            saved.append((link.get("return_end_frame"), link.get("return_start_frame")))
+        if (len(left) + len(right) != len(host) or saved != expected
+                or any(not 0 < y-x <= .25*data["fps"] for x, y in expected)):
+            raise ValueError("Extremos de la propuesta visual incompatibles con las muestras")
     states = Counter(r["player_status"] for r in rows.values())
     return dict(tramos=len(rows), observaciones=frames, ids_confirmados=len(numbers),
                 tramos_por_estado=dict(states), observaciones_por_estado=dict(coverage),
