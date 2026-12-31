@@ -4641,7 +4641,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             teams, team_sep, team_method = cluster_teams(track_emb,
                                                          samples_by_track)
             gate = "color" if team_sep >= 0.15 else "→ side (geometría)"
-            print(f"[•] Equipos por apariencia: {team_method} · "
+            print(f"[•] Equipos por apariencia: {vit_model} · {team_method} · "
                   f"separación={team_sep:.2f} · gate={gate}")
 
     # ─── Filtrado de tracks ───
