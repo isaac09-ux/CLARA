@@ -1,4 +1,5 @@
 """CPU checks of launch isolation and the stage 3 report. No GCP credentials."""
+from contextlib import contextmanager
 from copy import deepcopy
 import inspect
 import json
@@ -153,7 +154,8 @@ class TestBenchmarkPlayers(unittest.TestCase):
         self.assertEqual(entries["19"]["player_id"], entries["3"]["player_id"])
         self.assertEqual(report["tactical_flags"]["n_left_confirmed_players"], 1)
 
-    def test_launch_and_one_pass(self):
+    @contextmanager
+    def simulated_launch(self):
         with TemporaryDirectory() as temp:
             home = Path(temp)
             repo = home / "CLARA"
@@ -173,8 +175,43 @@ class TestBenchmarkPlayers(unittest.TestCase):
             fake.write_text('#!/bin/bash\necho "$*" >> "$HOME/log"\n')
             fake.chmod(0o755)
             env = dict(os.environ, HOME=temp, PROJECT_ID="demo", BUCKET="bucket", ZONE="us-west1-b",
+                       MACHINE_TYPE="g2-standard-24", CLARA_VISIBLE_CORES="7",
                        PATH=temp + ":" + os.environ["PATH"])
             cmd = ["bash", "scripts/gcp/run_etapa3_l4.sh"]
+            yield home, repo, env, cmd
+
+    def test_visible_vcpus_and_single_l4(self):
+        with self.simulated_launch() as (home, repo, env, cmd):
+            for cpus, machine in ((24, 32), (32, 32), (16, 16), (8, 8)):
+                with self.subTest(vcpus=cpus):
+                    (home/"log").write_text("")
+                    flags = ["--vcpus", str(cpus)]
+                    check = subprocess.run(cmd + ["--comprobar", *flags], check=True, cwd=repo, env=env,
+                                           text=True, capture_output=True)
+                    self.assertIn(f"g2-standard-{machine} · {cpus} vCPU visibles", check.stdout)
+                    self.assertEqual("Se factura" in check.stdout, cpus == 24)
+                    self.assertTrue(all(x.startswith("storage ls ") for x in (home/"log").read_text().splitlines()))
+                    subprocess.run(cmd + ["--ejecutar", *flags], check=True, cwd=repo, env=env, capture_output=True)
+                    vm, = [x for x in (home/"log").read_text().splitlines() if x.startswith("compute instances create")]
+                    self.assertIn(f"--machine-type=g2-standard-{machine}", vm.split())
+                    self.assertEqual(vm.count("--local-ssd="), 1)
+                    self.assertEqual([x for x in vm.split() if x.startswith("--visible-core-count")],
+                                     ["--visible-core-count=12"] if cpus == 24 else [])
+                    self.assertIn("--max-run-duration=45m", vm)
+                    self.assertIn("--provisioning-model=SPOT", vm)
+                    self.assertIn(vm.split("|EXTRA_ARGS=")[1].split("|")[0], check.stdout)
+
+    def test_invalid_cpu_requests_do_not_launch(self):
+        with self.simulated_launch() as (home, repo, env, cmd):
+            for flags in (["--ejecutar", "--vcpus", "48"], ["--ejecutar", "--vcpus"],
+                          ["--resultado", "--vcpus", "24"], ["--ejecutar", "--cpu", "24"],
+                          ["--ejecutar", "--vcpus", "24", "--vcpus", "32"]):
+                result = subprocess.run(cmd + flags, cwd=repo, env=env, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+            self.assertFalse((home/"log").exists())
+
+    def test_launch_and_one_pass(self):
+        with self.simulated_launch() as (home, repo, env, cmd):
             subprocess.run(cmd + ["--comprobar"], check=True, cwd=repo, env=env)
             self.assertTrue(all(x.startswith("storage ls ") for x in (home/"log").read_text().splitlines()))
             subprocess.run(cmd + ["--ejecutar"], check=True, cwd=repo, env=env)
@@ -189,6 +226,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
             vm, = [x for x in calls if x.startswith("compute instances create")]
             self.assertIn("--max-run-duration=45m", vm)
             self.assertIn("--machine-type=g2-standard-8", vm)
+            self.assertNotIn("--visible-core-count", vm)
             self.assertIn("--provisioning-model=SPOT", vm)
             self.assertIn(":etapa3-", vm)
             self.assertEqual(calls[-1], "storage cat gs://bucket/benchmarks/"+vm.split()[3]+"/benchmark.json")
@@ -220,6 +258,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
                 self.assertTrue(measured.call_args.kwargs["identify"])
             self.assertEqual(invocations, [str(out/"con_ocr")])
             report = json.loads((out/"benchmark.json").read_text())
+            self.assertEqual(report["vcpus_visibles"], os.cpu_count())
             self.assertFalse(report["passed"])
             self.assertTrue(report["passed_technical"])
             self.assertEqual(report["estado_calidad"], "pendiente_revision")
