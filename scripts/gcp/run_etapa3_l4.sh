@@ -3,12 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 usage() {
-  echo "Uso: bash scripts/gcp/run_etapa3_l4.sh (--comprobar | --ejecutar) [--vcpus 8|16|24|32] o --resultado" >&2
+  echo "Uso: bash scripts/gcp/run_etapa3_l4.sh (--comprobar | --ejecutar) [--vcpus 8|16|24|32] [--track-court] o --resultado" >&2
   exit 2
 }
 case "${1:-}" in
   --comprobar|--ejecutar)
-    [[ $# == 1 || ( $# == 3 && "$2" == --vcpus ) ]] || usage
     exec bash scripts/gcp/run_etapa1_l4.sh --etapa3 "$@"
     ;;
   --resultado)

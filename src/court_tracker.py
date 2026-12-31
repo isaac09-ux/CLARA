@@ -23,15 +23,16 @@ tiempo real) y NO necesita modelo entrenado — funciona desde el primer video.
 
 LÍMITES (honestos)
 ------------------
-- Acumula deriva: cada frame multiplica por M⁻¹. La re-siembra periódica la
-  acota, pero en clips muy largos conviene re-detectar la cal absoluta de vez
-  en cuando (cuando exista el modelo de keypoints, Capa 3).
+- Los cambios de ancla pueden acumular deriva. La consistencia del movimiento
+  por sí sola no demuestra que la calibración inicial esté bien alineada.
 - Si el plano se ocluye mucho (jugadoras tapando el piso) o hay motion blur
   fuerte, el tracking puede perder puntos → cae a "mantener la última H buena".
 - Asume que lo que se mueve es la CÁMARA respecto a un piso estático (cierto en
   voleibol). No corrige si re-ubicás físicamente la cancha.
 """
 from __future__ import annotations
+
+from collections import Counter
 
 import numpy as np
 import cv2
@@ -81,7 +82,11 @@ class CourtTracker:
         self.key_gray = self._gray(base_frame)
         self.key_H = self.H.copy()
         self.key_pts = self._seed_points(self.key_gray, exclude_boxes=exclude_boxes)
-        self.lost = False          # True si perdimos el tracking (cal = última buena)
+        self.initial_points = len(self.key_pts)
+        self.lost = self.initial_points < self.reseed_min_pts
+        self.accepted = self.held = self.streak = self.max_streak = 0
+        self.reasons = Counter()
+        self.min_inliers = None
 
     # ---- helpers ----
     @staticmethod
@@ -141,8 +146,7 @@ class CourtTracker:
         try:
             Hinv = np.linalg.inv(self.H)
         except np.linalg.LinAlgError:
-            mask = np.full((h, w), 255, np.uint8)
-            return self._apply_box_exclusions(mask, exclude_boxes)
+            return np.zeros((h, w), np.uint8)
         m = self.court_margin_m
         cw, ch, p = self.court_w, self.court_h, self.ppm
         corners_px = np.array(
@@ -154,8 +158,6 @@ class CourtTracker:
         mask = np.zeros((h, w), np.uint8)
         if img_pts is not None and len(img_pts) >= 3:
             cv2.fillConvexPoly(mask, np.round(img_pts).astype(np.int32), 255)
-        else:
-            mask[:] = 255
         return self._apply_box_exclusions(mask, exclude_boxes)
 
     def _seed_points(self, gray, exclude_boxes=None):
@@ -166,9 +168,11 @@ class CourtTracker:
 
     def _rekey(self, gray, H, exclude_boxes=None):
         """Promueve el frame actual a nuevo keyframe (congela su H, re-siembra)."""
-        self.key_gray = gray
-        self.key_H = H.copy()
-        self.key_pts = self._seed_points(gray, exclude_boxes=exclude_boxes)
+        points = self._seed_points(gray, exclude_boxes=exclude_boxes)
+        if len(points) >= self.reseed_min_pts:
+            self.key_gray = gray
+            self.key_H = H.copy()
+            self.key_pts = points
 
     def _validate_candidate_H(self, H_cand, frame_shape) -> bool:
         """Gate geométrico sobre una actualización candidata de homografía."""
@@ -218,6 +222,19 @@ class CourtTracker:
                     return False
         return True
 
+    def _hold(self, reason):
+        self.lost = True
+        self.held += 1
+        self.streak += 1
+        self.max_streak = max(self.max_streak, self.streak)
+        self.reasons[reason] += 1
+        return self.H
+
+    def stats(self):
+        return dict(updates=self.accepted + self.held, accepted=self.accepted, held=self.held,
+                    max_consecutive_held=self.max_streak, lost=self.lost, reasons=dict(self.reasons),
+                    initial_points=self.initial_points, min_inliers=self.min_inliers)
+
     # ---- API principal ----
     def update(self, frame, exclude_boxes=None):
         """Procesa el frame siguiente y devuelve la homografía imagen→cancha
@@ -225,49 +242,46 @@ class CourtTracker:
         geométrico, devuelve la última H válida."""
         gray = self._gray(frame)
         if self.key_pts is None or len(self.key_pts) < self.reseed_min_pts:
-            self._rekey(gray, self.H, exclude_boxes=exclude_boxes)
-            return self.H
+            # No anclar una imagen posterior a una H que nunca se pudo verificar.
+            return self._hold("initial_points")
 
-        # Rastrear los puntos del KEYFRAME hasta el frame actual (sin acumular).
         new_pts, st, err = cv2.calcOpticalFlowPyrLK(self.key_gray, gray, self.key_pts,
-                                                    None, winSize=(21, 21), maxLevel=3)
+                                                   None, winSize=(21, 21), maxLevel=3)
         if new_pts is None or st is None:
-            self.lost = True
-            return self.H
-        valid = st.reshape(-1).astype(bool)
-        if err is not None:
-            valid &= (err.reshape(-1) <= self.max_lk_err)
+            return self._hold("flow")
         cur_xy = new_pts.reshape(-1, 2)
+        valid = st.reshape(-1).astype(bool)
+        valid &= ((cur_xy >= 0) & (cur_xy < gray.shape[::-1])).all(axis=1)
+        if err is not None:
+            valid &= err.reshape(-1) <= self.max_lk_err
         if exclude_boxes:
             valid &= self._pts_outside_boxes(cur_xy, exclude_boxes)
         good_key = self.key_pts.reshape(-1, 2)[valid]
         good_cur = cur_xy[valid]
+        if len(good_cur) < max(4, self.reseed_min_pts):
+            return self._hold("points")
 
-        if len(good_cur) >= self.reseed_min_pts:
-            # M = homografía keyframe→actual (DIRECTA, una sola, sin deriva).
+        try:
             M, inl = cv2.findHomography(good_key, good_cur, cv2.RANSAC, 3.0)
-            n_inliers = int(inl.sum()) if inl is not None else 0
-            min_inliers = max(4, min(self.reseed_min_pts, int(np.ceil(self.min_inlier_ratio * len(good_cur)))))
-            if (M is not None and np.isfinite(M).all()
-                    and n_inliers >= min_inliers):
-                try:
-                    H_cand = self.key_H @ np.linalg.inv(M)   # imagen_actual→cancha
-                    if abs(H_cand[2, 2]) > 1e-12:
-                        H_cand = H_cand / H_cand[2, 2]
-                    if self._validate_candidate_H(H_cand, gray.shape):
-                        self.H = H_cand
-                        self.lost = False
-                    else:
-                        self.lost = True
-                except np.linalg.LinAlgError:
-                    self.lost = True
-            else:
-                self.lost = True
-        else:
-            self.lost = True
+            if M is None or inl is None or not np.isfinite(M).all():
+                return self._hold("homography")
+            n_inliers = int(np.count_nonzero(inl))
+            # El mínimo para resembrar no debe limitar el porcentaje de consenso.
+            if n_inliers < max(4, self.min_inlier_ratio * len(good_cur)):
+                return self._hold("consensus")
+            H_cand = self.key_H @ np.linalg.inv(M)
+            if abs(H_cand[2, 2]) > 1e-12:
+                H_cand = H_cand / H_cand[2, 2]
+            if not self._validate_candidate_H(H_cand, gray.shape):
+                return self._hold("geometry")
+        except (cv2.error, np.linalg.LinAlgError):
+            return self._hold("estimation")
 
-        # Re-anclar cuando quedan pocos puntos rastreables desde el keyframe
-        # (la cámara se alejó del ancla): el frame actual pasa a ser el keyframe.
-        if not self.lost and len(good_cur) < max(self.reseed_min_pts, 0.4 * len(self.key_pts)):
+        self.H = H_cand
+        self.lost = False
+        self.streak = 0
+        self.accepted += 1
+        self.min_inliers = min(self.min_inliers or n_inliers, n_inliers)
+        if len(good_cur) < 0.4 * len(self.key_pts):
             self._rekey(gray, self.H, exclude_boxes=exclude_boxes)
         return self.H

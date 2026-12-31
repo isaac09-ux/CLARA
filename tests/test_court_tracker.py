@@ -3,6 +3,7 @@
 import os
 import sys
 import unittest
+from unittest.mock import patch
 import numpy as np
 import cv2
 
@@ -70,9 +71,48 @@ class TestCourtTrackerEdgeCases(unittest.TestCase):
         # update on another uniform frame
         H_updated = tracker.update(uniform_frame)
         
-        # When key_pts is empty, it falls to _rekey and returns self.H
+        # A blank anchor cannot validate a later frame under the original H.
         self.assertTrue(np.allclose(H_updated, H_init))
-        self.assertFalse(tracker.lost)
+        self.assertTrue(tracker.lost)
+        tracker.update(_create_synthetic_frame())
+        self.assertEqual(len(tracker.key_pts), 0)
+        self.assertEqual(tracker.stats()["reasons"], {"initial_points": 2})
+
+    def test_rejects_low_consensus_then_recovers_from_previous_anchor(self):
+        frame = _create_synthetic_frame()
+        tracker = ct.CourtTracker(frame, np.eye(3), max_pts=100, reseed_min_pts=10)
+        initial = tracker.key_gray
+        pts = tracker.key_pts.copy()
+        n = len(pts)
+        self.assertGreater(n, 40)
+        valid = np.ones((n, 1), np.uint8)
+        minority = valid.copy()
+        minority[n // 4:] = 0
+        shift = np.eye(3)
+        shift[0, 2] = 3
+        with patch.object(cv2, "calcOpticalFlowPyrLK", return_value=(pts, valid, None)), \
+                patch.object(cv2, "findHomography", side_effect=[
+                    (shift, minority), (np.zeros((3, 3)), valid), (shift, valid)]):
+            np.testing.assert_array_equal(tracker.update(frame), np.eye(3))
+            self.assertTrue(tracker.lost)
+            np.testing.assert_array_equal(tracker.update(frame), np.eye(3))
+            self.assertIs(tracker.key_gray, initial)
+            np.testing.assert_allclose(tracker.update(frame), np.linalg.inv(shift))
+        stats = tracker.stats()
+        self.assertEqual(stats["reasons"], {"consensus": 1, "estimation": 1})
+        self.assertEqual((stats["updates"], stats["accepted"], stats["held"]), (3, 1, 2))
+        self.assertEqual(stats["max_consecutive_held"], 2)
+        self.assertFalse(stats["lost"])
+
+    def test_unusable_reseed_preserves_anchor(self):
+        frame = _create_synthetic_frame()
+        tracker = ct.CourtTracker(frame, np.eye(3))
+        pts = tracker.key_pts
+        tracker._rekey(np.zeros_like(tracker.key_gray), np.eye(3))
+        self.assertIs(tracker.key_pts, pts)
+        self.assertTrue(tracker.key_gray.any())
+        tracker.update(frame, exclude_boxes=[[0, 0, 400, 400]])
+        self.assertEqual(tracker.stats()["reasons"], {"points": 1})
 
     def test_tracking_lost(self):
         """Verify tracker goes to 'lost' mode when features cannot be tracked."""
