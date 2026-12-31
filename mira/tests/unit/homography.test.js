@@ -11,6 +11,7 @@ import {
   solveHomography,
   invert3x3,
   projectPoint,
+  projectPointFront,
   buildCalibration,
   courtLines,
   courtPointUV,
@@ -721,5 +722,78 @@ describe("sensibilidadMarcas: detector de ESPEJO", () => {
     });
     const r = sensibilidadMarcas(marks, cat, false, "esquina", 40);
     expect(r.espejo).toBe(true);
+  });
+});
+
+describe("consistencia reference_points.court_m y guarda projectPointFront", () => {
+  test("reference_points.court_m coincide con marked_points.court_px / ppm en frontal, esquina y lateral", () => {
+    const casos = [
+      {
+        halfCourt: false,
+        netSide: "near",
+        points: [
+          { id: "cercana_izq", x: 100, y: 600 },
+          { id: "cercana_der", x: 900, y: 600 },
+          { id: "lejana_der", x: 750, y: 200 },
+          { id: "lejana_izq", x: 250, y: 200 },
+          { id: "fondo_cercano_medio", x: 500, y: 600 },
+          { id: "ataque_cerca_der", x: 840, y: 450 },
+        ],
+      },
+      {
+        halfCourt: false,
+        netSide: "lateral",
+        points: [
+          { id: "cercana_izq", x: 100, y: 500 },
+          { id: "cercana_der", x: 900, y: 500 },
+          { id: "lejana_der", x: 900, y: 100 },
+          { id: "lejana_izq", x: 100, y: 100 },
+          { id: "central_cerca", x: 500, y: 500 },
+          { id: "ataque_izq_lejos", x: 367, y: 100 },
+        ],
+      },
+      {
+        halfCourt: true,
+        netSide: "right",
+        points: [
+          { id: "cercana_izq", x: 100, y: 500 },
+          { id: "cercana_der", x: 500, y: 500 },
+          { id: "lejana_der", x: 500, y: 100 },
+          { id: "lejana_izq", x: 100, y: 100 },
+          { id: "ataque_cerca", x: 367, y: 500 },
+        ],
+      },
+    ];
+    for (const caso of casos) {
+      const cal = buildCalibration({
+        ...caso,
+        frameShape: [720, 1280],
+        ppm: 40,
+      });
+      const mpByName = Object.fromEntries(
+        cal.marked_points.map((m) => [m.name, m])
+      );
+      expect(cal.reference_points.length).toBeGreaterThan(0);
+      for (const rp of cal.reference_points) {
+        const mp = mpByName[rp.name];
+        expect(mp).toBeDefined();
+        expect(close(rp.court_m[0], mp.court_px[0] / 40, 1e-2)).toBe(true);
+        expect(close(rp.court_m[1], mp.court_px[1] / 40, 1e-2)).toBe(true);
+      }
+    }
+  });
+
+  test("projectPoint devuelve NaN en w=0 y projectPointFront filtra signo opuesto", () => {
+    const H = [
+      [1, 0, 0],
+      [0, 1, 0],
+      [0, -0.01, 1],
+    ];
+    const [u, v] = projectPoint(H, 50, 100);
+    expect(Number.isNaN(u)).toBe(true);
+    expect(Number.isNaN(v)).toBe(true);
+    expect(projectPointFront(H, 50, 100, 1)).toBeNull();
+    expect(projectPointFront(H, 50, 150, 1)).toBeNull(); // w = -0.5 < 0
+    expect(projectPointFront(H, 50, 50, 1)).toEqual([100, 100]); // w = 0.5 > 0
   });
 });

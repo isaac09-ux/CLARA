@@ -68,6 +68,265 @@ def project(H, pts) -> np.ndarray:
     return out.reshape(-1, 2)
 
 
+def court_w_sign(H, court_size_m, ppm) -> float | None:
+    """Signo proyectivo (+1 o -1) del denominador w = H[2,:] · [x, y, 1]
+    en el centro de la cancha. Permite detectar puntos por encima del horizonte
+    (w con signo opuesto ⇒ rayo detrás de la cámara) y calcular el signo real
+    del Jacobiano local de H sin depender de la escala arbitraria de H."""
+    try:
+        H = np.asarray(H, dtype=np.float64)
+        if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+            return None
+        Hinv = np.linalg.inv(H)
+        cw, ch = float(court_size_m[0]), float(court_size_m[1])
+        ppm_f = float(ppm)
+        if not (np.isfinite(cw) and np.isfinite(ch) and np.isfinite(ppm_f)
+                and cw > 0 and ch > 0 and ppm_f > 0):
+            return None
+        cu, cv_ = 0.5 * cw * ppm_f, 0.5 * ch * ppm_f
+        w_inv = Hinv[2, 0] * cu + Hinv[2, 1] * cv_ + Hinv[2, 2]
+        if not np.isfinite(w_inv) or abs(w_inv) < 1e-12:
+            return None
+        px = (Hinv[0, 0] * cu + Hinv[0, 1] * cv_ + Hinv[0, 2]) / w_inv
+        py = (Hinv[1, 0] * cu + Hinv[1, 1] * cv_ + Hinv[1, 2]) / w_inv
+        w = H[2, 0] * px + H[2, 1] * py + H[2, 2]
+        if not np.isfinite(w) or abs(w) < 1e-12:
+            return None
+        return 1.0 if w > 0.0 else -1.0
+    except (np.linalg.LinAlgError, ValueError, TypeError, IndexError):
+        return None
+
+
+def local_jacobian_det(H, px: float, py: float) -> float | None:
+    """Determinante exacto del Jacobiano de H en el píxel (px, py):
+        det(J(px, py)) = det(H) / w(px, py)^3.
+    Invariante a escala λ·H (λ^3 cancela). Positivo ⇒ orientación propia
+    (rotación/perspectiva válida); negativo ⇒ reflexión/espejo (zonas volteadas)."""
+    H = np.asarray(H, dtype=np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return None
+    w = float(H[2, 0] * px + H[2, 1] * py + H[2, 2])
+    if not np.isfinite(w) or abs(w) < 1e-12:
+        return None
+    det_h = float(np.linalg.det(H))
+    val = det_h / (w ** 3)
+    return val if np.isfinite(val) else None
+
+
+def check_court_orientation_and_horizon(H, court_size_m, ppm) -> tuple[bool, str, dict]:
+    """Verifica dos invariantes proyectivos críticos de H sobre la cancha:
+      1. Todas las esquinas canónicas [0..cw]×[0..ch] y el centro caen del MISMO
+         lado del plano focal (mismo signo de w_inv en H⁻¹) — la cancha no cruza
+         la línea del horizonte / plano en el infinito.
+      2. El Jacobiano local en el centro de la cancha tiene det(J) > 0 — H es
+         orientación-preservante (no está espejeada/reflejada).
+    """
+    info: dict = {}
+    H = np.asarray(H, dtype=np.float64)
+    try:
+        Hinv = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return False, "homography no invertible", info
+    cw, ch = float(court_size_m[0]), float(court_size_m[1])
+    ppm_f = float(ppm)
+    pts_px = np.array([
+        [0.0, 0.0],
+        [cw * ppm_f, 0.0],
+        [cw * ppm_f, ch * ppm_f],
+        [0.0, ch * ppm_f],
+        [0.5 * cw * ppm_f, 0.5 * ch * ppm_f],
+    ], dtype=np.float64)
+    w_invs = Hinv[2, 0] * pts_px[:, 0] + Hinv[2, 1] * pts_px[:, 1] + Hinv[2, 2]
+    if not np.all(np.isfinite(w_invs)) or np.any(np.abs(w_invs) < 1e-12):
+        return False, "homography degenerada sobre esquinas de cancha (w_inv≈0)", info
+    if not (np.all(w_invs > 0.0) or np.all(w_invs < 0.0)):
+        return (
+            False,
+            "las esquinas de la cancha cruzan el plano focal (signos de w_inv opuestos)",
+            info,
+        )
+    center_img = (Hinv[:2, 0] * pts_px[4, 0] + Hinv[:2, 1] * pts_px[4, 1] + Hinv[:2, 2]) / w_invs[4]
+    det_j = local_jacobian_det(H, float(center_img[0]), float(center_img[1]))
+    if det_j is None:
+        return False, "jacobiano indefinido en el centro de la cancha", info
+    info["jacobian_det"] = round(float(det_j), 6)
+    w_ctr = float(H[2, 0] * center_img[0] + H[2, 1] * center_img[1] + H[2, 2])
+    info["w_sign"] = 1.0 if w_ctr > 0.0 else -1.0
+    if det_j <= 0.0:
+        return (
+            False,
+            f"homografía reflejada/espejeada (detJ={det_j:.4g} <= 0); "
+            "revisa el orden de esquinas (intercambia izquierda↔derecha)",
+            info,
+        )
+    return True, "", info
+
+
+def vanishing_line_y(H, frame_w: float) -> tuple[float, float] | None:
+    """Rango (y_en_x0, y_en_xW) de la línea del horizonte w(x, y) = 0 de H en
+    el cuadro [0, frame_w], o None si la línea es casi vertical/en el infinito."""
+    H = np.asarray(H, dtype=np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return None
+    if abs(float(H[2, 1])) < 1e-12:
+        return None
+    y0 = -(float(H[2, 2])) / float(H[2, 1])
+    y1 = -(float(H[2, 0]) * float(frame_w) + float(H[2, 2])) / float(H[2, 1])
+    if not (np.isfinite(y0) and np.isfinite(y1)):
+        return None
+    return (float(y0), float(y1))
+
+
+def project_point_safe(H, x: float, y: float, *, w_sign: float | None = None,
+                       min_w: float = 1e-9) -> tuple[float | None, float | None]:
+    """Proyecta un píxel (x, y) con H validando finitud, singularidad (|w|<min_w)
+    y lado del horizonte (w * w_sign <= 0 ⇒ detrás de cámara). Devuelve (None, None)
+    cuando no es proyectable — NUNCA devuelve (0.0, 0.0) dentro de la cancha."""
+    w = H[2, 0] * x + H[2, 1] * y + H[2, 2]
+    if w != w or abs(w) < min_w or not np.isfinite(w):
+        return (None, None)
+    if w_sign is not None and (w * w_sign) <= 0.0:
+        return (None, None)
+    u = (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / w
+    v = (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / w
+    if not (np.isfinite(u) and np.isfinite(v)):
+        return (None, None)
+    return (float(u), float(v))
+
+
+def clip_court_polygon_to_front_of_camera(Hinv, corners_px, center_px,
+                                          min_w_frac: float = 1e-2,
+                                          coord_limit: float = 8192.0) -> np.ndarray | None:
+    """Recorta un polígono convexo en espacio topdown (px) contra el semiplano
+    frente a la cámara (w_inv * sign(w_center) >= eps) mediante Sutherland-Hodgman
+    antes de dividir por w_inv, y luego acota los vértices proyectados a
+    [-coord_limit, +coord_limit] para garantizar que nunca haya desbordamiento
+    int32 en `cv2.pointPolygonTest` / `cv2.fillConvexPoly` / `cv2.isContourConvex`
+    ni polígonos retorcidos ('moño') cuando un margen cruza el plano focal."""
+    Hinv = np.asarray(Hinv, dtype=np.float64)
+    poly = [np.asarray(p, dtype=np.float64) for p in corners_px]
+    if len(poly) < 3:
+        return None
+    w_c = float(Hinv[2, 0] * center_px[0] + Hinv[2, 1] * center_px[1] + Hinv[2, 2])
+    if not np.isfinite(w_c) or abs(w_c) < 1e-12:
+        return None
+    sign = 1.0 if w_c > 0.0 else -1.0
+    eps = max(1e-6, abs(w_c) * float(min_w_frac))
+
+    def _clip_halfplane(verts, eval_fn):
+        res = []
+        n_v = len(verts)
+        for i in range(n_v):
+            a = verts[i]
+            b = verts[(i + 1) % n_v]
+            fa = eval_fn(a)
+            fb = eval_fn(b)
+            if fa >= 0.0:
+                res.append(a)
+                if fb < 0.0:
+                    t = fa / (fa - fb)
+                    res.append(a + t * (b - a))
+            elif fb >= 0.0:
+                t = fa / (fa - fb)
+                res.append(a + t * (b - a))
+        return res
+
+    clipped = _clip_halfplane(
+        poly,
+        lambda pt: sign * float(Hinv[2, 0] * pt[0] + Hinv[2, 1] * pt[1] + Hinv[2, 2]) - eps,
+    )
+    if len(clipped) < 3:
+        return None
+    projected = []
+    for pt in clipped:
+        w = float(Hinv[2, 0] * pt[0] + Hinv[2, 1] * pt[1] + Hinv[2, 2])
+        if not np.isfinite(w) or abs(w) < 1e-12:
+            return None
+        ix = float(Hinv[0, 0] * pt[0] + Hinv[0, 1] * pt[1] + Hinv[0, 2]) / w
+        iy = float(Hinv[1, 0] * pt[0] + Hinv[1, 1] * pt[1] + Hinv[1, 2]) / w
+        if not (np.isfinite(ix) and np.isfinite(iy)):
+            return None
+        projected.append(np.array([ix, iy], dtype=np.float64))
+
+    # Acotar a [-coord_limit, +coord_limit] preservando convexidad exacta (evita
+    # desbordamiento int32 en cross-products de OpenCV cuando un borde se proyecta
+    # a cientos de miles de píxeles cerca del plano focal).
+    lim = float(coord_limit)
+    if lim > 0.0:
+        for fn in (
+            lambda p: p[0] + lim,
+            lambda p: lim - p[0],
+            lambda p: p[1] + lim,
+            lambda p: lim - p[1],
+        ):
+            projected = _clip_halfplane(projected, fn)
+            if len(projected) < 3:
+                return None
+
+    # Deduplicar vértices colapsados consecutivos tras el recorte.
+    dedup = []
+    for pt in projected:
+        if not dedup or float(np.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1])) > 1e-3:
+            dedup.append(pt)
+    if len(dedup) >= 2 and float(np.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1])) <= 1e-3:
+        dedup.pop()
+    if len(dedup) < 3:
+        return None
+    return np.asarray(dedup, dtype=np.float64)
+
+
+def evaluate_marked_points_residuals(cal) -> dict | None:
+    """Evalúa los residuales en PÍXELES de imagen de todas las marcas reales
+    (`marked_points[].court_px`) proyectadas de vuelta por H⁻¹.
+
+    Agnóstico al ángulo de cámara (frontal, esquina, lateral, media-izq/der/far/near)
+    porque usa directamente el `court_px` que MIRA emitió para cada marca.
+    Devuelve None si `cal` no trae `marked_points` con `court_px` o si H es singular.
+    """
+    marks = cal.get("marked_points") or []
+    valid = [
+        m for m in marks
+        if isinstance(m, dict)
+        and isinstance(m.get("pixel"), (list, tuple)) and len(m["pixel"]) == 2
+        and isinstance(m.get("court_px"), (list, tuple)) and len(m["court_px"]) == 2
+    ]
+    if not valid:
+        return None
+    H = np.asarray(cal.get("homography_matrix"), dtype=np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return None
+    try:
+        Hinv = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return None
+    per_point = []
+    sq_errs = []
+    for m in valid:
+        clicked = [float(m["pixel"][0]), float(m["pixel"][1])]
+        cpx = [float(m["court_px"][0]), float(m["court_px"][1])]
+        w = float(Hinv[2, 0] * cpx[0] + Hinv[2, 1] * cpx[1] + Hinv[2, 2])
+        if not np.isfinite(w) or abs(w) < 1e-12:
+            resid = float("inf")
+            pred = [float("nan"), float("nan")]
+        else:
+            px = float(Hinv[0, 0] * cpx[0] + Hinv[0, 1] * cpx[1] + Hinv[0, 2]) / w
+            py = float(Hinv[1, 0] * cpx[0] + Hinv[1, 1] * cpx[1] + Hinv[1, 2]) / w
+            resid = float(np.hypot(px - clicked[0], py - clicked[1]))
+            pred = [round(px, 1), round(py, 1)]
+        per_point.append((str(m.get("name") or "?"), resid, clicked, pred))
+        sq_errs.append(resid * resid if np.isfinite(resid) else float("inf"))
+    per_point.sort(key=lambda r: -r[1] if np.isfinite(r[1]) else -float("inf"))
+    max_resid = per_point[0][1]
+    rms = float(np.sqrt(np.mean(sq_errs))) if all(np.isfinite(e) for e in sq_errs) else float("inf")
+    return {
+        "n_marks": len(per_point),
+        "max_residual_px": max_resid,
+        "rms_px": rms,
+        "worst_point": per_point[0][0],
+        "per_point": per_point,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Plantilla de líneas de cancha + alineación (señal geométrica HONESTA).
 # Generalizado desde sam_court_calibration.line_alignment para soportar media
@@ -242,8 +501,14 @@ def validate_geometry(cal, frame=None, max_reproj_px=None, min_interior=0.45,
     if net_y is not None and not (-0.01 <= float(net_y) <= court_l + 0.01):
         return False, f"net_y={net_y} fuera de [0, {court_l}]", metrics
 
-    pc = cal.get("pixel_corners")
     ppm = cal.get("pixels_per_meter")
+    if ppm and float(ppm) > 0:
+        ori_ok, ori_reason, ori_info = check_court_orientation_and_horizon(H, cs, ppm)
+        metrics.update(ori_info)
+        if not ori_ok:
+            return False, ori_reason, metrics
+
+    pc = cal.get("pixel_corners")
     if pc and ppm:
         err = measure_reprojection_error(H, pc, cs, ppm, allowed_ks=allowed_ks)
         metrics["reprojection_error_px"] = (round(err, 2)
@@ -253,6 +518,22 @@ def validate_geometry(cal, frame=None, max_reproj_px=None, min_interior=0.45,
             return (False,
                     f"reproyección {err:.1f}px > {max_reproj_px:.1f}px "
                     "(esquinas/H/tamaño no concuerdan)", metrics)
+
+    mp_eval = evaluate_marked_points_residuals(cal)
+    if mp_eval is not None:
+        max_mr = mp_eval["max_residual_px"]
+        rms_mr = mp_eval["rms_px"]
+        metrics["marked_max_residual_px"] = (round(max_mr, 2) if np.isfinite(max_mr) else None)
+        metrics["marked_rms_px"] = (round(rms_mr, 2) if np.isfinite(rms_mr) else None)
+        metrics["marked_worst_point"] = mp_eval["worst_point"]
+        metrics["marked_residual_warn"] = bool(not np.isfinite(max_mr) or max_mr > 12.0)
+        if max_reproj_px is not None and (not np.isfinite(max_mr) or max_mr > max_reproj_px):
+            return (
+                False,
+                f"residual de marca '{mp_eval['worst_point']}' = {max_mr:.1f}px > "
+                f"{max_reproj_px:.1f}px (revisa tus clics en MIRA / cal_diagnose)",
+                metrics,
+            )
 
     if frame is not None and ppm:
         try:

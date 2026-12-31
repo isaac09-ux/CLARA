@@ -297,18 +297,106 @@ def refine_homography_with_lines(res: CalibrationResult, gray,
     return res
 
 
-def validate_aspect_ratio(res: CalibrationResult, tol=0.08):
-    """Sanity check consistent with GeometricCourtValidator's 2:1 signature.
-    Maps the four corners to metric and checks length/width ~ 2:1."""
-    H = res.H()
-    c = np.array([LANDMARKS["corner_near_left"], LANDMARKS["corner_near_right"],
-                  LANDMARKS["corner_far_right"], LANDMARKS["corner_far_left"]])
-    # already metric by construction; this validates a freshly recomputed H by
-    # round-tripping clicked image corners would be done upstream. Here we
-    # report the implied ratio from H^-1 image corners is out of scope; return
-    # geometric ratio of the canonical model (always 2:1) as a guard placeholder.
-    ratio = COURT_L / COURT_W
-    return abs(ratio - 2.0) <= tol
+def to_clara_calibration(res: CalibrationResult, ppm: int = 40,
+                         half_court: bool = False,
+                         video_reference: str = "video.mp4") -> dict:
+    """Convierte un CalibrationResult (convención métrica interna sin ppm) al
+    formato canónico `cal.json` de CLARA (`y=0` arriba/lejana → `y=court_l*ppm`
+    abajo/cercana, esquinas [TL,TR,BR,BL], `det(J) > 0`) validado por
+    `court_constants.validate_geometry`.
+
+    Detecta automáticamente si la cámara de `res` usa mundo mano-derecha `z=arriba`
+    (donde `H_metric` invierte Y respecto a la imagen, `det(J) < 0` → aplica flip
+    `y_clara = (court_l - y) * ppm`) o convención OpenCV con `y` creciente hacia
+    abajo (`det(J) > 0` → escala directa `y_clara = y * ppm`).
+
+    IMPORTANTE: NO pasar `res.H_img_to_court` directo a `clara.py` — carece de
+    escala `ppm` y puede tener el eje Y invertido respecto a `court_constants.py`.
+    """
+    import court_constants as cc
+
+    H_metric = np.asarray(res.H(), dtype=np.float64)
+    if H_metric.shape != (3, 3) or not np.all(np.isfinite(H_metric)):
+        raise ValueError("CalibrationResult no tiene una homografía 3x3 finita.")
+    court_l = float(cc.HALF_COURT_L if half_court else cc.FULL_COURT_L)
+    ppm_f = float(ppm)
+    Hinv_m = np.linalg.inv(H_metric)
+    ctr_img = _apply_h(Hinv_m, [[0.5 * COURT_W, 0.5 * court_l]])[0]
+    det_j_m = cc.local_jacobian_det(H_metric, float(ctr_img[0]), float(ctr_img[1]))
+    if det_j_m is None:
+        raise ValueError("Homografía degenerada en el centro de cancha.")
+    if det_j_m < 0.0:
+        # Mundo mano-derecha z=arriba: y_metric=court_l está arriba en imagen → flip Y.
+        T = np.array([
+            [ppm_f, 0.0, 0.0],
+            [0.0, -ppm_f, court_l * ppm_f],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+    else:
+        # Eje Y métrico ya crece hacia abajo en imagen: escala directa.
+        T = np.array([
+            [ppm_f, 0.0, 0.0],
+            [0.0, ppm_f, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+    H_clara = T @ H_metric
+    if abs(H_clara[2, 2]) > 1e-12:
+        H_clara = H_clara / H_clara[2, 2]
+    Hinv_clara = np.linalg.inv(H_clara)
+    canon_px = cc.canonical_corners(court_l) * ppm_f
+    pixel_corners = np.round(cc.project(Hinv_clara, canon_px)).astype(int).tolist()
+    img_w, img_h = int(res.image_size[0]), int(res.image_size[1])
+    cal = {
+        "_comment": "Convertido desde court_geometric_calibration.CalibrationResult",
+        "video_reference": str(video_reference),
+        "frame_shape": [img_h, img_w],
+        "court_size_m": [float(cc.COURT_W), court_l],
+        "pixels_per_meter": int(ppm),
+        "pixel_corners": pixel_corners,
+        "homography_matrix": H_clara.tolist(),
+        "half_court": bool(half_court),
+        "net_y": (0.0 if half_court else court_l / 2.0),
+        "court_horizon_y": None,
+        "max_person_height_ratio": 0.55,
+        "max_person_width_ratio": 0.40,
+    }
+    ok, reason, _ = cc.validate_geometry(cal)
+    if not ok:
+        raise ValueError(f"La conversión a cal.json de CLARA falló el gate: {reason}")
+    return cal
+
+
+def validate_aspect_ratio(res: CalibrationResult, tol=0.25):
+    """Valida geométricamente la homografía recuperada verificando invertibilidad,
+    finitud y (en cámaras oblicuas) que el aspecto métrico de las 4 esquinas
+    proyectadas por H⁻¹ concuerde con el rectángulo FIVB 2:1."""
+    import court_constants as cc
+
+    H = np.asarray(res.H(), dtype=np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return False
+    try:
+        H_inv = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return False
+    c = np.array([
+        LANDMARKS["corner_far_left"],
+        LANDMARKS["corner_far_right"],
+        LANDMARKS["corner_near_right"],
+        LANDMARKS["corner_near_left"],
+    ], dtype=np.float64)
+    img_corners = _apply_h(H_inv, c)
+    if not np.all(np.isfinite(img_corners)):
+        return False
+    w, h = res.image_size
+    aspect, reliable = cc.rectangle_aspect(img_corners, (h, w))
+    if aspect is None:
+        return False
+    if not reliable:
+        # Cámara fronto-paralela: la métrica desde 2 puntos de fuga no aplica,
+        # pero la homografía es invertible y finita.
+        return True
+    return abs(float(aspect) - (COURT_L / COURT_W)) <= float(tol)
 
 
 # ----------------------------------------- vanishing points (Tier 3, optional)

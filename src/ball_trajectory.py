@@ -37,12 +37,48 @@ import numpy as np
 import cv2
 
 
-def _project_to_court(H, x, y, ppm):
-    """img(px) -> cancha(m), igual que clara.project pero local (sin import
-    circular). cv2.perspectiveTransform aplica la homografía homogénea."""
-    pt = np.array([[[float(x), float(y)]]], dtype=np.float32)
-    cx, cy = cv2.perspectiveTransform(pt, np.array(H, dtype=np.float64))[0][0]
-    return float(cx) / ppm, float(cy) / ppm
+def _project_to_court(H, x, y, ppm, *, w_sign=None):
+    """img(px) -> cancha(m), con guarda proyectiva (|w|<1e-9, NaN/Inf y signo
+    opuesto al plano de cancha ⇒ detrás del horizonte devuelve (None, None))."""
+    Hm = np.asarray(H, dtype=np.float64)
+    if Hm.shape != (3, 3):
+        raise ValueError(f"Homografía inválida: se esperaba (3, 3), llegó {Hm.shape}")
+    if not np.all(np.isfinite(Hm)):
+        return None, None
+    xf, yf = float(x), float(y)
+    w = float(Hm[2, 0] * xf + Hm[2, 1] * yf + Hm[2, 2])
+    if not np.isfinite(w) or abs(w) < 1e-9:
+        return None, None
+    if w_sign is not None and (w * float(w_sign)) <= 0.0:
+        return None, None
+    cx = float(Hm[0, 0] * xf + Hm[0, 1] * yf + Hm[0, 2]) / w
+    cy = float(Hm[1, 0] * xf + Hm[1, 1] * yf + Hm[1, 2]) / w
+    if not (np.isfinite(cx) and np.isfinite(cy)):
+        return None, None
+    return cx / float(ppm), cy / float(ppm)
+
+
+def _court_w_sign(H, court_size_m, ppm):
+    if H is None or court_size_m is None or not ppm:
+        return None
+    try:
+        Hm = np.asarray(H, dtype=np.float64)
+        if Hm.shape != (3, 3) or not np.all(np.isfinite(Hm)):
+            return None
+        Hinv = np.linalg.inv(Hm)
+        cu = 0.5 * float(court_size_m[0]) * float(ppm)
+        cv_ = 0.5 * float(court_size_m[1]) * float(ppm)
+        w_inv = float(Hinv[2, 0] * cu + Hinv[2, 1] * cv_ + Hinv[2, 2])
+        if not np.isfinite(w_inv) or abs(w_inv) < 1e-12:
+            return None
+        px = float(Hinv[0, 0] * cu + Hinv[0, 1] * cv_ + Hinv[0, 2]) / w_inv
+        py = float(Hinv[1, 0] * cu + Hinv[1, 1] * cv_ + Hinv[1, 2]) / w_inv
+        w = float(Hm[2, 0] * px + Hm[2, 1] * py + Hm[2, 2])
+        if not np.isfinite(w) or abs(w) < 1e-12:
+            return None
+        return 1.0 if w > 0.0 else -1.0
+    except (np.linalg.LinAlgError, ValueError, TypeError, IndexError):
+        return None
 
 
 def _dedup_by_frame(pts):
@@ -146,7 +182,8 @@ def _pt(frame, ix, iy, cxm, cym, interp, flight):
 
 def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
                            max_gap_s=1.0, min_pts_fit=4, residual_frac=0.02,
-                           max_split_depth=6, *, H_for_frame=None):
+                           max_split_depth=6, *, H_for_frame=None,
+                           court_size_m=None):
     """Densifica la trayectoria del balón rellenando los huecos por vuelo.
 
     ball_pts: detecciones REALES ya filtradas; cada una con frame, img_x,
@@ -190,6 +227,9 @@ def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
     interpolated = 0
     reconstructed = 0
 
+    w_sign_cache = {}
+    base_w_sign = _court_w_sign(H, court_size_m, ppm)
+
     for run in _split_temporal(pts, max_gap_frames):
         for seg, fit in _segment_flights(run, min_pts_fit, max_residual_px,
                                          max_depth=max_split_depth):
@@ -210,7 +250,14 @@ def reconstruct_trajectory(ball_pts, fps, H, ppm, frame_w=1280,
                 ix, iy = float(fx(f - f0)), float(fy(f - f0))
                 H_eff = H_for_frame(f) if H_for_frame is not None else H
                 if H_eff is not None and ppm:
-                    cxm, cym = _project_to_court(H_eff, ix, iy, ppm)
+                    if H_eff is H:
+                        ws = base_w_sign
+                    else:
+                        hk = id(H_eff)
+                        if hk not in w_sign_cache:
+                            w_sign_cache[hk] = _court_w_sign(H_eff, court_size_m, ppm)
+                        ws = w_sign_cache[hk]
+                    cxm, cym = _project_to_court(H_eff, ix, iy, ppm, w_sign=ws)
                 else:
                     cxm, cym = None, None
                 dense.append(_pt(f, ix, iy, cxm, cym, True, flight_id))

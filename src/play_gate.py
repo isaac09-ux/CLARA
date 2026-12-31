@@ -79,9 +79,15 @@ def extract_player_series(data):
         for s in samples:
             if not isinstance(s, dict) or "frame" not in s:
                 continue
-            if "court_x" not in s or "court_y" not in s:
+            if s.get("court_x") is None or s.get("court_y") is None:
                 continue
-            out.append((int(s["frame"]), float(s["court_x"]), float(s["court_y"])))
+            try:
+                cx, cy = float(s["court_x"]), float(s["court_y"])
+            except (TypeError, ValueError):
+                continue
+            if not (np.isfinite(cx) and np.isfinite(cy)):
+                continue
+            out.append((int(s["frame"]), cx, cy))
         out.sort(key=lambda t: t[0])
         return out
 

@@ -6,6 +6,7 @@ import {
   solveHomography,
   invert3x3,
   projectPoint,
+  projectPointFront,
   courtLines,
   courtPointUV,
   referencePoints,
@@ -419,6 +420,11 @@ export default function Calibrator({
           const cwp = 9 * ppm;
           const chp = (halfCourt ? 9 : 18) * ppm;
           const tol = 0.03 * Math.max(cwp, chp);
+          const wCtr =
+            Hinv[2][0] * (cwp / 2) + Hinv[2][1] * (chp / 2) + Hinv[2][2];
+          const wSign = Number.isFinite(wCtr) && Math.abs(wCtr) > 1e-12
+            ? Math.sign(wCtr)
+            : null;
           const supported = (x, y) =>
             x >= minX - tol &&
             x <= maxX + tol &&
@@ -427,8 +433,11 @@ export default function Calibrator({
           ctx.shadowColor = "rgba(0,0,0,0.6)";
           ctx.shadowBlur = 3 * S;
           lines.forEach(([a, b]) => {
-            const [ax, ay] = projectPoint(Hinv, a[0], a[1]);
-            const [bx, by] = projectPoint(Hinv, b[0], b[1]);
+            const pa = projectPointFront(Hinv, a[0], a[1], wSign);
+            const pb = projectPointFront(Hinv, b[0], b[1], wSign);
+            if (!pa || !pb) return;
+            const [ax, ay] = pa;
+            const [bx, by] = pb;
             const extrap = !(supported(a[0], a[1]) && supported(b[0], b[1]));
             ctx.beginPath();
             ctx.moveTo(ax, ay);
@@ -556,6 +565,7 @@ export default function Calibrator({
 
   // ── Exportar cal.json ────────────────────────────────────
   const ready = marks.length >= 4;
+  const exportBlocked = !ready || Boolean(sens?.degenerada) || Boolean(sens?.espejo);
   const missing = Math.max(0, 4 - marks.length);
   const selectedRef = catalog.find((c) => c.id === selectedId) || null;
   const selectedMarked = !!(selectedId && markById[selectedId]);
@@ -569,6 +579,20 @@ export default function Calibrator({
 
   const exportJson = () => {
     if (marks.length < 4) return;
+    if (sens?.degenerada) {
+      alert(
+        "No se puede exportar: 3 o más marcas están colineales. " +
+          "Distribuye las marcas a lo ancho y profundo de la cancha."
+      );
+      return;
+    }
+    if (sens?.espejo) {
+      alert(
+        "No se puede exportar una calibración ESPEJEADA (el gate de CLARA la rechazará). " +
+          "Intercambia las marcas izquierda ↔ derecha (1↔2 y 4↔3) y vuelve a intentar."
+      );
+      return;
+    }
     // Aviso de resolución cruzada — no bloquea, el usuario confirma.
     if (resMismatch) {
       const ok = window.confirm(
@@ -614,6 +638,14 @@ export default function Calibrator({
   // y continúa el análisis — sin descargar ni mover archivos a mano.
   const saveToClara = async () => {
     if (marks.length < 4) return;
+    if (sens?.degenerada || sens?.espejo) {
+      alert(
+        sens?.espejo
+          ? "No se puede guardar una calibración ESPEJEADA: intercambia 1↔2 (y 4↔3) primero."
+          : "No se puede guardar: las marcas son colineales/degeneradas."
+      );
+      return;
+    }
     let cal;
     try {
       cal = buildCalibration({
@@ -1155,7 +1187,7 @@ export default function Calibrator({
             {claraSession && (
               <button
                 className="btn primary"
-                disabled={!ready}
+                disabled={exportBlocked}
                 onClick={saveToClara}
               >
                 Guardar en CLARA ▶
@@ -1163,7 +1195,7 @@ export default function Calibrator({
             )}
             <button
               className="btn primary"
-              disabled={!ready}
+              disabled={exportBlocked}
               onClick={exportJson}
             >
               Exportar cal.json

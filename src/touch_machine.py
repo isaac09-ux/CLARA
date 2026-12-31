@@ -370,9 +370,14 @@ def _ball_court_at_frame(frame, ball_by_frame, court_size=(9.0, 18.0)):
     cw, ch = court_size
 
     def plausible(d):
-        if not d or "court_x" not in d:
+        if not d or d.get("court_x") is None or d.get("court_y") is None:
             return False
-        x, y = float(d["court_x"]), float(d["court_y"])
+        try:
+            x, y = float(d["court_x"]), float(d["court_y"])
+        except (TypeError, ValueError):
+            return False
+        if not (np.isfinite(x) and np.isfinite(y)):
+            return False
         m = BALL_COURT_MARGIN_M
         return -m <= x <= cw + m and -m <= y <= ch + m
 
