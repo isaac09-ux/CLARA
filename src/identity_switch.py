@@ -4,7 +4,7 @@ Only a physical boundary can split a track. OCR frames bracket the search and
 never define the cut by themselves. The same functions work on archived data.
 """
 from itertools import groupby
-from math import dist
+from math import dist, isfinite
 from operator import itemgetter
 from statistics import median
 
@@ -325,11 +325,40 @@ def _possible_source(tid, hint, tracks, identities, fps, stride):
     return None
 
 
+def _bracketed_gap(samples, event, fps, stride):
+    """Two nearby, repeated OCR groups enclosing one observed discontinuity.
+
+    _candidate already required two consistent readings per number. Use this
+    only after _review_gap isolated a stable color step. Require continuous
+    observations up to both OCR anchors and separate calibrated positions.
+    A cut only creates two review items. It never confirms either number.
+    """
+    hint = event["review_gap"]
+    before, after = hint["before"], hint["after"]
+    last, first = before[-1], after[0]
+    lo, hi = event["start"], event["end"]
+    if (not 0 <= last-lo <= .25*fps or not 0 <= hi-first <= .25*fps
+            or first-last-stride <= (last-lo)+(hi-first)):
+        return False
+    window = [s for s in samples if lo <= s["frame"] <= hi]
+    if (not window or window[0]["frame"] != lo or window[-1]["frame"] != hi
+            or len({s["_fragment"] for s in window}) != 1
+            or any(b["frame"]-a["frame"] != stride and (a["frame"], b["frame"]) != (last, first)
+                   for a, b in zip(window, window[1:]))):
+        return False
+    xy = {s["frame"]: (s.get("court_x"), s.get("court_y")) for s in window}
+    if any(f not in xy or any(v is None or not isfinite(v) for v in xy[f]) for f in before+after):
+        return False
+    # Separation must persist for all three frames on both sides. A single
+    # displaced foot point or an uncalibrated pixel jump is insufficient.
+    return all(dist(xy[a], xy[b]) > .35 for a in before for b in after)
+
+
 def _corroborate_return(tid, event, tracks, identities, fps, stride):
     """Split at the first observed return only with independent support.
 
-    A stable color gap by itself remains a review hint. The vote at the
-    return, or a second track observed through the gap, must corroborate it.
+    A color gap alone remains a hint. Require a direct reading, a second
+    corroborating track, or a unique break bracketed in time and space.
     """
     hint = event["review_gap"]
     source = _possible_source(tid, hint, tracks, identities, fps, stride)
@@ -353,6 +382,8 @@ def _corroborate_return(tid, event, tracks, identities, fps, stride):
         if not any(last < f < first for f, _ in readings(identities[other]["per_image"])):
             return
         reason = "return_track"
+    elif _bracketed_gap(tracks[tid], event, fps, stride):
+        reason = "return_bracketed"
     else:
         return
     event.update(cut=first, reason=reason, reappearance=event.pop("review_gap"))
