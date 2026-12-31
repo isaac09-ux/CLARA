@@ -124,7 +124,7 @@ class TestClusterTeams(unittest.TestCase):
         te, sbt = _two_color_tracks()
         with deps():
             labels, sep, method = tc.cluster_teams(te, sbt)
-        self.assertEqual(method, "siglip+umap+kmeans")
+        self.assertEqual(method, "umap+kmeans")
         # Separación alta (coseno A·B = 0) -> el gate confía en el color.
         self.assertGreaterEqual(sep, 0.15)
         # Los dos equipos reales caen en etiquetas DISTINTAS; dentro de cada
@@ -138,13 +138,13 @@ class TestClusterTeams(unittest.TestCase):
     def test_single_color_clip_low_separation_gate_falls_to_side(self):
         # "Clip de negro": TODAS las jugadoras del mismo color. KMeans parte como
         # sea, pero los centroides coseno son ~iguales -> separación ~0 -> el gate
-        # (team_sep >= 0.15) cae a `side`. Ni con SigLIP arruina el clip de negro.
+        # (team_sep >= 0.15) cae a `side` independientemente del modelo visual.
         same = _norm([1, 0, 0, 0])
         te = {i: same for i in range(6)}
         sbt = {i: [same for _ in range(6)] for i in range(6)}
         with deps():
             _, sep, method = tc.cluster_teams(te, sbt)
-        self.assertEqual(method, "siglip+umap+kmeans")
+        self.assertEqual(method, "umap+kmeans")
         self.assertLess(sep, 0.15)
 
     def test_fallback_when_umap_absent(self):

@@ -290,7 +290,7 @@ def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES):
             for o, l in zip(owner, lab):
                 votes[o][int(l)] += 1
             labels = {t: (0 if v[0] >= v[1] else 1) for t, v in votes.items()}
-            method = "siglip+umap+kmeans"
+            method = "umap+kmeans"
         except ImportError:
             labels = None                     # umap/sklearn no instalados
         except Exception as e:                # noqa: BLE001 — UMAP/KMeans inestables
