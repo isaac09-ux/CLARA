@@ -58,7 +58,7 @@ También se puede indicar `--carpeta RUTA` con la misma estructura local. Sin ar
 
 ### Cómo comprobar una posible asociación
 
-CLARA estima la velocidad en cada eje con la mediana de las pendientes entre pares de posiciones (Theil–Sen). Usa de cinco a nueve observaciones consecutivas del mismo fragmento a cada lado. La separación observada debe caber en 0.15 m más 6 m/s por el tiempo transcurrido. El error de ajuste y las proyecciones en ambos sentidos tienen un límite de 0.35 m. Cada transición admite hasta 0.25 s, equivalentes a 15 cuadros a 60 FPS.
+CLARA estima la velocidad en cada eje con la mediana de las velocidades entre el cuadro del extremo y cada cuadro vecino. Conserva la posición observada en el extremo. Usa entre cinco y nueve observaciones consecutivas del mismo fragmento a cada lado según la duración del hueco. La separación observada debe caber en 0.15 m más 6 m/s por el tiempo transcurrido. El error de ajuste y las proyecciones en ambos sentidos tienen un límite de 0.35 m. Cada transición admite hasta 0.25 s, equivalentes a 15 cuadros a 60 FPS.
 
 Un tramo provisional puede caber entero dentro de una ausencia de una trayectoria confirmada. Se comprueban dos transiciones por separado. La entrada va desde la última observación anterior al hueco hasta el comienzo del provisional. La salida va desde el fin del provisional hasta la reaparición de la confirmada. Si falta evidencia en algún extremo o hay otra candidata viable, se descarta la asociación. La propuesta guarda ambos pares de cuadros y conserva las muestras y los IDs originales.
 

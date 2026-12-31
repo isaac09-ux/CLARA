@@ -54,6 +54,14 @@ class Motion(unittest.TestCase):
             self.assertEqual(info["muestras"], [9, 9])
             self.assertAlmostEqual(info["error_ajuste_m"], .13)
 
+    def test_short_gap_uses_the_turn_nearest_the_boundary(self):
+        left, right = path(0), path(11)
+        for s in left[:5]:
+            s["court_y"] += 1.
+        info = {}
+        self.assertIsNone(_motion_rejection(left, right, 1, 60, info))
+        self.assertEqual(info["muestras"], [5, 5])
+
     def test_bad_heading_on_either_side_and_one_extreme_outlier(self):
         for side in (0, 1):
             left, right = path(0), path(22)
@@ -82,7 +90,7 @@ class Motion(unittest.TestCase):
         left[-6].update(fragment=55, court_x=999)
         info = {}
         self.assertIsNone(_motion_rejection(left, right, 1, 60, info))
-        self.assertEqual(info["muestras"], [5, 9])
+        self.assertEqual(info["muestras"], [5, 7])
         right[4]["fragment"] = 55
         self.assertEqual(_motion_rejection(left, right, 1, 60), "extremos_discontinuos")
 

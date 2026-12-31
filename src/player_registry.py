@@ -116,7 +116,7 @@ WINDOW = 9
 def _edge(samples, stride, reverse):
     """Keep the contiguous part nearest the gap, within a single measured fragment."""
     edge = []
-    for s in (samples[-WINDOW:][::-1] if reverse else samples[:WINDOW]):
+    for s in (reversed(samples) if reverse else samples):
         if edge and ((s["frame"] - edge[-1]["frame"]) != (-stride if reverse else stride)
                      or s.get("fragment") != edge[-1].get("fragment")):
             break
@@ -132,16 +132,16 @@ def _edge(samples, stride, reverse):
 
 
 def _projection(edge, target):
-    """Theil–Sen velocity in metres per frame and robust position at the boundary."""
+    """Median velocity from the actual boundary to each neighbour, in m/frame."""
     times = [s["frame"] - edge[0]["frame"] for s in edge]
     dt = target["frame"] - edge[0]["frame"]
     axes = []
     for key in ("court_x", "court_y"):
         values = [s[key] for s in edge]
-        velocity = median((values[j] - values[i]) / (times[j] - times[i])
-                          for j in range(1, len(edge)) for i in range(j))
-        origin = median(v - velocity*t for t, v in zip(times, values))
-        axes.append((origin, velocity))
+        # Keep the observed endpoint. Adjusting both position and speed
+        # biases projections through a turn, especially over a short gap.
+        velocity = median((v-values[0])/t for v, t in zip(values[1:], times[1:]))
+        axes.append((values[0], velocity))
     predicted = tuple(x + v*dt for x, v in axes)
     fit = max(dist(_point(s), (x + v*t for x, v in axes)) for s, t in zip(edge, times))
     return dist(predicted, _point(target)), fit
@@ -160,10 +160,12 @@ def _motion_rejection(left, right, stride, fps, report=None):
         return "intervalos_solapados"
     if dt > MAX_GAP_S*fps:
         return "hueco_largo"
-    a, error = _edge(left, stride, True)
+    # Match the fit horizon to the gap without reaching past a local turn.
+    width = max(5, min(WINDOW, 1 + int(dt//stride)))
+    a, error = _edge(left[-width:], stride, True)
     if error:
         return error
-    b, error = _edge(right, stride, False)
+    b, error = _edge(right[:width], stride, False)
     if error:
         return error
     distance = dist(_point(a[0]), _point(b[0]))
