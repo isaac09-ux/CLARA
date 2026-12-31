@@ -4698,6 +4698,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     source_tids_by_tid = {tid: [tid] for tid in filtered}
     identity_merge_aliases = {}
     switch_events = {}
+    _review_sources = {}
+    recovery_stats = None
     switch_seconds = 0.
     identities = {}
     ocr_stitch_candidates = []
@@ -4778,6 +4780,16 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             split_count = sum(e["cut"] is not None for e in switch_events.values())
             print(f"[ID] {split_count} cortes y {len(switch_events)-split_count} intervalos "
                   f"pendientes en {switch_seconds:.3f} s")
+
+        # Resolve missing visual evidence on the actual pieces. Do not send
+        # new crops to OCR or change the per-ID sampling inside the loop.
+        if vit_embedder is not None and vit_model == RADIO_MODEL and filtered:
+            from appearance_recovery import recover
+            track_emb, recovery_stats = recover(
+                video_path, filtered, raw_tracks, identities, track_emb,
+                vit_embedder, fps, stride, switch_events, _review_sources)
+            print(f"[C-RADIO] Recuperación de tramos: {recovery_stats['recovered']}/"
+                  f"{recovery_stats['requested']} · {recovery_stats['wall_s']:.3f} s")
 
         # Post-OCR identity merging (determinista, sin inventar movimiento).
         if identities and filtered:
@@ -5225,6 +5237,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "fragments_before_stitch": fragments_before_stitch,
             "identity_switches": switch_events,
             "identity_switch_s": round(switch_seconds, 4),
+            "appearance_recovery": recovery_stats,
             "ambiguous_samples_excluded": disputed,
             "raw_partitions": partitions,
             "low_conf_dive_boxes": dive_boxes,
@@ -5444,6 +5457,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         registry = rebuild(metrics)
         confirmed = sum(p["status"] == "confirmed" for p in registry["players"])
         print(f"[ID] {confirmed} identidades confirmadas · "
+              f"{len(registry['appearance_suggestions'])} propuestas visuales · "
               f"{len(registry['unresolved_track_ids'])} trayectorias sin ID")
 
     # ─── Topdowns ───
