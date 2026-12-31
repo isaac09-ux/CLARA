@@ -97,13 +97,12 @@ def _motion(left, right, stride, fps):
             and max(residual(a[0], a[-1], b[0]), residual(b[-1], b[0], a[-1])) <= .35)
 
 
-def _anonymous_pairs(rows, samples, evidence, fps, stride):
-    """Only mutually unique matches. Even a rival with no embedding can veto one."""
-    if fps <= 0 or stride <= 0:
+def _visual_pairs(rows, samples, evidence, fps, stride):
+    """Consider both temporal directions. A rival without a vector also vetoes."""
+    if not isfinite(fps) or fps <= 0 or stride <= 0:
         return
-    vectors = {t: _unit(r.get("appearance_embedding")) for t, r in rows.items()
-               if evidence[t][2] == "provisional"}
-    if not any(vectors.values()):
+    provisional = {t for t, (_, _, kind) in evidence.items() if kind == "provisional"}
+    if not any(rows[t].get("appearance_embedding") for t in provisional):
         return
     starts = sorted((ss[0]["frame"], t) for t, ss in samples.items() if ss)
     frames = [f for f, _ in starts]
@@ -113,24 +112,28 @@ def _anonymous_pairs(rows, samples, evidence, fps, stride):
             continue
         end = ss[-1]["frame"]
         for _, u in starts[bisect_right(frames, end):bisect_right(frames, end+.25*fps)]:
-            if t not in vectors and u not in vectors:
+            if t not in provisional and u not in provisional:
                 continue
             if _motion(ss, samples[u], stride, fps):
                 outgoing[t].append(u)
                 incoming[u].append(t)
     for t, options in sorted(outgoing.items()):
-        if len(options) != 1 or not vectors.get(t):
+        if len(options) != 1:
             continue
         u = options[0]
-        if (incoming[u] != [t] or len(vectors.get(u, ())) != len(vectors[t])
-                or evidence[t][0] != evidence[u][0]):
+        if incoming[u] != [t] or evidence[t][0] != evidence[u][0]:
+            continue
+        if any(rows[t].get(k) != rows[u].get(k) for k in ("side", "team")):
             continue
         # No transitive appearance chains, even if each local pair looks plausible.
         if incoming[t] or outgoing[u]:
             continue
-        cosine = fsum(a*b for a, b in zip(vectors[t], vectors[u]))
+        left, right = (_unit(rows[i].get("appearance_embedding")) for i in (t, u))
+        if not left or len(left) != len(right):
+            continue
+        cosine = fsum(a*b for a, b in zip(left, right))
         if cosine >= .95:
-            yield t, u
+            yield t, u, cosine
 
 
 def _coexist(members, samples):
@@ -181,8 +184,33 @@ def rebuild(data):
                 assign([t], "conflict")
         else:
             assign(members, "confirmed", number)
-    for t, u in _anonymous_pairs(rows, samples, evidence, data.get("fps", 0), data.get("stride", 1)):
-        assign([t, u], "appearance")
+    # Only two anonymous tracks may share an anonymous ID. An OCR or human
+    # confirmation never propagates across a purely visual link, even indirectly.
+    suggestions = []
+    targets = {p["player_id"]: p for p in players if p["status"] == "confirmed"}
+    for t, u, similarity in _visual_pairs(rows, samples, evidence, data.get("fps", 0), data.get("stride", 1)):
+        if evidence[t][2] == evidence[u][2] == "provisional":
+            # Do not undo a physical split of the same original track.
+            if ({span[0] for span in rows[t].get("raw_spans") or []}
+                    & {span[0] for span in rows[u].get("raw_spans") or []}):
+                continue
+            assign([t, u], "appearance")
+            continue
+        unknown, known = (t, u) if evidence[t][2] == "provisional" else (u, t)
+        pid, status = assigned.get(known, (None, None))
+        if status != "confirmed" or not rows[unknown].get("side"):
+            continue
+        # Check the entire confirmed identity, not just the adjacent track.
+        members = targets[pid]["track_ids"]
+        if (_coexist([unknown, *members], samples)
+                or any(rows[m].get(k) != rows[unknown].get(k)
+                       for m in members for k in ("side", "team"))):
+            continue
+        suggestions.append(dict(provisional_track_id=unknown, confirmed_track_id=known,
+                                candidate_player_id=pid, cosine=round(similarity, 6),
+                                end_frame=samples[t][-1]["frame"], start_frame=samples[u][0]["frame"]))
+    # Competing proposals to different segments of one player cancel each other.
+    counts = Counter(s["candidate_player_id"] for s in suggestions)
     for t in sorted(rows):
         if t not in assigned:
             assign([t], evidence[t][2])
@@ -191,6 +219,8 @@ def rebuild(data):
         groups[t].update(player_id=pid)
     data["player_registry"] = dict(version=1, scope="current_video",
                                    players=sorted(players, key=lambda p: p["player_id"]),
+                                   appearance_suggestions=[s for s in suggestions
+                                                           if counts[s["candidate_player_id"]] == 1],
                                    unresolved_track_ids=sorted(unresolved))
     if "touches" in data or "touch_rallies" in data:
         # ID membership may have changed during an offline review.
