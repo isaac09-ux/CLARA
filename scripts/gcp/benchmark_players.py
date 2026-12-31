@@ -142,6 +142,7 @@ def run(bench, argv, args, torch):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report = dict(mode="etapa3_ids", git_sha=os.environ.get("CLARA_GIT_SHA"), passed=False,
+                  vcpus_visibles=os.cpu_count(),
                   passed_technical=False, estado_calidad="sin_medicion",
                   criterio="24 FPS, OCR e integridad, cobertura completa y revisión visual de la muestra",
                   intervalo_s=[60, 90])

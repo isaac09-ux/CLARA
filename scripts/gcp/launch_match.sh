@@ -177,6 +177,10 @@ COMMON_GCLOUD_TAIL=(
   --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}|OUTPUT_SUFFIX=${OUTPUT_SUFFIX:-}|SPOT_CHECKPOINT=${SPOT_CHECKPOINT:-0}"
 )
 
+if [[ "${BENCHMARK_L4:-0}" == 1 && "$MACHINE_TYPE" == g2-standard-32 && -n "${CLARA_VISIBLE_CORES:-}" ]]; then
+  COMMON_GCLOUD_TAIL+=(--visible-core-count="$CLARA_VISIBLE_CORES")
+fi
+
 for ((_ssd_i = 0; _ssd_i < LOCAL_SSD_COUNT; _ssd_i++)); do
   COMMON_GCLOUD_TAIL+=(--local-ssd=interface=NVME)
 done

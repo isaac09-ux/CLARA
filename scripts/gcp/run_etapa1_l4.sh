@@ -5,9 +5,15 @@
 # y VBallNet se solapan. Para decidir, usar loop_wall_s y los FPS de bucle.
 set -euo pipefail
 stage=etapa1
+vcpus=8
 if [[ "${1:-}" == "--etapa3" ]]; then
   stage=etapa3
   shift
+  if [[ $# == 3 && "$2" == --vcpus ]]; then
+    vcpus="$3"
+    [[ "$vcpus" =~ ^(8|16|24|32)$ ]] || { echo "Usa --vcpus 8, 16, 24 o 32" >&2; exit 2; }
+    set -- "$1"
+  fi
 fi
 if [[ $# != 1 || ! "$1" =~ ^--(comprobar|ejecutar)$ ]]; then
   echo "Uso: bash scripts/gcp/run_etapa1_l4.sh --comprobar | --ejecutar" >&2
@@ -21,7 +27,13 @@ if [[ "$stage" == etapa3 ]]; then
   export ZONE="${ZONE:-us-west1-b}"
 fi
 export REGION="${REGION:-us-central1}" REPO="${REPO:-clara-repo}" ZONE="${ZONE:-us-west1-a}"
-export MACHINE_TYPE=g2-standard-8 MAX_RUN_DURATION=45m BENCHMARK_L4=1 SPOT_CHECKPOINT=0 OUTPUT_SUFFIX=""
+export MACHINE_TYPE="g2-standard-$vcpus" MAX_RUN_DURATION=45m BENCHMARK_L4=1 SPOT_CHECKPOINT=0 OUTPUT_SUFFIX=""
+export CLARA_VISIBLE_CORES=""
+if [[ "$vcpus" == 24 ]]; then
+  # g2-standard-24 incluye dos L4. En la de una L4, 12 núcleos con SMT dan 24 vCPU.
+  MACHINE_TYPE=g2-standard-32
+  CLARA_VISIBLE_CORES=12
+fi
 match=smoke_20261010
 model=balon/VballNetV4c_seq9_grayscale_20260908_213829.onnx
 cal=${match}_cal.json
@@ -46,8 +58,24 @@ if [[ "$stage" == etapa3 ]]; then
     test -s "$file" || { echo "Falta $file en el commit $sha" >&2; exit 2; }
   done
   echo "Etapa 3 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · segundos 60 a 90 · 1800 cuadros"
+  echo "$MACHINE_TYPE · $vcpus vCPU visibles · límite de la VM $MAX_RUN_DURATION"
+  if [[ "$vcpus" == 24 ]]; then
+    echo "Se factura la g2-standard-32 completa aunque se expongan solo 24 vCPU."
+  fi
 else
   echo "Etapa 1 · $PROJECT_ID · $sha · 1 L4 Spot ($zones) · 4 pasadas de 1800 cuadros"
+fi
+args=(
+  "--bench-$stage" --mode scouting --no-annotate --imgsz 1280 --min-track-samples 60
+  --pose yolo --person-model yolo26x-pose.pt --player-tracker bytetrack
+  --yolo-half --yolo-trt --yolo-trt-rect --yolo-trt-batch 4
+  --ball-detector vballnet --vballnet-model "/mnt/scratch/modelos/$model"
+  --vballnet-trt --vballnet-batch 4 --vballnet-pred-step 1
+  --calibration "/mnt/scratch/modelos/$cal"
+)
+if [[ "$stage" == etapa3 ]]; then
+  args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
+  echo "Opciones del benchmark: ${args[*]}"
 fi
 if [[ "$1" == --comprobar ]]; then
   echo "Entradas disponibles. Sin build ni reserva de GPU."
@@ -64,16 +92,7 @@ if [[ "${FORCE_BUILD:-0}" == 1 || ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ 
 else
   echo "Reutilizando imagen ya compilada $image_uri ($existing_digest)."
 fi
-args=(
-  "--bench-$stage" --mode scouting --no-annotate --imgsz 1280 --min-track-samples 60
-  --pose yolo --person-model yolo26x-pose.pt --player-tracker bytetrack
-  --yolo-half --yolo-trt --yolo-trt-rect --yolo-trt-batch 4
-  --ball-detector vballnet --vballnet-model "/mnt/scratch/modelos/$model"
-  --vballnet-trt --vballnet-batch 4 --vballnet-pred-step 1
-  --calibration "/mnt/scratch/modelos/$cal"
-)
 if [[ "$stage" == etapa3 ]]; then
-  args+=(--vit --vit-model nvidia/C-RADIOv4-SO400M --identify --id-model gemini-helium --id-max-workers 4 --gcp-project "$PROJECT_ID" --gcp-location global)
   export CLARA_BENCHMARK_NAME="clara-ids-$(date -u +%Y%m%d-%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
   echo "Resultado en gs://$BUCKET/benchmarks/$CLARA_BENCHMARK_NAME/benchmark.json"
 fi
