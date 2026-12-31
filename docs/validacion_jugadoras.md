@@ -2,6 +2,28 @@
 
 El ensayo mide 1,800 cuadros a 60 FPS. El cuadro 0 del clip es el 3,600 del video preprocesado. El último es el 5,399. Usa esta prueba para un intervalo sin cambio de cancha. La referencia usa el lado y el dorsal dentro del intervalo.
 
+## Lanzar la prueba con una L4
+
+Desde la raíz del repositorio en Cloud Shell, elige la cantidad de vCPU. El valor por omisión es 8. La comprobación consulta los archivos de entrada y muestra la máquina y las opciones de CLARA sin construir la imagen ni reservar la GPU.
+
+```bash
+bash scripts/gcp/run_etapa3_l4.sh --comprobar --vcpus 24
+```
+
+La [tabla G2](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines#g2_machine_types) asigna dos L4 a `g2-standard-24`. Para conservar una L4 con 24 vCPU, CLARA solicita una `g2-standard-32` con 12 núcleos visibles y dos hilos por núcleo. [Google factura y aplica cuota por la máquina completa](https://docs.cloud.google.com/compute/docs/instances/customize-visible-cores#pricing). Tanto `--vcpus 24` como `--vcpus 32` consumen la misma cuota y tienen la misma tarifa de VM. Con 8 o 16 se usa la G2 del tamaño correspondiente.
+
+Este comando inicia una ejecución de pago con una VM Spot de hasta 45 minutos y OCR de Vertex AI. Repite el valor elegido en la comprobación.
+
+```bash
+ZONE=us-west1-b bash scripts/gcp/run_etapa3_l4.sh --ejecutar --vcpus 24
+```
+
+Al terminar, consulta el valor `vcpus_visibles` que observó el proceso, `gpu_count` y los FPS del bucle y del proceso completo.
+
+```bash
+bash scripts/gcp/run_etapa3_l4.sh --resultado
+```
+
 ## Modelo de apariencia
 
 Con `--vit`, CLARA y LUCIA usan [NVIDIA C-RADIOv4-SO400M](https://huggingface.co/nvidia/C-RADIOv4-SO400M/tree/c0457f5dc26ca145f954cd4fc5bb6114e5705ad8). El modelo se carga dentro del proceso. En la primera ejecución se descarga la arquitectura publicada por NVIDIA y el archivo de pesos Safetensors de aproximadamente 1.72 GB. Hugging Face recibe la solicitud de descarga. La extracción utiliza los píxeles localmente. La lectura de dorsales sigue usando los recortes enviados a Vertex AI.
