@@ -273,11 +273,25 @@ class ReturnGap(unittest.TestCase):
         raw = json.dumps(data).encode()
         report["scouting_sha256"] = hashlib.sha256(raw).hexdigest()
         self.assertTrue(check_t23.check(report, raw)["referencia_coincide"])
+        for row, number in zip(data["tracks"], (11, 23)):
+            row.update(player_status="confirmed", player_id="P" + str(row["id"]))
+            row["identity"].update(number=number, confidence=.96, re_resolved_after_switch=True,
+                                   identity_scope="side:B", scope_stable=True, continuity_pending=False)
+        raw = json.dumps(data).encode()
+        report["scouting_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.assertTrue(check_t23.check(report, raw)["referencia_coincide"])
+        data["tracks"][0]["identity"].pop("re_resolved_after_switch")
+        raw = json.dumps(data).encode()
+        report["scouting_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.assertFalse(check_t23.check(report, raw)["referencia_coincide"])
         data["track_samples"][0]["samples"][-1]["court_y"] += 1
         raw = json.dumps(data).encode()
         report["scouting_sha256"] = hashlib.sha256(raw).hexdigest()
         with self.assertRaises(ValueError):
             check_t23.check(report, raw)
+        result = check_t23.check(report, raw, links_only=True)
+        self.assertEqual(result["total_pares"], 0)
+        self.assertNotIn("referencia_coincide", result)
 
 
 def scenario(*specs):
@@ -343,15 +357,25 @@ class Suggestions(unittest.TestCase):
                 self.assertFalse(rebuild(d)["appearance_suggestions"])
 
     def test_trace_reports_every_pair_without_changing_assignments(self):
-        for reason in ("movimiento_o_muestras", "lado_o_equipo", "similitud",
+        for reason in ("desplazamiento", "lado_o_equipo", "similitud",
+                       "proyeccion", "muestras_insuficientes", "extremos_discontinuos", "sin_coordenadas",
                        "rival", "cadena", "propuesta", "hueco_largo", "intervalos_solapados"):
             with self.subTest(reason=reason):
                 specs = [(1, 0, 11), (2, {"intervalos_solapados": 4, "hueco_largo": 80}.get(reason, 13), None)]
                 if reason in ("rival", "cadena"):
                     specs.append((3, 13 if reason == "rival" else 26, None))
                 d = scenario(*specs)
-                if reason == "movimiento_o_muestras":
+                if reason == "desplazamiento":
                     d["track_samples"][0]["samples"][-1]["court_y"] = 9.
+                tail = d["track_samples"][0]["samples"]
+                if reason == "proyeccion":
+                    tail[-5]["court_y"] = 8.
+                if reason == "muestras_insuficientes":
+                    del d["track_samples"][1]["samples"][4:]
+                if reason == "extremos_discontinuos":
+                    tail[-2]["fragment"] = 85
+                if reason == "sin_coordenadas":
+                    tail[-2]["court_x"] = None
                 if reason == "lado_o_equipo":
                     d["tracks"][0]["team"] = "A"
                 if reason == "similitud":

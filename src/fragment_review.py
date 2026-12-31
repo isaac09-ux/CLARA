@@ -109,12 +109,25 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
         ss = sorted(tracks[tid], key=lambda s: s["frame"])
         event = (switches or {}).get(tid)
         if event:
-            cut = event["cut"]
-            if cut is None:
+            raw_cuts = event.get("cuts")
+            if isinstance(raw_cuts, list) and raw_cuts:
+                cuts = sorted({int(c) for c in raw_cuts if c is not None})
+            elif event.get("cut") is not None:
+                cuts = [int(event["cut"])]
+            else:
+                cuts = []
+            if not cuts:
                 pieces = [(ss, "mixed")]
             else:
-                pieces = [([s for s in ss if s["frame"] < cut], "switch"),
-                          ([s for s in ss if s["frame"] >= cut], "switch")]
+                bounds = [None, *cuts, None]
+                pieces = []
+                for lo_c, hi_c in zip(bounds, bounds[1:]):
+                    part = [
+                        s for s in ss
+                        if (lo_c is None or s["frame"] >= lo_c)
+                        and (hi_c is None or s["frame"] < hi_c)
+                    ]
+                    pieces.append((part, "switch"))
                 if not all(part for part, _ in pieces):
                     raise ValueError("Corte fuera de las muestras observadas")
         elif switches_only:
@@ -136,7 +149,13 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
                 side = "A" if median(s["court_y"] for s in part) <= net else "B"
                 if info.get("side") != side:
                     reason = "side_change"
-                info.update(side=side, identity_scope="side:" + side)
+                prev_scope = str(info.get("identity_scope") or "")
+                epoch_suffix = ""
+                if ":epoch:" in prev_scope:
+                    epoch_suffix = ":epoch:" + prev_scope.split(":epoch:", 1)[1]
+                elif info.get("orientation_epoch") is not None:
+                    epoch_suffix = f":epoch:{info['orientation_epoch']}"
+                info.update(side=side, identity_scope=f"side:{side}{epoch_suffix}")
             entries = []
             for i, entry in enumerate(ident.get("per_image") or []):
                 if entry.get("frame") in frames:

@@ -2950,7 +2950,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         vballnet_trt=False, vballnet_batch=1,
         ball_imgsz=None,
         ball_classes=None,
-        player_tracker="bytetrack", reid_model=None, human_review=False):
+        player_tracker="bytetrack", reid_model=None, human_review=False,
+        set_boundaries=None):
 
     if human_review and not identify:
         raise ValueError("--human-review requiere --identify")
@@ -3402,6 +3403,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 gcp_location=gcp_location,
                 max_workers=id_max_workers,
                 fps=float(fps),
+                pass1_wide_count=2,
+                initial_burst=4,
+                enable_fallback_harvest=True,
                 async_harvest=True,
             )
             print(f"[•] Identificación de jersey: Vertex AI {identifier.model} "
@@ -3417,7 +3421,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # OCR de tracks partidos por ByteTrack tras stitch_tracks (ver resolve()).
     stitch_aliases = {}
 
-    from tracking_continuity import CrossingGuard, dive_continuation, raw_spans
+    from tracking_continuity import (
+        CrossingGuard,
+        detect_side_change_epochs,
+        dive_continuation,
+        filter_sideline_staff_outliers,
+        raw_spans,
+    )
     crossings = CrossingGuard(fps, stride) if identifier is not None else None
     dive_boxes = 0
     raw_tracks = defaultdict(list)
@@ -4310,7 +4320,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if samples_processed % 200 == 0:
                 pct = actual_frame / total_frames * 100
                 print(f"  ⏳ {samples_processed} muestras ({pct:.0f}%)")
-        # Surface a failed async harvest before exporting any partial OCR evidence.
+        # Surface async errors before exporting incomplete OCR evidence.
         if identifier is not None:
             identifier.flush_harvest()
         # Drenar cualquier resultado emitido por flush() en el mismo worker de balón
@@ -4618,8 +4628,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             raise
         finally:
             appearance_buf.close()
-        if (identifier is None or vit_model != RADIO_MODEL) and hasattr(vit_embedder, "close"):
-            vit_embedder.close()
 
     # Embeddings de apariencia por track (mediana) para el gate de cosido.
     track_emb_pre = {}
@@ -4710,16 +4718,54 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             len(in_court) < min_samples // 2):
             continue
         filtered[tid] = in_court
-        for s in in_court:
-            z = zone_for_court_pos(s["court_x"], s["court_y"],
-                                    court_w, court_h, half_court, margin=0.5,
-                                    net_y=net_y)
-            if z:
-                zone_visits[z] += 1
-                if s["frame"] < half_frame:
-                    zone_first[z] += 1
-                else:
-                    zone_second[z] += 1
+
+    # Excluir staff / no-jugadoras paradas fuera de las líneas laterales solo
+    # cuando coinciden AMBAS señales: posición fuera de banda y fuerte outlier
+    # de apariencia C-RADIO (< 0.82 frente a las jugadoras en cancha).
+    sideline_staff_excluded = {}
+    if calibrated and track_emb and filtered:
+        sideline_staff_excluded = filter_sideline_staff_outliers(
+            filtered, track_emb, court_w, court_h
+        )
+        if sideline_staff_excluded:
+            for staff_tid in sorted(sideline_staff_excluded):
+                dropped = filtered.pop(staff_tid, [])
+                rejected_counts["sideline_staff"] += len(dropped)
+            print(f"[•] Filtro staff fuera de línea: excluidos {sorted(sideline_staff_excluded)}")
+
+    if calibrated:
+        for tid, in_court in filtered.items():
+            for s in in_court:
+                z = zone_for_court_pos(s["court_x"], s["court_y"],
+                                        court_w, court_h, half_court, margin=0.5,
+                                        net_y=net_y)
+                if z:
+                    zone_visits[z] += 1
+                    if s["frame"] < half_frame:
+                        zone_first[z] += 1
+                    else:
+                        zone_second[z] += 1
+
+    # Detección de cambios de cancha / épocas de orientación (sets).
+    _parsed_set_boundaries = []
+    if set_boundaries is not None:
+        if isinstance(set_boundaries, str):
+            _parsed_set_boundaries = [
+                int(tok.strip()) for tok in set_boundaries.split(",") if tok.strip()
+            ]
+        else:
+            _parsed_set_boundaries = [int(v) for v in set_boundaries]
+    epoch_boundaries, track_epochs = detect_side_change_epochs(
+        filtered,
+        teams,
+        team_sep,
+        _stitch_net_y,
+        fps,
+        half_court=half_court,
+        set_boundaries=_parsed_set_boundaries,
+    )
+    if epoch_boundaries:
+        print(f"[•] Cambios de cancha/set detectados en cuadros: {epoch_boundaries}")
 
     # ─── Identidades por jersey (post-stitch + filtrado, Vertex AI Helium) ───
     # Fusiona los candidatos cosechados de todos los fragmentos cosidos vía
@@ -4749,6 +4795,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _tracks_meta = {}
     if identifier is not None:
         for tid, samples in filtered.items():
+            ep_info = track_epochs.get(tid) or {}
+            _ep = ep_info.get("orientation_epoch")
+            _side_changed = bool(ep_info.get("side_change_detected", False))
             if calibrated:
                 _ys = np.array([s["court_y"] for s in samples])
                 _side = (
@@ -4756,13 +4805,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     if (half_court or _stitch_net_y is None or float(np.median(_ys)) <= _stitch_net_y)
                     else "B"
                 )
-                _scope = f"side:{_side}"
-                _scope_stable = True
+                if _side_changed:
+                    _scope = None
+                    _scope_stable = False
+                else:
+                    _scope = f"side:{_side}:epoch:{_ep}" if _ep is not None else f"side:{_side}"
+                    _scope_stable = True
                 _team_lbl = teams.get(tid) if team_sep >= 0.15 else None
             else:
                 _side = None
                 _team_lbl = teams.get(tid) if team_sep >= 0.15 else None
-                if _team_lbl is not None and str(_team_lbl).strip():
+                if _team_lbl is not None and str(_team_lbl).strip() and not _side_changed:
                     _scope = f"team:{str(_team_lbl).strip()}"
                     _scope_stable = True
                 else:
@@ -4772,6 +4825,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 "side": _side,
                 "team": _team_lbl,
                 "team_sep": float(team_sep),
+                "orientation_epoch": _ep,
+                "side_change_detected": _side_changed,
                 "identity_scope": _scope,
                 "scope_stable": _scope_stable,
                 "frames": {int(s["frame"]) for s in samples},
@@ -4786,6 +4841,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             crops_out_dir=(out / "ocr_crops" if save_ocr_crops else None),
             out_root=out,
             fps=float(fps),
+            close_harvest=False,
         )
 
     # ─── Filtrado de balón: en PÍXELES contra el polígono de cancha ───
@@ -4997,67 +5053,105 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if identifier is not None:
         _t_ocr_wait0 = time.perf_counter()
         try:
-            assert _ocr_future is not None
-            identities, ocr_stitch_candidates = _ocr_future.result()
-            _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
-            _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
-            print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
-                  f"{_n_named}/{len(identities)} tracks identificados, {_n_mixed} mezclados, "
-                  f"{len(ocr_stitch_candidates)} stitch candidates pre-merge")
-        except CheckpointError:
-            raise
-        except Exception as e:
-            print(f"⚠ OCR Vertex AI falló ({e}). Continúo sin identidades.")
-            identities = {}
-            ocr_stitch_candidates = []
-        finally:
-            if _ocr_pool is not None:
-                _ocr_pool.shutdown(wait=True)
-            identifier.close()
-        _post_breakdown["ocr_wait_s"] = time.perf_counter() - _t_ocr_wait0
+            try:
+                assert _ocr_future is not None
+                identities, ocr_stitch_candidates = _ocr_future.result()
+                _n_named = sum(1 for v in identities.values() if v.get("number") is not None)
+                _n_mixed = sum(1 for v in identities.values() if v.get("mixed_identities"))
+                print(f"[•] OCR Vertex AI ({identifier.model}, workers={identifier.max_workers}): "
+                      f"{_n_named}/{len(identities)} tracks identificados, {_n_mixed} mezclados, "
+                      f"{len(ocr_stitch_candidates)} stitch candidates pre-merge")
+            except CheckpointError:
+                raise
+            except Exception as e:
+                print(f"⚠ OCR Vertex AI falló ({e}). Continúo sin identidades.")
+                identities = {}
+                ocr_stitch_candidates = []
+            finally:
+                if _ocr_pool is not None:
+                    _ocr_pool.shutdown(wait=True)
+            _post_breakdown["ocr_wait_s"] = time.perf_counter() - _t_ocr_wait0
 
-        # Resolve conflicting jersey histories outside the inference loop.
-        # Keep all measured observations. Never infer the incoming number.
-        import identity_switch
-        _switch_start = time.perf_counter()
-        switch_events = identity_switch.detect(filtered, identities, fps, stride, video_path)
-        if human_review or switch_events:
-            import fragment_review
-            from jersey_id import confirmed_dorsal
-            _original_ocr = identities
-            filtered, identities, _tracks_meta, _review_sources = fragment_review.partition(
-                filtered, identities, _tracks_meta, origins, fps, stride,
-                court_w if calibrated else None, _stitch_net_y, confirmed_dorsal,
-                switches=switch_events, switches_only=not human_review)
-            for parent, event in switch_events.items():
-                event["segments"] = [i for i, original in _review_sources.items() if parent == original]
-            physical_filtered = dict(filtered)
-            teams = {i: teams[t] for i, t in _review_sources.items()
-                     if t in teams and t not in switch_events}
-            track_emb = {i: track_emb[t] for i, t in _review_sources.items()
-                         if t in track_emb and t not in switch_events}
-        switch_seconds = time.perf_counter() - _switch_start
-        _post_breakdown["identity_switch_s"] = switch_seconds
-        if switch_events:
-            split_count = sum(e["cut"] is not None for e in switch_events.values())
-            print(f"[ID] {split_count} cortes y {len(switch_events)-split_count} intervalos "
-                  f"pendientes en {switch_seconds:.3f} s")
+            # Resolve conflicting jersey histories outside the inference loop.
+            # Keep all measured observations. Never infer the incoming number.
+            import identity_switch
+            _switch_start = time.perf_counter()
+            switch_events = identity_switch.detect(filtered, identities, fps, stride, video_path)
+            if human_review or switch_events:
+                import fragment_review
+                from jersey_id import confirmed_dorsal
+                _original_ocr = identities
+                filtered, identities, _tracks_meta, _review_sources = fragment_review.partition(
+                    filtered, identities, _tracks_meta, origins, fps, stride,
+                    court_w if calibrated else None, _stitch_net_y, confirmed_dorsal,
+                    switches=switch_events, switches_only=not human_review)
+                for parent, event in switch_events.items():
+                    event["segments"] = [i for i, original in _review_sources.items() if parent == original]
+                physical_filtered = dict(filtered)
+                teams = {i: teams[t] for i, t in _review_sources.items()
+                         if t in teams and t not in switch_events}
+                track_emb = {i: track_emb[t] for i, t in _review_sources.items()
+                             if t in track_emb and t not in switch_events}
+                track_epochs = {
+                    i: track_epochs.get(t, {"orientation_epoch": None, "side_change_detected": False})
+                    for i, t in _review_sources.items()
+                }
+            switch_seconds = time.perf_counter() - _switch_start
+            _post_breakdown["identity_switch_s"] = switch_seconds
+            if switch_events:
+                split_count = sum(
+                    bool(e.get("cuts")) or e.get("cut") is not None
+                    for e in switch_events.values()
+                )
+                print(f"[ID] {split_count} cortes y {len(switch_events)-split_count} intervalos "
+                      f"pendientes en {switch_seconds:.3f} s")
+
+            # Re-evaluación OCR independiente sobre piezas limpias tras cortes físicos
+            # (sin heredar la confianza del padre mezclado) y re-chequeo de conflictos.
+            if switch_events and not human_review and identities:
+                split_piece_ids = [
+                    piece_id
+                    for piece_id, orig_parent in _review_sources.items()
+                    if orig_parent in switch_events
+                    and (bool(switch_events[orig_parent].get("cuts"))
+                         or switch_events[orig_parent].get("cut") is not None)
+                ]
+                if split_piece_ids:
+                    _t_reresolve0 = time.perf_counter()
+                    identities, ocr_stitch_candidates = identifier.re_resolve_tracks(
+                        split_piece_ids,
+                        identities=identities,
+                        parent_by_piece=_review_sources,
+                        aliases=stitch_aliases,
+                        tracks_meta=_tracks_meta,
+                        crops_out_dir=(out / "ocr_crops" if save_ocr_crops else None),
+                        out_root=out,
+                        fps=float(fps),
+                    )
+                    _n_reok = sum(
+                        1 for pid in split_piece_ids
+                        if (identities.get(pid) or {}).get("re_resolved_after_switch")
+                    )
+                    _post_breakdown["switch_reresolve_s"] = time.perf_counter() - _t_reresolve0
+                    print(f"[ID] Re-evaluación post-corte: {_n_reok}/{len(split_piece_ids)} "
+                          f"piezas confirmadas independientemente")
+        finally:
+            identifier.close()
 
         # Resolve missing visual evidence on the actual pieces. Do not send
         # new crops to OCR or change the per-ID sampling inside the loop.
-        if vit_embedder is not None and vit_model == RADIO_MODEL:
-            try:
-                if filtered:
-                    from appearance_recovery import recover
-                    track_emb, recovery_stats = recover(
-                        video_path, filtered, raw_tracks, identities, track_emb,
-                        vit_embedder, fps, stride, switch_events, _review_sources)
-                    _post_breakdown["appearance_recovery_s"] = recovery_stats["wall_s"]
-                    print(f"[C-RADIO] Recuperación de tramos: {recovery_stats['recovered']}/"
-                          f"{recovery_stats['requested']} · {recovery_stats['wall_s']:.3f} s")
-            finally:
-                if hasattr(vit_embedder, "close"):
-                    vit_embedder.close()
+        try:
+            if vit_embedder is not None and vit_model == RADIO_MODEL and filtered:
+                from appearance_recovery import recover
+                track_emb, recovery_stats = recover(
+                    video_path, filtered, raw_tracks, identities, track_emb,
+                    vit_embedder, fps, stride, switch_events, _review_sources)
+                _post_breakdown["appearance_recovery_s"] = recovery_stats["wall_s"]
+                print(f"[C-RADIO] Recuperación de tramos: {recovery_stats['recovered']}/"
+                      f"{recovery_stats['requested']} · {recovery_stats['wall_s']:.3f} s")
+        finally:
+            if vit_embedder is not None and hasattr(vit_embedder, "close"):
+                vit_embedder.close()
 
         # Post-OCR identity merging (determinista, sin inventar movimiento).
         _t_id_merge0 = time.perf_counter()
@@ -5129,6 +5223,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                       f"tracks ({len(identity_merge_aliases)} fragmentos unidos, "
                       f"{len(ocr_stitch_candidates)} sugerencias restantes)")
         _post_breakdown["id_merge_s"] = time.perf_counter() - _t_id_merge0
+    elif vit_embedder is not None and hasattr(vit_embedder, "close"):
+        vit_embedder.close()
 
     # ─── Score de calidad ───
     _t_metrics_prep0 = time.perf_counter()
@@ -5315,6 +5411,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "identity_switches": switch_events,
             "identity_switch_s": round(switch_seconds, 4),
             "appearance_recovery": recovery_stats,
+            "orientation_epoch_boundaries": epoch_boundaries,
+            "sideline_staff_excluded": {str(k): v for k, v in sideline_staff_excluded.items()},
             "ambiguous_samples_excluded": disputed,
             "raw_partitions": partitions,
             "low_conf_dive_boxes": dive_boxes,
@@ -5458,6 +5556,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         emb = track_emb.get(tid)
         # Fiabilidad del track: usa duración observada (no overall_span_s con huecos).
         reliability = _track_reliability(len(samples), observed_dur_s, fps, stride)
+        _ep_row = track_epochs.get(tid) or {}
         metrics["tracks"].append({
             "id": tid, "samples": len(samples),
             "seconds_tracked": round(observed_dur_s, 1),
@@ -5469,6 +5568,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "distance_m": dist_m,
             "avg_speed_m_per_s": speed,
             "side": side, "team": team, "dominant_zone": dom,
+            **({"orientation_epoch": _ep_row.get("orientation_epoch"),
+                "side_change_detected": bool(_ep_row.get("side_change_detected", False))}
+               if epoch_boundaries else {}),
             "zone_profile_pct": zone_profile,
             "avg_court_pos_m": avg_court_pos,
             "avg_img_pos_px": avg_img_pos,
@@ -7863,6 +7965,9 @@ if __name__ == "__main__":
     p.add_argument("--yolo-group-size", type=int, default=1,
                    help="Agrupa 1–16 cuadros consecutivos de YOLO26-pose. 1 conserva la ruta original. "
                         "Con 4 se solapa la analítica y se usa CUDA Graph si pasa la verificación.")
+    p.add_argument("--set-boundaries", default=None,
+                   help="Cuadros separados por comas donde cambia el set o los equipos cambian de lado "
+                        "(ej. 36000,72000). Complementa la detección automática de cambios de cancha.")
     a = p.parse_args()
     try:
         device_utils.reject_cpu_only("cpu" if a.no_gpu else a.device)
@@ -7942,6 +8047,7 @@ if __name__ == "__main__":
             person_model_path=a.person_model,
             player_tracker=a.player_tracker, reid_model=a.reid_model,
             human_review=a.human_review,
+            set_boundaries=a.set_boundaries,
             ball_detector=a.ball_detector,
             ball_model_path=a.ball_model,
             ball_imgsz=a.ball_imgsz,

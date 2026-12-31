@@ -73,16 +73,21 @@ def _audit_links(rows, groups, trace, fps):
     return sorted(audit, key=lambda r: (-r["observaciones"], r["id"]))
 
 
-def check(report, payload):
-    if (report.get("mode") != "etapa3_ids" or report.get("clip_sha256") != CLIP
-            or report.get("intervalo_s") != [60, 90] or report.get("error")
-            or hashlib.sha256(payload).hexdigest() != report.get("scouting_sha256")):
-        raise ValueError("Verifica el intervalo, la huella del clip y el JSON de la misma ejecución")
-    data = json.loads(payload)
-    if data["fps"] != 60 or data["stride"] != 1 or data["total_frames"] != 1800:
-        raise ValueError("El clip no coincide con el perfil revisado")
-    rows = {t["id"]: t for t in data["tracks"]}
-    groups = {g["id"]: g["samples"] for g in data["track_samples"]}
+def _piece_ok(row, status, expected, anchor, frames):
+    """Old cuts abstain. A new independent OCR pass must stand on its own."""
+    ident = row.get("identity") or {}
+    if row.get("side") != "B":
+        return False
+    if ident.get("number") is None:
+        return status in ("review", "unresolved") and anchor == expected
+    return (status == row.get("player_status") == "confirmed" and ident.get("number") == expected
+            and ident.get("re_resolved_after_switch") is True and row.get("player_id") is not None
+            and not ident.get("continuity_pending") and anchor in (None, expected)
+            and len({f for f, n in readings(ident.get("per_image") or ())
+                     if n == expected and f in frames}) >= 2)
+
+
+def _check_cut(data, rows, groups, saved, saved_ids):
     a, b = _locate(groups, BEFORE), _locate(groups, AFTER)
     events = data["tracking_continuity"]["identity_switches"]
     event = events.get(str(a), {})
@@ -96,9 +101,27 @@ def check(report, payload):
     boundary = (a != b and not gap and groups[a][-1]["frame"] == last
                 and groups[b][0]["frame"] == first and event.get("cut") == first
                 and set(event.get("segments", [])) == {a, b})
-    pending = all(rows[t].get("side") == "B" and (rows[t].get("identity") or {}).get("number") is None
-                  and rows[t]["player_status"] in ("review", "unresolved") for t in {a, b})
-    separate = not rows[a].get("player_id") or rows[a].get("player_id") != rows[b].get("player_id")
+    separate = not saved_ids[a] or saved_ids[a] != saved_ids[b]
+    verified = all(_piece_ok(rows[t], original_status, number, anchor, {s["frame"] for s in groups[t]})
+                   for t, number, anchor, original_status in (
+                       (a, 11, observed[0], saved[a]), (b, 23, observed[1], saved[b])))
+    return dict(tramos=[a, b], lecturas_en_anclas=observed, corte_guardado=event.get("cut"),
+                corte_recalculado_sobre_hueco=replay, corte_verificado=boundary,
+                referencia_coincide=boundary and separate and verified)
+
+
+def check(report, payload, *, links_only=False):
+    if (report.get("mode") != "etapa3_ids" or report.get("clip_sha256") != CLIP
+            or report.get("intervalo_s") != [60, 90] or report.get("error")
+            or hashlib.sha256(payload).hexdigest() != report.get("scouting_sha256")):
+        raise ValueError("Verifica el intervalo, la huella del clip y el JSON de la misma ejecución")
+    data = json.loads(payload)
+    if data["fps"] != 60 or data["stride"] != 1 or data["total_frames"] != 1800:
+        raise ValueError("El clip no coincide con el perfil revisado")
+    rows = {t["id"]: t for t in data["tracks"]}
+    groups = {g["id"]: g["samples"] for g in data["track_samples"]}
+    saved = {tid: row["player_status"] for tid, row in rows.items()}
+    saved_ids = {tid: row.get("player_id") for tid, row in rows.items()}
     # Evaluate suggestions only with stored descriptors. Never rewrite the report.
     trace = {}
     suggestions = rebuild(data, visual_trace=trace)["appearance_suggestions"]
@@ -111,12 +134,16 @@ def check(report, payload):
         review.append(dict(id=tid, lado=row.get("side"), observaciones=len(groups[tid]),
                            lecturas=dict(Counter(n for _, n in numbers)),
                            motivo=identity.get("review_reason") or "pendiente"))
-    return dict(tramos=[a, b], lecturas_en_anclas=observed, corte_guardado=event.get("cut"),
-                corte_recalculado_sobre_hueco=replay, corte_verificado=boundary,
-                referencia_coincide=boundary and observed == [11, 23] and pending and separate,
-                propuestas_con_vectores_guardados=suggestions,
-                provisionales=_audit_links(rows, groups, trace, data["fps"]),
-                revision=sorted(review, key=lambda r: (-r["observaciones"], r["id"])))
+    details = _audit_links(rows, groups, trace, data["fps"])
+    totals = Counter()
+    for item in details:
+        totals.update(item["pares"])
+    result = dict(propuestas_con_vectores_guardados=suggestions,
+                  total_pares=sum(totals.values()), motivos=dict(totals), provisionales=details,
+                  revision=sorted(review, key=lambda r: (-r["observaciones"], r["id"])))
+    if not links_only:
+        result.update(_check_cut(data, rows, groups, saved, saved_ids))
+    return result
 
 
 def main():
@@ -124,6 +151,8 @@ def main():
     group = p.add_mutually_exclusive_group()
     group.add_argument("--carpeta", type=Path)
     group.add_argument("--run", help="Nombre de la VM de etapa 3. Por omisión se toma la última.")
+    p.add_argument("--solo-asociaciones", action="store_true",
+                   help="Explica los pares sin exigir las coordenadas históricas de T23.")
     options = p.parse_args()
     try:
         if options.carpeta:
@@ -142,11 +171,12 @@ def main():
             def read(name):
                 return subprocess.check_output(["gcloud", "storage", "cat", f"gs://{bucket}/benchmarks/{run}/{name}"])
 
-        result = check(json.loads(read("benchmark.json")), read("con_ocr/scouting_data.json"))
+        result = check(json.loads(read("benchmark.json")), read("con_ocr/scouting_data.json"),
+                       links_only=options.solo_asociaciones)
     except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
         p.error(str(exc))
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if result["referencia_coincide"] else 1
+    return 0 if options.solo_asociaciones or result["referencia_coincide"] else 1
 
 
 if __name__ == "__main__":

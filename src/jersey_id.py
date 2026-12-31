@@ -355,7 +355,7 @@ def _compute_torso_boxes(
             return None
         return (ix1, iy1, ix2, iy2)
 
-    tight_box = _clamp_box(pad_x=0.14, pad_top=0.06, pad_bot=0.10)
+    tight_box = _clamp_box(pad_x=0.20, pad_top=0.06, pad_bot=0.10)
     if tight_box is None:
         return None
     wide_box = _clamp_box(pad_x=0.38, pad_top=0.12, pad_bot=0.18)
@@ -772,18 +772,35 @@ def build_pass1_crops(
     png_cache: dict[tuple[int, str], bytes] | None = None,
     skip_corrupt: bool = False,
     errors: list[str] | None = None,
+    min_wide: int = 1,
 ) -> list[PreparedCrop]:
-    """Build Pass 1 payload: up to 4 sharpest temporally spread PNGs (3 tight + 1 wide)."""
+    """Build Pass 1 payload: up to 4 sharpest temporally spread PNGs."""
     if not selected:
         return []
     chosen = select_diverse_candidates(selected, max_crops=4)
-    # Pick 1 wide crop (prefer sharpest interior or sharpest overall so a wide
-    # margin always protects against clipped leading digits like 14 -> 4).
-    wide_pos = max(range(len(chosen)), key=lambda i: (chosen[i].quality_score, i))
+    # Pick `min_wide` wide crops (at least the sharpest overall; when >= 2, also
+    # the most temporally distant high-quality frame to guard against clipped
+    # leading digits like 16 -> 6 or 23 -> 3 without increasing request size).
+    first_wide = max(range(len(chosen)), key=lambda i: (chosen[i].quality_score, i))
+    wide_positions = {first_wide}
+    target_wide = max(1, min(int(min_wide), len(chosen)))
+    while len(wide_positions) < target_wide:
+        rem = [i for i in range(len(chosen)) if i not in wide_positions]
+        if not rem:
+            break
+        pick = max(
+            rem,
+            key=lambda i: (
+                min(abs(chosen[i].frame - chosen[w].frame) for w in wide_positions),
+                chosen[i].quality_score,
+                i,
+            ),
+        )
+        wide_positions.add(pick)
     out: list[PreparedCrop] = []
     tried_frames: set[int] = set()
     for idx, cand in enumerate(chosen):
-        variant = "wide" if idx == wide_pos else "tight"
+        variant = "wide" if idx in wide_positions else "tight"
         tried_frames.add(cand.frame)
         try:
             png = _get_or_prepare_png(cand, variant, harvest_dir=harvest_dir, png_cache=png_cache)
@@ -1242,8 +1259,13 @@ def _normalize_helium_payload(
         and all(_is_partial_digit_of(o, number) for o in other_numbers)
     )
 
+    partial_digit_exception = False
     if all_partial_digits:
         full_frames = sorted(frames_by_reading.get(number, set()))
+        wide_partial_conflict = any(
+            e["legible"] and e["reading"] in other_numbers and e.get("variant") == "wide"
+            for e in per_image
+        )
         separate_block_partials: list[int] = []
         for p_num in sorted(other_numbers):
             p_frames = sorted(frames_by_reading.get(p_num, set()))
@@ -1263,12 +1285,21 @@ def _normalize_helium_payload(
                     f"temporal block from #{number}; flagged for review."
                 )
                 confidence = min(confidence, 0.84)
+        elif wide_partial_conflict:
+            needs_review = True
+            ambiguity_note = (
+                f"Partial single-digit reading(s) {sorted(other_numbers)} appeared on a wide crop "
+                f"alongside #{number}; retained for review."
+            )
+            confidence = min(confidence, 0.84)
         elif len(full_frames) < 2:
             needs_review = True
             ambiguity_note = (
                 f"Full two-digit #{number} confirmed on {len(full_frames)} distinct frame(s) "
                 f"(< 2 required for automatic confirmation); retained for review."
             )
+        else:
+            partial_digit_exception = True
     elif not mixed:
         # Deterministic anti-ID-switch corroboration across distinct source frames.
         if len(frame_counts) >= 2:
@@ -1318,6 +1349,7 @@ def _normalize_helium_payload(
         "mixed_identities": mixed,
         "needs_review": needs_review,
         "ambiguity_note": ambiguity_note,
+        "partial_digit_exception": bool(partial_digit_exception and not mixed and not needs_review),
         "auto_merge_eligible": auto_merge_eligible,
         "distinct_numbers": sorted(distinct_set),
         "per_image": per_image,
@@ -1538,6 +1570,34 @@ def resolve_side_conflicts(
                     f"(side {scope_disp}); nulled (no conflict-free second_choice)."
                 )
 
+        # Guard against single-digit vs two-digit confusion on the SAME side
+        # (e.g., active player #6 alongside #16): never allow automatic partial-digit
+        # confirmation when the dissenting partial digit is an active player in scope.
+        active_numbers = {acc_num for _, acc_num in accepted}
+        for acc_tid, acc_num in accepted:
+            ident = identities[acc_tid]
+            if not ident.get("partial_digit_exception"):
+                continue
+            dissent = {
+                parsed_r
+                for e in (ident.get("per_image") or ())
+                if isinstance(e, dict)
+                and e.get("legible")
+                and (parsed_r := _parse_jersey_int(e.get("reading"))) is not None
+                and parsed_r != acc_num
+            }
+            colliding = sorted(dissent & active_numbers)
+            if colliding:
+                ident["partial_digit_exception"] = False
+                ident["needs_review"] = True
+                ident["auto_merge_eligible"] = False
+                note = (
+                    f"Partial reading(s) {colliding} match active player(s) in same scope "
+                    f"({scope_labels.get(acc_tid) or scope_key}); retained for review."
+                )
+                ident["ambiguity_note"] = note
+                ident["reason"] = (f"{ident.get('reason') or ''} | {note}").strip(" |")
+
     return identities
 
 
@@ -1613,7 +1673,11 @@ def _is_fragment_eligible_for_identity_merge(
     min_confidence: float = 0.85,
     min_confirmed_frames: int = 2,
 ) -> tuple[bool, str | None, int | None]:
-    """Check whether a single pre-merge fragment qualifies for automatic post-OCR merge."""
+    """Check whether a single pre-merge fragment qualifies for automatic post-OCR merge.
+
+    Mirrors `player_registry._evidence()` so `stitch_tracks_by_identity()` never
+    merges an ineligible fragment that would later poison a clean track to `review`.
+    """
     if not isinstance(ident, dict):
         return False, None, None
     num = _parse_jersey_int(ident.get("number"))
@@ -1623,13 +1687,36 @@ def _is_fragment_eligible_for_identity_merge(
         return False, None, None
     if ident.get("needs_review", False) or ident.get("ambiguity_note"):
         return False, None, None
+    if ident.get("continuity_pending", False):
+        return False, None, None
     if ident.get("conflict_fallback", False) or ident.get("conflict_note"):
         return False, None, None
-    conf = float(ident.get("confidence", 0.0) or 0.0)
+    if ident.get("auto_merge_eligible") is False:
+        return False, None, None
+    conf = float(ident.get("min_member_confidence", ident.get("confidence", 0.0)) or 0.0)
     if not math.isfinite(conf) or conf < float(min_confidence):
         return False, None, None
     if _distinct_confirmed_frames(ident, num) < int(min_confirmed_frames):
         return False, None, None
+    per_img = ident.get("per_image")
+    if isinstance(per_img, list) and per_img:
+        dissent = [
+            e for e in per_img
+            if isinstance(e, dict)
+            and e.get("legible") is True
+            and _parse_jersey_int(e.get("reading")) != num
+        ]
+        if dissent:
+            if not (
+                ident.get("partial_digit_exception") is True
+                and all(
+                    (r := _parse_jersey_int(e.get("reading"))) is not None
+                    and _is_partial_digit_of(r, num)
+                    and e.get("variant") != "wide"
+                    for e in dissent
+                )
+            ):
+                return False, None, None
     scope_key, scope_stable, _ = resolve_identity_scope(meta, ident)
     if scope_key is None or not scope_stable:
         return False, None, None
@@ -1748,6 +1835,7 @@ def _merge_identity_records(
         "ambiguity_note": None,
         "conflict_note": None,
         "conflict_fallback": False,
+        "partial_digit_exception": any(bool(id_d.get("partial_digit_exception")) for _, id_d in members),
         "auto_merge_eligible": True,
         "identity_scope": scope_key,
         "scope_stable": True,
@@ -2010,6 +2098,12 @@ class JerseyIdentifier:
         min_blur_var: float = 25.0,
         fps: float = 30.0,
         min_harvest_interval_s: float = 0.4,
+        pass1_wide_count: int = 1,
+        initial_burst: int = 0,
+        enable_fallback_harvest: bool = False,
+        fallback_min_crop_px: int = 12,
+        fallback_min_blur_var: float = 8.0,
+        fallback_min_shoulder_aspect: float = 0.14,
         spill_root: str | Path | None = None,
         client: Any = None,
         call_fn: Callable[[list[PreparedCrop], int, int], dict[str, Any]] | None = None,
@@ -2028,6 +2122,12 @@ class JerseyIdentifier:
         self.min_crop_px = int(min_crop_px)
         self.min_shoulder_aspect = float(min_shoulder_aspect)
         self.min_blur_var = float(min_blur_var)
+        self.pass1_wide_count = max(1, min(4, int(pass1_wide_count)))
+        self.initial_burst = max(0, int(initial_burst))
+        self.enable_fallback_harvest = bool(enable_fallback_harvest)
+        self.fallback_min_crop_px = max(6, int(fallback_min_crop_px))
+        self.fallback_min_blur_var = max(0.0, float(fallback_min_blur_var))
+        self.fallback_min_shoulder_aspect = max(0.05, float(fallback_min_shoulder_aspect))
 
         fps_val = float(fps)
         if not math.isfinite(fps_val) or fps_val <= 0.0:
@@ -2050,6 +2150,8 @@ class JerseyIdentifier:
         self._call_fn = call_fn
         self.checkpoint = None
         self._candidates: dict[int, list[CropCandidate]] = {}
+        self._fallback_candidates: dict[int, list[CropCandidate]] = {}
+        self._fallback_next_eligible_frame: dict[int, int] = {}
         self._fragment_last_frame: dict[int, int] = {}
         self._next_eligible_frame: dict[int, int] = {}
         self._rejected_only_order: OrderedDict[int, int] = OrderedDict()
@@ -2096,20 +2198,52 @@ class JerseyIdentifier:
                 if next_ok is not None and fidx < next_ok:
                     continue
                 ext = None
+                fallback_ext = None
                 if payload is not None:
-                    tight_bgr, wide_bgr, tight_box, wide_box, shoulder_aspect, pose_used = payload
-                    ext = _finalize_torso_extraction(
-                        tight_bgr,
-                        wide_bgr,
-                        tight_box,
-                        wide_box,
-                        shoulder_aspect,
-                        pose_used,
-                        min_blur_var=self.min_blur_var,
-                        check_quality=True,
-                        copy_crops=False,
-                    )
-                self._commit_harvest_result(tid_int, fidx, ext)
+                    if len(payload) == 7 and payload[0] == "fallback":
+                        _, tight_bgr, wide_bgr, tight_box, wide_box, shoulder_aspect, pose_used = payload
+                        fallback_ext = _finalize_torso_extraction(
+                            tight_bgr,
+                            wide_bgr,
+                            tight_box,
+                            wide_box,
+                            shoulder_aspect,
+                            pose_used,
+                            min_blur_var=self.fallback_min_blur_var,
+                            check_quality=True,
+                            copy_crops=False,
+                        )
+                    else:
+                        tight_bgr, wide_bgr, tight_box, wide_box, shoulder_aspect, pose_used = payload
+                        ext = _finalize_torso_extraction(
+                            tight_bgr,
+                            wide_bgr,
+                            tight_box,
+                            wide_box,
+                            shoulder_aspect,
+                            pose_used,
+                            min_blur_var=self.min_blur_var,
+                            check_quality=True,
+                            copy_crops=False,
+                        )
+                        if (
+                            ext is None
+                            and self.enable_fallback_harvest
+                            and len(self._candidates.get(tid_int, ())) < 4
+                            and fidx >= self._fallback_next_eligible_frame.get(tid_int, -1)
+                        ):
+                            fallback_ext = _finalize_torso_extraction(
+                                tight_bgr,
+                                wide_bgr,
+                                tight_box,
+                                wide_box,
+                                shoulder_aspect,
+                                pose_used,
+                                min_blur_var=self.fallback_min_blur_var,
+                                check_quality=True,
+                                copy_crops=False,
+                            )
+                self._commit_harvest_result(tid_int, fidx, ext, fallback_ext=fallback_ext)
             except BaseException as exc:
                 # Drain queued items so put(), join() and close() cannot hang.
                 # Never resolve or publish the partial candidate set.
@@ -2140,6 +2274,12 @@ class JerseyIdentifier:
         """Delete temporary spilled native crops and clear all harvested/gating metadata."""
         self._stop_harvest_worker()
         self._candidates.clear()
+        fb_cands = getattr(self, "_fallback_candidates", None)
+        if fb_cands is not None:
+            fb_cands.clear()
+        fb_next = getattr(self, "_fallback_next_eligible_frame", None)
+        if fb_next is not None:
+            fb_next.clear()
         self._fragment_last_frame.clear()
         self._next_eligible_frame.clear()
         self._rejected_only_order.clear()
@@ -2198,11 +2338,13 @@ class JerseyIdentifier:
             key=lambda t: (len(self._candidates[t]), self._fragment_last_frame.get(t, -1), t),
         )
         dropped_list = self._candidates.pop(victim_tid, [])
+        dropped_fb = getattr(self, "_fallback_candidates", {}).pop(victim_tid, [])
+        getattr(self, "_fallback_next_eligible_frame", {}).pop(victim_tid, None)
         self._fragment_last_frame.pop(victim_tid, None)
         self._next_eligible_frame.pop(victim_tid, None)
         self._fallback_frame_counter.pop(victim_tid, None)
         self._rejected_only_order.pop(victim_tid, None)
-        for c in dropped_list:
+        for c in dropped_list + dropped_fb:
             _unlink_candidate_files(c, self._harvest_dir)
 
     @property
@@ -2247,14 +2389,16 @@ class JerseyIdentifier:
         must not vote for either fragment, even when the same tracker ID persists.
         """
         self.flush_harvest()
+        fb_map = getattr(self, "_fallback_candidates", None)
         for raw_tid, intervals in partitions.items():
-            for cand in self._candidates.pop(raw_tid, []):
-                for lo, hi, frag in intervals:
-                    if lo <= cand.frame <= hi:
-                        self._candidates.setdefault(frag, []).append(cand)
-                        break
-                else:
-                    _unlink_candidate_files(cand, self._harvest_dir)
+            for store in (self._candidates, fb_map) if fb_map is not None else (self._candidates,):
+                for cand in store.pop(raw_tid, []):
+                    for lo, hi, frag in intervals:
+                        if lo <= cand.frame <= hi:
+                            store.setdefault(frag, []).append(cand)
+                            break
+                    else:
+                        _unlink_candidate_files(cand, self._harvest_dir)
 
     def compute_fragment_endpoint_color(
         self,
@@ -2293,8 +2437,42 @@ class JerseyIdentifier:
             round(float(np.median(arr[:, 2])), 3),
         )
 
-    def _commit_harvest_result(self, tid_int: int, fidx: int, ext: TorsoExtraction | None) -> bool:
+    def _commit_fallback_result(self, tid_int: int, fidx: int, fb_ext: TorsoExtraction) -> None:
+        if len(self._candidates.get(tid_int, ())) >= 4:
+            return
+        try:
+            t_file, w_file = self._spill_crop_pair(tid_int, fidx, fb_ext.tight_bgr, fb_ext.wide_bgr)
+        except (OSError, ValueError):
+            self.spill_write_failures += 1
+            return
+        fb_list = self._fallback_candidates.setdefault(tid_int, [])
+        self._fallback_next_eligible_frame[tid_int] = fidx + max(self._harvest_retry_frames * 2, 6)
+        fb_list.append(CropCandidate(
+            frame=fidx,
+            quality_score=fb_ext.quality_score,
+            blur_var=fb_ext.blur_var,
+            torso_min_side=fb_ext.torso_min_side,
+            shoulder_aspect=fb_ext.shoulder_aspect,
+            pose_used=fb_ext.pose_used,
+            tight_file=t_file,
+            wide_file=w_file,
+        ))
+        if len(fb_list) > 4:
+            self._fallback_candidates[tid_int] = _thin_candidates_temporal(
+                fb_list, 4, harvest_dir=self._harvest_dir
+            )
+
+    def _commit_harvest_result(
+        self,
+        tid_int: int,
+        fidx: int,
+        ext: TorsoExtraction | None,
+        *,
+        fallback_ext: TorsoExtraction | None = None,
+    ) -> bool:
         if ext is None:
+            if fallback_ext is not None:
+                self._commit_fallback_result(tid_int, fidx, fallback_ext)
             self._next_eligible_frame[tid_int] = fidx + self._harvest_retry_frames
             self._record_rejected_only(tid_int, fidx)
             return False
@@ -2311,8 +2489,6 @@ class JerseyIdentifier:
         self._evict_fragment_if_full(tid_int)
         cands = self._candidates.setdefault(tid_int, [])
         self._fragment_last_frame[tid_int] = max(fidx, self._fragment_last_frame.get(tid_int, -1))
-        self._next_eligible_frame[tid_int] = fidx + self._harvest_gap_frames
-
         cands.append(CropCandidate(
             frame=fidx,
             quality_score=ext.quality_score,
@@ -2323,6 +2499,11 @@ class JerseyIdentifier:
             tight_file=t_file,
             wide_file=w_file,
         ))
+        # Initial burst ensures short ~1s tracks gather >= 4 distinct frames
+        # instead of starving at 1 frame under the steady-state 0.4s gap.
+        burst_target = getattr(self, "initial_burst", 0)
+        gap = self._harvest_retry_frames if len(cands) < burst_target else self._harvest_gap_frames
+        self._next_eligible_frame[tid_int] = fidx + gap
         if len(cands) > self.max_candidates_per_fragment:
             self._candidates[tid_int] = _thin_candidates_temporal(
                 cands, self.max_candidates_per_fragment, harvest_dir=self._harvest_dir
@@ -2373,7 +2554,32 @@ class JerseyIdentifier:
                 check_quality=True,
             )
             if computed is None:
-                q.put((tid_int, fidx, None))
+                fb_payload = None
+                if (
+                    self.enable_fallback_harvest
+                    and len(self._candidates.get(tid_int, ())) < 4
+                    and fidx >= self._fallback_next_eligible_frame.get(tid_int, -1)
+                ):
+                    fb_comp = _compute_torso_boxes(
+                        H, W, bbox, pose=pose,
+                        min_crop_px=self.fallback_min_crop_px,
+                        min_shoulder_aspect=self.fallback_min_shoulder_aspect,
+                        check_quality=False,
+                    )
+                    if fb_comp is not None:
+                        ft_box, fw_box, f_aspect, f_pose = fb_comp
+                        ftx1, fty1, ftx2, fty2 = ft_box
+                        fwx1, fwy1, fwx2, fwy2 = fw_box
+                        fb_payload = (
+                            "fallback",
+                            frame[fty1:fty2, ftx1:ftx2].copy(),
+                            frame[fwy1:fwy2, fwx1:fwx2].copy(),
+                            ft_box,
+                            fw_box,
+                            f_aspect,
+                            f_pose,
+                        )
+                q.put((tid_int, fidx, fb_payload))
                 return True
             tight_box, wide_box, shoulder_aspect, pose_used = computed
             tx1, ty1, tx2, ty2 = tight_box
@@ -2398,7 +2604,25 @@ class JerseyIdentifier:
             min_blur_var=self.min_blur_var,
             check_quality=True,
         )
-        return self._commit_harvest_result(tid_int, fidx, ext)
+        fallback_ext = None
+        if (
+            ext is None
+            and self.enable_fallback_harvest
+            and len(self._candidates.get(tid_int, ())) < 4
+            and fidx >= self._fallback_next_eligible_frame.get(tid_int, -1)
+        ):
+            fallback_ext = extract_torso_variants(
+                frame,
+                bbox,
+                pose=pose,
+                min_crop_px=self.fallback_min_crop_px,
+                min_shoulder_aspect=self.fallback_min_shoulder_aspect,
+                min_blur_var=self.fallback_min_blur_var,
+                check_quality=False,
+            )
+            if fallback_ext is not None and fallback_ext.blur_var < self.fallback_min_blur_var:
+                fallback_ext = None
+        return self._commit_harvest_result(tid_int, fidx, ext, fallback_ext=fallback_ext)
 
     def _call_helium(
         self,
@@ -2504,6 +2728,7 @@ class JerseyIdentifier:
                     png_cache=png_cache,
                     skip_corrupt=True,
                     errors=p1_errors,
+                    min_wide=getattr(self, "pass1_wide_count", 1),
                 )
             except Exception as exc:
                 pass1_crops = []
@@ -2645,6 +2870,7 @@ class JerseyIdentifier:
             "ambiguity_note": parsed.get("ambiguity_note"),
             "conflict_note": None,
             "conflict_fallback": False,
+            "partial_digit_exception": bool(parsed.get("partial_digit_exception", False)),
             "auto_merge_eligible": bool(parsed.get("auto_merge_eligible", False)),
             "distinct_numbers": list(parsed["distinct_numbers"]),
             "per_image": parsed["per_image"],
@@ -2681,6 +2907,29 @@ class JerseyIdentifier:
         if allowed_tids is not None:
             for tid in allowed_tids:
                 merged.setdefault(int(tid), [])
+        fb_map = getattr(self, "_fallback_candidates", None)
+        if fb_map:
+            fb_by_surv: dict[int, list[CropCandidate]] = defaultdict(list)
+            for raw_tid, cands in fb_map.items():
+                surv = _canonical_tid(raw_tid, aliases)
+                if allowed_tids is not None and surv not in allowed_tids:
+                    continue
+                if retained_frames_by_tid is not None and surv in retained_frames_by_tid:
+                    keep_frames = retained_frames_by_tid[surv]
+                    kept = [c for c in cands if int(c.frame) in keep_frames]
+                else:
+                    kept = list(cands)
+                if kept:
+                    fb_by_surv[surv].extend(kept)
+            for surv, fb_cands in fb_by_surv.items():
+                existing = merged.setdefault(surv, [])
+                if len(existing) >= 4:
+                    continue
+                seen_f = {c.frame for c in existing}
+                avail = [c for c in fb_cands if c.frame not in seen_f]
+                if avail:
+                    need = 4 - len(existing)
+                    existing.extend(select_diverse_candidates(avail, max_crops=need))
         return dict(merged)
 
     def resolve(
@@ -2690,6 +2939,8 @@ class JerseyIdentifier:
         crops_out_dir: str | Path | None = None,
         out_root: str | Path | None = None,
         fps: float | None = None,
+        *,
+        close_harvest: bool = True,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
         """Resolve surviving post-stitch tracks via Vertex AI Gemini Helium,
         cleaning up the temporary spilled harvest directory when finished.
@@ -2737,7 +2988,8 @@ class JerseyIdentifier:
                     )
                     return {}, []
                 finally:
-                    self.close()
+                    if close_harvest:
+                        self.close()
             retained_frames_by_tid = {}
             for tid, meta in tracks_meta_norm.items():
                 if isinstance(meta, dict) and "frames" in meta and meta["frames"] is not None:
@@ -2783,7 +3035,8 @@ class JerseyIdentifier:
                             tid = fut_to_tid[fut]
                             identities[tid] = fut.result()
         finally:
-            self.close()
+            if close_harvest:
+                self.close()
 
         self.last_resolve_stats["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -2792,5 +3045,121 @@ class JerseyIdentifier:
 
         # Post-conflict non-overlapping same-jersey stitch suggestions.
         stitch_candidates = find_stitch_candidates(identities, tracks_meta_norm, fps=fps)
+        self.last_stitch_candidates = stitch_candidates
+        return identities, stitch_candidates
+
+    def re_resolve_tracks(
+        self,
+        target_tids: list[int] | set[int],
+        *,
+        identities: dict[int, dict[str, Any]],
+        parent_by_piece: dict[int, int] | None = None,
+        aliases: dict[int, int] | None = None,
+        tracks_meta: dict[int, dict[str, Any]] | None = None,
+        crops_out_dir: str | Path | None = None,
+        out_root: str | Path | None = None,
+        fps: float | None = None,
+    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
+        """Independently re-run OCR on newly split clean pieces using ONLY each
+        piece's own retained frames, then re-check global per-scope conflicts.
+
+        Never inherits the mixed parent's confidence; a piece only clears
+        `continuity_pending` if its fresh independent OCR meets the full gate.
+        """
+        targets = sorted({int(t) for t in target_tids})
+        if not targets or self._harvest_dir is None:
+            return identities, self.last_stitch_candidates
+
+        t0 = time.perf_counter()
+        self.flush_harvest()
+        aliases = aliases or {}
+        parent_map = {int(k): int(v) for k, v in (parent_by_piece or {}).items()}
+        meta_norm = {int(k): v for k, v in (tracks_meta or {}).items()}
+        crops_dir_path = Path(crops_out_dir) if crops_out_dir is not None else None
+        out_root_path = Path(out_root) if out_root is not None else None
+
+        by_parent: dict[int, list[CropCandidate]] = defaultdict(list)
+        for raw_tid, cands in self._candidates.items():
+            by_parent[_canonical_tid(raw_tid, aliases)].extend(cands)
+        fb_by_parent: dict[int, list[CropCandidate]] = defaultdict(list)
+        for raw_tid, cands in getattr(self, "_fallback_candidates", {}).items():
+            fb_by_parent[_canonical_tid(raw_tid, aliases)].extend(cands)
+
+        piece_cands: dict[int, list[CropCandidate]] = {}
+        for tid in targets:
+            parent_tid = parent_map.get(tid, tid)
+            keep_frames = {int(f) for f in (meta_norm.get(tid, {}).get("frames") or ())}
+            strict = [c for c in by_parent.get(parent_tid, ()) if c.frame in keep_frames]
+            if len(strict) < 4:
+                seen_f = {c.frame for c in strict}
+                fb = [
+                    c for c in fb_by_parent.get(parent_tid, ())
+                    if c.frame in keep_frames and c.frame not in seen_f
+                ]
+                if fb:
+                    strict.extend(select_diverse_candidates(fb, max_crops=4 - len(strict)))
+            piece_cands[tid] = strict
+
+        runnable = [tid for tid in targets if piece_cands.get(tid)]
+        if runnable:
+            if self._call_fn is None:
+                self._get_client()
+            workers = min(self.max_workers, len(runnable))
+            fresh_by_tid: dict[int, dict[str, Any]] = {}
+            if workers <= 1:
+                for tid in runnable:
+                    fresh_by_tid[tid] = self._resolve_single_track(
+                        tid, piece_cands[tid], crops_dir_path, out_root_path
+                    )
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    fut_map = {
+                        pool.submit(
+                            self._resolve_single_track,
+                            tid,
+                            piece_cands[tid],
+                            crops_dir_path,
+                            out_root_path,
+                        ): tid
+                        for tid in runnable
+                    }
+                    for fut in as_completed(fut_map):
+                        fresh_by_tid[fut_map[fut]] = fut.result()
+
+            for tid, fresh in fresh_by_tid.items():
+                meta = meta_norm.get(tid, {})
+                sc, st, _ = resolve_identity_scope(meta, fresh)
+                fresh["identity_scope"] = sc if st else None
+                fresh["scope_stable"] = bool(st and sc is not None)
+                fresh["review_source_id"] = parent_map.get(tid, tid)
+                ok, _, _ = _is_fragment_eligible_for_identity_merge(fresh, meta)
+                if ok:
+                    fresh["continuity_pending"] = False
+                    fresh["re_resolved_after_switch"] = True
+                    identities[tid] = fresh
+                else:
+                    prev = dict(identities.get(tid) or {})
+                    prev.update({
+                        "continuity_pending": True,
+                        "needs_review": True,
+                        "auto_merge_eligible": False,
+                        "number": None,
+                        "proposed_number": fresh.get("number") or prev.get("proposed_number"),
+                        "per_image": fresh.get("per_image") or prev.get("per_image", []),
+                        "distinct_numbers": fresh.get("distinct_numbers") or prev.get("distinct_numbers", []),
+                        "reason": fresh.get("reason") or prev.get("reason"),
+                    })
+                    identities[tid] = prev
+
+            if isinstance(self.last_resolve_stats, dict):
+                self.last_resolve_stats["re_resolved_pieces"] = len(runnable)
+                self.last_resolve_stats["latency_ms"] = round(
+                    float(self.last_resolve_stats.get("latency_ms", 0.0))
+                    + (time.perf_counter() - t0) * 1000.0,
+                    2,
+                )
+
+        resolve_side_conflicts(identities, meta_norm, roster=self.roster)
+        stitch_candidates = find_stitch_candidates(identities, meta_norm, fps=fps)
         self.last_stitch_candidates = stitch_candidates
         return identities, stitch_candidates

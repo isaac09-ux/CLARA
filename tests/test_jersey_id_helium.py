@@ -1925,9 +1925,9 @@ def test_clara_short_track_and_id_harvest_timing_enabled_and_disabled(tmp_path, 
 
     ident_on = metrics_on["tracks"][0]["identity"]
     assert ident_on["number"] == 44
-    assert ident_on["total_crops"] == 2
-    assert ident_on["votes"] == 2
-    assert [e["frame"] for e in ident_on["per_image"]] == [0, 12]
+    assert ident_on["total_crops"] == 4
+    assert ident_on["votes"] == 4
+    assert [e["frame"] for e in ident_on["per_image"]] == [0, 3, 6, 9]
     assert "id_harvest=" in buf_on.getvalue()
     # Live progress + both metrics snapshots all carried id_harvest with preserved schema.
     assert len(timing_snapshots) >= 3
@@ -2958,8 +2958,8 @@ def test_clara_run_v8_end_to_end_conservative_stitch_and_post_ocr_merge_without_
     assert tr["overall_span_s"] == pytest.approx(3.0, abs=0.1)
     assert tr["distance_m"] == 0.0  # Stationary in each segment; zero cross-gap jump!
     assert tr["identity"]["number"] == 44
-    assert tr["identity"]["votes"] == 6
-    assert [e["source_track_id"] for e in tr["identity"]["per_image"]] == [1, 1, 1, 2, 2, 2]
+    assert tr["identity"]["votes"] == 8
+    assert [e["source_track_id"] for e in tr["identity"]["per_image"]] == [1, 1, 1, 1, 2, 2, 2, 2]
 
 
 

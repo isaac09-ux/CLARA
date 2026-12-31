@@ -33,6 +33,26 @@ def _scope(row, ident):
     return value
 
 
+def _is_partial_digit(reading, number):
+    return (
+        type(reading) is int
+        and type(number) is int
+        and 1 <= reading <= 9
+        and 10 <= number <= 99
+        and str(reading) in str(number)
+    )
+
+
+def _dissenting_partial_digits(row, number):
+    ident = row.get("identity") or {}
+    votes = [v for v in ident.get("per_image") or () if v.get("legible") is True]
+    return {
+        v.get("reading")
+        for v in votes
+        if v.get("reading") != number and _is_partial_digit(v.get("reading"), number)
+    }
+
+
 def _evidence(row, samples):
     """Require the original OCR gate plus two exact, retained frames, or human review."""
     ident = row.get("identity") or {}
@@ -60,8 +80,23 @@ def _evidence(row, samples):
         return scope, None, "review"
     frames = {s["frame"] for s in samples}
     exact = {v["frame"] for v in votes if v.get("frame") in frames and v.get("reading") == number}
-    if len(exact) < 2 or any(v.get("reading") != number for v in votes):
+    if len(exact) < 2:
         return scope, None, "review"
+    dissent = [v for v in votes if v.get("reading") != number]
+    if dissent:
+        # Solo se admite disenso de dígito parcial (ej. 6 en un track 16) cuando
+        # OCR marcó explícitamente partial_digit_exception y ningún recorte wide
+        # contradijo el dorsal completo. En rebuild() además se revoca si el
+        # dorsal parcial (#6) está activo en el mismo alcance.
+        if not (
+            ident.get("partial_digit_exception") is True
+            and all(
+                _is_partial_digit(v.get("reading"), number)
+                and v.get("variant") != "wide"
+                for v in dissent
+            )
+        ):
+            return scope, None, "review"
     return scope, number, "ocr"
 
 
@@ -72,17 +107,17 @@ def _unit(values):
     return tuple(v/norm for v in values) if norm > 0 and isfinite(norm) else ()
 
 
-def _motion(left, right, stride, fps):
+def _motion_rejection(left, right, stride, fps):
     """Check both velocity projections in calibrated court metres across a short gap."""
     a, b = left[-5:], right[:5]
     if len(a) < 5 or len(b) < 5:
-        return False
+        return "muestras_insuficientes"
     for part in (a, b):
         if any(t["frame"]-s["frame"] != stride or s.get("fragment") != t.get("fragment")
                for s, t in zip(part, part[1:])):
-            return False
+            return "extremos_discontinuos"
         if any(s.get(k) is None or not isfinite(s[k]) for s in part for k in ("court_x", "court_y")):
-            return False
+            return "sin_coordenadas"
 
     def point(s):
         return s["court_x"], s["court_y"]
@@ -93,8 +128,11 @@ def _motion(left, right, stride, fps):
         return dist(predicted, point(target))
 
     seconds = (b[0]["frame"]-a[-1]["frame"])/fps
-    return (dist(point(a[-1]), point(b[0])) <= .15 + seconds*6
-            and max(residual(a[0], a[-1], b[0]), residual(b[-1], b[0], a[-1])) <= .35)
+    if not dist(point(a[-1]), point(b[0])) <= .15 + seconds*6:
+        return "desplazamiento"
+    if not max(residual(a[0], a[-1], b[0]), residual(b[-1], b[0], a[-1])) <= .35:
+        return "proyeccion"
+    return None
 
 
 def _visual_pairs(rows, samples, evidence, fps, stride, trace=None):
@@ -114,11 +152,12 @@ def _visual_pairs(rows, samples, evidence, fps, stride, trace=None):
         for _, u in starts[bisect_right(frames, end):bisect_right(frames, end+.25*fps)]:
             if t not in provisional and u not in provisional:
                 continue
-            if _motion(ss, samples[u], stride, fps):
+            reason = _motion_rejection(ss, samples[u], stride, fps)
+            if reason is None:
                 outgoing[t].append(u)
                 incoming[u].append(t)
             elif trace is not None:
-                trace[t, u] = "movimiento_o_muestras"
+                trace[t, u] = reason
     for t, options in sorted(outgoing.items()):
         for u in options:
             if len(options) != 1 or incoming[u] != [t]:
@@ -184,6 +223,28 @@ def rebuild(data, *, visual_trace=None):
             unresolved.append(t)
         elif number is not None:
             buckets[scope, number].append(t)
+    # Si un dorsal parcial (ej. #6) está confirmado/activo en el mismo alcance,
+    # nunca confirmar automáticamente un dorsal de 2 dígitos (#16) que tenga
+    # disensos parciales de ese mismo dígito (#6) en per_image.
+    active_by_scope = defaultdict(set)
+    for (scope, number), members in buckets.items():
+        if len(members) == 1 or not _coexist(members, samples):
+            active_by_scope[scope].add(number)
+    for key in list(buckets):
+        scope, number = key
+        kept_members = []
+        for t in buckets[key]:
+            ident = rows[t].get("identity") or {}
+            if (evidence[t][2] == "ocr"
+                    and ident.get("partial_digit_exception") is True
+                    and (_dissenting_partial_digits(rows[t], number) & active_by_scope[scope])):
+                evidence[t] = (scope, None, "review")
+            else:
+                kept_members.append(t)
+        if kept_members:
+            buckets[key] = kept_members
+        else:
+            del buckets[key]
     for (_, number), members in sorted(buckets.items()):
         members.sort(key=lambda t: (samples[t][0]["frame"], t))
         # Quarantine the entire key, including any later would-be bridge.
