@@ -77,6 +77,15 @@ def audit(data):
             frames += 1
     if pending:
         raise ValueError("Faltan muestras")
+    suggestions = registry.get("appearance_suggestions", [])
+    for link in suggestions:
+        a, b = link["provisional_track_id"], link["confirmed_track_id"]
+        if (rows[a]["player_status"] != "provisional" or rows[b]["player_status"] != "confirmed"
+                or owners[a] == owners[b] or owners[b] != link["candidate_player_id"]
+                or rows[a].get("side") != rows[b].get("side")
+                or rows[a].get("team") != rows[b].get("team")
+                or not .95 <= link["cosine"] <= 1):
+            raise ValueError("Propuesta visual incompatible con los IDs")
     states = Counter(r["player_status"] for r in rows.values())
     return dict(tramos=len(rows), observaciones=frames, ids_confirmados=len(numbers),
                 tramos_por_estado=dict(states), observaciones_por_estado=dict(coverage),
@@ -84,6 +93,7 @@ def audit(data):
                 cobertura_observaciones=coverage["confirmed"]/frames,
                 cuadros_por_ocupacion=dict(Counter(occupancy[f] for f in range(1800))),
                 tramos_con_vector_visual=sum(bool(r.get("appearance_embedding")) for r in rows.values()),
+                propuestas_visuales=suggestions,
                 ids_con_varios_tramos=sum(len(p["track_ids"]) > 1 for p in registry["players"]),
                 sin_id=len(registry["unresolved_track_ids"]))
 
@@ -123,6 +133,7 @@ def summarize(summary, data):
     fps = 1800 / summary["timing"]["loop_wall_s"]
     return dict(**counts, cobertura_completa=counts["cobertura_observaciones"] == 1,
                 apariencia=visual, estadisticas_apariencia=performance,
+                recuperacion_visual=(data.get("tracking_continuity") or {}).get("appearance_recovery"),
                 incidencias=issues, estadisticas_ocr=stats, calidad_interna=summary["quality"],
                 fps_bucle=round(fps, 3), fps_tras_post=round(summary["fps_final"], 3),
                 fps_proceso=round(summary["fps_process"], 3), minimo_bucle_21=fps >= 21,
