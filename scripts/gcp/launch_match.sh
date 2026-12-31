@@ -91,7 +91,7 @@ if [[ -n "${OUTPUT_SUFFIX:-}" ]]; then
   STARTUP_GCS="gs://${BUCKET}/${OUTPUT_PREFIX}/startup_clara.sh"
 fi
 if [[ "${SPOT_CHECKPOINT:-0}" == 1 ]]; then
-  [[ "${OUTPUT_SUFFIX:-}" =~ ^(bytetrack|deepocsort)_[0-9a-f]{8}_[0-9]{8}T[0-9]{6}Z$ ]] || exit 2
+  [[ "${OUTPUT_SUFFIX:-}" =~ ^(bytetrack|deepocsort|fullmatch)_[0-9a-f]{8}_[0-9]{8}T[0-9]{6}Z$ ]] || exit 2
   # Mismo nombre para un mismo trabajo. Compute rechaza un segundo creador simultáneo.
   VM_NAME="clara-${OUTPUT_SUFFIX//_/-}"
   VM_NAME="${VM_NAME,,}"
@@ -174,10 +174,10 @@ COMMON_GCLOUD_TAIL=(
   --boot-disk-size=100GB
   --boot-disk-type=pd-balanced
   --scopes=https://www.googleapis.com/auth/cloud-platform
-  --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}|OUTPUT_SUFFIX=${OUTPUT_SUFFIX:-}|SPOT_CHECKPOINT=${SPOT_CHECKPOINT:-0}"
+  --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}|OUTPUT_SUFFIX=${OUTPUT_SUFFIX:-}|SPOT_CHECKPOINT=${SPOT_CHECKPOINT:-0}|CLARA_CHECKPOINT_FRAMES=${CLARA_CHECKPOINT_FRAMES:-}|CLARA_VBALLNET_COMPACT=${CLARA_VBALLNET_COMPACT:-}"
 )
 
-if [[ "${BENCHMARK_L4:-0}" == 1 && "$MACHINE_TYPE" == g2-standard-32 && -n "${CLARA_VISIBLE_CORES:-}" ]]; then
+if [[ "$MACHINE_TYPE" == g2-standard-32 && -n "${CLARA_VISIBLE_CORES:-}" ]]; then
   COMMON_GCLOUD_TAIL+=(--visible-core-count="$CLARA_VISIBLE_CORES")
 fi
 

@@ -150,6 +150,7 @@ def reconstruct_ball(ball_track, max_gap_interp, smooth_w):
     y = np.full(n, np.nan)
     conf = np.zeros(n)
     present = np.zeros(n, dtype=bool)
+    explicit_gap = np.zeros(n, dtype=int)
 
     for d in bt:
         i = d["frame"] - f_min
@@ -161,7 +162,26 @@ def reconstruct_ball(ball_track, max_gap_interp, smooth_w):
             conf[i] = d.get("conf", 1.0)
             # Un frame está "presente" visualmente solo si no fue interpolado por Kalman
             present[i] = not is_interp
-            
+            g_val = d.get("gap_frames")
+            if is_interp and isinstance(g_val, (int, float)) and g_val > 0:
+                explicit_gap[i] = int(g_val)
+
+    # Longitud real del hueco contiguo de ausencia/interpolación por cuadro.
+    # Permite a touch_gate aplicar decaimiento exponencial proporcional al hueco.
+    gap_len = np.zeros(n, dtype=int)
+    idx_g = 0
+    while idx_g < n:
+        if not present[idx_g]:
+            end_g = idx_g
+            while end_g < n and not present[end_g]:
+                end_g += 1
+            run_len = end_g - idx_g
+            for k in range(idx_g, end_g):
+                gap_len[k] = max(run_len, int(explicit_gap[k]))
+            idx_g = end_g
+        else:
+            idx_g += 1
+
     # Interpolar huecos pequeños
     _interp_gaps(x, max_gap_interp)
     _interp_gaps(y, max_gap_interp)
@@ -172,7 +192,14 @@ def reconstruct_ball(ball_track, max_gap_interp, smooth_w):
         y = _smooth_nan(y, smooth_w)
 
     frames = np.arange(f_min, f_max + 1)
-    return {"frames": frames, "x": x, "y": y, "present": present, "f_min": f_min}
+    return {
+        "frames": frames,
+        "x": x,
+        "y": y,
+        "present": present,
+        "gap_len": gap_len,
+        "f_min": f_min,
+    }
 
 
 def _interp_gaps(arr, max_gap):
@@ -248,17 +275,21 @@ def detect_touches(ball, fps, accel_pct=None, min_prominence=None,
     )
 
     touches = []
+    gap_len = ball.get("gap_len")
     for pk in peaks:
         frame = int(accel_frames[pk])
         is_interp = not ball["present"][pk + 1]
-        touches.append({
+        touch = {
             "frame": frame,
             "img_x": float(x[pk + 1]),
             "img_y": float(y[pk + 1]),
             "accel": float(accel[pk]),
             "accel_z": float(accel[pk] / (thresh + 1e-6)),
             "is_interpolated": is_interp
-        })
+        }
+        if is_interp and gap_len is not None and int(gap_len[pk + 1]) > 0:
+            touch["gap_frames"] = int(gap_len[pk + 1])
+        touches.append(touch)
     return touches, accel, accel_frames
 
 
@@ -315,6 +346,67 @@ def attribute_touches(touches, tracks, ball_track_by_frame,
     return out
 
 
+def _best_pixel_candidate(touch, raw_tracks, win, ratio_max, *, exclude_tid=None):
+    """Encuentra la jugadora más cercana en píxeles (balón→silueta / estatura)."""
+    import touch_gate
+    bx, by = touch.get("img_x"), touch.get("img_y")
+    f = touch.get("frame")
+    if bx is None or by is None or f is None:
+        return None, None, None
+    best_tid, best_ratio, best_got = None, ratio_max, None
+    for tid in raw_tracks:
+        if exclude_tid is not None and int(tid) == int(exclude_tid):
+            continue
+        got = touch_gate.pose_bbox_at(raw_tracks, tid, f, win)
+        if got is None:
+            continue
+        kp, sc, bbox = got
+        d = touch_gate.ball_to_body_px((bx, by), kp, bbox, kp_conf=sc)
+        s = touch_gate.body_scale_px(kp, bbox, kp_conf=sc)
+        r = d / s if s > 0 else float("inf")
+        if r < best_ratio:
+            best_ratio, best_tid, best_got = r, int(tid), got
+    return best_tid, best_ratio, best_got
+
+
+def attribute_touches_pixel_first(touches, raw_tracks, tracks, ball_track_by_frame,
+                                  court_size=(9.0, 18.0), fps=30.0, ratio_max=0.9):
+    """Atribución directa en ESPACIO DE PÍXELES (`--attribution pixel-first`).
+
+    Evita el error de paralaje de 2-3 m de la proyección al plano del piso para
+    balones aéreos: elige directamente la jugadora cuya silueta (pose+bbox) está
+    más cerca del balón en imagen. Conserva `court_x`/`court_y` y
+    `player_distance_m` cuando son plausibles para diagnósticos y mapas.
+    """
+    import touch_gate
+    win = touch_gate.match_window_frames(fps)
+    track_idx = {tid: sorted(ss, key=lambda s: s["frame"]) for tid, ss in tracks.items()}
+    player_max_gap_frames = max(3, int(round(PLAYER_INTERP_MAX_GAP_S * fps)))
+
+    out = []
+    for t in touches:
+        frame = t["frame"]
+        ball_pos = _ball_court_at_frame(frame, ball_track_by_frame, court_size)
+        if ball_pos is not None:
+            t["court_x"], t["court_y"] = ball_pos
+        best_tid, best_ratio, _ = _best_pixel_candidate(t, raw_tracks, win, ratio_max)
+        if best_tid is not None:
+            t["track_id"] = int(best_tid)
+            t["attribution_mode"] = "pixel_first"
+            t["attribution_ratio"] = round(best_ratio, 3)
+            dist_m = None
+            if ball_pos is not None and best_tid in track_idx:
+                pos = _player_pos_at_frame(frame, track_idx[best_tid], player_max_gap_frames)
+                if pos is not None and None not in pos:
+                    dist_m = round(((pos[0] - ball_pos[0]) ** 2 + (pos[1] - ball_pos[1]) ** 2) ** 0.5, 2)
+            t["player_distance_m"] = dist_m
+        else:
+            t["track_id"] = None
+            t["player_distance_m"] = None
+        out.append(t)
+    return out
+
+
 def rescue_attribution_pixel(touches, raw_tracks, fps, ratio_max=0.9):
     """Rescate de atribución en ESPACIO DE PÍXELES (2026-07-25).
 
@@ -337,26 +429,77 @@ def rescue_attribution_pixel(touches, raw_tracks, fps, ratio_max=0.9):
     for t in touches:
         if t.get("track_id") is not None:
             continue
-        bx, by = t.get("img_x"), t.get("img_y")
-        f = t.get("frame")
-        if bx is None or by is None or f is None:
-            continue
-        best_tid, best_ratio = None, ratio_max
-        for tid, samples in raw_tracks.items():
-            got = touch_gate.pose_bbox_at(raw_tracks, tid, f, win)
-            if got is None:
-                continue
-            kp, sc, bbox = got
-            d = touch_gate.ball_to_body_px((bx, by), kp, bbox, kp_conf=sc)
-            s = touch_gate.body_scale_px(kp, bbox, kp_conf=sc)
-            r = d / s if s > 0 else float("inf")
-            if r < best_ratio:
-                best_ratio, best_tid = r, tid
+        best_tid, best_ratio, _ = _best_pixel_candidate(t, raw_tracks, win, ratio_max)
         if best_tid is not None:
             t["track_id"] = int(best_tid)
             t["attribution_mode"] = "pixel_rescue"
             t["attribution_ratio"] = round(best_ratio, 3)
             rescued += 1
+    return rescued
+
+
+def rescue_post_gate_pixel(touches, raw_tracks, fps, gate_summary, ratio_max=0.9):
+    """Rescata en píxeles toques cuya atribución errónea en piso fue rechazada por touch_gate.
+
+    Cuando la proyección de piso del balón aéreo elige a la jugadora equivocada
+    y `touch_gate` la rechaza (`gate_verdict == "reject"`), busca otra jugadora
+    en espacio de píxeles (excluyendo la rechazada) y la re-evalúa con el mismo
+    gate espacial. Solo acepta si el nuevo veredicto es `real` o `suspect`.
+    """
+    import touch_gate
+    win = touch_gate.match_window_frames(fps)
+    accept = gate_summary.get("accept_ratio", touch_gate.ACCEPT_RATIO)
+    reject = gate_summary.get("reject_ratio", touch_gate.REJECT_RATIO)
+    eff_max = min(ratio_max, reject)
+    rescued = 0
+    counts = gate_summary["counts"]
+
+    for t in touches:
+        if t.get("track_id") is not None or t.get("gate_verdict") != "reject":
+            continue
+        old_rejected = t.get("gate_rejected_track_id")
+        if old_rejected is None:
+            continue
+        best_tid, best_ratio, best_got = _best_pixel_candidate(
+            t, raw_tracks, win, eff_max, exclude_tid=old_rejected
+        )
+        if best_tid is None or best_got is None:
+            continue
+        kp, sc, bbox = best_got
+        ratio, verdict, cc = touch_gate.gate_touch(
+            (t["img_x"], t["img_y"]), kp, bbox, kp_conf=sc,
+            accept=accept, reject=reject,
+        )
+        if verdict not in ("real", "suspect"):
+            continue
+        cc = touch_gate.apply_interpolation_penalty(cc, t)
+        t["track_id"] = int(best_tid)
+        t["attribution_mode"] = "pixel_rescue_post_gate"
+        t["attribution_ratio"] = round(best_ratio, 3)
+        t["court_rejected_track_id"] = old_rejected
+        t.pop("gate_rejected_track_id", None)
+        t["gate_ratio"] = round(ratio, 3) if ratio != float("inf") else None
+        t["gate_verdict"] = verdict
+        t["contact_confidence"] = round(cc, 3)
+        counts["reject"] = max(0, counts.get("reject", 0) - 1)
+        counts[verdict] = counts.get(verdict, 0) + 1
+        gate_summary["rejected_attributions"] = max(
+            0, gate_summary.get("rejected_attributions", 0) - 1
+        )
+        rescued += 1
+
+    if rescued > 0:
+        attributed_total = (
+            counts.get("real", 0) + counts.get("suspect", 0)
+            + counts.get("reject", 0) + counts.get("unknown", 0)
+        )
+        rr = (gate_summary["rejected_attributions"] / attributed_total) if attributed_total > 0 else 0.0
+        warn_thr = gate_summary.get(
+            "rejection_rate_warn_threshold", touch_gate.REJECTION_RATE_WARN_THRESHOLD
+        )
+        gate_summary["rejection_rate"] = round(rr, 4)
+        gate_summary["rejection_warning"] = rr > warn_thr
+        gate_summary["post_gate_pixel_rescued"] = rescued
     return rescued
 
 
@@ -497,7 +640,7 @@ def group_into_rallies(touches, fps, gap_seconds=RALLY_GAP_SECONDS, *, pauses=()
 SERVE_ZONE_M = 2.5
 
 
-def label_touches_geometricos(touches, court_size, net_y=None):
+def label_touches_geometricos(touches, court_size, net_y=None, *, tracks=None, fps=None):
     court_w, court_l = court_size
     # ¿Qué extremos son LÍNEA DE FONDO? En cancha completa (court_l > 9.5),
     # ambos. En MEDIA cancha uno de los extremos es la RED (net_y de la
@@ -510,6 +653,11 @@ def label_touches_geometricos(touches, court_size, net_y=None):
         fondos = [court_l if float(net_y) <= court_l / 2 else 0.0]
     else:
         return 0
+    track_idx = (
+        {int(tid): sorted(ss, key=lambda s: s["frame"]) for tid, ss in tracks.items()}
+        if tracks else None
+    )
+    max_gap = max(3, int(round(PLAYER_INTERP_MAX_GAP_S * (fps or 30.0))))
     n = 0
     por_rally = defaultdict(list)
     for t in touches:
@@ -518,8 +666,18 @@ def label_touches_geometricos(touches, court_size, net_y=None):
     for rally in por_rally.values():
         rally.sort(key=lambda t: t.get("seq_in_rally", 0))
         primero = rally[0]
-        cy = primero.get("court_y")
+        # Preferir los pies de la jugadora sacadora (z=0) sobre el balón aéreo
+        # cuando la jugadora está atribuida, evitando error de paralaje en saques altos.
+        cy = None
+        if track_idx is not None and primero.get("track_id") is not None:
+            samples = track_idx.get(int(primero["track_id"]))
+            if samples:
+                pos = _player_pos_at_frame(primero["frame"], samples, max_gap)
+                if pos is not None and pos[1] is not None and np.isfinite(pos[1]):
+                    cy = float(pos[1])
         if cy is None:
+            cy = primero.get("court_y")
+        if cy is None or not np.isfinite(cy):
             continue
         cerca_fondo = any(abs(cy - f) <= SERVE_ZONE_M for f in fondos)
         if not cerca_fondo:
@@ -811,17 +969,36 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
         if d.get("frame") not in ball_by_frame and "court_x" in d:
             ball_by_frame[d["frame"]] = d
     court_size = tuple(data.get("court_size_m") or (9.0, 18.0))
-    touches = attribute_touches(touches, tracks, ball_by_frame,
-                                court_size=court_size, fps=fps)
-    attributed = sum(1 for t in touches if t["track_id"] is not None)
-    print(f"▸ toques con trayectoria candidata:  {attributed} / {len(touches)}")
+    pixel_rescued = 0
+    rt_compartido = None
+    if attribution == "pixel-first":
+        rt_path = _find_raw_tracks(scouting_path, raw_tracks)
+        if rt_path is not None:
+            import touch_gate
+            rt_compartido = touch_gate.canonical_poses(touch_gate.load_raw_tracks(rt_path), data)
+            touches = attribute_touches_pixel_first(
+                touches, rt_compartido, tracks, ball_by_frame,
+                court_size=court_size, fps=fps,
+            )
+            attributed = sum(1 for t in touches if t["track_id"] is not None)
+            print(f"▸ atribución pixel-first:  {attributed} / {len(touches)}")
+        else:
+            print("⚠ --attribution pixel-first sin raw_tracks.json — "
+                  "cayendo a atribución court")
+            touches = attribute_touches(touches, tracks, ball_by_frame,
+                                        court_size=court_size, fps=fps)
+            attributed = sum(1 for t in touches if t["track_id"] is not None)
+            print(f"▸ toques con trayectoria candidata:  {attributed} / {len(touches)}")
+    else:
+        touches = attribute_touches(touches, tracks, ball_by_frame,
+                                    court_size=court_size, fps=fps)
+        attributed = sum(1 for t in touches if t["track_id"] is not None)
+        print(f"▸ toques con trayectoria candidata:  {attributed} / {len(touches)}")
 
     # ─── Rescate en PÍXELES (--attribution pixel-rescue, opt-in) ───
     # Solo toques huérfanos; propone por balón→silueta en píxeles y el gate
     # de abajo dispone. Con default "court" este bloque no corre: salida
     # byte-idéntica al comportamiento histórico.
-    pixel_rescued = 0
-    rt_compartido = None
     if attribution == "pixel-rescue":
         rt_path = _find_raw_tracks(scouting_path, raw_tracks)
         if rt_path is not None:
@@ -852,6 +1029,13 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
                       else touch_gate.canonical_poses(touch_gate.load_raw_tracks(rt_path), data))
                 gate_summary = touch_gate.gate_attributed_touches(
                     touches, rt, fps)
+                if attribution == "pixel-rescue" and gate_summary.get("rejected_attributions", 0) > 0:
+                    post_rescued = rescue_post_gate_pixel(
+                        touches, rt, fps, gate_summary
+                    )
+                    if post_rescued:
+                        pixel_rescued += post_rescued
+                        print(f"▸ rescate en píxeles post-gate: +{post_rescued} toques re-atribuidos")
                 c = gate_summary["counts"]
                 rr = gate_summary.get("rejection_rate", 0)
                 print(f"▸ guarda espacial ({rt_path.name}): real {c['real']} · "
@@ -912,7 +1096,9 @@ def run(scouting_path, out_path=None, plot=False, raw_tracks=None, gate=True,
     net_y = data.get("net_y")
     if net_y is None:
         net_y = (data.get("calibration") or {}).get("net_y")
-    n_labels = label_touches_geometricos(touches, court_size, net_y=net_y)
+    n_labels = label_touches_geometricos(
+        touches, court_size, net_y=net_y, tracks=tracks, fps=fps
+    )
     if n_labels:
         print(f"▸ labels geométricos (C1): {n_labels} serve/reception "
               f"(label_source=heuristic_pos)")
@@ -1120,12 +1306,12 @@ def main():
     p.add_argument("--max-add", type=int, default=10,
                    help="con --video-fusion: techo de toques recuperados por "
                         "partido (freno de contaminación)")
-    p.add_argument("--attribution", choices=("court", "pixel-rescue"),
+    p.add_argument("--attribution", choices=("court", "pixel-rescue", "pixel-first"),
                    default="court",
-                   help="court (default, histórico) o pixel-rescue: los "
-                        "toques SIN jugadora se rescatan midiendo "
-                        "balón→silueta en PÍXELES (raw_tracks); el gate "
-                        "valida cada rescatado. Palanca del régimen chico")
+                   help="court (default, histórico), pixel-rescue (rescata "
+                        "huérfanos y rechazos del gate midiendo balón→silueta "
+                        "en píxeles) o pixel-first (atribución directa en "
+                        "píxeles inmune al paralaje aéreo de homografía)")
     p.add_argument("--accel-pct", type=float, default=None,
                    help="percentil de aceleración para pico (calibración; "
                         "default = histórico 92; ver docs/OPTIMIZACIONES.md)")

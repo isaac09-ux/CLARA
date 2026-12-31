@@ -106,6 +106,26 @@ def audit(data):
         if (len(left) + len(right) != len(host) or saved != expected
                 or any(not 0 < y-x <= .25*data["fps"] for x, y in expected)):
             raise ValueError("Extremos de la propuesta visual incompatibles con las muestras")
+    long_suggestions = registry.get("long_absence_suggestions", [])
+    for link in long_suggestions:
+        a = link["provisional_track_id"]
+        pid_target = link["candidate_player_id"]
+        c_tracks = link.get("confirmed_track_ids") or []
+        if (rows[a]["player_status"] != "provisional"
+                or not c_tracks
+                or any(rows[b]["player_status"] != "confirmed" or owners[b] != pid_target
+                       or rows[a].get("side") != rows[b].get("side")
+                       or rows[a].get("team") != rows[b].get("team")
+                       for b in c_tracks)
+                or owners[a] == pid_target
+                or link.get("review_required") is not True
+                or not .92 <= link.get("raw_cosine", -1) <= 1
+                or not .55 <= link.get("centered_cosine", -1) <= 1
+                or link.get("margin", 0) < .15
+                or link.get("gap_frames", 0) <= .25 * data["fps"]):
+            raise ValueError("Propuesta de ausencia larga incompatible con los IDs")
+        if any((pid_target, s["frame"]) in seen for s in by_track[a]):
+            raise ValueError("Propuesta de ausencia larga con jugadoras simultáneas")
     states = Counter(r["player_status"] for r in rows.values())
     return dict(tramos=len(rows), observaciones=frames, ids_confirmados=len(numbers),
                 tramos_por_estado=dict(states), observaciones_por_estado=dict(coverage),
@@ -114,6 +134,7 @@ def audit(data):
                 cuadros_por_ocupacion=dict(Counter(occupancy[f] for f in range(1800))),
                 tramos_con_vector_visual=sum(bool(r.get("appearance_embedding")) for r in rows.values()),
                 propuestas_visuales=suggestions,
+                propuestas_ausencia_larga=long_suggestions,
                 ids_con_varios_tramos=sum(len(p["track_ids"]) > 1 for p in registry["players"]),
                 sin_id=len(registry["unresolved_track_ids"]))
 

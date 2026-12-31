@@ -593,6 +593,13 @@ class CudaBatchedYoloPoseAdapter:
         )
         self._frame_seq = 0
 
+    def restore_tracker_state(self, state: dict, restore_fn) -> None:
+        """Restaura el tracker persistente desde un checkpoint antes del siguiente lote."""
+        if self.tracker is None:
+            raise RuntimeError("No hay tracker inicializado para restaurar checkpoint")
+        restore_fn(self.tracker, state)
+        self._frame_seq = int(state["frame"])
+
     def _bind_cuda_device_for_thread(self) -> None:
         if self.device.type == "cuda" and torch.cuda.is_available():
             try:
@@ -721,10 +728,14 @@ class CudaBatchedYoloPoseAdapter:
         valid_preds_cpu: torch.Tensor,
         chunk: list[np.ndarray],
         conf: float,
+        *,
+        checkpoint_snapshot_fn=None,
     ) -> list[Results]:
         """Postprocesado exacto (NMS + `scale_boxes`/`scale_coords`) y tracking secuencial 0..N-1.
 
         Corre en CPU (con Deep OC-SORT ReID en GPU 1 si aplica) solapado con el forward `k+1` en GPU 0.
+        Si `checkpoint_snapshot_fn` se provee, captura el estado del tracker en este mismo hilo
+        justo al cerrar cada frontera de bloque (evitando carreras con lotes adelantados en vuelo).
         """
         assert self.static_hw is not None
         nms_list = nms.non_max_suppression(
@@ -757,6 +768,10 @@ class CudaBatchedYoloPoseAdapter:
                 )
                 if self.tracker is not None:
                     self.tracker.update(_IndexedBoxes(empty_boxes, orig_img.shape[:2]), orig_img)
+                    if checkpoint_snapshot_fn is not None:
+                        snap = checkpoint_snapshot_fn(self.tracker, self._frame_seq)
+                        if snap is not None:
+                            res._checkpoint_state = snap
                 out_results.append(res)
                 continue
 
@@ -786,6 +801,10 @@ class CudaBatchedYoloPoseAdapter:
                     keep_idx = tracks_arr[:, -1].astype(np.int64)
                     res = res[keep_idx]
                     res.update(boxes=torch.as_tensor(tracks_arr[:, :-1], dtype=torch.float32))
+                if checkpoint_snapshot_fn is not None:
+                    snap = checkpoint_snapshot_fn(self.tracker, self._frame_seq)
+                    if snap is not None:
+                        res._checkpoint_state = snap
 
             out_results.append(res)
 

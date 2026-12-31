@@ -3948,15 +3948,25 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     checkpoint_uri = os.environ.get("CLARA_CHECKPOINT_URI")
     if checkpoint_uri:
         if (pose_mode != "yolo" or ball_detector != "vballnet" or vballnet_predictor is None
-                or yolo_group_size != 1 or yolo_trt_rect or yolo_trt_batch != 1
-                or vballnet_trt or vballnet_batch != 1
+                or yolo_group_size != 1
+                or (yolo_trt_batch > 1 and not cuda_batched_pose)
                 or stride != 1 or vballnet_pred_step != 1
-                or vballnet_stride != 1 or vit or (identify and identifier is None)
-                or ultralytics.__version__ != "8.4.254"):
-            raise CheckpointError("Usa la imagen de tracking, YOLO-pose + VballNet sin caché, "
-                                  "grupo, batch, stride y pred_step iguales a 1 y sin ViT")
+                or vballnet_stride != 1 or (identify and identifier is None)):
+            raise CheckpointError(
+                "El checkpoint durable requiere YOLO-pose + VballNet sin caché, "
+                "stride/vballnet-stride/pred-step iguales a 1 y yolo_group_size=1 "
+                "(los modos acelerados TRT rect/batch y ViT/C-RADIOv4 sí están soportados)"
+            )
         contract = dict(
             **image_identity(os.environ), run=run_block, tracker=player_tracker,
+            ultralytics_version=getattr(ultralytics, "__version__", None),
+            yolo_trt_rect=bool(yolo_trt_rect),
+            yolo_trt_batch=int(yolo_trt_batch),
+            cuda_batched_pose=bool(cuda_batched_pose),
+            vballnet_trt=bool(vballnet_trt),
+            vballnet_batch=int(vballnet_batch),
+            vit=bool(vit),
+            vit_model=(vit_model if vit else None),
             engine=sha256_archivo(_active_engine_path) if _active_engine_path else None,
             resolution=[W, Hf], fps=fps, min_track_samples=min_track_samples,
             pose_stride=pose_stride, person_conf=person_conf, ball_conf=ball_conf,
@@ -4019,6 +4029,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     # Cada contador pertenece a un único worker. Se leen al terminar el bucle.
     _forward_s = _assoc_s = 0.0
+    _checkpoint_snap_fn = (
+        journal.make_snapshot_hook(tracker_check)
+        if (journal is not None and cuda_batched_pose) else None
+    )
 
     def _run_yolo_forward_timed(images):
         nonlocal _forward_s
@@ -4031,7 +4045,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     def _run_yolo_assoc_timed(preds_cpu, images):
         nonlocal _assoc_s
         _t0 = time.perf_counter()
-        _res = person_model.finish_track_chunk(preds_cpu, images, _yolo_kw["conf"])
+        _res = person_model.finish_track_chunk(
+            preds_cpu, images, _yolo_kw["conf"],
+            checkpoint_snapshot_fn=_checkpoint_snap_fn,
+        )
         if tracker_check:
             tracker_check.observe(person_model.predictor, len(images))
         dt = time.perf_counter() - _t0
@@ -4208,7 +4225,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if (
             vballnet_predictor is not None
             and rf_ball is None
-            and journal is None
             and vballnet_batch > 1
             and vballnet_stride == 1
             and vballnet_pred_step == 1
@@ -4557,9 +4573,13 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 crossings.observe(actual_frame, valid_persons)
             samples_processed += 1
             if journal is not None and not _replayed:
-                journal.record(frame_idx, r, dets_out, person_model.predictor.trackers[0],
-                               tracker_check, dict(elapsed=time.perf_counter() - _prog_t0,
-                                                   yolo=_t_yolo_s, vball=_t_vball_s, decode=_t_decode_s))
+                journal.record(
+                    frame_idx, r, dets_out, person_model.predictor.trackers[0],
+                    tracker_check, dict(elapsed=time.perf_counter() - _prog_t0,
+                                        yolo=_t_yolo_s, vball=_t_vball_s, decode=_t_decode_s),
+                    precomputed_state=getattr(r, "_checkpoint_state", None),
+                    batched=bool(cuda_batched_pose),
+                )
             _publish_progress(_frames_read)
             if samples_processed % 200 == 0:
                 pct = actual_frame / total_frames * 100

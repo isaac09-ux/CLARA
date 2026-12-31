@@ -1,9 +1,11 @@
 """Journal de inferencia para el perfil L4. Un objeto completo confirma un bloque.
 
 Solo se persisten datos numéricos, predicciones y respuestas OCR. Al volver
-a leer el MP4 se reconstruyen las muestras, los cruces y los recortes nativos
-con el código normal de CLARA. El tracker se restaura antes del primer update
-nuevo. El contenedor de seguimiento fija Ultralytics 8.4.254.
+a leer el MP4 se reconstruyen las muestras, los cruces, los recortes de
+apariencia y los recortes nativos con el código normal de CLARA. El tracker
+se restaura antes del primer update nuevo, tanto en el predictor Ultralytics
+estándar como en `CudaBatchedYoloPoseAdapter` (TRT rect/batch + VballNet TRT
+batch + ViT/C-RADIOv4).
 """
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -118,19 +120,30 @@ def snapshot(tracker, stop, verified):
             raise CheckpointError(f"Estado de tracker desconocido: {values.keys() - _FIELDS}")
         return copy.deepcopy(values)
 
+    if hasattr(tracker, "_ids"):
+        next_id = int(next(copy.copy(tracker._ids)))
+    else:
+        from ultralytics.trackers.basetrack import BaseTrack
+        next_id = int(BaseTrack._count) + 1
+
     return dict(frame=stop, tracker=tracker.args.tracker_type, verified=verified,
-                next_id=next(copy.copy(tracker._ids)),
+                next_id=next_id,
                 live=[state(t) for t in tracker.tracked_stracks],
                 lost=[state(t) for t in tracker.lost_stracks])
 
 
 def restore(tracker, state):
+    from ultralytics.trackers.basetrack import BaseTrack
     from ultralytics.trackers.byte_tracker import STrack
     from ultralytics.trackers.deep_oc_sort import DeepOCSortTrack
     if tracker.frame_id != 0 or tracker.args.tracker_type != state["tracker"]:
         raise CheckpointError("No se puede restaurar sobre otro tracker")
     cls = {"bytetrack": STrack, "deepocsort": DeepOCSortTrack}[state["tracker"]]
-    tracker._ids = iter(range(state["next_id"], sys.maxsize))
+    uses_iter_ids = hasattr(tracker, "_ids")
+    if uses_iter_ids:
+        tracker._ids = iter(range(state["next_id"], sys.maxsize))
+    else:
+        BaseTrack._count = int(state["next_id"]) - 1
     tracker.frame_id = state["frame"]
     used = set()
 
@@ -144,7 +157,8 @@ def restore(tracker, state):
         if "observations" in values:
             item.observations = {int(i): obs for i, obs in item.observations.items()}
         item.kalman_filter = tracker.kalman_filter
-        item.next_id = tracker._ids.__next__
+        if uses_iter_ids:
+            item.next_id = tracker._ids.__next__
         return item
 
     tracker.tracked_stracks = [recover(t) for t in state["live"]]
@@ -152,6 +166,9 @@ def restore(tracker, state):
 
 
 def _install(model, state):
+    if hasattr(model, "restore_tracker_state"):
+        model.restore_tracker_state(state, restore)
+        return
     # on_predict_start crea el tracker. Restaurar justo antes del callback
     # de asociación sin consumir una imagen ficticia ni repetir el cuadro N.
     callbacks = model.callbacks["on_predict_postprocess_end"]
@@ -207,18 +224,50 @@ class Journal:
         self.store.create(self._name(entry["start"]), _pack(entry))
         print(f"[checkpoint] GCS confirmado {entry['stop']}/{self.frames}", flush=True)
 
-    def record(self, index, result, balls, tracker, check, timing):
-        if index != self.next_frame or index >= self.frames or tracker.frame_id != index + 1:
+    def make_snapshot_hook(self, check=None):
+        """Callback sin carreras para el hilo `assoc` en modo batched (`CudaBatchedYoloPoseAdapter`).
+
+        Captura el estado exacto del tracker justo al terminar cada frontera de bloque
+        (cuando `tracker.frame_id == frame_1based`), antes de que se procese el cuadro
+        siguiente del mismo lote o del siguiente lote en vuelo.
+        """
+        def _hook(tracker, frame_1based):
+            if frame_1based % self.block != 0 and frame_1based != self.frames:
+                return None
+            verified = bool(check and check.verified)
+            if not verified and check is not None and getattr(tracker, "tracked_stracks", None):
+                feats = [getattr(t, "curr_feat", None) for t in tracker.tracked_stracks]
+                verified = any(
+                    f is not None and np.isfinite(f).all() and float(np.linalg.norm(f)) > 0
+                    for f in feats
+                )
+            return snapshot(tracker, frame_1based, verified)
+
+        return _hook
+
+    def record(self, index, result, balls, tracker, check, timing, *,
+               precomputed_state=None, batched=False):
+        if index != self.next_frame or index >= self.frames:
+            raise CheckpointError("Desfase entre video, tracker y checkpoint")
+        if not batched and tracker.frame_id != index + 1:
             raise CheckpointError("Desfase entre video, tracker y checkpoint")
         self.rows.append((index, _tensor(result.boxes), _tensor(result.keypoints), balls))
         self.next_frame += 1
         if self.next_frame % self.block and self.next_frame != self.frames:
+            if precomputed_state is not None:
+                raise CheckpointError("Estado de checkpoint inesperado fuera de frontera de bloque")
             return
         if self.pending is not None:
             self.pending.result()  # máximo un bloque en vuelo
         stop = self.next_frame
+        if batched or precomputed_state is not None:
+            if precomputed_state is None or precomputed_state.get("frame") != stop:
+                raise CheckpointError("Estado precalculado de checkpoint ausente o fuera de secuencia")
+            state = precomputed_state
+        else:
+            state = snapshot(tracker, stop, bool(check and check.verified))
         entry = dict(signature=self.signature, start=stop - len(self.rows), stop=stop,
-                     rows=self.rows, timing=timing, state=snapshot(tracker, stop, bool(check and check.verified)))
+                     rows=self.rows, timing=timing, state=state)
         self.pending = self.writer.submit(self._upload, entry)
         self.rows = []
 

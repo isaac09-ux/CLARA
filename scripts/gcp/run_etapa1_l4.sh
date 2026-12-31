@@ -27,7 +27,7 @@ if [[ "$stage" == etapa3 ]]; then
   export ZONE="${ZONE:-us-west1-b}"
 fi
 export REGION="${REGION:-us-central1}" REPO="${REPO:-clara-repo}" ZONE="${ZONE:-us-west1-a}"
-export MACHINE_TYPE="g2-standard-$vcpus" MAX_RUN_DURATION=45m BENCHMARK_L4=1 SPOT_CHECKPOINT=0 OUTPUT_SUFFIX=""
+export MACHINE_TYPE="g2-standard-$vcpus" MAX_RUN_DURATION="${MAX_RUN_DURATION:-45m}" BENCHMARK_L4=1 SPOT_CHECKPOINT=0 OUTPUT_SUFFIX=""
 export CLARA_VISIBLE_CORES=""
 if [[ "$vcpus" == 24 ]]; then
   # g2-standard-24 incluye dos L4. En la de una L4, 12 núcleos con SMT dan 24 vCPU.

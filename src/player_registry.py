@@ -112,6 +112,16 @@ MAX_GAP_S = .25
 MAX_ERROR_M = .35
 WINDOW = 9
 
+# Memoria de jugadoras tras ausencias prolongadas (> MAX_GAP_S: sustituciones,
+# tiempos fuera, pausas largas sin dorsal visible). C-RADIOv4 comparte ~96% de
+# energía entre compañeras por uniforme/luz; centrar contra la media del equipo
+# (mismo alcance/lado/época) aísla rasgos individuales. Estricto solo-revisión:
+# nunca confirma dorsales ni transfiere toques sin OCR o confirmación humana.
+LONG_ABSENCE_MIN_GALLERY = 3
+LONG_ABSENCE_MIN_RAW_COS = .92
+LONG_ABSENCE_MIN_CENTERED_COS = .55
+LONG_ABSENCE_MIN_MARGIN = .15
+
 
 def _edge(samples, stride, reverse):
     """Keep the contiguous part nearest the gap, within a single measured fragment."""
@@ -291,6 +301,170 @@ def _coexist(members, samples):
     return False
 
 
+def _min_frame_separation(u_samples, p_frames_sorted):
+    """Smallest |f_u - f_p| across all frames of `u` and sorted confirmed frames."""
+    if not u_samples or not p_frames_sorted:
+        return None
+    best = None
+    n = len(p_frames_sorted)
+    for s in u_samples:
+        f = s["frame"]
+        pos = bisect_left(p_frames_sorted, f)
+        if pos < n:
+            d = abs(p_frames_sorted[pos] - f)
+            if best is None or d < best:
+                best = d
+        if pos > 0:
+            d = abs(f - p_frames_sorted[pos - 1])
+            if best is None or d < best:
+                best = d
+        if best == 0:
+            return 0
+    return best
+
+
+def _long_absence_suggestions(rows, samples, evidence, targets, assigned,
+                              short_suggested_tracks, fps):
+    """Team-mean-centered C-RADIOv4 memory proposals for absences > MAX_GAP_S.
+
+    Produces strictly review-only candidates (never changes player_status,
+    never assigns jersey numbers, never transfers touches).
+    """
+    if not isfinite(fps) or fps <= 0:
+        return []
+    min_gap_frames_exclusive = MAX_GAP_S * fps
+
+    # 1. Build deterministic per-(scope, side, team) confirmed galleries.
+    by_group = defaultdict(list)
+    for pid in sorted(targets):
+        player = targets[pid]
+        scope = player.get("scope")
+        members = player.get("track_ids") or []
+        if not scope or not members:
+            continue
+        sides = {rows[m].get("side") for m in members}
+        teams = {rows[m].get("team") for m in members}
+        if len(sides) != 1 or len(teams) != 1:
+            continue
+        side = next(iter(sides))
+        team = next(iter(teams))
+        if not side:
+            continue
+        vecs = [_unit(rows[m].get("appearance_embedding")) for m in members]
+        vecs = [v for v in vecs if v]
+        if not vecs:
+            continue
+        dim = len(vecs[0])
+        if any(len(v) != dim for v in vecs):
+            continue
+        proto = _unit([fsum(v[j] for v in vecs) / len(vecs) for j in range(dim)])
+        if not proto:
+            continue
+        p_frames = sorted(s["frame"] for m in members for s in samples[m])
+        raw_origins = {span[0] for m in members for span in rows[m].get("raw_spans") or []}
+        by_group[(scope, side, team, dim)].append((pid, members, proto, p_frames, raw_origins))
+
+    # 2. Compute team/scope mean and centered residual unit vectors.
+    galleries = {}
+    for gkey, entries in by_group.items():
+        if len(entries) < LONG_ABSENCE_MIN_GALLERY:
+            continue
+        dim = gkey[3]
+        entries.sort(key=lambda item: item[0])
+        mu = tuple(fsum(item[2][j] for item in entries) / len(entries) for j in range(dim))
+        centered = []
+        for pid, members, proto, p_frames, raw_origins in entries:
+            res = _unit([proto[j] - mu[j] for j in range(dim)])
+            if res:
+                centered.append((pid, members, proto, res, p_frames, raw_origins))
+        if len(centered) >= LONG_ABSENCE_MIN_GALLERY:
+            galleries[gkey] = (mu, centered)
+
+    if not galleries:
+        return []
+
+    # 3. Evaluate remaining provisional tracks against their exact (scope, side, team) gallery.
+    raw_proposals = []
+    for u in sorted(rows):
+        scope, _, kind = evidence[u]
+        if kind != "provisional" or u in assigned or u in short_suggested_tracks:
+            continue
+        side = rows[u].get("side")
+        team = rows[u].get("team")
+        if not scope or not side:
+            continue
+        emb = _unit(rows[u].get("appearance_embedding"))
+        if not emb:
+            continue
+        gkey = (scope, side, team, len(emb))
+        gal = galleries.get(gkey)
+        if gal is None:
+            continue
+        mu, centered = gal
+        res_u = _unit([emb[j] - mu[j] for j in range(len(emb))])
+        if not res_u:
+            continue
+
+        scored = []
+        for pid, members, proto, res_p, p_frames, raw_origins in centered:
+            c_cos = fsum(a * b for a, b in zip(res_u, res_p))
+            r_cos = fsum(a * b for a, b in zip(emb, proto))
+            scored.append((c_cos, r_cos, pid, members, p_frames, raw_origins))
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        if len(scored) < 2:
+            continue
+
+        top_c, top_r, top_pid, top_members, top_frames, top_raw = scored[0]
+        second_c = scored[1][0]
+        margin = top_c - second_c
+        if (top_r < LONG_ABSENCE_MIN_RAW_COS
+                or top_c < LONG_ABSENCE_MIN_CENTERED_COS
+                or margin < LONG_ABSENCE_MIN_MARGIN):
+            continue
+
+        # Never bypass coexistence, shared physical-split origin, or short-gap motion physics.
+        if _coexist([u, *top_members], samples):
+            continue
+        u_raw = {span[0] for span in rows[u].get("raw_spans") or []}
+        if top_raw and u_raw and (top_raw & u_raw):
+            continue
+        gap_frames = _min_frame_separation(samples[u], top_frames)
+        if gap_frames is None or gap_frames <= min_gap_frames_exclusive:
+            continue
+
+        raw_proposals.append(dict(
+            provisional_track_id=u,
+            candidate_player_id=top_pid,
+            confirmed_track_ids=list(top_members),
+            raw_cosine=round(top_r, 6),
+            centered_cosine=round(top_c, 6),
+            second_centered_cosine=round(second_c, 6),
+            margin=round(margin, 6),
+            gallery_size=len(centered),
+            gap_frames=int(gap_frames),
+            gap_seconds=round(gap_frames / fps, 3),
+            method="team_centered_radio_v1",
+            review_required=True,
+        ))
+
+    # 4. Cancel simultaneous (coexisting) provisional tracks competing for the same player.
+    by_pid = defaultdict(list)
+    for prop in raw_proposals:
+        by_pid[prop["candidate_player_id"]].append(prop["provisional_track_id"])
+    conflicting = set()
+    for pid, tids in by_pid.items():
+        if len(tids) > 1:
+            for i in range(len(tids)):
+                for j in range(i + 1, len(tids)):
+                    if _coexist([tids[i], tids[j]], samples):
+                        conflicting.add((pid, tids[i]))
+                        conflicting.add((pid, tids[j]))
+    return [
+        prop for prop in raw_proposals
+        if (prop["candidate_player_id"], prop["provisional_track_id"]) not in conflicting
+    ]
+
+
 def rebuild(data, *, visual_trace=None):
     """Replace the derived registry from scratch, including after splits and exclusions."""
     rows = {r["id"]: r for r in data["tracks"]}
@@ -399,6 +573,12 @@ def rebuild(data, *, visual_trace=None):
             if samples[t][0]["frame"] > samples[u][0]["frame"]:
                 t, u = u, t
             visual_trace[t, u] = "propuesta" if counts[link["candidate_player_id"]] == 1 else "competencia"
+    accepted_short = [s for s in suggestions if counts[s["candidate_player_id"]] == 1]
+    short_suggested_tracks = {s["provisional_track_id"] for s in accepted_short}
+    long_suggestions = _long_absence_suggestions(
+        rows, samples, evidence, targets, assigned,
+        short_suggested_tracks, data.get("fps", 0),
+    )
     for t in sorted(rows):
         if t not in assigned:
             assign([t], evidence[t][2])
@@ -407,8 +587,8 @@ def rebuild(data, *, visual_trace=None):
         groups[t].update(player_id=pid)
     data["player_registry"] = dict(version=1, scope="current_video",
                                    players=sorted(players, key=lambda p: p["player_id"]),
-                                   appearance_suggestions=[s for s in suggestions
-                                                           if counts[s["candidate_player_id"]] == 1],
+                                   appearance_suggestions=accepted_short,
+                                   long_absence_suggestions=long_suggestions,
                                    unresolved_track_ids=sorted(unresolved))
     if "touches" in data or "touch_rallies" in data:
         # ID membership may have changed during an offline review.

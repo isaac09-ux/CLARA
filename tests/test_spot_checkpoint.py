@@ -59,6 +59,7 @@ def predictor(kind, monkeypatch):
     tracker = track.TRACKER_MAP[kind](args=SimpleNamespace(**cfg, device="cpu"))
     return SimpleNamespace(trackers=[tracker], args=SimpleNamespace(task="pose", mode="track"),
                            dataset=SimpleNamespace(mode="image", bs=1),
+                           save_dir=Path("."),
                            callbacks={"on_predict_postprocess_end": []})
 
 
@@ -248,3 +249,217 @@ esac
     assert "builds submit" not in log.read_text()
     assert log.read_text().count("compute instances create") == 1
     assert subprocess.run(cmd + ["--resume", "wrong"], cwd=repo, env=env).returncode != 0
+
+
+def test_batched_trt_and_vballnet_batch_preemption_bit_identical(monkeypatch):
+    """#9: CudaBatchedYoloPoseAdapter (B=4) + VballNet update_batch (B=4, V4c) +
+    AppearanceBuffer (vit=True) producen salidas idénticas tras preempción Spot."""
+    from appearance_buffer import AppearanceBuffer
+    from yolo_pipeline import CudaBatchedYoloPoseAdapter
+
+    n = 19
+    batch_size = 4
+    block = 6
+
+    def make_batched_adapter():
+        class _DummyBackend:
+            def __call__(self, x):
+                # Emite predicciones end2end [B, max_det, 6 + 17*3] en coords 160x160.
+                b = x.shape[0]
+                out = torch.zeros((b, 4, 6 + 51), dtype=torch.float32)
+                for idx in range(b):
+                    # El frame codifica su índice en el canal R del píxel (0,0).
+                    # En _prepare_batch_tensor, los slots padding quedan en 0 y el canal B->R flip mantiene el mismo valor uniforme.
+                    frame_val = int(round(float(x[idx, 0, 80, 80].item()) * 255.0))
+                    a = [10., 20., 50., 140., .92, 0.]
+                    p2 = [90., 20., 130., 140., .94, 0.]
+                    dets = [] if frame_val == 11 else ([a] if frame_val < 7 else [p2, a])
+                    if frame_val > 13:
+                        dets.append([53., 14., 76., 121., .95, 0.])
+                    for j, d in enumerate(dets):
+                        out[idx, j, :6] = torch.tensor(d, dtype=torch.float32)
+                        kpts = torch.ones((17, 3), dtype=torch.float32)
+                        kpts[:, 0] = d[0] + 5.0
+                        kpts[:, 1] = d[1] + 10.0
+                        out[idx, j, 6:] = kpts.reshape(-1)
+                return out
+
+        adapter = CudaBatchedYoloPoseAdapter.__new__(CudaBatchedYoloPoseAdapter)
+        adapter.backend = _DummyBackend()
+        adapter.device = torch.device("cpu")
+        adapter.reid_device = "cpu"
+        adapter.imgsz = 160
+        adapter.batch_size = batch_size
+        adapter.rect = True
+        adapter.fp16 = False
+        adapter.is_trt = False
+        adapter.iou = 0.7
+        adapter.max_det = 4
+        adapter.classes = [0]
+        adapter.names = {0: "person"}
+        adapter.kpt_shape = (17, 3)
+        adapter.end2end = True
+        adapter.max_stride = 32
+        adapter.static_hw = (160, 160)
+        adapter._letterbox = None
+        adapter._upload = None
+        adapter._upload_np = None
+        adapter._bgr_gpu = None
+        adapter._input_gpu = None
+        adapter._prep_pool = None
+        adapter._device_bound = True
+        adapter.tracker = None
+        adapter.predictor = None
+        adapter.warmed_up = True
+        adapter.forward_calls = 0
+        adapter.last_forward_shape = None
+        adapter._frame_seq = 0
+        cfg = yaml.safe_load((ROOT / "src" / "bytetrack_clara.yaml").read_text())
+        adapter.start_tracker(cfg)
+        return adapter
+
+    def make_batched_ball():
+        monkeypatch.setattr(vb, "MODEL_H", 6)
+        monkeypatch.setattr(vb, "MODEL_W", 10)
+
+        def run(_, feed):
+            x = feed["input"]
+            bsz = x.shape[0]
+            out = np.zeros((bsz, 18, 6, 10), dtype=np.float32)
+            for w_idx in range(bsz):
+                seq = np.rint(x[w_idx, :, 0, 0] * 255).astype(int)
+                np.testing.assert_array_equal(np.diff(seq), np.ones(8))
+                if seq[4] % 2 == 0:
+                    out[w_idx, 4, 2, 5] = .8
+                    out[w_idx, 13, 2, 5] = .0625
+            return [out]
+
+        def node(name, count):
+            return [SimpleNamespace(name=name, shape=["batch", count, 6, 10], type="tensor(float)")]
+
+        session = SimpleNamespace(
+            run=run,
+            get_inputs=lambda: node("input", 9),
+            get_outputs=lambda: node("activation_6", 18),
+        )
+        monkeypatch.setattr(vb.device_utils, "make_ort_session", lambda *a, **kw: session)
+        return vb.VballNetPredictor(
+            "fixture.onnx",
+            model_contract=vb.CONTRACT_V4C_PROB9_RADIUS9,
+            batch_size=batch_size,
+            verbose=False,
+        )
+
+    def execute(store, stop):
+        contract = dict(
+            tracker="bytetrack",
+            yolo_trt_rect=True,
+            yolo_trt_batch=batch_size,
+            vballnet_trt=True,
+            vballnet_batch=batch_size,
+            vit=True,
+        )
+        journal = Journal(store, contract, n, block=block)
+        adapter = make_batched_adapter()
+        ball = make_batched_ball()
+        app_buf = AppearanceBuffer(fps=60.0, sample_interval_s=0.05)
+        snap_hook = journal.make_snapshot_hook(None)
+        images = iter(np.full((160, 160, 3), i, np.uint8) for i in range(n))
+        reader = SimpleNamespace(get=lambda: next(images))
+        rows = []
+
+        def replay():
+            yield from journal.replay(reader, adapter, ball, None)
+            return journal.resume_at
+
+        def fwd(chunk):
+            return adapter.forward_chunk(chunk), 0.0
+
+        def assoc(preds, chunk):
+            return adapter.finish_track_chunk(preds, chunk, 0.25, checkpoint_snapshot_fn=snap_hook), 0.0
+
+        def ball_one(img, idx):
+            det = ball.update(img, idx)
+            return ([det] if det else []), 0.0
+
+        def ball_batch(chunk, start_idx):
+            return ball.update_batch(chunk, list(range(start_idx, start_idx + len(chunk)))), 0.0
+
+        loop = clara._ordered_inference(
+            reader, n, batch_size, fwd, ball_one, 1,
+            replay=replay, finish_track=assoc, detect_ball_batch=ball_batch,
+        )
+        try:
+            for i, img, res, future, _, _, _ in loop:
+                dets, _ = future.result()
+                assert int(img[0, 0, 0]) == i
+                if res.boxes is not None and len(res.boxes) > 0 and res.boxes.id is not None:
+                    for tid, bb in zip(res.boxes.id.int().tolist(), res.boxes.xyxy.tolist()):
+                        app_buf.observe(tid, i, img, bb)
+                rows.append((i, res.boxes.data.tolist(), res.keypoints.data.tolist(), dets))
+                if i >= journal.resume_at:
+                    journal.record(
+                        i, res, dets, adapter.tracker, None, dict(elapsed=i + 1),
+                        precomputed_state=getattr(res, "_checkpoint_state", None),
+                        batched=True,
+                    )
+                if i + 1 == stop:
+                    break
+        finally:
+            loop.close()
+            journal.close()
+        app_buf._drain_worker()
+        saved_crops = {
+            key: (int(arr[0, 0, 0]), tuple(arr.shape))
+            for key, arr in sorted(app_buf._stored.items())
+        }
+        app_buf.close()
+        return rows, saved_crops
+
+    baseline_rows, baseline_crops = execute(Memory(), n)
+    assert baseline_rows[8][-1][0]["v4c_radius_px"] == 10.0
+
+    # Preempción Spot en el frame 14 (2 bloques durables: 0..6 y 6..12)
+    bucket = Memory()
+    partial_rows, _ = execute(bucket, 14)
+    assert partial_rows == baseline_rows[:14]
+    assert len(bucket.keys("blocks/")) == 2
+
+    # Reanudación en nueva VM desde frame 12 hasta 19 -> salida bit-idéntica + mismos recortes ViT
+    resumed_rows, resumed_crops = execute(bucket, n)
+    assert resumed_rows == baseline_rows
+    assert resumed_crops == baseline_crops
+    assert len(bucket.keys("blocks/")) == 4
+
+    # Re-ejecución tras EOF (p.ej. preempción durante OCR/C-RADIO post-loop): 0 inferencia nueva
+    eof_rows, eof_crops = execute(bucket, n)
+    assert eof_rows == baseline_rows
+    assert eof_crops == baseline_crops
+
+    # Contrato diferente (batch distinto) debe fallar fail-closed
+    with pytest.raises(CheckpointError):
+        Journal(bucket, dict(tracker="bytetrack", yolo_trt_rect=True, yolo_trt_batch=1,
+                             vballnet_trt=True, vballnet_batch=4, vit=True), n, block=block)
+
+
+def test_batched_record_rejects_missing_or_unexpected_precomputed_state():
+    bucket = Memory()
+    journal = Journal(bucket, {"mode": "batched"}, 6, block=3)
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    res = Results(img, "f", {0: "person"}, boxes=torch.zeros((0, 6)), keypoints=torch.zeros((0, 17, 3)))
+    dummy_tracker = SimpleNamespace(frame_id=4)
+    try:
+        # Estado precalculado fuera de frontera -> error explícito
+        with pytest.raises(CheckpointError, match="frontera"):
+            journal.record(0, res, [], dummy_tracker, None, dict(elapsed=1),
+                           precomputed_state={"frame": 1}, batched=True)
+        # Re-crear journal limpio y llegar a frontera sin estado precalculado -> error explícito
+        journal.close()
+        journal = Journal(Memory(), {"mode": "batched"}, 6, block=3)
+        journal.record(0, res, [], dummy_tracker, None, dict(elapsed=1), batched=True)
+        journal.record(1, res, [], dummy_tracker, None, dict(elapsed=2), batched=True)
+        with pytest.raises(CheckpointError, match="precalculado"):
+            journal.record(2, res, [], dummy_tracker, None, dict(elapsed=3),
+                           precomputed_state=None, batched=True)
+    finally:
+        journal.close()
