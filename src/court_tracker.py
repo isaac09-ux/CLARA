@@ -82,9 +82,17 @@ class CourtTracker:
         self.key_gray = self._gray(base_frame)
         self.key_H = self.H.copy()
         self.key_pts = self._seed_points(self.key_gray, exclude_boxes=exclude_boxes)
+        self.ref_gray = self.key_gray.copy()
+        self.ref_H = self.H_base.copy()
+        self._ref_mask = self._court_mask(self.ref_gray, exclude_boxes=exclude_boxes)
+        self._orb = None
+        self._ref_orb_kp = None
+        self._ref_orb_des = None
         self.initial_points = len(self.key_pts)
         self.lost = self.initial_points < self.reseed_min_pts
         self.accepted = self.held = self.streak = self.max_streak = 0
+        self.recoveries = 0
+        self.reloc_interval = 5
         self.reasons = Counter()
         self.min_inliers = None
 
@@ -174,7 +182,7 @@ class CourtTracker:
             self.key_H = H.copy()
             self.key_pts = points
 
-    def _validate_candidate_H(self, H_cand, frame_shape) -> bool:
+    def _validate_candidate_H(self, H_cand, frame_shape, *, check_step: bool = True) -> bool:
         """Gate geométrico sobre una actualización candidata de homografía."""
         if H_cand is None or H_cand.shape != (3, 3) or not np.all(np.isfinite(H_cand)):
             return False
@@ -190,6 +198,8 @@ class CourtTracker:
             )
             if not ori_ok:
                 return False
+        if not check_step:
+            return True
         # Acotar salto súbito de las 4 esquinas de la cancha respecto a la H previa.
         try:
             Hinv_prev = np.linalg.inv(self.H)
@@ -222,7 +232,62 @@ class CourtTracker:
                     return False
         return True
 
-    def _hold(self, reason):
+    def _ensure_ref_orb(self):
+        if self._orb is None:
+            self._orb = cv2.ORB_create(nfeatures=800)
+            self._ref_orb_kp, self._ref_orb_des = self._orb.detectAndCompute(
+                self.ref_gray, self._ref_mask
+            )
+
+    def _try_relocalize(self, gray, exclude_boxes=None) -> bool:
+        """Intenta relocalizar la homografía contra el frame de referencia `ref_gray` vía ORB+RANSAC.
+
+        Evita el bloqueo irreversible en `lost=True` tras un paneo brusco, golpe al
+        trípode o cruce de un espectador frente al lente.
+        """
+        try:
+            self._ensure_ref_orb()
+            if self._ref_orb_des is None or len(self._ref_orb_kp) < 12:
+                return False
+            cur_mask = np.full(gray.shape[:2], 255, dtype=np.uint8)
+            cur_mask = self._apply_box_exclusions(cur_mask, exclude_boxes)
+            cur_kp, cur_des = self._orb.detectAndCompute(gray, cur_mask)
+            if cur_des is None or len(cur_kp) < 12:
+                return False
+            bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+            knn = bf.knnMatch(self._ref_orb_des, cur_des, k=2)
+            good = [m[0] for m in knn if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+            if len(good) < 10:
+                return False
+            ref_pts = np.float32([self._ref_orb_kp[m.queryIdx].pt for m in good])
+            cur_pts = np.float32([cur_kp[m.trainIdx].pt for m in good])
+            M, inl = cv2.findHomography(ref_pts, cur_pts, cv2.RANSAC, 4.0)
+            if M is None or inl is None or not np.isfinite(M).all():
+                return False
+            n_inliers = int(np.count_nonzero(inl))
+            if n_inliers < max(10, int(0.35 * len(good))):
+                return False
+            H_cand = self.ref_H @ np.linalg.inv(M)
+            if abs(H_cand[2, 2]) > 1e-12:
+                H_cand = H_cand / H_cand[2, 2]
+            if not self._validate_candidate_H(H_cand, gray.shape, check_step=False):
+                return False
+            self.H = H_cand
+            self.lost = False
+            self.streak = 0
+            self.accepted += 1
+            self.recoveries += 1
+            self._rekey(gray, self.H, exclude_boxes=exclude_boxes)
+            return True
+        except (cv2.error, np.linalg.LinAlgError):
+            return False
+
+    def _hold(self, reason, *, gray=None, exclude_boxes=None):
+        if gray is not None and reason != "initial_points":
+            # Intentar relocalización inmediata tras perder el flujo o cada `reloc_interval` cuadros
+            if self.streak == 0 or (self.streak % max(1, int(self.reloc_interval)) == 0):
+                if self._try_relocalize(gray, exclude_boxes=exclude_boxes):
+                    return self.H
         self.lost = True
         self.held += 1
         self.streak += 1
@@ -231,15 +296,25 @@ class CourtTracker:
         return self.H
 
     def stats(self):
-        return dict(updates=self.accepted + self.held, accepted=self.accepted, held=self.held,
-                    max_consecutive_held=self.max_streak, lost=self.lost, reasons=dict(self.reasons),
-                    initial_points=self.initial_points, min_inliers=self.min_inliers)
+        total = self.accepted + self.held
+        return dict(
+            updates=total,
+            accepted=self.accepted,
+            held=self.held,
+            lost_ratio=round(self.held / total, 4) if total > 0 else 0.0,
+            recoveries=self.recoveries,
+            max_consecutive_held=self.max_streak,
+            lost=self.lost,
+            reasons=dict(self.reasons),
+            initial_points=self.initial_points,
+            min_inliers=self.min_inliers,
+        )
 
     # ---- API principal ----
     def update(self, frame, exclude_boxes=None):
         """Procesa el frame siguiente y devuelve la homografía imagen→cancha
-        actualizada. Si pierde el tracking o el candidato falla el gate
-        geométrico, devuelve la última H válida."""
+        actualizada. Si pierde el tracking, intenta relocalizar vía ORB contra
+        el ancla inicial antes de congelar la última H válida."""
         gray = self._gray(frame)
         if self.key_pts is None or len(self.key_pts) < self.reseed_min_pts:
             # No anclar una imagen posterior a una H que nunca se pudo verificar.
@@ -248,7 +323,7 @@ class CourtTracker:
         new_pts, st, err = cv2.calcOpticalFlowPyrLK(self.key_gray, gray, self.key_pts,
                                                    None, winSize=(21, 21), maxLevel=3)
         if new_pts is None or st is None:
-            return self._hold("flow")
+            return self._hold("flow", gray=gray, exclude_boxes=exclude_boxes)
         cur_xy = new_pts.reshape(-1, 2)
         valid = st.reshape(-1).astype(bool)
         valid &= ((cur_xy >= 0) & (cur_xy < gray.shape[::-1])).all(axis=1)
@@ -259,23 +334,23 @@ class CourtTracker:
         good_key = self.key_pts.reshape(-1, 2)[valid]
         good_cur = cur_xy[valid]
         if len(good_cur) < max(4, self.reseed_min_pts):
-            return self._hold("points")
+            return self._hold("points", gray=gray, exclude_boxes=exclude_boxes)
 
         try:
             M, inl = cv2.findHomography(good_key, good_cur, cv2.RANSAC, 3.0)
             if M is None or inl is None or not np.isfinite(M).all():
-                return self._hold("homography")
+                return self._hold("homography", gray=gray, exclude_boxes=exclude_boxes)
             n_inliers = int(np.count_nonzero(inl))
             # El mínimo para resembrar no debe limitar el porcentaje de consenso.
             if n_inliers < max(4, self.min_inlier_ratio * len(good_cur)):
-                return self._hold("consensus")
+                return self._hold("consensus", gray=gray, exclude_boxes=exclude_boxes)
             H_cand = self.key_H @ np.linalg.inv(M)
             if abs(H_cand[2, 2]) > 1e-12:
                 H_cand = H_cand / H_cand[2, 2]
             if not self._validate_candidate_H(H_cand, gray.shape):
-                return self._hold("geometry")
+                return self._hold("geometry", gray=gray, exclude_boxes=exclude_boxes)
         except (cv2.error, np.linalg.LinAlgError):
-            return self._hold("estimation")
+            return self._hold("estimation", gray=gray, exclude_boxes=exclude_boxes)
 
         self.H = H_cand
         self.lost = False

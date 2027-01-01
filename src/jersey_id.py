@@ -364,6 +364,38 @@ def _compute_torso_boxes(
     return tight_box, wide_box, shoulder_aspect, pose_used
 
 
+def _back_view_orientation_bonus(pose: dict[str, Any] | None) -> float:
+    """Compute a soft orientation bonus favoring back-of-jersey crops (large FIVB number).
+
+    In COCO-17, a player facing away from the camera typically has nose/eyes
+    occluded (conf < 0.35) and L_SHOULDER (5) to the left of R_SHOULDER (6)
+    in image coordinates (`kp[5][0] < kp[6][0]`).
+    """
+    if not isinstance(pose, dict):
+        return 0.0
+    kp = pose.get("kp")
+    sc = pose.get("sc")
+    if not kp or not sc or len(kp) < 7 or len(sc) < 7:
+        return 0.0
+    try:
+        sh_l_c, sh_r_c = float(sc[5]), float(sc[6])
+        if min(sh_l_c, sh_r_c) < 0.35:
+            return 0.0
+        face_c = max(float(sc[0]), float(sc[1]), float(sc[2]))
+        l_x, r_x = float(kp[5][0]), float(kp[6][0])
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+    # Vista trasera limpia: cara ausente y hombro izquierdo a la izquierda en imagen
+    if face_c < 0.35 and l_x < r_x:
+        return 0.18
+    if face_c < 0.35:
+        return 0.10
+    # Vista frontal directa: pequeño descuento para preferir espalda cuando ambas existen
+    if face_c >= 0.65 and l_x > r_x:
+        return -0.05
+    return 0.0
+
+
 def _finalize_torso_extraction(
     tight_bgr: np.ndarray,
     wide_bgr: np.ndarray,
@@ -375,6 +407,7 @@ def _finalize_torso_extraction(
     min_blur_var: float = 25.0,
     check_quality: bool = True,
     copy_crops: bool = True,
+    pose: dict[str, Any] | None = None,
 ) -> TorsoExtraction | None:
     """Compute blur/quality metrics and wrap tight + wide crops into TorsoExtraction."""
     blur_var = _laplacian_blur_var(tight_bgr)
@@ -383,12 +416,16 @@ def _finalize_torso_extraction(
 
     tx1, ty1, tx2, ty2 = tight_box
     torso_min_side = min(ty2 - ty1, tx2 - tx1)
-    # Composite quality score: sharpness + native size + pose clarity + openness.
+    # Composite quality score: sharpness + native size + pose clarity + openness + back orientation.
     sharp_term = min(1.0, math.log1p(max(0.0, blur_var)) / math.log1p(600.0))
     size_term = min(1.0, torso_min_side / 120.0)
     aspect_term = min(1.0, shoulder_aspect / 0.70)
     pose_bonus = 0.25 if pose_used else 0.0
-    quality = round(0.45 * sharp_term + 0.30 * size_term + 0.25 * aspect_term + pose_bonus, 4)
+    orient_bonus = _back_view_orientation_bonus(pose) if pose_used else 0.0
+    quality = round(
+        max(0.0, 0.45 * sharp_term + 0.30 * size_term + 0.25 * aspect_term + pose_bonus + orient_bonus),
+        4,
+    )
 
     return TorsoExtraction(
         tight_bgr=(tight_bgr.copy() if copy_crops else tight_bgr),
@@ -446,6 +483,7 @@ def extract_torso_variants(
         min_blur_var=min_blur_var,
         check_quality=check_quality,
         copy_crops=True,
+        pose=pose,
     )
 
 
@@ -1572,8 +1610,13 @@ def resolve_side_conflicts(
 
         # Guard against single-digit vs two-digit confusion on the SAME side
         # (e.g., active player #6 alongside #16): never allow automatic partial-digit
-        # confirmation when the dissenting partial digit is an active player in scope.
-        active_numbers = {acc_num for _, acc_num in accepted}
+        # confirmation when the dissenting partial digit is an active player in scope,
+        # UNLESS the two-digit track physically coexists in the same frames as the
+        # active single-digit player (physical proof they are distinct players!).
+        active_by_num: dict[int, list[int]] = defaultdict(list)
+        for a_tid, a_num in accepted:
+            active_by_num[a_num].append(a_tid)
+        active_numbers = set(active_by_num.keys())
         for acc_tid, acc_num in accepted:
             ident = identities[acc_tid]
             if not ident.get("partial_digit_exception"):
@@ -1588,11 +1631,57 @@ def resolve_side_conflicts(
             }
             colliding = sorted(dissent & active_numbers)
             if colliding:
+                acc_frames = frame_sets.get(acc_tid) or set()
+                acc_clean_votes = sum(
+                    1
+                    for e in (ident.get("per_image") or ())
+                    if isinstance(e, dict)
+                    and e.get("legible")
+                    and _parse_jersey_int(e.get("reading")) == acc_num
+                )
+                unresolved_colliding = []
+                dissent_frames = [
+                    int(e["frame"])
+                    for e in (ident.get("per_image") or ())
+                    if isinstance(e, dict)
+                    and e.get("legible")
+                    and e.get("frame") is not None
+                    and _parse_jersey_int(e.get("reading")) in colliding
+                ]
+                acc_wide_clean = sum(
+                    1
+                    for e in (ident.get("per_image") or ())
+                    if isinstance(e, dict)
+                    and e.get("legible")
+                    and e.get("variant") == "wide"
+                    and _parse_jersey_int(e.get("reading")) == acc_num
+                )
+                for col_num in colliding:
+                    # Solo eximir la revocación si #16 tiene soporte abrumador (>=6 lecturas
+                    # limpias y >=2 wide) Y coexiste físicamente con #6 en los mismos cuadros
+                    # (incluidos los cuadros del disenso parcial).
+                    col_frames_union = set().union(
+                        *(frame_sets.get(other_tid) or set() for other_tid in active_by_num.get(col_num, ()))
+                    )
+                    coexists_at_dissent = (
+                        bool(dissent_frames)
+                        and all(df in col_frames_union for df in dissent_frames)
+                    )
+                    coexists_with_col = (
+                        acc_clean_votes >= 6
+                        and acc_wide_clean >= 2
+                        and bool(acc_frames & col_frames_union)
+                        and coexists_at_dissent
+                    )
+                    if not coexists_with_col:
+                        unresolved_colliding.append(col_num)
+                if not unresolved_colliding:
+                    continue
                 ident["partial_digit_exception"] = False
                 ident["needs_review"] = True
                 ident["auto_merge_eligible"] = False
                 note = (
-                    f"Partial reading(s) {colliding} match active player(s) in same scope "
+                    f"Partial reading(s) {unresolved_colliding} match active player(s) in same scope "
                     f"({scope_labels.get(acc_tid) or scope_key}); retained for review."
                 )
                 ident["ambiguity_note"] = note

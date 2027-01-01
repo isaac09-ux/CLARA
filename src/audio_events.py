@@ -139,11 +139,16 @@ def extract_audio(video_path, sr=PANNS_SR, max_seconds=None):
             cmd, check=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        wav, real_sr = _read_wav(wav_path, sr)
+        return wav, real_sr
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"ffmpeg falló extrayendo audio de {video_path}: {e}")
-
-    wav, real_sr = _read_wav(wav_path, sr)
-    return wav, real_sr
+    finally:
+        try:
+            if os.path.exists(wav_path):
+                os.remove(wav_path)
+        except OSError:
+            pass
 
 
 def _read_wav(wav_path, sr):

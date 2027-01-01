@@ -410,3 +410,100 @@ def cluster_teams(track_emb, samples_by_track, min_samples=MIN_UMAP_SAMPLES,
     sep = _cosine_separation(track_emb, labels)
     labels_str = {t: ("A" if labels[t] == 0 else "B") for t in tids}
     return (labels_str, sep, method_used)
+
+
+def resolve_liberos_and_teams(
+    track_emb: dict,
+    teams: dict,
+    sides_by_tid: dict,
+    *,
+    min_side_members: int = 3,
+    min_libero_margin: float = 0.08,
+    max_libero_self_cos: float = 0.90,
+) -> tuple[dict, dict[int, bool]]:
+    """Ancla cada equipo al lado de cancha y detecta líberos por contraste de uniforme.
+
+    En voleibol oficial la líbero viste uniforme de color contrastante y juega en
+    su mismo lado de la red. Un clustering binario `k=2` suele asignar a la líbero
+    del equipo A la etiqueta `'B'`, rompiendo su continuidad en `player_registry`
+    (`lado_o_equipo`, `bind_touch_players`, `_long_absence_suggestions`).
+
+    Reglas:
+      1. Por cada lado `S ∈ ('A', 'B')`, se calcula la etiqueta mayoritaria
+         `maj_team[S]` entre los tracks con embedding válido en ese lado.
+      2. Se construye el centroide L2 del uniforme regular de ese lado (`mu_S`,
+         usando los tracks del equipo mayoritario del lado) cuando hay al menos
+         `min_side_members` tracks en el lado.
+      3. Cualquier track en el lado `S` cuyo cluster visual discrepe de `maj_team[S]`
+         o cuya similitud coseno contra `mu_S` caiga por debajo de
+         `min(median_side_cos - min_libero_margin, max_libero_self_cos)` se marca
+         `is_libero=True` y se re-ancla a `maj_team[S]` (su equipo real).
+    """
+    resolved = dict(teams or {})
+    libero_flags: dict[int, bool] = {}
+
+    if not sides_by_tid:
+        return resolved, libero_flags
+
+    by_side: dict[str, list] = defaultdict(list)
+    for tid, side in sides_by_tid.items():
+        if side in ("A", "B"):
+            by_side[side].append(tid)
+
+    for side, side_tids in by_side.items():
+        # Etiqueta de equipo mayoritaria observada en este lado de la red
+        counts = defaultdict(int)
+        for tid in side_tids:
+            lbl = resolved.get(tid)
+            if lbl in ("A", "B"):
+                counts[lbl] += 1
+        maj_team = (
+            max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            if counts else side
+        )
+
+        # Centroide L2 del uniforme regular del equipo en este lado
+        reg_vecs = []
+        side_unit = {}
+        for tid in side_tids:
+            raw = track_emb.get(tid) if track_emb else None
+            if raw is None:
+                continue
+            v = np.asarray(raw, dtype=np.float64)
+            nrm = float(np.linalg.norm(v))
+            if nrm > 1e-9 and np.isfinite(v).all():
+                u = v / nrm
+                side_unit[tid] = u
+                if resolved.get(tid) == maj_team:
+                    reg_vecs.append(u)
+
+        centroid = None
+        med_cos = None
+        if len(reg_vecs) >= min_side_members:
+            c = np.mean(np.stack(reg_vecs, axis=0), axis=0)
+            cn = float(np.linalg.norm(c))
+            if cn > 1e-9:
+                centroid = c / cn
+                reg_sims = [float(np.dot(u, centroid)) for u in reg_vecs]
+                med_cos = float(np.median(reg_sims))
+
+        for tid in side_tids:
+            prev_lbl = resolved.get(tid)
+            disagreed_cluster = (
+                prev_lbl in ("A", "B")
+                and prev_lbl != maj_team
+                and len(side_tids) >= min_side_members
+            )
+            outlier_sim = False
+            if centroid is not None and med_cos is not None and tid in side_unit:
+                sim = float(np.dot(side_unit[tid], centroid))
+                if sim < med_cos - min_libero_margin and sim < max_libero_self_cos:
+                    outlier_sim = True
+
+            is_lib = bool(disagreed_cluster or outlier_sim)
+            libero_flags[tid] = is_lib
+            # Anclar al equipo real del lado para mantener consistencia en player_registry
+            if len(side_tids) >= min_side_members or prev_lbl not in ("A", "B"):
+                resolved[tid] = maj_team
+
+    return resolved, libero_flags

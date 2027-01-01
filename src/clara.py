@@ -2036,7 +2036,8 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
                     min_points=3, court_h=18.0, half_court=False,
                     frame_w=None, min_speed_frac_per_s=0.09,
                     min_window_span_frac=0.055, active_window_s=0.6,
-                    pause_intervals=None, net_y=None):
+                    pause_intervals=None, net_y=None, frame_h=None,
+                    lob_max_gap_s=4.0):
     """Agrupa las detecciones de balon en rallies (periodos de juego continuo).
 
     Idea: entre rallies el balon esta quieto/sostenido o rebotando lento. Cuando
@@ -2076,15 +2077,42 @@ def segment_rallies(ball_pts, fps, max_gap_s=2.0, min_rally_s=1.0,
             return [], empty_summary
 
     max_gap_f = max_gap_s * fps
+    lob_max_gap_f = max(max_gap_f, float(lob_max_gap_s) * fps)
+    top_band_px = (0.16 * float(frame_h)) if frame_h else None
     groups = []
     k = 0
-    for p in pts:
+    for idx_p, p in enumerate(pts):
         while k < len(pauses) and pauses[k][1] < p["frame"]:
             k += 1
         if k < len(pauses) and pauses[k][0] <= p["frame"]:
             continue
-        if (not groups or p["frame"] - groups[-1][-1]["frame"] > max_gap_f
-                or (k and groups[-1][-1]["frame"] < pauses[k-1][0])):
+        start_new = False
+        if not groups:
+            start_new = True
+        elif k and groups[-1][-1]["frame"] < pauses[k - 1][0]:
+            start_new = True
+        else:
+            dt_f = p["frame"] - groups[-1][-1]["frame"]
+            if dt_f > max_gap_f:
+                # Continuidad de globo alto: si el balón salió por el borde superior
+                # del encuadre (img_y en el 16 % superior) subiendo y volvió a entrar
+                # por arriba bajando en <= lob_max_gap_s sin pausa, NO partir el rally.
+                is_high_lob = False
+                if (top_band_px is not None and dt_f <= lob_max_gap_f
+                        and has_img and len(groups[-1]) >= 2
+                        and idx_p + 1 < len(pts)):
+                    g_last = groups[-1][-1]
+                    g_prev = groups[-1][-2]
+                    p_next = pts[idx_p + 1]
+                    exit_up = float(g_last["img_y"]) < float(g_prev["img_y"])
+                    enter_down = float(p_next["img_y"]) > float(p["img_y"])
+                    if (float(g_last["img_y"]) <= top_band_px
+                            and float(p["img_y"]) <= top_band_px
+                            and exit_up and enter_down):
+                        is_high_lob = True
+                if not is_high_lob:
+                    start_new = True
+        if start_new:
             groups.append([])
         groups[-1].append(p)
 
@@ -3653,6 +3681,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     from tracking_continuity import (
         CrossingGuard,
+        detect_camera_cuts,
         detect_side_change_epochs,
         dive_continuation,
         filter_sideline_staff_outliers,
@@ -3834,6 +3863,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if vballnet_batch > 1 and (_vb_has_kw or "batch_size" in _vb_params):
                 _vb_kw["batch_size"] = vballnet_batch
             vballnet_predictor = VballNetPredictor(vballnet_model, **_vb_kw)
+            if calibrated and not track_court:
+                _vb_poly = ball_valid_region(cal, Hf, W)
+                if _vb_poly is not None and hasattr(vballnet_predictor, "set_valid_region"):
+                    vballnet_predictor.set_valid_region(_vb_poly, W, Hf)
             print(
                 f"[VballNet] Iniciando predictor para fusión en tiempo real "
                 f"(stride={vballnet_stride}, pred_step={vballnet_pred_step})..."
@@ -5061,7 +5094,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     else:
                         zone_second[z] += 1
 
-    # Detección de cambios de cancha / épocas de orientación (sets).
+    # Detección de cambios de cancha / épocas de orientación (sets) y cortes de cámara.
     _parsed_set_boundaries = []
     if set_boundaries is not None:
         if isinstance(set_boundaries, str):
@@ -5070,6 +5103,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             ]
         else:
             _parsed_set_boundaries = [int(v) for v in set_boundaries]
+    camera_cuts = detect_camera_cuts(filtered, fps)
+    if camera_cuts:
+        print(f"[•] Cortes de cámara/edición detectados en cuadros: {camera_cuts}")
+
     epoch_boundaries, track_epochs = detect_side_change_epochs(
         filtered,
         teams,
@@ -5081,6 +5118,33 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     )
     if epoch_boundaries:
         print(f"[•] Cambios de cancha/set detectados en cuadros: {epoch_boundaries}")
+
+    # Anclar equipo al lado de cancha POR ÉPOCA y detectar líberos por contraste de uniforme
+    # (se corre DESPUÉS de `detect_side_change_epochs` para no borrar la señal de cambio de lado).
+    libero_flags = {}
+    if calibrated and filtered and teams and team_sep >= 0.15:
+        from team_classifier import resolve_liberos_and_teams
+        by_epoch_sides = defaultdict(dict)
+        for tid, ss in filtered.items():
+            if not ss:
+                continue
+            ep_key = (track_epochs.get(tid) or {}).get("orientation_epoch")
+            side_t = (
+                "A"
+                if (half_court or _stitch_net_y is None
+                    or float(np.median([s["court_y"] for s in ss])) <= _stitch_net_y)
+                else "B"
+            )
+            by_epoch_sides[ep_key][tid] = side_t
+        for _ep_k, sides_subset in by_epoch_sides.items():
+            res_t, res_lib = resolve_liberos_and_teams(track_emb, teams, sides_subset)
+            for tid_k in sides_subset:
+                if tid_k in res_t:
+                    teams[tid_k] = res_t[tid_k]
+                libero_flags[tid_k] = bool(res_lib.get(tid_k, False))
+        _n_lib = sum(1 for v in libero_flags.values() if v)
+        if _n_lib:
+            print(f"[•] Líberos detectadas por contraste de uniforme: {_n_lib} tramo(s)")
 
     # ─── Identidades por jersey (post-stitch + filtrado, Vertex AI Helium) ───
     # Fusiona los candidatos cosechados de todos los fragmentos cosidos vía
@@ -5353,7 +5417,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             [p for p in ball_clean if not p.get("is_interpolated")], fps, W)
         rallies, play_summary = segment_rallies(
             ball_clean, fps, court_h=court_h or 18.0, half_court=half_court,
-            frame_w=W, pause_intervals=pause_intervals, net_y=net_y)
+            frame_w=W, pause_intervals=pause_intervals, net_y=net_y, frame_h=Hf)
         play_counts = _mark_ball_play(ball_clean, rallies, pause_intervals)
         print(f"[Ball play] frames medidos={play_counts} · pausas={len(pause_intervals)}")
         _post_breakdown["ball_post_s"] = time.perf_counter() - _t_ball_post0
@@ -5735,6 +5799,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "identity_switch_s": round(switch_seconds, 4),
             "appearance_recovery": recovery_stats,
             "orientation_epoch_boundaries": epoch_boundaries,
+            "camera_cuts": camera_cuts,
             "sideline_staff_excluded": {str(k): v for k, v in sideline_staff_excluded.items()},
             "ambiguous_samples_excluded": disputed,
             "raw_partitions": partitions,
@@ -5891,6 +5956,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "distance_m": dist_m,
             "avg_speed_m_per_s": speed,
             "side": side, "team": team, "dominant_zone": dom,
+            "is_libero": bool(libero_flags.get(tid, False)),
+            **({"camera_cut": True}
+               if camera_cuts and samples and any(
+                   int(samples[0]["frame"]) < cf <= int(samples[-1]["frame"])
+                   for cf in camera_cuts
+               ) else {}),
             **({"orientation_epoch": _ep_row.get("orientation_epoch"),
                 "side_change_detected": bool(_ep_row.get("side_change_detected", False))}
                if epoch_boundaries else {}),

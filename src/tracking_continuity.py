@@ -271,6 +271,64 @@ def filter_sideline_staff_outliers(
     return excluded
 
 
+def detect_camera_cuts(
+    tracks,
+    fps,
+    *,
+    min_simultaneous_ends: int = 3,
+    min_simultaneous_starts: int = 3,
+    window_frames: int = 2,
+    min_cut_spacing_s: float = 2.0,
+) -> list[int]:
+    """Detect abrupt video/camera edit cuts where multiple tracks terminate and restart at once.
+
+    In edited match recordings (timeouts or dead-ball sections spliced out),
+    ByteTrack loses most players on frame `f` and spawns new IDs on `f+1..f+2`.
+    Surfacing these frames as `camera_cut` boundaries lets `player_registry`
+    prevent false merges across spliced segments.
+    """
+    if not tracks or not fps or fps <= 0:
+        return []
+    end_frames = defaultdict(list)
+    start_frames = defaultdict(list)
+    steps = []
+    for tid, samples in tracks.items():
+        if not samples:
+            continue
+        f_first = int(samples[0]["frame"])
+        f_last = int(samples[-1]["frame"])
+        start_frames[f_first].append(tid)
+        end_frames[f_last].append(tid)
+        if len(samples) >= 2:
+            df = int(samples[1]["frame"]) - f_first
+            if df > 0:
+                steps.append(df)
+
+    eff_step = int(sorted(steps)[len(steps) // 2]) if steps else 1
+    w = max(int(window_frames), eff_step)
+    min_gap = max(1, int(round(float(min_cut_spacing_s) * float(fps))))
+    candidates = []
+    for f_end in sorted(end_frames):
+        ends_here = sum(len(end_frames.get(f, ())) for f in range(f_end - w, f_end + 1))
+        next_starts = [
+            f for f in range(f_end + 1, f_end + w + 2)
+            if f in start_frames
+        ]
+        starts_next = sum(len(start_frames[f]) for f in next_starts)
+        if ends_here >= min_simultaneous_ends and starts_next >= min_simultaneous_starts:
+            cut_frame = min(next_starts)
+            candidates.append((ends_here + starts_next, cut_frame))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    cuts: list[int] = []
+    for _, cut_f in candidates:
+        if any(abs(cut_f - prev) < min_gap for prev in cuts):
+            continue
+        cuts.append(int(cut_f))
+    cuts.sort()
+    return cuts
+
+
 def detect_side_change_epochs(
     filtered,
     teams,
@@ -282,6 +340,7 @@ def detect_side_change_epochs(
     set_boundaries=None,
     window_s=10.0,
     min_team_sep=0.15,
+    min_consecutive_windows=3,
 ):
     """Detect court side-change epochs (set boundaries / side switches).
 
@@ -336,7 +395,9 @@ def detect_side_change_epochs(
             elif n_swap / tot >= 0.75:
                 orientations.append((w_idx, 1))
 
-        # Require >= 2 consecutive windows in the opposite orientation to declare a side swap.
+        # Require >= min_consecutive_windows (default 3 × 10s = 30s) in opposite
+        # orientation to declare a set side-swap and ignore brief 20s timeout crossings.
+        req_runs = max(2, int(min_consecutive_windows))
         cur_orient = orientations[0][1] if orientations else None
         run_orient = None
         run_start_win = None
@@ -353,7 +414,7 @@ def detect_side_change_epochs(
                     run_orient = orient
                     run_start_win = w_idx
                     run_len = 1
-                if run_len >= 2:
+                if run_len >= req_runs:
                     b_frame = int(run_start_win * win_frames)
                     if not any(abs(b_frame - prev_b) < win_frames for prev_b in boundaries):
                         boundaries.append(b_frame)
@@ -380,12 +441,20 @@ def detect_side_change_epochs(
         if not samples:
             per_track[tid] = {"orientation_epoch": None, "side_change_detected": False}
             continue
-        f_min = min(int(s["frame"]) for s in samples)
-        f_max = max(int(s["frame"]) for s in samples)
-        ep_min = _epoch_of(f_min)
-        ep_max = _epoch_of(f_max)
-        if ep_min != ep_max:
-            per_track[tid] = {"orientation_epoch": None, "side_change_detected": True}
+        ep_counts = defaultdict(int)
+        for s in samples:
+            ep_counts[_epoch_of(int(s["frame"]))] += 1
+        if len(ep_counts) == 1:
+            ep_only = next(iter(ep_counts))
+            per_track[tid] = {"orientation_epoch": ep_only, "side_change_detected": False}
         else:
-            per_track[tid] = {"orientation_epoch": ep_min, "side_change_detected": False}
+            # Solo degradar por cruce de frontera si hay soporte material en >=2 épocas
+            # (>=5% y >=3 muestras), evitando falsos positivos por 1-2 cuadros de borde.
+            total_s = len(samples)
+            material = [ep for ep, c in ep_counts.items() if c >= 3 and (c / total_s) >= 0.05]
+            if len(material) >= 2:
+                per_track[tid] = {"orientation_epoch": None, "side_change_detected": True}
+            else:
+                dom_ep = max(ep_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                per_track[tid] = {"orientation_epoch": dom_ep, "side_change_detected": False}
     return boundaries, per_track

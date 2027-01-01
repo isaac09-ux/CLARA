@@ -865,10 +865,15 @@ def _subpixel_offset(left, center, right):
 
 
 def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
-                          orig_w=None, orig_h=None, radius_map=None):
+                          orig_w=None, orig_h=None, radius_map=None,
+                          valid_mask=None):
     """Convierte un mapa de probabilidad del modelo en (x, y, radius) en coords originales.
 
     Returns None si no hay detección sobre el umbral.
+
+    Si se provee `valid_mask` (máscara booleana 2D de `ball_valid_region` en resolución
+    del heatmap), se aplica ANTES del `argmax` para que un balón botando en una cancha
+    vecina con pico más alto nunca eclipse al balón en juego dentro de nuestra cancha.
 
     Invariante de V4c:
       - `radius_map` (si se provee) JAMÁS participa en el umbral, argmax,
@@ -883,12 +888,22 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
             f"Heatmap de probabilidad inválido: shape={getattr(heatmap, 'shape', None)}"
         )
 
-    peak = float(heatmap.max())
+    eff_map = heatmap
+    if valid_mask is not None:
+        if valid_mask.shape != heatmap.shape:
+            raise ValueError(
+                f"valid_mask incompatible: shape={valid_mask.shape} != heatmap {heatmap.shape}"
+            )
+        if not np.any(valid_mask):
+            return None
+        eff_map = np.where(valid_mask, heatmap, -np.inf)
+
+    peak = float(eff_map.max())
     if not np.isfinite(peak) or peak < threshold:
         return None
 
-    # Pico del cluster más fuerte: argmax entero + refinamiento sub-píxel.
-    y_idx, x_idx = np.unravel_index(np.argmax(heatmap), heatmap.shape)
+    # Pico del cluster más fuerte dentro de la región válida: argmax entero + refinamiento sub-píxel.
+    y_idx, x_idx = np.unravel_index(np.argmax(eff_map), eff_map.shape)
     hh, hw = heatmap.shape[:2]
 
     # Refinamiento sub-píxel: ajusta una parábola 1D a los 3 vecinos del pico en
@@ -962,8 +977,22 @@ def _validate_runtime_output(output, spec: VballNetModelSpec, *, expected_batch:
     return arr
 
 
+def build_heatmap_valid_mask(polygon_img, orig_w: int, orig_h: int,
+                             heatmap_h: int = MODEL_H, heatmap_w: int = MODEL_W) -> np.ndarray | None:
+    """Rasteriza un polígono `ball_valid_region` (en píxeles de imagen) a máscara `(heatmap_h, heatmap_w)`."""
+    if polygon_img is None or len(polygon_img) < 3 or not orig_w or not orig_h:
+        return None
+    pts = np.asarray(polygon_img, dtype=np.float64).reshape(-1, 2).copy()
+    pts[:, 0] *= float(heatmap_w) / float(orig_w)
+    pts[:, 1] *= float(heatmap_h) / float(orig_h)
+    mask = np.zeros((int(heatmap_h), int(heatmap_w)), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(pts).astype(np.int32)], 1)
+    return mask.astype(bool)
+
+
 def decode_vballnet_slot(output: np.ndarray, slot: int, spec: VballNetModelSpec,
-                         threshold: float, orig_w=None, orig_h=None, *, batch_idx: int = 0):
+                         threshold: float, orig_w=None, orig_h=None, *, batch_idx: int = 0,
+                         valid_mask=None):
     """Decodifica un plano temporal `slot` (0..SEQ_LEN-1) según el contrato validado."""
     if not 0 <= slot < SEQ_LEN:
         raise ValueError(f"Slot temporal fuera de rango: {slot} (esperado 0..{SEQ_LEN - 1})")
@@ -971,7 +1000,7 @@ def decode_vballnet_slot(output: np.ndarray, slot: int, spec: VballNetModelSpec,
     radius_map = output[batch_idx, SEQ_LEN + slot] if spec.has_radius_maps else None
     return _postprocess_heatmap(
         heatmap, threshold=threshold, orig_w=orig_w, orig_h=orig_h,
-        radius_map=radius_map,
+        radius_map=radius_map, valid_mask=valid_mask,
     )
 
 
@@ -1084,6 +1113,7 @@ class VballNetPredictor:
         self._last_evaluated_admitted = -1
         self._pending_boundary = None  # tuple(admitted_idx, det_or_None) | None
         self._flushed = False
+        self._valid_mask = None        # máscara opcional de ball_valid_region en (MODEL_H, MODEL_W)
 
         if verbose:
             _log_vballnet_model_once(
@@ -1094,6 +1124,12 @@ class VballNetPredictor:
                 pred_step=self.pred_step,
                 ort_device_id=self.ort_device_id,
             )
+
+    def set_valid_region(self, polygon_img, orig_w: int, orig_h: int) -> None:
+        """Restringe el `argmax` del heatmap al polígono `ball_valid_region` de nuestra cancha."""
+        self._valid_mask = build_heatmap_valid_mask(
+            polygon_img, int(orig_w), int(orig_h), MODEL_H, MODEL_W
+        )
 
     def model_metadata(self) -> dict:
         """Metadatos serializables del modelo/contrato validado."""
@@ -1211,7 +1247,8 @@ class VballNetPredictor:
 
             orig_h, orig_w = self._buffer_shapes[slot]
             det = decode_vballnet_slot(
-                output, slot, self.model_spec, self.threshold, orig_w, orig_h
+                output, slot, self.model_spec, self.threshold, orig_w, orig_h,
+                valid_mask=self._valid_mask,
             )
             if det is not None:
                 det["frame"] = self.buffer_indices[slot]
@@ -1238,7 +1275,8 @@ class VballNetPredictor:
             output = self._run_current_window()
             orig_h, orig_w = self._buffer_shapes[self.center]
             det = decode_vballnet_slot(
-                output, self.center, self.model_spec, self.threshold, orig_w, orig_h
+                output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
+                valid_mask=self._valid_mask,
             )
             self.eligible_frames += 1
             self._last_evaluated_admitted = max_eligible
@@ -1324,12 +1362,12 @@ class VballNetPredictor:
             if unique is not None:
                 det = _postprocess_heatmap(
                     output[w_idx, 0], threshold=self.threshold, orig_w=orig_w, orig_h=orig_h,
-                    radius_map=output[w_idx, 1],
+                    radius_map=output[w_idx, 1], valid_mask=self._valid_mask,
                 )
             else:
                 det = decode_vballnet_slot(
                     output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
-                    batch_idx=w_idx,
+                    batch_idx=w_idx, valid_mask=self._valid_mask,
                 )
             self.eligible_frames += 1
             self._last_evaluated_admitted = self.admitted_frames - (n - out_pos) - self.center

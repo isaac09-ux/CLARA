@@ -55,10 +55,21 @@ def _candidate_transitions(samples, identity):
         return [dict(start=lo, end=hi, cut=None, reason="unresolved")]
 
     # Multi-switch (3+ player runs such as A -> B -> C or A -> B -> A):
-    # each consecutive pair of supported runs with >= 2 readings forms an
-    # independent transition interval (or fragment seam inside that interval).
+    # retain every run with >= 2 readings AND any non-partial distinct middle
+    # run with >= 1 reading when `mixed` is flagged and flanked by supported runs
+    # (prevents A(2) -> B(1) -> A(2) from collapsing to a == b and losing both cuts).
     transitions = []
-    supported = [(n, g) for n, g in groups if len(g) >= 2]
+    supported = []
+    for idx_g, (n, g) in enumerate(groups):
+        if len(g) >= 2:
+            supported.append((n, g))
+        elif mixed and 0 < idx_g < len(groups) - 1:
+            prev_n, prev_g = groups[idx_g - 1]
+            next_n, next_g = groups[idx_g + 1]
+            if (len(prev_g) >= 2 and len(next_g) >= 2
+                    and n != prev_n and n != next_n
+                    and not _partial(n, prev_n) and not _partial(n, next_n)):
+                supported.append((n, g))
     for (a, left), (b, right) in zip(supported, supported[1:]):
         if a == b or (_partial(a, b) and not mixed):
             continue
@@ -272,7 +283,7 @@ def _locate(samples, event, fps, stride, colors):
         if prev["frame"] < lo or f > hi:
             continue
         if prev["_fragment"] != curr["_fragment"]:
-            return
+            continue
         window = samples[i-n:i+n]
         if any(s["_fragment"] != curr["_fragment"] for s in window):
             continue
@@ -323,10 +334,13 @@ def _continuation_metrics(left, right, stride):
     return dict(iou=round(overlap/union, 3), forward_px=round(errors[0], 2), backward_px=round(errors[1], 2))
 
 
-def _possible_source(tid, hint, tracks, identities, fps, stride):
+def _possible_source(tid, hint, tracks, identities, fps, stride, *, upper_frame=None):
     """Collect corroboration without assigning a number or joining two tracks."""
     last, first = hint["before"][-1], hint["after"][0]
-    incoming = [(f, n) for f, n in readings(identities[tid].get("per_image") or ()) if f >= first]
+    incoming = [
+        (f, n) for f, n in readings(identities[tid].get("per_image") or ())
+        if f >= first and (upper_frame is None or f <= upper_frame)
+    ]
     if len(incoming) < 2 or len({n for _, n in incoming}) != 1:
         return None
     right = [s for s in tracks[tid] if first <= s["frame"] <= first+4*stride]
@@ -384,14 +398,16 @@ def _bracketed_gap(samples, event, fps, stride):
     return all(dist(xy[a], xy[b]) > .35 for a in before for b in after)
 
 
-def _corroborate_return(tid, event, tracks, identities, fps, stride):
+def _corroborate_return(tid, event, tracks, identities, fps, stride, *, upper_frame=None):
     """Split at the first observed return only with independent support.
 
     A color gap alone remains a hint. Require a direct reading, a second
     corroborating track, or a unique break bracketed in time and space.
     """
     hint = event["review_gap"]
-    source = _possible_source(tid, hint, tracks, identities, fps, stride)
+    source = _possible_source(
+        tid, hint, tracks, identities, fps, stride, upper_frame=upper_frame
+    )
     if source:
         hint["possible_source"] = source
     last, first = hint["before"][-1], hint["after"][0]
@@ -565,11 +581,17 @@ def detect(tracks, identities, fps, stride, video=None, *, shirt_colors=None, fo
                 _corroborate_return(tid, events[tid], tracks, identities, fps, stride)
     for tid, transitions in multi_transitions.items():
         col_map = colors.get(tid, {})
-        for tr in transitions:
+        for idx_tr, tr in enumerate(transitions):
             if tr["cut"] is None:
                 _locate(tracks[tid], tr, fps, stride, col_map)
                 if "review_gap" in tr:
-                    _corroborate_return(tid, tr, tracks, identities, fps, stride)
+                    next_bound = (
+                        transitions[idx_tr + 1]["start"]
+                        if idx_tr + 1 < len(transitions) else None
+                    )
+                    _corroborate_return(
+                        tid, tr, tracks, identities, fps, stride, upper_frame=next_bound
+                    )
         cuts = sorted({int(tr["cut"]) for tr in transitions if tr.get("cut") is not None})
         reasons = [tr["reason"] for tr in transitions if tr.get("cut") is not None]
         events[tid] = dict(

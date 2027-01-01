@@ -89,7 +89,11 @@ def recover(video, tracks, scene, identities, embeddings, model, fps, stride,
     """Return the per-piece vectors and an audit trail. Never transfer a parent."""
     start = perf_counter()
     counts = Counter(sources.values())
-    unresolved = {t for t, event in switches.items() if event["cut"] is None}
+    unresolved = {
+        t for t, event in switches.items()
+        if event.get("cut") is None
+        or any(tr.get("cut") is None for tr in (event.get("transitions") or ()))
+    }
     kept, excluded = {}, []
     for tid in sorted(tracks):
         parent = sources.get(tid, tid)

@@ -495,7 +495,9 @@ def rebuild(data, *, visual_trace=None):
             buckets[scope, number].append(t)
     # Si un dorsal parcial (ej. #6) está confirmado/activo en el mismo alcance,
     # nunca confirmar automáticamente un dorsal de 2 dígitos (#16) que tenga
-    # disensos parciales de ese mismo dígito (#6) en per_image.
+    # disensos parciales de ese mismo dígito (#6) en per_image, SALVO cuando
+    # el track de #16 tiene >=2 lecturas limpias de 16 y COEXISTE físicamente
+    # en los mismos cuadros con #6 (prueba física de que son dos jugadoras distintas).
     active_by_scope = defaultdict(set)
     for (scope, number), members in buckets.items():
         if len(members) == 1 or not _coexist(members, samples):
@@ -505,12 +507,48 @@ def rebuild(data, *, visual_trace=None):
         kept_members = []
         for t in buckets[key]:
             ident = rows[t].get("identity") or {}
-            if (evidence[t][2] == "ocr"
-                    and ident.get("partial_digit_exception") is True
-                    and (_dissenting_partial_digits(rows[t], number) & active_by_scope[scope])):
-                evidence[t] = (scope, None, "review")
-            else:
-                kept_members.append(t)
+            colliding = (
+                (_dissenting_partial_digits(rows[t], number) & active_by_scope[scope])
+                if (evidence[t][2] == "ocr" and ident.get("partial_digit_exception") is True)
+                else set()
+            )
+            if colliding:
+                clean_votes = sum(
+                    1 for e in (ident.get("per_image") or ())
+                    if isinstance(e, dict) and e.get("legible") is True
+                    and type(e.get("reading")) is int and e.get("reading") == number
+                )
+                wide_clean_votes = sum(
+                    1 for e in (ident.get("per_image") or ())
+                    if isinstance(e, dict) and e.get("legible") is True
+                    and e.get("variant") == "wide"
+                    and type(e.get("reading")) is int and e.get("reading") == number
+                )
+                dissent_frames = [
+                    int(e["frame"]) for e in (ident.get("per_image") or ())
+                    if isinstance(e, dict) and e.get("legible") is True
+                    and e.get("frame") is not None
+                    and e.get("reading") in colliding
+                ]
+                unresolved_col = []
+                for col_num in colliding:
+                    col_members = buckets.get((scope, col_num), ())
+                    col_frames = {s["frame"] for m in col_members for s in samples[m]}
+                    coexists_at_dissent = (
+                        bool(dissent_frames)
+                        and all(df in col_frames for df in dissent_frames)
+                    )
+                    if not (
+                        clean_votes >= 6
+                        and wide_clean_votes >= 2
+                        and _coexist([t, *col_members], samples)
+                        and coexists_at_dissent
+                    ):
+                        unresolved_col.append(col_num)
+                if unresolved_col:
+                    evidence[t] = (scope, None, "review")
+                    continue
+            kept_members.append(t)
         if kept_members:
             buckets[key] = kept_members
         else:
