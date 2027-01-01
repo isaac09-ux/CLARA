@@ -1536,12 +1536,38 @@ def _track_net_side(samples, from_tail, net_y, margin_m, window=5):
     return None
 
 
+def _compact_raw_sample(s):
+    """Compacta precisión numérica de una muestra de raw_tracks.json (~55% menos disco/RAM).
+
+    0.1 px en bbox/kp es 10x más fino que el ruido del detector; 0.001 m = 1 mm en cancha.
+    Nunca muta el dict original en RAM.
+    """
+    out = {}
+    for k, v in s.items():
+        if k == "vit_emb":
+            continue
+        if k == "bbox" and isinstance(v, (list, tuple)) and len(v) == 4:
+            out[k] = [round(float(x), 1) for x in v]
+        elif k in ("court_x", "court_y", "conf") and isinstance(v, (int, float)):
+            out[k] = round(float(v), 3)
+        elif k == "pose" and isinstance(v, dict):
+            p_out = {}
+            kp = v.get("kp")
+            if isinstance(kp, (list, tuple)):
+                p_out["kp"] = [[round(float(pt[0]), 1), round(float(pt[1]), 1)] for pt in kp]
+            sc = v.get("sc")
+            if isinstance(sc, (list, tuple)):
+                p_out["sc"] = [round(float(c), 3) for c in sc]
+            if "avg" in v and isinstance(v["avg"], (int, float)):
+                p_out["avg"] = round(float(v["avg"]), 3)
+            out[k] = p_out
+        else:
+            out[k] = v
+    return out
+
+
 def _write_raw_tracks(path, tracks):
     """Conserva el JSON pre-cosido. Codifica compacto en C por bloques para acotar RAM y latencia."""
-    def clean(samples):
-        return [{k: v for k, v in s.items() if k != "vit_emb"} if "vit_emb" in s else s
-                for s in samples]
-
     with open(path, "w", encoding="utf-8") as f:
         # dumps usa el codificador C. dump(indent=2) recorre en Python cada
         # coordenada de las 17 articulaciones (~7x más lento incluso en clips de 30s).
@@ -1553,7 +1579,7 @@ def _write_raw_tracks(path, tracks):
             for j in range(0, len(samples), 1024):
                 if j:
                     f.write(",")
-                chunk = clean(samples[j:j + 1024])
+                chunk = [_compact_raw_sample(s) for s in samples[j:j + 1024]]
                 f.write(json.dumps(chunk, separators=(",", ":"))[1:-1])
             f.write("]")
         f.write("}")
@@ -3580,6 +3606,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             appearance_buf = AppearanceBuffer(
                 fps=float(fps),
                 pre_resize_fn=(_radio_prepare_crop if vit_model == RADIO_MODEL else None),
+                max_crops_per_track=80,
             )
     VIT_MAX_OBS = 20
 
@@ -6060,6 +6087,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         payload = json.dumps(metrics, separators=(",", ":"))
         with open(out / "scouting_data.json", "w", encoding="utf-8") as f:
             f.write(payload)
+        del payload
         _post_breakdown["scouting_json_s"] = time.perf_counter() - _t_json0
 
     _write_scouting_json()

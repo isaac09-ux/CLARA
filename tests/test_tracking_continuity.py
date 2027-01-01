@@ -11,10 +11,10 @@ import ball_trajectory_physics as physics
 import ball_tracker
 import ball_trajectory
 import clara
+import contact_events
 import detections_adapter as da
 import jersey_id
-import touch_gate
-import touch_machine
+from rally_engine import poses as rally_poses
 from tracking_continuity import CrossingGuard, dive_continuation, raw_spans, visual_gaps
 
 
@@ -85,13 +85,13 @@ class TestCrossing(unittest.TestCase):
         spans = raw_spans(final, {10: 10, 35: 33}, 1)
         self.assertEqual(spans, [[10, 0, 1], [33, 5, 6]])
         data = {"tracks": [{"id": 10, "raw_spans": spans}]}
-        mapped = touch_gate.canonical_poses(source, data)
+        mapped = rally_poses.canonical_poses(source, data)
         self.assertEqual(list(mapped), ["10"])
         self.assertEqual([s["bbox"][0] for s in mapped["10"]], [10, 10, 110, 110])
         rows = [dict(sample(1, 0), fragment=10), dict(sample(5, 5), fragment=35)]
-        self.assertIsNone(touch_machine._player_pos_at_frame(3, rows, 15))
-        self.assertEqual(touch_machine._player_pos_at_frame(1, rows, 15), (2., 4.))
-        self.assertIs(touch_gate.canonical_poses(source, {}), source)
+        self.assertIsNone(contact_events.player_pos_at_frame(3, rows, 15))
+        self.assertEqual(contact_events.player_pos_at_frame(1, rows, 15), (2., 4.))
+        self.assertIs(rally_poses.canonical_poses(source, {}), source)
 
     def test_uncertain_contacts_remain_unassigned(self):
         data = {"tracking_continuity": {}, "tracks": [
@@ -100,7 +100,7 @@ class TestCrossing(unittest.TestCase):
         touches = [dict(track_id=10, frame=5, is_interpolated=True),
                    dict(track_id=33, frame=5), dict(track_id=10, frame=25),
                    dict(track_id=10, frame=40)]
-        touch_machine._check_contact_evidence(touches, data)
+        contact_events.check_contact_evidence(touches, data)
         self.assertEqual([t["track_id"] for t in touches], [None, None, None, 10])
         self.assertEqual([t["candidate_track_id"] for t in touches[:3]], [10, 33, 10])
 
@@ -171,7 +171,7 @@ class TestVideoAndBall(unittest.TestCase):
         self.assertEqual(points[75]["play_state"], "pause")
         self.assertEqual(points[35]["play_state"], "rally")
         touches = [{"frame": f, "track_id": 1} for f in [50, 100]]
-        self.assertEqual(len(touch_machine.group_into_rallies(touches, 30, pauses=pauses)), 2)
+        self.assertEqual(len(contact_events.group_into_rallies(touches, 30, pauses=pauses)), 2)
         self.assertEqual(clara._ball_pauses(points[:40], 30, 1280), [])
         self.assertEqual(clara._ball_pauses([points[60], points[90]], 30, 1280), [])
 

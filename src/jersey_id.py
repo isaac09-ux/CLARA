@@ -73,7 +73,7 @@ from ocr_quota import QuotaGate, throttled
 DEFAULT_ID_MODEL = "gemini-helium"
 DEFAULT_GCP_LOCATION = "global"
 DEFAULT_MAX_WORKERS = 12
-DEFAULT_MAX_RAW_FRAGMENTS = 4000
+DEFAULT_MAX_RAW_FRAGMENTS = 25000
 DEFAULT_PASS1_THINKING_BUDGET = 256
 DEFAULT_PASS2_THINKING_BUDGET = 1024
 MAX_PNG_ENCODES_PER_TRACK = 12
@@ -2115,7 +2115,11 @@ class JerseyIdentifier:
         self.gcp_location = str(gcp_location or DEFAULT_GCP_LOCATION).strip()
         self.max_workers = max(1, int(max_workers))
         self.max_candidates_per_fragment = max(4, int(max_candidates_per_fragment))
+        env_max_frags = (os.environ.get("CLARA_OCR_MAX_RAW_FRAGMENTS") or "").strip()
+        if max_raw_fragments == DEFAULT_MAX_RAW_FRAGMENTS and env_max_frags.isdigit():
+            max_raw_fragments = int(env_max_frags)
         self.max_raw_fragments = max(16, int(max_raw_fragments))
+        self._evicted_fragments = 0
         self.max_crops_per_track = max(4, int(max_crops_per_track))
         self.pass1_thinking_budget = max(0, int(pass1_thinking_budget))
         self.pass2_thinking_budget = max(0, int(pass2_thinking_budget))
@@ -2346,6 +2350,13 @@ class JerseyIdentifier:
         self._rejected_only_order.pop(victim_tid, None)
         for c in dropped_list + dropped_fb:
             _unlink_candidate_files(c, self._harvest_dir)
+        self._evicted_fragments = int(getattr(self, "_evicted_fragments", 0)) + 1
+        if self._evicted_fragments == 1:
+            print(
+                f"⚠ [OCR] Límite max_raw_fragments={self.max_raw_fragments} alcanzado; "
+                "se están descartando fragmentos antiguos (sube CLARA_OCR_MAX_RAW_FRAGMENTS).",
+                flush=True,
+            )
 
     @property
     def engines(self) -> list[str]:
@@ -3039,6 +3050,8 @@ class JerseyIdentifier:
                 self.close()
 
         self.last_resolve_stats["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        if getattr(self, "_evicted_fragments", 0):
+            self.last_resolve_stats["evicted_fragments"] = int(self._evicted_fragments)
 
         # Global per-scope simultaneous overlap conflict resolution.
         resolve_side_conflicts(identities, tracks_meta_norm, roster=self.roster)

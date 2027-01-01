@@ -94,45 +94,20 @@ def _validate_audio(wav, sr, fps, out, diagnose=False):
 
 
 def _validate_scouting(scouting_path, audio_ev, out):
-    """Corre touch_machine baseline vs --inpaint vs --inpaint+fusión sobre el
-    scouting real. Inyecta audio_events SÓLO si el scouting es del mismo clip."""
-    import touch_machine as tm
+    """Inspecciona un scouting_data.json real y ejecuta RallyEngine (3D + Viterbi FIVB)."""
     data = json.load(open(scouting_path, encoding="utf-8"))
-    fps = data.get("fps") or 30.0
     vid = data.get("video")
+    fps = data.get("fps") or 30.0
     n_ball = len(data.get("ball_track") or [])
     print(f"  scouting: clip='{vid}' fps={fps} ball_track={n_ball} detecciones")
     out["scouting"] = {"video": vid, "fps": fps, "n_ball_track": n_ball}
-
-    def _count(enriched):
-        d = json.load(open(enriched, encoding="utf-8"))
-        return len(d.get("touches") or []), d.get("touch_audio_fusion")
-
-    base = scouting_path.replace(".json", "_base.json")
-    tm.run(scouting_path, out_path=base, gate=False)
-    n_base, _ = _count(base)
-
-    inp = scouting_path.replace(".json", "_inp.json")
-    tm.run(scouting_path, out_path=inp, gate=False, inpaint=True)
-    n_inp, _ = _count(inp)
-
-    out["touches"] = {"baseline": n_base, "con_inpaint": n_inp}
-    print(f"  ✓ toques: baseline={n_base} · con --inpaint={n_inp}")
-
-    # Fusión SÓLO si el video del scouting coincide con el clip de audio (mismo clip).
-    if audio_ev and audio_ev.get("hits"):
-        data["audio_events"] = {"hits": audio_ev["hits"], "whistles": audio_ev["whistles"]}
-        sj_aud = scouting_path.replace(".json", "_withaudio.json")
-        with open(sj_aud, "w") as f:
-            json.dump(data, f)
-        fus = scouting_path.replace(".json", "_fused.json")
-        tm.run(sj_aud, out_path=fus, gate=False, inpaint=True,
-               audio_fusion=True, audio_recover=True)
-        n_fus, diag = _count(fus)
-        out["touches"]["con_fusion"] = n_fus
-        out["fusion_diag"] = diag
-        print(f"  ✓ fusión audio↔toques: {n_fus} toques · "
-              f"reliable={diag.get('reliable') if diag else None}")
+    if "run" in data:
+        from rally_engine import RallyEngine
+        enriched = RallyEngine().process(data, audio_events=audio_ev)
+        out["rally_engine"] = enriched.get("rally_engine_summary")
+        print(f"  ✓ RallyEngine: {out['rally_engine']}")
+    else:
+        out["touches_note"] = "scouting_data sin bloque 'run' de proveniencia; RallyEngine omitido"
 
 
 def main():

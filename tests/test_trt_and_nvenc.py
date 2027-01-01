@@ -869,7 +869,8 @@ def test_dockerfile_and_startup_clara_tensorrt_and_gcs_engine_sync():
     assert "ARG BASE_IMAGE=us-central1-docker.pkg.dev/gen-lang-client-0253000117/clara-repo/clara:base-cu13" in dockerfile_gcp
     assert "FROM ${BASE_IMAGE}" in dockerfile_gcp
     assert "ARG CLARA_GIT_SHA=unknown" in dockerfile_gcp
-    assert "ENV CLARA_GIT_SHA=${CLARA_GIT_SHA}" in dockerfile_gcp
+    assert "ARG CLARA_TRACKING_REVISION=${CLARA_GIT_SHA}" in dockerfile_gcp
+    assert "ENV CLARA_GIT_SHA=${CLARA_TRACKING_REVISION}" in dockerfile_gcp
     assert "COPY src/ /app/src/" in dockerfile_gcp
     assert "COPY lucia_pipeline.py video_preprocessor.py match_report.py /app/" in dockerfile_gcp
     assert "COPY scripts/ /app/scripts/" in dockerfile_gcp

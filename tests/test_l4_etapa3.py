@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import fragment_review
 import identity_switch
 import ocr_quota
-from touch_machine import _check_contact_evidence
+from contact_events import check_contact_evidence as _check_contact_evidence
 
 
 def track(start, stop, fragment=42, jump=None):

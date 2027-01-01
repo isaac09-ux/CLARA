@@ -319,7 +319,7 @@ def run(scouting_path, out_format="both", export_colab=False):
 
     touches = data.get("touches")
     if not touches:
-        print("⚠ El JSON no tiene `touches`. Ejecuta primero touch_machine.py.")
+        print("⚠ El JSON no tiene `touches`. Ejecuta primero src/rally_engine/engine.py.")
         return
 
     events = touches_to_events(touches, net_geom=_net_geometry(data))
@@ -350,7 +350,7 @@ def run(scouting_path, out_format="both", export_colab=False):
 
 def main():
     p = argparse.ArgumentParser(description=f"event_labels v{VERSION}")
-    p.add_argument("scouting_json", help="*_enriched.json de touch_machine")
+    p.add_argument("scouting_json", help="*_enriched.json de rally_engine")
     p.add_argument("--format", choices=["e2espot", "none"], default="e2espot")
     p.add_argument("--colab", action="store_true", help="Exportar estructura para Colab")
     args = p.parse_args()

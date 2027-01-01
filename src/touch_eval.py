@@ -203,9 +203,23 @@ def mapa_de_huecos(verdad, stats):
     return reporte
 
 
-def barrer(verdad, min_labels=30):
-    sys.path.insert(0, str(RAIZ / "src"))
-    import touch_machine as tm
+def barrer(verdad, min_labels=30, detector_fn=None):
+    """Evalúa una grilla de parámetros sobre un detector inyectado (`detector_fn`)
+    o usando el detector balístico 3D de `rally_engine` por defecto.
+    """
+    if detector_fn is None:
+        from rally_engine import BallisticsConfig, MonocularCameraModel, detect_ballistic_changepoints
+
+        def detector_fn(data, fps, pct, prom):
+            # Mapear la grilla legacy a parámetros físicos interpretables (min_bic_gain / min_impulse)
+            min_bic = max(8.0, float(pct) * 0.25)
+            min_imp = max(0.8, 1.0 + float(prom) * 0.2)
+            cfg = BallisticsConfig(min_bic_gain=min_bic, min_impulse_mps=min_imp)
+            cam = MonocularCameraModel.from_scouting(data, config=cfg)
+            res = detect_ballistic_changepoints(
+                data.get("ball_track") or [], float(fps), cam, config=cfg
+            )
+            return [cp.frame_idx for cp in res.changepoints]
     resultados = defaultdict(lambda: {"tp": 0, "fn": 0, "fp": 0})
     outs_usados = []
     for out, filas in sorted(verdad.items()):
@@ -214,22 +228,15 @@ def barrer(verdad, min_labels=30):
         sc_path = RAIZ / "out" / out / "scouting_data.json"
         if not sc_path.exists():
             continue
-        try:
-            data, ball_track, _tracks = tm.load_scouting(sc_path)
-        except SystemExit:
-            continue  # scouting pre-bloque-run: fuera del barrido, declarado
-        fps = data.get("fps") or 30.0
-        ball = tm.reconstruct_ball(ball_track, tm.MAX_GAP_INTERP_FRAMES,
-                                   tm.SMOOTH_WINDOW)
-        if ball is None:
+        data = json.loads(sc_path.read_text(encoding="utf-8"))
+        if "run" not in data:
             continue
+        fps = data.get("fps") or 30.0
         outs_usados.append(out)
         for pct in GRID_PCT:
             for prom in GRID_PROM:
-                touches, _a, _f = tm.detect_touches(
-                    ball, fps, accel_pct=pct, min_prominence=prom)
-                r = evaluar_touch_set([t["frame"] for t in touches],
-                                      fps, filas)
+                pred_frames = detector_fn(data, fps, pct, prom)
+                r = evaluar_touch_set(pred_frames, fps, filas)
                 acc = resultados[(pct, prom)]
                 acc["tp"] += r["tp"]
                 acc["fn"] += r["fn"]

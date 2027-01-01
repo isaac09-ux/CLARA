@@ -147,14 +147,19 @@ def labels_from_touch_gt_json(json_path, video_name, frames, tol=1):
 
 
 def detect_touches_frames(data, fps):
-    """Frames donde dispara detect_touches (el heurístico ACTUAL) — el baseline a
-    batir. Reusa touch_machine, sin re-procesar video."""
-    import touch_machine as tm
-    ball = tm.reconstruct_ball(data.get("ball_track") or [],
-                               tm.MAX_GAP_INTERP_FRAMES, tm.SMOOTH_WINDOW)
-    if ball is None:
+    """Baseline de referencia simple sobre picos de aceleración (sin touch_machine)."""
+    from scipy.signal import find_peaks
+    frames, X = build_features(data)
+    if len(frames) < 10:
         return []
-    return [t["frame"] for t in tm.detect_touches(ball, fps)[0]]
+    accel = X[:, FEATURES.index("accel")]
+    thresh = float(np.percentile(accel, 92))
+    peaks, _ = find_peaks(
+        accel,
+        height=thresh,
+        distance=max(1, int(round(0.2 * fps))),
+    )
+    return [int(frames[pk]) for pk in peaks]
 
 
 def run_ab(clips, touch_gt_path, epochs=80, val_frac=0.3, tol=2,

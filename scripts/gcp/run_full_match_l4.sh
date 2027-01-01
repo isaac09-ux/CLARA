@@ -18,9 +18,9 @@ Opciones:
   --start <seg>            Segundo de inicio opcional para recorte NVENC
   --end <seg>              Segundo de fin opcional para recorte NVENC
   --vcpus <8|16|24|32>     vCPUs visibles en la VM g2-standard (default: 32)
-  --max-duration <dur>     Límite máximo de la VM Spot (default: 4h)
+  --max-duration <dur>     Límite máximo de la VM Spot (default: 6h)
   --checkpoint-frames <N>  Cuadros por bloque durable en GCS (default: 600)
-  --max-retries <N>        Reemplazos automáticos ante preempción Spot (default: 2)
+  --max-retries <N>        Reemplazos automáticos ante preempción Spot (default: 2; 0=sin espera)
   --resume <SUFIJO>        Reanuda una corrida previa sin recompilar imagen
   --annotate               Genera video anotado (por defecto usa --no-annotate)
   --comprobar              Verifica entradas y configuración sin lanzar VM ni build
@@ -41,7 +41,7 @@ CAL_FILE="${MATCH_ID}_cal.json"
 START_S=""
 END_S=""
 VCPUS="${VCPUS:-32}"
-MAX_RUN_DURATION="${MAX_RUN_DURATION:-4h}"
+MAX_RUN_DURATION="${MAX_RUN_DURATION:-6h}"
 CHECKPOINT_FRAMES="${CLARA_CHECKPOINT_FRAMES:-600}"
 MAX_RETRIES="${MAX_RETRIES:-2}"
 RESUME_SUFFIX=""
@@ -130,6 +130,8 @@ export BENCHMARK_L4=0
 export SPOT_CHECKPOINT=1
 export CLARA_CHECKPOINT_FRAMES="$CHECKPOINT_FRAMES"
 export CLARA_VBALLNET_COMPACT=1
+export CLARA_OCR_QUOTA_MAX_WAIT_S="${CLARA_OCR_QUOTA_MAX_WAIT_S:-65}"
+export CLARA_OCR_QUOTA_MAX_ATTEMPTS="${CLARA_OCR_QUOTA_MAX_ATTEMPTS:-4}"
 
 MODEL_REL="balon/VballNetV4c_seq9_grayscale_20260908_213829.onnx"
 ID_WORKERS="${ID_MAX_WORKERS:-16}"
@@ -230,8 +232,12 @@ launch_spot() {
 
 launch_spot
 
+if (( MAX_RETRIES == 0 )); then
+  exit 0
+fi
+
 retries_used=0
-while (( retries_used < MAX_RETRIES )); do
+while :; do
   instance_id="$(gcloud compute instances describe "$VM" --project="$PROJECT_ID" --zone="$ZONE" --format='value(id)')"
   [[ "$instance_id" =~ ^[0-9]+$ ]] || exit 1
   echo "Vigilando $VM (intento $((retries_used + 1))/$((MAX_RETRIES + 1))). Reemplazo automático solo por preempción Spot."
@@ -253,6 +259,11 @@ while (( retries_used < MAX_RETRIES )); do
     sleep 15
   done
   if [[ "$preempted" == 1 ]]; then
+    if (( retries_used >= MAX_RETRIES )); then
+      echo "Preempción Spot confirmada tras agotar los $MAX_RETRIES reemplazos automáticos." >&2
+      echo "Reanuda manualmente con: bash scripts/gcp/run_full_match_l4.sh $MATCH_ID --cal $CAL_FILE --resume $OUTPUT_SUFFIX" >&2
+      exit 1
+    fi
     retries_used=$((retries_used + 1))
     echo "Preempción Spot confirmada. Reanudando desde $CHECKPOINTS (reemplazo $retries_used/$MAX_RETRIES)..."
     launch_spot

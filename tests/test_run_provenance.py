@@ -160,14 +160,14 @@ def test_calibracion_deshabilitada_scouting(tmp_path):
         RegistroRun().calibracion(None, gate_score={}, visual_qc=None)
 
 
-def test_touch_machine_rechaza_scouting_sin_run(tmp_path):
-    """La otra mitad de la regla dura: touch_machine se niega a escribir un
-    enriched si el scouting no trae bloque run."""
+def test_contact_events_rechaza_scouting_sin_run(tmp_path):
+    """La otra mitad de la regla dura: contact_events se niega a aceptar un
+    scouting sin bloque run."""
     import json
-    import touch_machine
+    import contact_events
     s = tmp_path / "scouting_data.json"
     s.write_text(json.dumps({
         "fps": 30.0, "ball_track": [],
         "tracks": [{"id": 1, "samples_detail": []}]}))
     with pytest.raises(SystemExit, match="run"):
-        touch_machine.run(str(s))
+        contact_events.require_run_provenance(str(s))

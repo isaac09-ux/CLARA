@@ -9,9 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import ball_trajectory_physics as physics
+import contact_events
 import fragment_review as review
 import jersey_id
-import touch_machine
 from tracking_continuity import supported_floor_pose, visual_gaps
 
 
@@ -44,7 +44,7 @@ def test_inherited_dorsal_does_not_cross_a_short_fragment():
     data = dict(tracks=[dict(id=41, identity=ids[41], raw_spans=[[40, 799, 837]])],
                 human_review={"version": 1}, tracking_continuity={})
     touch = dict(track_id=41, frame=818)
-    touch_machine._check_contact_evidence([touch], data)
+    contact_events.check_contact_evidence([touch], data)
     assert touch["track_id"] is None and touch["candidate_track_id"] == 41
 
 

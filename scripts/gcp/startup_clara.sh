@@ -148,6 +148,12 @@ cleanup() {
   stop_trt_engine_watcher
   rm -rf "${SECRETS_DIR}"
 
+  # Subir el log PRIMERO: ante una preempción Spot (ventana de 30 s) el rsync
+  # de caches multi-GB puede agotarse antes de terminar; garantizar el log en GCS.
+  if [[ -n "${BUCKET}" && -n "${MATCH_ID}" && -f "${LOG_FILE}" ]]; then
+    gcloud storage cp "${LOG_FILE}" "gs://${BUCKET}/${OUTPUT_PREFIX}/logs/run.log" --quiet || true
+  fi
+
   sync_trt_engines_to_gcs || true
   sync_runtime_caches_to_gcs || true
 
@@ -377,8 +383,16 @@ DOCKER_BASE_ARGS=(
 SPOT_CHECKPOINT="$(meta_attr SPOT_CHECKPOINT)"
 CHECKPOINT_FRAMES="$(meta_attr CLARA_CHECKPOINT_FRAMES)"
 VBALLNET_COMPACT="$(meta_attr CLARA_VBALLNET_COMPACT)"
+OCR_QUOTA_MAX_WAIT_S="$(meta_attr CLARA_OCR_QUOTA_MAX_WAIT_S)"
+OCR_QUOTA_MAX_ATTEMPTS="$(meta_attr CLARA_OCR_QUOTA_MAX_ATTEMPTS)"
 if [[ -n "${VBALLNET_COMPACT}" ]]; then
   DOCKER_BASE_ARGS+=(-e "CLARA_VBALLNET_COMPACT=${VBALLNET_COMPACT}")
+fi
+if [[ -n "${OCR_QUOTA_MAX_WAIT_S}" ]]; then
+  DOCKER_BASE_ARGS+=(-e "CLARA_OCR_QUOTA_MAX_WAIT_S=${OCR_QUOTA_MAX_WAIT_S}")
+fi
+if [[ -n "${OCR_QUOTA_MAX_ATTEMPTS}" ]]; then
+  DOCKER_BASE_ARGS+=(-e "CLARA_OCR_QUOTA_MAX_ATTEMPTS=${OCR_QUOTA_MAX_ATTEMPTS}")
 fi
 if [[ "$SPOT_CHECKPOINT" == 1 ]]; then
   [[ -n "$OUTPUT_SUFFIX" && "$BENCHMARK_L4" != 1 ]] || exit 2
@@ -422,25 +436,31 @@ elif [[ "${BENCHMARK_L4}" == 1 ]]; then
   log "ERROR: la comparación requiere el mismo checkpoint en ${PREPROC_GCS}."
   exit 5
 else
-  if [[ -z "${DRIVE_PATH}" ]]; then
-    log "ERROR: no hay checkpoint en ${PREPROC_GCS} y DRIVE_PATH esta vacio."
-    exit 5
-  fi
-  if [[ ! -s "${RCLONE_CONF}" ]]; then
-    log "ERROR: falta clara-rclone-conf para descargar desde Google Drive."
-    exit 6
-  fi
-  if ! command -v rclone >/dev/null 2>&1; then
-    log "Instalando rclone..."
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
-  fi
-
+  RAW_GCS="gs://${BUCKET}/raw/${MATCH_ID}.mp4"
   RAW_LOCAL="${SCRATCH}/raw/${MATCH_ID}.mp4"
-  log "Descargando desde Drive (${DRIVE_PATH}) -> ${RAW_LOCAL}..."
-  rclone copyto --config "${RCLONE_CONF}" --stats=30s --stats-one-line "${DRIVE_PATH}" "${RAW_LOCAL}"
+  if gcloud storage ls "${RAW_GCS}" >/dev/null 2>&1; then
+    log "Respaldo raw encontrado en ${RAW_GCS}; evitando re-descarga desde Google Drive."
+    gcloud storage cp "${RAW_GCS}" "${RAW_LOCAL}" --quiet
+  else
+    if [[ -z "${DRIVE_PATH}" ]]; then
+      log "ERROR: no hay checkpoint en ${PREPROC_GCS} ni respaldo en ${RAW_GCS}, y DRIVE_PATH esta vacio."
+      exit 5
+    fi
+    if [[ ! -s "${RCLONE_CONF}" ]]; then
+      log "ERROR: falta clara-rclone-conf para descargar desde Google Drive."
+      exit 6
+    fi
+    if ! command -v rclone >/dev/null 2>&1; then
+      log "Instalando rclone..."
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
+    fi
 
-  log "Respaldando raw en gs://${BUCKET}/raw/${MATCH_ID}.mp4..."
-  gcloud storage cp "${RAW_LOCAL}" "gs://${BUCKET}/raw/${MATCH_ID}.mp4" --quiet
+    log "Descargando desde Drive (${DRIVE_PATH}) -> ${RAW_LOCAL}..."
+    rclone copyto --config "${RCLONE_CONF}" --stats=30s --stats-one-line "${DRIVE_PATH}" "${RAW_LOCAL}"
+
+    log "Respaldando raw en ${RAW_GCS}..."
+    gcloud storage cp "${RAW_LOCAL}" "${RAW_GCS}" --quiet
+  fi
 
   PREPROC_ARGS=(
     /app/video_preprocessor.py

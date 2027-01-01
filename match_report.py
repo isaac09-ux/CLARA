@@ -24,8 +24,10 @@ import matplotlib.patches as patches
 import matplotlib.colors as mcolors
 from scipy.stats import gaussian_kde
 
-import plotly.graph_objects as go
-import plotly.express as px
+try:
+    import plotly.graph_objects as go
+except ImportError:
+    go = None
 
 # Consolas Windows (cp1252) revientan al imprimir ✓ con UnicodeEncodeError
 if hasattr(sys.stdout, "reconfigure"):
@@ -59,31 +61,43 @@ def _identity_label(track_entry: dict) -> str:
     return f"#{tid}" if tid is not None else "?"
 
 
+def _real_jump_metric(track_entry: dict):
+    """Devuelve medición real de salto si existe; jamás fabrica Jump Index desde torso_lean."""
+    val = track_entry.get("jump_index")
+    if isinstance(val, (int, float)) and np.isfinite(val):
+        return float(val)
+    return None
+
+
 def generate_player_bars(tracks, categoria_hex):
     """Genera gráfico de barras horizontales con Plotly."""
+    if go is None:
+        return "<p style='padding:20px; color:var(--bone-dim);'>Gráfico interactivo omitido (plotly no instalado).</p>"
     players = []
     jump_indices = []
     distances = []
     speeds = []
-    
+    has_real_jumps = False
+
     for t in sorted(tracks, key=lambda x: _identity_label(x)):
         dorsal = _identity_label(t)
         players.append(dorsal)
-        
-        pose_stats = t.get("pose_stats") or {}
-        lean_max = pose_stats.get("torso_lean_deg_max", 0)
-        jump_indices.append(lean_max / 100.0 if lean_max else 0)
+
+        ji = _real_jump_metric(t)
+        if ji is not None:
+            has_real_jumps = True
+        jump_indices.append(ji if ji is not None else 0.0)
         distances.append(t.get("distance_m", 0))
         speeds.append(t.get("avg_speed_m_per_s", 0))
 
     fig = go.Figure()
-    # Normalizar para visualización conjunta o usar subplots? Hagamos 3 trazas
-    fig.add_trace(go.Bar(y=players, x=distances, name='Distancia (m)', 
+    fig.add_trace(go.Bar(y=players, x=distances, name='Distancia (m)',
                          orientation='h', marker_color=categoria_hex))
-    fig.add_trace(go.Bar(y=players, x=speeds, name='Vel. Media (m/s)', 
+    fig.add_trace(go.Bar(y=players, x=speeds, name='Vel. Media (m/s)',
                          orientation='h', marker_color='#F0EDE3'))
-    fig.add_trace(go.Bar(y=players, x=jump_indices, name='Jump Index', 
-                         orientation='h', marker_color='#666'))
+    if has_real_jumps:
+        fig.add_trace(go.Bar(y=players, x=jump_indices, name='Jump Index',
+                             orientation='h', marker_color='#666'))
 
     fig.update_layout(
         barmode='group',
@@ -104,18 +118,20 @@ def generate_rally_timeline(touches, tracks, categoria_hex):
     
     if not valid_touches:
         return "<p style='padding:20px; color:var(--bone-dim);'>No hay datos de toques atribuidos para el timeline.</p>"
+    if go is None:
+        return "<p style='padding:20px; color:var(--bone-dim);'>Timeline interactivo omitido (plotly no instalado).</p>"
         
     # Mapeo id -> dorsal
     id_map = {t.get("id"): _identity_label(t) for t in tracks}
     
     fig = go.Figure()
     
-    # Agrupar por tipo de toque para leyenda y símbolos
-    labels = sorted(list(set([t.get("label", "touch") for t in valid_touches])))
+    # Agrupar por tipo de toque para leyenda y símbolos (nunca asumir freeball/touch crudo)
+    labels = sorted({(t.get("label") or "unclassified") for t in valid_touches})
     symbols = ['circle', 'square', 'diamond', 'cross', 'x', 'triangle-up', 'star']
-    
+
     for i, label in enumerate(labels):
-        label_touches = [t for t in valid_touches if t.get("label", "touch") == label]
+        label_touches = [t for t in valid_touches if (t.get("label") or "unclassified") == label]
         x = [t.get("frame", 0) for t in label_touches]
         y = [id_map.get(t.get("track_id"), f"#{t.get('track_id')}") for t in label_touches]
         
@@ -150,7 +166,9 @@ FIVB_ES = {
     "attack": "Ataque",
     "block": "Bloqueo",
     "dig": "Defensa",
-    "freeball": "Freeball"
+    "freeball": "Freeball",
+    "unclassified": "Sin clasificar",
+    "touch": "Sin clasificar",
 }
 
 CATEGORIAS = {
@@ -579,26 +597,33 @@ def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatma
             </div>
             '''
 
-    # Tabla de jugadoras
-    player_touches = {}
-    if touches:
-        for t in touches:
-            tid = t.get("track_id")
-            if tid is not None:
-                player_touches[tid] = player_touches.get(tid, 0) + 1
+    # Tabla de jugadoras (usa player_id si hay registro de identidades, con fallback a track_id)
+    touches_by_pid = {}
+    touches_by_tid = {}
+    for t in touches:
+        pid = t.get("player_id")
+        tid = t.get("track_id")
+        if pid is not None:
+            touches_by_pid[pid] = touches_by_pid.get(pid, 0) + 1
+        if tid is not None:
+            touches_by_tid[tid] = touches_by_tid.get(tid, 0) + 1
 
     rows = []
     for t in tracks:
         tid = t.get("id")
+        pid = t.get("player_id")
         dorsal = _identity_label(t)
         dist = t.get("distance_m", 0)
         speed = t.get("avg_speed_m_per_s", 0)
         zone = t.get("dominant_zone", "N/A")
-        n_touches = player_touches.get(tid, 0)
-        
-        pose_stats = t.get("pose_stats") or {}
-        lean_max = pose_stats.get("torso_lean_deg_max", 0)
-        jump_idx = f"{lean_max/100:.2f}" if lean_max else "---"
+        n_touches = (
+            touches_by_pid.get(pid, 0)
+            if (pid is not None and touches_by_pid)
+            else touches_by_tid.get(tid, 0)
+        )
+
+        ji = _real_jump_metric(t)
+        jump_idx = f"{ji:.2f}" if ji is not None else "N/D"
         
         rows.append(f"""
         <tr>
@@ -632,12 +657,12 @@ def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatma
     </table>
     '''
 
-    # Acciones FIVB
+    # Acciones FIVB (nunca reclasificar toques sin etiqueta como "Freeball")
     actions_html = ""
     if touches:
         counts = {}
         for t in touches:
-            label = t.get("label", "freeball")
+            label = t.get("label") or "unclassified"
             es_label = FIVB_ES.get(label, label)
             counts[es_label] = counts.get(es_label, 0) + 1
         
@@ -756,18 +781,18 @@ def main():
     with open(input_path, encoding="utf-8") as f:
         data = json.load(f)
 
-    # Preferir el JSON ENRIQUECIDO (touch_machine) si existe junto al base: trae
-    # 'touches' para el timeline y la distribución de acciones FIVB. El
-    # scouting_data.json base de clara NO los lleva (antes salían vacíos).
+    # Preferir el JSON ENRIQUECIDO si existe junto al base (trae 'touches').
+    active_path = input_path
     enriched = input_path.with_name(
         input_path.stem + "_enriched" + input_path.suffix)
     if enriched.exists() and not input_path.stem.endswith("_enriched"):
         try:
             with open(enriched, encoding="utf-8") as f:
                 data = json.load(f)
+            active_path = enriched
             print(f"[report] usando JSON enriquecido (con toques): {enriched.name}")
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"⚠ [report] no se pudo leer {enriched.name}: {exc}")
 
     # Geometría de cancha para los dibujos (media vs completa). Antes draw_court/
     # heatmap hardcodeaban 18 m y los datos de minivoleibol (y∈[0,9]) colapsaban
@@ -818,14 +843,25 @@ def main():
                 if img_path:
                     heatmap_images[str(tid)] = img_path
 
-    # Intentar cargar scouting_reason.json
-    reason_path = input_path.parent / "scouting_reason.json"
+    # Buscar el JSON de razonamiento táctico producido por clara_reason.py
+    # (emite <stem>_reason.json, ej. scouting_data_enriched_reason.json o scouting_data_reason.json)
     reason_data = None
-    if reason_path.exists():
-        try:
-            with open(reason_path, encoding="utf-8") as f:
-                reason_data = json.load(f)
-        except: pass
+    reason_candidates = [
+        active_path.with_name(active_path.stem + "_reason.json"),
+        input_path.with_name(input_path.stem + "_reason.json"),
+        input_path.parent / "scouting_data_enriched_reason.json",
+        input_path.parent / "scouting_data_reason.json",
+        input_path.parent / "scouting_reason.json",
+    ]
+    for reason_path in reason_candidates:
+        if reason_path.exists():
+            try:
+                with open(reason_path, encoding="utf-8") as f:
+                    reason_data = json.load(f)
+                print(f"[report] razonamiento táctico cargado: {reason_path.name}")
+                break
+            except Exception as exc:
+                print(f"⚠ [report] error leyendo {reason_path.name}: {exc}")
 
     # Metadata
     video_name = data.get("video", input_path.name)

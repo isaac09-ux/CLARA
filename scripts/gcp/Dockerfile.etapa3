@@ -1,9 +1,10 @@
-# C-RADIO necesita einops incluso al reutilizar la base CUDA anterior.
-# Aislar el cambio en la imagen de la prueba. No resolver ni reinstalar CUDA/Torch.
+# C-RADIO necesita einops y spot_checkpoint necesita google-cloud-storage incluso
+# al reutilizar la base CUDA anterior. No resolver ni reinstalar CUDA/Torch.
 ARG BASE_IMAGE=us-central1-docker.pkg.dev/gen-lang-client-0253000117/clara-repo/clara:base-cu13
 FROM ${BASE_IMAGE}
 RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: einops==0.8.2 \
-    && python -c "from einops import rearrange; from huggingface_hub import snapshot_download; from safetensors.torch import load_model; from timm.models import VisionTransformer; from transformers import PreTrainedModel; from distutils.version import LooseVersion"
+    && python -m pip install --no-cache-dir "google-cloud-storage>=2.14.0" \
+    && python -c "from einops import rearrange; from google.cloud import storage; from huggingface_hub import snapshot_download; from safetensors.torch import load_model; from timm.models import VisionTransformer; from transformers import PreTrainedModel"
 
 COPY scripts/gcp/check_gpu_stack.py /app/scripts/gcp/
 RUN python /app/scripts/gcp/check_gpu_stack.py "tensorrt==10.16.1.11"

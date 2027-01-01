@@ -354,7 +354,7 @@ def _smoke(enriched_path, findings_path):
     findings = json.load(open(findings_path, encoding="utf-8"))
     touches = data.get("touches") or []
     if not touches:
-        print("el JSON no tiene touches[] (corre touch_machine primero)")
+        print("el JSON no tiene touches[] (corre src/rally_engine/engine.py primero)")
         return
     fused, diag = fuse_video_touches(
         touches, findings, data.get("fps") or 30.0,

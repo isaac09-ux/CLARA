@@ -55,11 +55,16 @@ class AppearanceBuffer:
         max_ram_bytes: int = DEFAULT_MAX_RAM_BYTES,
         spill_root: str | Path | None = None,
         queue_size: int = DEFAULT_QUEUE_SIZE,
+        max_crops_per_track: int | None = None,
     ):
         fps_val = float(fps) if (fps and np.isfinite(fps) and fps > 0) else 60.0
         self.fps = fps_val
         self.sample_gap_frames = max(1, int(round(fps_val * max(0.0, float(sample_interval_s)))))
         self.initial_burst = max(1, int(initial_burst))
+        self.max_crops_per_track = (
+            max(self.initial_burst, int(max_crops_per_track))
+            if max_crops_per_track is not None else None
+        )
         self._pre_resize_fn = pre_resize_fn
         self.max_ram_bytes = max(0, int(max_ram_bytes))
         self._spill_root = str(spill_root) if spill_root is not None else None
@@ -165,7 +170,13 @@ class AppearanceBuffer:
         fidx = int(frame_idx)
         seen = self._seen_count[tid_int]
         last = self._last_frame.get(tid_int)
-        if seen >= self.initial_burst and last is not None and (fidx - last) < self.sample_gap_frames:
+        eff_gap = self.sample_gap_frames
+        if self.max_crops_per_track is not None and seen >= self.max_crops_per_track:
+            # Adelgazamiento progresivo por tramo: conserva cobertura de inicio a fin
+            # en partidos de 90-120 min reduciendo ~10x el derrame en disco NVMe.
+            tier = min(6, seen // self.max_crops_per_track)
+            eff_gap = self.sample_gap_frames * (1 << tier)
+        if seen >= self.initial_burst and last is not None and (fidx - last) < eff_gap:
             return False
 
         h_img, w_img = frame_img.shape[:2]

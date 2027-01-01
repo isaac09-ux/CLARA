@@ -38,7 +38,7 @@ import court_geometric_calibration as cgc  # noqa: E402
 import court_tracker as ct  # noqa: E402
 import event_labels as el  # noqa: E402
 import play_gate  # noqa: E402
-import touch_machine as tm  # noqa: E402
+import contact_events as ce  # noqa: E402
 
 
 def _oblique_esquina_cal():
@@ -332,14 +332,14 @@ def test_custom_net_y_consistency_across_zones_and_rallies():
     assert el._court_side(16.0, 10.0, 18.0)[0] == "near"
 
 
-def test_touch_machine_and_play_gate_handle_none_court_coords():
+def test_contact_events_and_play_gate_handle_none_court_coords():
     """Balón sobre horizonte (court_x=None) o muestras sin proyección no lanzan TypeError."""
     ball_by_frame = {
         10: {"frame": 10, "img_x": 960.0, "img_y": 250.0, "court_x": None, "court_y": None},
         11: {"frame": 11, "img_x": 960.0, "img_y": 600.0, "court_x": 4.5, "court_y": 9.0},
     }
-    assert tm._ball_court_at_frame(10, ball_by_frame) == (4.5, 9.0)
-    assert tm._ball_court_at_frame(50, {50: {"frame": 50, "court_x": None, "court_y": None}}) is None
+    assert ce.ball_court_at_frame(10, ball_by_frame) == (4.5, 9.0)
+    assert ce.ball_court_at_frame(50, {50: {"frame": 50, "court_x": None, "court_y": None}}) is None
 
     series = play_gate.extract_player_series({
         "track_samples": [{

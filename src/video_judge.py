@@ -408,14 +408,14 @@ def auditar(out_dir, video, modelo, n_controls, n_probes, salida,
                  "(winget install Gyan.FFmpeg) y reinicia la shell")
     enriched_path = out_dir / "scouting_data_enriched.json"
     if not enriched_path.exists():
-        sys.exit(f"no existe {enriched_path} (corre touch_machine primero)")
+        sys.exit(f"no existe {enriched_path} (corre src/rally_engine/engine.py primero)")
     raw = enriched_path.read_bytes()
     enriched = json.loads(raw)
     run = enriched.get("run") or {}
     run_id = run.get("run_id")
     if not run_id:
         sys.exit("el enriched no trae run.run_id — me niego a auditar un "
-                 "régimen sin firma (misma regla dura de touch_machine)")
+                 "régimen sin firma (misma regla dura de contact_events/rally_engine)")
     fps = enriched.get("fps")
     if not fps:
         sys.exit("el enriched no trae fps")
@@ -697,8 +697,7 @@ def _veredicto_lote(findings, hallazgos, salida, reviewer, out_dir):
           f"dudosos → {veredicto}")
     print(f"✓ {salida}")
     if n_fail == 0:
-        print("\nSiguiente paso: python src/touch_machine.py "
-              f"{out_dir / 'scouting_data.json'} --video-fusion {salida}")
+        print(f"\nSiguiente paso: fusionar {salida} mediante touch_video_fusion.fuse_video_touches.")
     else:
         print("\nDocumenta el negativo en docs/OPTIMIZACIONES.md (como el "
               "offset_unreliable del audio).")

@@ -200,25 +200,25 @@ def _estimate_offset(touches, onsets, accel, accel_frames, fps, *,
     return 0, False, diag
 
 
-# ─── Atribución de un toque recuperado (reusa touch_machine) ────────────
+# ─── Atribución de un toque recuperado (reusa contact_events) ───────────
 def _attribute_recovered(frame, tracks, ball_by_frame, court_size, fps,
                          max_attr_dist_m):
-    """(track_id, court_x, court_y, basis) para un onset recuperado, reusando la
-    lógica de touch_machine. basis='ball' si hubo court del balón, 'no_ball' si se
-    cae al último punto conocido. Devuelve (None, None, None, basis) si no atribuye."""
+    """(track_id, court_x, court_y, basis) para un onset recuperado, reusando
+    contact_events. basis='ball' si hubo court del balón, 'no_ball' si no hay
+    proyección plausible. Devuelve (None, None, None, basis) si no atribuye."""
     try:
-        import touch_machine as tm
+        import contact_events as ce
     except Exception:
-        return None, None, None, "no_tm"
-    ball_pos = tm._ball_court_at_frame(frame, ball_by_frame or {}, court_size)
+        return None, None, None, "no_ce"
+    ball_pos = ce.ball_court_at_frame(frame, ball_by_frame or {}, court_size)
     basis = "ball" if ball_pos is not None else "no_ball"
     if ball_pos is None:
         return None, None, None, basis
     bx, by = ball_pos
-    gap = max(3, int(round(tm.PLAYER_INTERP_MAX_GAP_S * fps)))
+    gap = max(3, int(round(ce.PLAYER_INTERP_MAX_GAP_S * fps)))
     best_tid, best = None, float("inf")
     for tid, samples in (tracks or {}).items():
-        pos = tm._player_pos_at_frame(frame, sorted(samples, key=lambda s: s["frame"]), gap)
+        pos = ce.player_pos_at_frame(frame, sorted(samples, key=lambda s: s["frame"]), gap)
         if pos is None:
             continue
         d = ((pos[0] - bx) ** 2 + (pos[1] - by) ** 2) ** 0.5
@@ -401,7 +401,7 @@ def _smoke(path):
     hits = av.get("hits")
     fps = data.get("fps") or 30.0
     if not touches:
-        print("⚠ el JSON no tiene touches[] (corre touch_machine primero)"); return
+        print("⚠ el JSON no tiene touches[] (corre src/rally_engine/engine.py primero)"); return
     print(f"toques: {len(touches)} · onsets de audio: {len(hits or [])} · fps {fps}")
     # tracks {tid:[samples]} desde track_samples
     tracks = {}

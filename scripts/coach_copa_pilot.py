@@ -87,15 +87,15 @@ def main():
                      "--person-imgsz", "960", "--ball-detector", "vballnet",
                      "--vballnet-model", ROOT / "VballNetV1_seq9_grayscale_148_h288_w512.onnx"],
                     OUT / "pilot_analysis.log")
-            command([ROOT / "src/touch_machine.py", analysis / "scouting_data.json"],
-                    OUT / "pilot_touches.log")
-            enriched = analysis / "scouting_data_enriched.json"
+            scouting_out = analysis / "scouting_data.json"
+            enriched_out = analysis / "scouting_data_enriched.json"
             sys.path.insert(0, str(ROOT / "src"))
+            from rally_engine import run_rally_engine
+            data = run_rally_engine(scouting_out, out_path=enriched_out)
             from coach_zones import generate_review
-            result = generate_review(enriched, PUBLIC / "coach-copa20261010.html",
+            result = generate_review(enriched_out, PUBLIC / "coach-copa20261010.html",
                                      video_url="/clara/copa-20261010.mp4",
                                      video_offset_seconds=300)
-            data = json.loads(enriched.read_text(encoding="utf-8"))
             status("pilot_ready", review=str(result), n_candidates=len(data.get("touches", [])),
                    calibration_sha256=sha)
             return

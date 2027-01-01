@@ -494,61 +494,20 @@ class TestSeleccionVentanas(unittest.TestCase):
         self.assertEqual([w["frame"] for w in ctrl], [1000])  # nunca la f1100
 
 
-class TestIntegracionTouchMachine(unittest.TestCase):
-    """El camino de run() sin --video-fusion no gana claves; con findings que
-    no pasa candados, el enriched queda con diag declarado y 0 filas."""
+class TestIntegracionVideoFusionDirecta(unittest.TestCase):
+    """Fusión directa de video_judge sobre toques canónicos (sin touch_machine)."""
 
-    def _scouting(self):
-        from test_touch_machine import mk_ball_track
-        return {
-            "run": {"run_id": RUN_ID},
-            "duration_s": 2.0,
-            "fps": 60.0,
-            "ball_track": mk_ball_track(),
-            "track_samples": [
-                {"id": 1, "samples": [{"frame": f, "court_x": 8.5,
-                                       "court_y": 3.3}
-                                      for f in range(0, 120, 5)]},
-            ],
-        }
-
-    def test_sin_flag_no_gana_claves(self):
-        import touch_machine as tm
-        with tempfile.TemporaryDirectory() as d:
-            inp = os.path.join(d, "scouting_data.json")
-            outp = os.path.join(d, "enriched.json")
-            with open(inp, "w") as f:
-                json.dump(self._scouting(), f)
-            tm.run(inp, out_path=outp, plot=False)
-            with open(outp) as f:
-                enriched = json.load(f)
-            self.assertNotIn("touch_video_fusion_version", enriched)
-            self.assertNotIn("touch_video_fusion", enriched)
-            for t in enriched["touches"]:
-                self.assertNotIn("source", t)      # sin fusiones: ni 'visual'
-
-    def test_con_flag_y_candado_cerrado_diag_declarado(self):
-        import touch_machine as tm
-        with tempfile.TemporaryDirectory() as d:
-            inp = os.path.join(d, "scouting_data.json")
-            outp = os.path.join(d, "enriched.json")
-            fnd = os.path.join(d, "video_judge_findings.json")
-            with open(inp, "w") as f:
-                json.dump(self._scouting(), f)
-            with open(fnd, "w") as f:
-                json.dump(mk_findings(verificado=False), f)
-            tm.run(inp, out_path=outp, plot=False, video_fusion=fnd)
-            with open(outp) as f:
-                enriched = json.load(f)
-            diag = enriched["touch_video_fusion"]
-            self.assertEqual(diag["reason"], "sample_not_verified")
-            self.assertEqual(diag["n_recuperados"], 0)
-            self.assertEqual(enriched["touch_video_fusion_version"],
-                             tvf.VERSION)
-            self.assertTrue(diag["findings_sha256"])
-            recs = [t for t in enriched["touches"]
-                    if t.get("source") == "video_recovered"]
-            self.assertEqual(recs, [])
+    def test_con_candado_cerrado_diag_declarado_y_cero_filas(self):
+        touches = [{"frame": 30, "track_id": 1}, {"frame": 60, "track_id": 1}]
+        findings = mk_findings(verificado=False)
+        fused, diag = tvf.fuse_video_touches(
+            touches, findings, fps=60.0, run_id=RUN_ID, enable=True,
+            findings_sha256="a" * 64,
+        )
+        self.assertEqual(diag["reason"], "sample_not_verified")
+        self.assertEqual(diag["n_recuperados"], 0)
+        self.assertEqual(diag["findings_sha256"], "a" * 64)
+        self.assertEqual(fused, touches)
 
 
 if __name__ == "__main__":

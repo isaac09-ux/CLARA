@@ -180,11 +180,11 @@ def _validate_calibration_input(args: argparse.Namespace, mode: str = "normal") 
         args.court_sam is not None,
     ])
 
-    # ── Modo scouting: relajar threshold de homografía y guarda ─────────
+    # ── Modo scouting: permitir pase sin calibración con --force automático ──
     if mode == "scouting":
         logger.info(
-            "[lucia] Modo scouting: threshold de homografía rebajado a %.2f "
-            "(normal usa ≥0.60).", _SCOUTING_CAL_MIN_SCORE,
+            "[lucia] Modo scouting activo: aplica la misma validación geométrica "
+            "estricta si hay calibración, o --force automático si no hay cal."
         )
         if not has_cal and not args.force:
             logger.warning(
@@ -243,6 +243,7 @@ def _build_scouting_report(
     *,
     homography_score: float | None = None,
     forced: bool = False,
+    data: dict | None = None,
 ) -> dict:
     """Transforma la salida de CLARA en un reporte de scouting con equipos
     posicionales (team_a / team_b por lado de cancha).
@@ -270,22 +271,23 @@ def _build_scouting_report(
         "tactical_flags": {},
     }
 
-    scouting_json = clara_output_dir / "scouting_data.json"
-    if not scouting_json.exists():
-        logger.warning(
-            "[lucia] No se encontró scouting_data.json en %s — "
-            "reporte scouting sin métricas de jugadoras.",
-            clara_output_dir,
-        )
-        report["_warning"] = "CLARA no produjo scouting_data.json"
-        return report
+    if data is None:
+        scouting_json = clara_output_dir / "scouting_data.json"
+        if not scouting_json.exists():
+            logger.warning(
+                "[lucia] No se encontró scouting_data.json en %s — "
+                "reporte scouting sin métricas de jugadoras.",
+                clara_output_dir,
+            )
+            report["_warning"] = "CLARA no produjo scouting_data.json"
+            return report
 
-    try:
-        data = json.loads(scouting_json.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as e:
-        logger.error("[lucia] Error leyendo scouting_data.json: %s", e)
-        report["_warning"] = f"Error de lectura: {e}"
-        return report
+        try:
+            data = json.loads(scouting_json.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as e:
+            logger.error("[lucia] Error leyendo scouting_data.json: %s", e)
+            report["_warning"] = f"Error de lectura: {e}"
+            return report
 
     # ── Extraer datos base ─────────────────────────────────────────────
     is_calibrated = bool(data.get("calibrated", True))
@@ -383,8 +385,10 @@ def _build_scouting_report(
     n_rallies = len(rallies)
     tactical: dict = {}
 
-    if n_rallies > 0:
-        avg_touches_per_rally = len(touches) / n_rallies if touches else 0
+    # Nunca emitir `fast_offense` con 0 toques cuando no corrió un detector de
+    # contactos: sin `touches` reales, `0.0 toques/rally` es ausencia de dato.
+    if n_rallies > 0 and len(touches) > 0:
+        avg_touches_per_rally = len(touches) / n_rallies
         if avg_touches_per_rally < 3:
             tactical["fast_offense"] = (
                 f"Promedio de {avg_touches_per_rally:.1f} toques por rally "
@@ -395,8 +399,10 @@ def _build_scouting_report(
                 f"Promedio de {avg_touches_per_rally:.1f} toques por rally "
                 f"— rallies largos, posible defensa sólida."
             )
+    elif n_rallies > 0:
+        tactical["touches_status"] = "pending_contact_detection"
 
-    # Zona más atacada global
+    # Zona más frecuentada por ocupación de jugadoras (NO indica zona de ataque)
     all_zones: dict = {}
     for t in tracks:
         zprof = t.get("zone_profile_pct", {}) or {}
@@ -408,7 +414,7 @@ def _build_scouting_report(
     if all_zones:
         top_zone = max(all_zones, key=all_zones.get)
         tactical["zone_preference"] = (
-            f"Zona más frecuentada: {top_zone} ({all_zones[top_zone]}% acumulado)."
+            f"Zona con mayor ocupación registrada: {top_zone} ({all_zones[top_zone]}% acumulado)."
         )
 
     # Conteo por equipo
@@ -497,6 +503,9 @@ def ingest_match(
     reid_model: str | None = None,
     human_review: bool = False,
     set_boundaries: str | list[int] | None = None,
+    audio: bool = False,
+    rally_engine: bool = False,
+    rally_engine_backend: str = "biomechanical_prior",
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -660,8 +669,9 @@ def ingest_match(
 
     logger.info("[lucia] Delegando a CLARA v0.8 pipeline de inferencia...")
 
+    clara_metrics = None
     try:
-        clara_run(
+        clara_metrics = clara_run(
             str(processed_path),
             calibration_path,
             output_dir,
@@ -706,6 +716,7 @@ def ingest_match(
             person_imgsz=effective_imgsz,
             allow_uncalibrated=allow_uncalibrated,
             annotate=annotate,
+            audio=audio,
             fg_filter=fg_filter,
             yolo_half=eff_yolo_half,
             yolo_group_size=yolo_group_size,
@@ -737,6 +748,27 @@ def ingest_match(
         "mode": mode,
     }
 
+    # ── Motor Balístico-Probabilístico de Rally (opcional en pipeline) ──
+    if rally_engine:
+        out_dir = Path(output_dir)
+        scouting_json = out_dir / "scouting_data.json"
+        if scouting_json.exists():
+            from rally_engine import InteractionScorerConfig, RallyEngineConfig, run_rally_engine
+            re_cfg = RallyEngineConfig(
+                scorer=InteractionScorerConfig(backend=rally_engine_backend)
+            )
+            enriched_path = out_dir / "scouting_data_enriched.json"
+            enriched = run_rally_engine(
+                scouting_json,
+                out_path=enriched_path,
+                audio_events_path=out_dir / "audio_events.json",
+                config=re_cfg,
+            )
+            clara_metrics = enriched
+            result["enriched_path"] = str(enriched_path)
+            result["rally_engine_summary"] = enriched.get("rally_engine_summary")
+            print(f"🏐 [lucia] RallyEngine completado: {enriched_path}")
+
     # ── Modo scouting: generar reporte compacto posicional ──────────────
     if mode == "scouting":
         out = Path(output_dir)
@@ -747,6 +779,7 @@ def ingest_match(
                 out,
                 homography_score=homography_score,
                 forced=(force or not has_cal),
+                data=clara_metrics if isinstance(clara_metrics, dict) else None,
             )
             scouting_path = out / "scouting_rival.json"
             scouting_path.write_text(
@@ -927,6 +960,8 @@ Ejemplos:
     p.add_argument("--track-court", action="store_true")
     p.add_argument("--no-annotate", action="store_true",
                    help="Omite la generacion de annotated.mp4 (ahorra re-codificacion CPU en partidos largos 60fps).")
+    p.add_argument("--audio", action="store_true",
+                   help="Extrae eventos de audio (silbatos y golpes al balón) en scouting_data.json.")
     p.add_argument("--no-fg-filter", action="store_true",
                    help="Desactiva el filtro de oclusores en primer plano (borde inferior / cajas gigantes).")
     half_grp = p.add_mutually_exclusive_group()
@@ -976,6 +1011,17 @@ Ejemplos:
                    help="Dispositivo de inferencia legado (por defecto autodetección GPU+CPU).")
     p.add_argument("--no-gpu", action="store_true",
                    help="Rechazado en hardware no-AMD (igual que clara.py).")
+
+    p.add_argument(
+        "--rally-engine", action="store_true",
+        help="Ejecuta el Motor Balístico-Probabilístico 3D de Rally (scouting_data_enriched.json)."
+    )
+    p.add_argument(
+        "--rally-engine-backend",
+        choices=["biomechanical_prior", "cross_attention"],
+        default="biomechanical_prior",
+        help="Backend del puntuador Balón-Esqueleto para --rally-engine."
+    )
 
     return p
 
@@ -1048,6 +1094,9 @@ def main() -> None:
             use_roi=not args.no_roi,
             track_court=args.track_court,
             annotate=not args.no_annotate,
+            audio=args.audio,
+            rally_engine=args.rally_engine,
+            rally_engine_backend=args.rally_engine_backend,
             fg_filter=not args.no_fg_filter,
             yolo_half=args.yolo_half,
             yolo_group_size=args.yolo_group_size,

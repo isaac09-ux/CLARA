@@ -147,16 +147,16 @@ class TestPlayerTouches(unittest.TestCase):
         return d
 
     def test_rally_tracks_and_opponents(self):
-        import touch_machine as tm
+        import contact_events as ce
         from clara_reason import resumir_metricas
         data = self._data()
         touches = [dict(frame=f, track_id=t, court_y=0, gate_verdict="real")
                    for f, t in [(5, 7), (15, 17)]]
-        tm._check_contact_evidence(touches, data)
-        rally, = tm.group_into_rallies(touches, 60)
+        ce.check_contact_evidence(touches, data)
+        rally, = ce.group_into_rallies(touches, 60)
         self.assertEqual(rally["touches_by_player"], {"P0007": 2})
         self.assertEqual(rally["touches_by_track"], {7: 1, 17: 1})
-        self.assertEqual(tm.label_touches_geometricos(touches, (9, 18)), 1)
+        self.assertEqual(ce.label_serve_and_reception(touches, (9, 18)), 1)
         self.assertNotIn("label", touches[1])
         touches.append(dict(frame=7, track_id=23, gate_verdict="real", rally_id=0))
         data.update(touches=touches, touch_rallies=[dict(id=0, n_touches=3)])
@@ -181,7 +181,7 @@ class TestPlayerTouches(unittest.TestCase):
         self.assertEqual(touches[1]["track_id"], 17)
 
     def test_doubt_does_not_award_a_stat(self):
-        from touch_machine import _check_contact_evidence, group_into_rallies
+        from contact_events import check_contact_evidence, group_into_rallies
         data = self._data()
         data["tracks"][1]["identity"]["needs_review"] = True
         touches = [dict(frame=5, track_id=7, gate_verdict=v) for v in ("unknown", "reject", "suspect")]
@@ -189,7 +189,7 @@ class TestPlayerTouches(unittest.TestCase):
                         dict(frame=2, track_id=7, gate_verdict="real", is_interpolated=True),
                         dict(frame=10, track_id=7, gate_verdict="real"),
                         dict(frame=15, track_id=17, gate_verdict="real")])
-        _check_contact_evidence(touches, data)
+        check_contact_evidence(touches, data)
         self.assertTrue(all(t["player_id"] is None and t["track_id"] is None for t in touches))
         self.assertEqual(touches[-1]["candidate_track_id"], 17)
         self.assertEqual(touches[-2]["attribution_withheld"], "missing_player_segment")
@@ -201,7 +201,7 @@ class TestPlayerTouches(unittest.TestCase):
         self.assertFalse(data["touches_by_player"])
 
     def test_stale_registration_and_team_conflicts(self):
-        from touch_machine import _check_contact_evidence
+        from contact_events import check_contact_evidence
         for field in ("scope", "number", "team", "group", "registry", "raw_spans"):
             d = self._data()
             if field == "team":
@@ -215,5 +215,5 @@ class TestPlayerTouches(unittest.TestCase):
             else:
                 d["player_registry"]["players"][0][field] = None
             touch = dict(frame=1, track_id=7, player_id="P0007", gate_verdict="real")
-            _check_contact_evidence([touch], d)
+            check_contact_evidence([touch], d)
             self.assertIsNone(touch["player_id"], field)
