@@ -95,6 +95,7 @@ def recover(video, tracks, scene, identities, embeddings, model, fps, stride,
         parent = sources.get(tid, tid)
         ident = identities.get(tid) or {}
         if (parent in unresolved or ident.get("mixed_identities")
+                or ident.get("review_reason") == "net_occlusion"
                 or (ident.get("continuity_pending") and parent not in switches)):
             excluded.append(tid)
         elif tid in embeddings and parent not in switches and counts[parent] <= 1:

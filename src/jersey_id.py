@@ -68,6 +68,7 @@ import numpy as np
 
 from spot_checkpoint import CheckpointError
 from ocr_quota import QuotaGate, throttled
+from jersey_net import net_over_print
 
 # Default Vertex AI configuration (Paid Tier ONLY — never Free Tier).
 DEFAULT_ID_MODEL = "gemini-helium"
@@ -749,6 +750,47 @@ def select_diverse_candidates(
     return selected
 
 
+def _screen_net(
+    candidates: list[CropCandidate], limit: int, harvest_dir: Path | None,
+) -> tuple[list[CropCandidate], list[int], int]:
+    """Review native crops after tracking. Keep both PNG variants out on a hit.
+
+    Only read an extra short list when the primary selection loses frames.
+    Never sample outside the already retained evidence of this track.
+    """
+    primary = select_diverse_candidates(candidates, max_crops=limit)
+    seen, blocked, usable = set(), [], []
+
+    def screen(batch):
+        for c in batch:
+            if len(usable) >= limit:
+                break
+            seen.add(c.frame)
+            try:
+                if c.wide_png is not None:
+                    img = cv2.imdecode(np.frombuffer(c.wide_png, np.uint8), cv2.IMREAD_COLOR)
+                else:
+                    img = c.load_wide_bgr(harvest_dir)
+                if img is not None and net_over_print(img):
+                    blocked.append(c.frame)
+                    continue
+            except (OSError, ValueError, RuntimeError, EOFError, cv2.error):
+                # Leave missing or corrupt files to the existing per-variant
+                # prep path. A missing wide view does not invalidate tight.
+                pass
+            usable.append(c)
+
+    screen(primary)
+    initial = len(usable)
+    if blocked and len(primary) == limit:
+        spare = [c for c in candidates if c.frame not in seen]
+        reserves = select_diverse_candidates(spare, max_crops=limit)
+        # Prefer alternatives nearest the lost observations.
+        reserves.sort(key=lambda c: min(abs(c.frame - f) for f in blocked))
+        screen(reserves)
+    return sorted(usable, key=lambda c: c.frame), sorted(blocked), len(usable) - initial
+
+
 def _get_or_prepare_png(
     cand: CropCandidate,
     variant: str,
@@ -1008,7 +1050,8 @@ def _build_ocr_prompt(
         "1. INDEPENDENT PER-IMAGE READINGS FIRST: Inspect EVERY image independently in order "
         "and record its `per_image` entry (`idx`, `frame`, `reading`, `legible`, `view`). "
         "Set `reading` to null and `legible` to false whenever the number is unreadable, "
-        "blurred, occluded, or side-on.\n"
+        "blurred, occluded, or side-on. A horizontal net cord crossing a digit "
+        "is an occlusion. Never use it as a stroke of the number.\n"
         "2. ANTI-ID-SWITCH RULE: Automatic player trackers MAY contain ID switches "
         "(two or more different players mixed in the same track). NEVER force consensus "
         "across clearly different jersey numbers! If the crops clearly show two or more "
@@ -1820,6 +1863,9 @@ def _merge_identity_records(
         if str(id_d.get("reason") or "").strip()
     ]
     merged = dict(first_ident)
+    blocked = sorted({f for _, member in members for f in member.get("net_blocked_frames", ())})
+    if blocked:
+        merged["net_blocked_frames"] = blocked
     merged.update({
         "number": num,
         "name": first_ident.get("name") or f"#{num}",
@@ -2706,10 +2752,41 @@ class JerseyIdentifier:
         crops_out_dir: Path | None,
         out_root: Path | None,
     ) -> dict[str, Any]:
-        selected = select_diverse_candidates(
-            merged_cands,
-            max_crops=min(self.max_crops_per_track, MAX_PNG_ENCODES_PER_TRACK),
+        selected, blocked, replacements = _screen_net(
+            merged_cands, min(self.max_crops_per_track, MAX_PNG_ENCODES_PER_TRACK),
+            self._harvest_dir,
         )
+        result = self._read_selected_track(tid, selected, crops_out_dir, out_root)
+        if not blocked:
+            return result
+
+        self._bump_resolve_stat("net_blocked_frames", len(blocked))
+        self._bump_resolve_stat("net_replacement_frames", replacements)
+        result["net_blocked_frames"] = blocked
+        # A clean prefix alone cannot explain a hidden suffix (or vice versa).
+        # Never overrule a mixed verdict or manufacture an identity switch.
+        number = result["number"]
+        votes = {e["frame"] for e in result["per_image"]
+                 if e.get("legible") and e.get("reading") == number}
+        if not result["mixed_identities"] and not (
+            number is not None and votes and min(votes) < blocked[0] and max(votes) > blocked[-1]
+        ):
+            result.update(
+                proposed_number=number, number=None, name="desconocida",
+                confidence=0., weight=0., votes=0, confirmed_frames=0,
+                second_choice=None, needs_review=True, continuity_pending=True,
+                review_reason="net_occlusion", auto_merge_eligible=False,
+                reason=(result["reason"] + " | Red sobre el dorsal sin confirmación a ambos lados.").strip(" |"),
+            )
+        return result
+
+    def _read_selected_track(
+        self,
+        tid: int,
+        selected: list[CropCandidate],
+        crops_out_dir: Path | None,
+        out_root: Path | None,
+    ) -> dict[str, Any]:
         if not selected:
             return self._unresolved_track_result(
                 "Sin recortes de torso válidos tras filtros de calidad/pose."
@@ -3139,12 +3216,17 @@ class JerseyIdentifier:
                     identities[tid] = fresh
                 else:
                     prev = dict(identities.get(tid) or {})
+                    if fresh.get("net_blocked_frames"):
+                        prev["net_blocked_frames"] = fresh["net_blocked_frames"]
+                    if fresh.get("review_reason") == "net_occlusion":
+                        prev["review_reason"] = "net_occlusion"
                     prev.update({
                         "continuity_pending": True,
                         "needs_review": True,
                         "auto_merge_eligible": False,
                         "number": None,
-                        "proposed_number": fresh.get("number") or prev.get("proposed_number"),
+                        "proposed_number": (fresh.get("number") or fresh.get("proposed_number")
+                                            or prev.get("proposed_number")),
                         "per_image": fresh.get("per_image") or prev.get("per_image", []),
                         "distinct_numbers": fresh.get("distinct_numbers") or prev.get("distinct_numbers", []),
                         "reason": fresh.get("reason") or prev.get("reason"),

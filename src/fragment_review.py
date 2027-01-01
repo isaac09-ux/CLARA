@@ -174,6 +174,8 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
                            identity_scope=info.get("identity_scope"),
                            scope_stable=bool(info.get("scope_stable")),
                            review_source_id=tid)
+            if "net_blocked_frames" in ident:
+                current["net_blocked_frames"] = [f for f in ident["net_blocked_frames"] if f in frames]
             if len(pieces) > 1:
                 current.update(votes=votes, total_crops=len(entries), distinct_numbers=values,
                                weight=round(float(ident.get("weight") or 0) * votes /
