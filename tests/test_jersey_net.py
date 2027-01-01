@@ -42,6 +42,31 @@ def test_ignore_empty_band_dark_jersey_and_too_little_context():
     assert not net_over_print(short)
 
 
+@pytest.mark.parametrize("mirror", [False, True])
+def test_off_center_print_in_narrow_pose_crop(mirror):
+    # On a turned torso, the printed stroke can land near one shoulder.
+    # Only one column of the stroke reaches the central half of the crop.
+    img = np.full((55, 36, 3), 210, dtype=np.uint8)
+    img[18:20] = 45
+    img[15:23, 7:10] = 50
+    if mirror:
+        img = cv2.flip(img, 1)
+    assert net_over_print(img)
+
+
+@pytest.mark.parametrize("top,start,stop,width", [
+    (21, 7, 10, 36),  # Cord above the digit
+    (15, 1, 4, 36),   # Too close to the edge for a fabric reference
+    (15, 3, 10, 36),  # Broad seam in the shoulder area
+    (15, 7, 10, 80),  # Background at the edge of a landscape crop
+])
+def test_reject_unreliable_off_center_marks(top, start, stop, width):
+    img = np.full((55, width, 3), 210, dtype=np.uint8)
+    img[18:20] = 45
+    img[top:23, start:stop] = 50
+    assert not net_over_print(img)
+
+
 def candidate(f, blocked, score=1.):
     img = crop(28 if blocked else 18)
     png = cv2.imencode(".png", img)[1].tobytes()

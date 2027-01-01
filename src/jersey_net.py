@@ -24,22 +24,29 @@ def net_over_print(bgr: np.ndarray) -> bool:
     print_mask = (fabric >= 150) & (cv2.subtract(fabric, gray) >= 60)
     reach = max(3, round(.05 * h))
     pad = max(1, round(.012 * h))
-    center = slice(w // 4, w - w // 4)
     for band in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1):
         lo, hi = int(band[0]), int(band[-1]) + 1
         if hi - lo > .065 * h or lo < 2 * reach or hi > .8 * h:
             continue
-        above = print_mask[lo-reach:lo-pad, center].any(axis=0)
-        below = print_mask[hi+pad:hi+reach, center].any(axis=0)
-        # Require light fabric beyond the stroke. A dark sleeve can also
-        # intersect the cord, but continues away from it on one side.
-        both = np.flatnonzero(above & below) + center.start
+        above = print_mask[lo-reach:lo-pad].any(axis=0)
+        below = print_mask[hi+pad:hi+reach].any(axis=0)
+        both = np.flatnonzero(above & below)
         if len(both) < 2:
             continue
-        for x in both[np.diff(both, prepend=-2) == 1]:
-            span = slice(max(0, x-radius), x+radius+1)
-            top = gray[lo-2*reach:lo-reach, span]
-            bottom = gray[hi+reach:hi+2*reach, span]
-            if min(top.mean(), bottom.mean()) >= 150:
-                return True
+        # Measure the whole stroke before cropping it. A turned torso can
+        # shift thin print outside the middle half of a narrow pose crop.
+        # Only extend the search where a full fabric window still fits.
+        for run in np.split(both, np.flatnonzero(np.diff(both) > 1) + 1):
+            margin = w // 4
+            if w < h and len(run) <= radius:
+                margin = min(margin, radius)
+            # x is the right pixel of two adjacent columns inside the margin.
+            for x in run[1:]:
+                if x <= margin or x >= w - margin:
+                    continue
+                span = slice(max(0, x-radius), x+radius+1)
+                top = gray[lo-2*reach:lo-reach, span]
+                bottom = gray[hi+reach:hi+2*reach, span]
+                if min(top.mean(), bottom.mean()) >= 150:
+                    return True
     return False
