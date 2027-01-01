@@ -5606,7 +5606,34 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     elif vit_embedder is not None and hasattr(vit_embedder, "close"):
         vit_embedder.close()
 
-    # ─── Score de calidad ───
+    _court_stats = None
+    if _court_tracker is not None and hasattr(_court_tracker, "stats"):
+        _court_stats = dict(_court_tracker.stats(), wall_s=round(_court_seconds, 6))
+        print(f"[cal] Seguimiento de cancha · {_court_stats}", flush=True)
+
+    # Cobertura de identidad (cuando --identify estuvo activo) para quality_score v2 honesto
+    _id_cov = None
+    if identifier is not None and filtered:
+        _obs_tot = sum(len(ss) for ss in filtered.values())
+        _obs_named = sum(
+            len(ss) for tid, ss in filtered.items()
+            if (identities.get(tid) or {}).get("number") is not None
+            and not (identities.get(tid) or {}).get("needs_review")
+            and not (identities.get(tid) or {}).get("mixed_identities")
+        )
+        _id_cov = (_obs_named / _obs_tot) if _obs_tot > 0 else 0.0
+
+    # Tasa de balón separando juego vivo de pausas/tiempo muerto
+    _live_rally_frames = sum(
+        max(0, int(r["end_frame"]) - int(r["start_frame"]) + 1)
+        for r in rallies
+    ) if rallies else 0
+    _live_ball_rate = (
+        play_counts.get("rally", 0) / max(_live_rally_frames, 1)
+        if _live_rally_frames >= int(2 * fps) else None
+    )
+
+    # ─── Score de calidad v2 (honesto con cámara, identidad y juego vivo) ───
     _t_metrics_prep0 = time.perf_counter()
     # Conteo esperado de jugadoras = lados en cuadro × jugadoras por lado
     # (RULESET, no geometría). NO sale de half_court: un 3v3 en media cancha con
@@ -5616,11 +5643,19 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         physical_filtered, zone_visits, ball_frames_oncourt, rejected_counts,
         samples_processed, expected_tracks, half_court,
         ball_frames_evaluated=ball_frames_evaluated,
+        court_tracker_stats=_court_stats,
+        identify_enabled=bool(identifier is not None),
+        confirmed_id_coverage=_id_cov,
+        live_ball_rate=_live_ball_rate,
     )
     score, score_breakdown = compute_quality_score(
         filtered, zone_visits, ball_frames_oncourt, rejected_counts,
         samples_processed, expected_tracks, half_court,
         ball_frames_evaluated=ball_frames_evaluated,
+        court_tracker_stats=_court_stats,
+        identify_enabled=bool(identifier is not None),
+        confirmed_id_coverage=_id_cov,
+        live_ball_rate=_live_ball_rate,
     )
 
     # ─── Pose analytics ───
@@ -5658,10 +5693,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
          for b in ball_clean),
         key=lambda b: b["frame"])
 
-    _court_stats = None
-    if _court_tracker is not None and hasattr(_court_tracker, "stats"):
-        _court_stats = dict(_court_tracker.stats(), wall_s=round(_court_seconds, 6))
-        print(f"[cal] Seguimiento de cancha · {_court_stats}", flush=True)
     import run_signature
     _sig_models = {
         "vballnet": vballnet_model,
@@ -6368,11 +6399,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
 def compute_quality_score(tracks, zones, ball_frames, rejected,
                           total_samples, expected_tracks, half_court,
-                          ball_frames_evaluated=None):
-    """ball_frames: número de frames únicos con al menos una detección de balón.
-    ball_frames_evaluated: frames que el detector de balón realmente evaluó —
-    denominador correcto para la tasa de balón. Si no se pasa, cae a
-    total_samples (compatibilidad)."""
+                          ball_frames_evaluated=None, *,
+                          court_tracker_stats=None,
+                          identify_enabled=False,
+                          confirmed_id_coverage=None,
+                          live_ball_rate=None):
+    """Score de calidad v2 (0..100): evalúa percepción + salud de cámara + cobertura de identidad.
+
+    ball_frames: número de frames únicos con al menos una detección de balón.
+    ball_frames_evaluated: frames que el detector de balón realmente evaluó.
+    court_tracker_stats: stats() de CourtTracker; si la cámara se perdió (`lost=True`
+        o >15% de cuadros en `held`), penaliza hasta -25 pts para evitar falsos "EXCELENTE".
+    identify_enabled / confirmed_id_coverage: cuando `--identify` está activo y la
+        cobertura confirmada es <70%, penaliza hasta -20 pts.
+    live_ball_rate: tasa de balón exclusivamente en rallies vivos (si se provee, evita
+        castigar injustamente los tiempos muertos en partidos de 90–120 min)."""
     breakdown = {}
     # Medir ocupación simultánea en cuadros observados. Las sustituciones
     # y los cortes correctos aumentan el total de tramos sin añadir jugadoras.
@@ -6410,13 +6451,17 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
 
     ball_denom = ball_frames_evaluated if ball_frames_evaluated else total_samples
     ball_rate = ball_frames / max(ball_denom, 1)
-    if ball_rate >= 0.50:
+    eff_ball_rate = max(ball_rate, float(live_ball_rate)) if live_ball_rate is not None else ball_rate
+    if eff_ball_rate >= 0.50:
         ball_pts = 20
-    elif ball_rate >= 0.10:
-        ball_pts = int(4 + (ball_rate - 0.10) / 0.40 * 16)
+    elif eff_ball_rate >= 0.10:
+        ball_pts = int(4 + (eff_ball_rate - 0.10) / 0.40 * 16)
     else:
-        ball_pts = int(ball_rate / 0.10 * 4)
-    breakdown["balon"] = f"{ball_pts}/20 ({ball_rate*100:.1f}%)"
+        ball_pts = int(eff_ball_rate / 0.10 * 4)
+    if live_ball_rate is not None:
+        breakdown["balon"] = f"{ball_pts}/20 ({ball_rate*100:.1f}% total, {live_ball_rate*100:.1f}% en juego)"
+    else:
+        breakdown["balon"] = f"{ball_pts}/20 ({ball_rate*100:.1f}%)"
 
     # Limpieza de detecciones en cancha/candidatas: excluye rechazos de escena
     # (espectadores fuera del ROI, oclusores frente a cámara) para no penalizar
@@ -6477,6 +6522,28 @@ def compute_quality_score(tracks, zones, ball_frames, rejected,
         f"consol {consol_score:.2f})")
 
     total = track_pts + zone_pts + ball_pts + accept_pts + stability_pts
+    # Penalizaciones honestas v2: nunca marcar EXCELENTE si la cámara se perdió o falló la identidad
+    if isinstance(court_tracker_stats, dict):
+        upd = int(court_tracker_stats.get("updates") or 0)
+        held = int(court_tracker_stats.get("held") or 0)
+        lost_now = bool(court_tracker_stats.get("lost", False))
+        held_ratio = (held / upd) if upd > 0 else (1.0 if lost_now else 0.0)
+        cam_pen = 0
+        if lost_now or held_ratio > 0.15:
+            cam_pen = min(25, int(round(25.0 * max(held_ratio, 0.4 if lost_now else 0.0))))
+        if cam_pen > 0:
+            total = max(0, total - cam_pen)
+            breakdown["camara"] = f"-{cam_pen} (held={held}/{upd}, lost={lost_now})"
+
+    if identify_enabled and confirmed_id_coverage is not None:
+        cov = max(0.0, min(1.0, float(confirmed_id_coverage)))
+        id_pen = 0
+        if cov < 0.70:
+            id_pen = min(20, int(round(20.0 * (0.70 - cov) / 0.70)))
+        if id_pen > 0:
+            total = max(0, total - id_pen)
+        breakdown["identidad"] = f"{'-' + str(id_pen) if id_pen else '0'} (cobertura confirmada {cov*100:.1f}%)"
+
     return total, breakdown
 
 

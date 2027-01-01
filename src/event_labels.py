@@ -132,15 +132,24 @@ def _geo_refine(seq, i, sides, ys, net_y):
     return None  # sin señal clara → heurística seq (incl. el FREEBALL de seq>=4)
 
 
-def touches_to_events(touches, label_heuristics=True, net_geom=None):
+def touches_to_events(touches, label_heuristics=True, net_geom=None, *,
+                      tracks=None, fps=None):
     """Convierte `touches[]` en eventos pre-clasificados.
 
-    Base: heurística de posición en el rally (seq). Si `net_geom` (net_y, court_len)
-    está disponible y es fiable, REFINA con geometría de red/lado (ATAQUE vs SET,
-    BLOQUEO vs DEFENSA, y rescata los seq>=4 que antes caían a FREEBALL), siempre
-    gateado por la plausibilidad-piso de court_y y con fallback a la heurística.
+    - Si el toque ya viene decodificado por `rally_engine` (balística 3D + Viterbi FIVB),
+      preserva directamente su etiqueta verificada.
+    - En caso contrario, usa la heurística secuencial refinada con geometría de red/lado
+      anclada a los PIES de la jugadora en el piso (`z=0` desde `tracks`) o `pos_3d[1]`
+      en vez de la proyección aérea del balón (eliminando paralaje de 2–3 m sobre la red).
     """
+    from contact_events import player_pos_at_frame
+
     events = []
+    track_idx = (
+        {int(tid): sorted(ss, key=lambda s: s["frame"]) for tid, ss in tracks.items()}
+        if tracks else None
+    )
+    max_gap = max(3, int(round(1.0 * (fps or 30.0))))
 
     # Agrupar por rally para tener contexto secuencial
     rallies = {}
@@ -155,15 +164,31 @@ def touches_to_events(touches, label_heuristics=True, net_geom=None):
         if net_y is not None:
             sides, ys = [], []
             for t in r_touches:
-                s, y = _court_side(t.get("court_y"), net_y, court_len)
-                sides.append(s); ys.append(y)
+                cy_eff = None
+                # 1) Priorizar pies en piso (z=0) de la jugadora que tocó el balón
+                tid = t.get("track_id")
+                if track_idx is not None and tid is not None and int(tid) in track_idx:
+                    ppos = player_pos_at_frame(int(t["frame"]), track_idx[int(tid)], max_gap)
+                    if ppos is not None and ppos[1] is not None:
+                        cy_eff = float(ppos[1])
+                # 2) Si no hay pies, usar Y real 3D de RallyEngine antes que proyección aérea plana
+                if cy_eff is None and isinstance(t.get("pos_3d"), (list, tuple)) and len(t["pos_3d"]) >= 2:
+                    cy_eff = float(t["pos_3d"][1])
+                if cy_eff is None:
+                    cy_eff = t.get("court_y")
+                s, y = _court_side(cy_eff, net_y, court_len)
+                sides.append(s)
+                ys.append(y)
         else:
             sides = ys = None
 
         for i, t in enumerate(r_touches):
             label = VolleyVision.FREEBALL  # Default
-
-            if label_heuristics:
+            existing = str(t.get("label") or "").lower()
+            src = str(t.get("label_source") or "")
+            if src.startswith("rally_engine") and existing in VolleyVision.CLASSES:
+                label = existing
+            elif label_heuristics:
                 seq = t.get("seq_in_rally", i)
                 label = _seq_label(seq)
                 if net_y is not None:
@@ -175,6 +200,7 @@ def touches_to_events(touches, label_heuristics=True, net_geom=None):
                 "frame": int(t["frame"]),
                 "label": label,
                 "track_id": t.get("track_id"),
+                "player_id": t.get("player_id"),
                 "rally_id": rid,
                 "seq_in_rally": t.get("seq_in_rally", i)
             })
@@ -322,7 +348,11 @@ def run(scouting_path, out_format="both", export_colab=False):
         print("⚠ El JSON no tiene `touches`. Ejecuta primero src/rally_engine/engine.py.")
         return
 
-    events = touches_to_events(touches, net_geom=_net_geometry(data))
+    from contact_events import extract_tracks
+    events = touches_to_events(
+        touches, net_geom=_net_geometry(data),
+        tracks=extract_tracks(data), fps=data.get("fps"),
+    )
     events = fuse_with_audio(events, data)   # enriquece con la intensidad de audio si la hay
     hist = label_histogram(events)
 

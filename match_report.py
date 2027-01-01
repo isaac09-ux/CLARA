@@ -597,28 +597,48 @@ def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatma
             </div>
             '''
 
-    # Tabla de jugadoras (usa player_id si hay registro de identidades, con fallback a track_id)
+    # Tabla de jugadoras: consolida por `player_id` confirmado y mantiene los tracks
+    # provisionales/rivales aparte sin perder sus toques candidatos.
     touches_by_pid = {}
     touches_by_tid = {}
     for t in touches:
         pid = t.get("player_id")
-        tid = t.get("track_id")
+        tid = t.get("track_id") if t.get("track_id") is not None else t.get("candidate_track_id")
         if pid is not None:
             touches_by_pid[pid] = touches_by_pid.get(pid, 0) + 1
-        if tid is not None:
+        elif tid is not None:
             touches_by_tid[tid] = touches_by_tid.get(tid, 0) + 1
 
-    rows = []
+    consolidated = []
+    by_pid_rows = {}
     for t in tracks:
+        pid = t.get("player_id")
+        if pid is not None and t.get("player_status") == "confirmed":
+            if pid not in by_pid_rows:
+                by_pid_rows[pid] = dict(t)
+                consolidated.append(by_pid_rows[pid])
+            else:
+                prev = by_pid_rows[pid]
+                prev["distance_m"] = round(float(prev.get("distance_m") or 0) + float(t.get("distance_m") or 0), 1)
+                prev["seconds_tracked"] = round(float(prev.get("seconds_tracked") or 0) + float(t.get("seconds_tracked") or 0), 1)
+                if t.get("is_libero"):
+                    prev["is_libero"] = True
+        else:
+            consolidated.append(t)
+
+    rows = []
+    for t in consolidated:
         tid = t.get("id")
         pid = t.get("player_id")
         dorsal = _identity_label(t)
-        dist = t.get("distance_m", 0)
-        speed = t.get("avg_speed_m_per_s", 0)
+        if t.get("is_libero"):
+            dorsal = f"{dorsal} (L)"
+        dist = float(t.get("distance_m") or 0)
+        speed = float(t.get("avg_speed_m_per_s") or 0)
         zone = t.get("dominant_zone", "N/A")
         n_touches = (
             touches_by_pid.get(pid, 0)
-            if (pid is not None and touches_by_pid)
+            if (pid is not None and t.get("player_status") == "confirmed")
             else touches_by_tid.get(tid, 0)
         )
 
@@ -679,6 +699,37 @@ def generate_normal_mode(data, reason_data=None, categoria_hex="#C9A84C", heatma
                 {action_cards}
             </div>
         '''
+        # Resumen táctico Data Volley (recepción #/+/!/-///=, colocadoras y rotaciones)
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+            from tactical_analytics import compute_tactical_summary
+            tact = compute_tactical_summary(data)
+            rec_cards = []
+            for team, st in (tact.get("reception_quality") or {}).get("by_team", {}).items():
+                rec_cards.append(f'''
+                <div class="card">
+                    <div class="label">Recepción Equipo {team} (0–3)</div>
+                    <div class="value">{st["avg_rating_0_3"]:.2f}</div>
+                    <div class="sub">{st["perfect_pct"]*100:.0f}% # · {st["positive_pct"]*100:.0f}% #+</div>
+                </div>
+                ''')
+            for team, info in (tact.get("setters") or {}).items():
+                rec_cards.append(f'''
+                <div class="card">
+                    <div class="label">Colocadora Equipo {team}</div>
+                    <div class="value">{info["actor_id"]}</div>
+                    <div class="sub">{info["set_count"]}/{info["team_total_sets"]} colocadas</div>
+                </div>
+                ''')
+            if rec_cards:
+                actions_html += f'''
+                <h2 class="section-title">Inteligencia Táctica (Data Volley)</h2>
+                <div class="summary-grid">
+                    {"".join(rec_cards)}
+                </div>
+                '''
+        except Exception:
+            pass
 
     # Observaciones
     obs_html = ""

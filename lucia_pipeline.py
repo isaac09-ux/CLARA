@@ -430,6 +430,25 @@ def _build_scouting_report(
     tactical["n_rallies"] = n_rallies
     tactical["quality_score"] = data.get("quality_score")
 
+    if touches:
+        try:
+            from tactical_analytics import compute_tactical_summary
+            summary = compute_tactical_summary(data)
+            report["tactical_analytics"] = summary
+            if summary.get("setters"):
+                tactical["setters_detected"] = {
+                    team: info.get("actor_id")
+                    for team, info in summary["setters"].items()
+                }
+            rec_by_team = (summary.get("reception_quality") or {}).get("by_team") or {}
+            if rec_by_team:
+                tactical["reception_avg_0_3"] = {
+                    team: stats.get("avg_rating_0_3")
+                    for team, stats in rec_by_team.items()
+                }
+        except Exception as exc:  # noqa: BLE001 — degradación limpia si falta algún insumo
+            logger.warning("[lucia] No se pudo calcular tactical_analytics: %s", exc)
+
     report["tactical_flags"] = tactical
 
     return report
