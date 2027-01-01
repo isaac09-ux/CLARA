@@ -1755,6 +1755,82 @@ def find_stitch_candidates(
     return candidates
 
 
+def deduplicate_tracks_by_appearance(
+    track_emb: dict[int, Any],
+    tracks_meta: dict[int, dict[str, Any]],
+    *,
+    min_cosine: float = 0.965,
+    min_margin: float = 0.03,
+) -> dict[int, int]:
+    """Agrupa tramos no solapados con apariencia C-RADIOv4 casi idéntica antes de consultar Vertex AI.
+
+    Devuelve `{tid_redundante: tid_representante}` bajo candados estrictos:
+      - Mismo alcance estable (`identity_scope`, `scope_stable=True`) y mismo `side`/`team`.
+      - Cero solapamiento temporal de cuadros (`frames_a.isdisjoint(frames_b)`).
+      - Similitud coseno `>= min_cosine` con el representante y margen `>= min_margin`
+        respecto a cualquier otro candidato no solapado del mismo alcance.
+      - El representante es siempre el tramo con más cuadros observados (mayor riqueza de recortes).
+    """
+    if not track_emb or not tracks_meta:
+        return {}
+
+    def _unit_arr(v):
+        if v is None:
+            return None
+        arr = np.asarray(v, dtype=np.float64)
+        nrm = float(np.linalg.norm(arr))
+        if nrm <= 1e-9 or not np.isfinite(arr).all():
+            return None
+        return arr / nrm
+
+    by_scope: dict[tuple, list[tuple[int, int, np.ndarray, set[int]]]] = defaultdict(list)
+    for tid, meta in tracks_meta.items():
+        if not isinstance(meta, dict) or not meta.get("scope_stable"):
+            continue
+        scope = meta.get("identity_scope")
+        if not scope:
+            continue
+        vec = _unit_arr(track_emb.get(tid))
+        if vec is None:
+            continue
+        frames = set(meta.get("frames") or ())
+        if not frames:
+            continue
+        key = (scope, meta.get("side"), meta.get("team"), len(vec))
+        by_scope[key].append((len(frames), int(tid), vec, frames))
+
+    mapping: dict[int, int] = {}
+    for _, items in by_scope.items():
+        if len(items) < 2:
+            continue
+        # Ordenar por mayor duración observada: los tramos largos actúan como representantes
+        items.sort(key=lambda x: (-x[0], x[1]))
+        reps: list[tuple[int, np.ndarray, set[int]]] = []
+        for _, tid, vec, frames in items:
+            if not reps:
+                reps.append((tid, vec, set(frames)))
+                continue
+            sims = []
+            for rep_tid, rep_vec, rep_frames in reps:
+                cos = float(np.dot(vec, rep_vec))
+                overlaps = not frames.isdisjoint(rep_frames)
+                sims.append((cos, overlaps, rep_tid))
+            sims.sort(key=lambda x: -x[0])
+            top_cos, top_ov, top_rep = sims[0]
+            second_cos = sims[1][0] if len(sims) > 1 else -1.0
+            if (not top_ov and top_cos >= min_cosine
+                    and (top_cos - second_cos) >= min_margin):
+                mapping[tid] = top_rep
+                # Registrar cuadros en el representante para evitar cadenas con solape
+                for r_idx, (r_tid, r_vec, r_frames) in enumerate(reps):
+                    if r_tid == top_rep:
+                        r_frames.update(frames)
+                        break
+            else:
+                reps.append((tid, vec, set(frames)))
+    return mapping
+
+
 def _is_fragment_eligible_for_identity_merge(
     ident: dict[str, Any] | None,
     meta: dict[str, Any] | None,

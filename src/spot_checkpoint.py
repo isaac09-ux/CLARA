@@ -294,7 +294,11 @@ class Journal:
                 image = reader.get()
                 if image is None or n != index:
                     raise CheckpointError(f"Video truncado o bloque desordenado en {n}")
-                ball.replay_step1(image, index, dets)
+                # Solo materializar píxeles BGR→gris+resize para los últimos 9 cuadros del anillo
+                ball.replay_step1(
+                    image, index, dets,
+                    materialize_pixels=(index >= self.resume_at - 9),
+                )
                 result = _result(image, boxes, keypoints)
                 future = Future()
                 future.set_result((dets, 0.0))

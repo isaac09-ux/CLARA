@@ -71,6 +71,7 @@ video{width:100%;display:block}#strip{display:flex;align-items:start;overflow-x:
 <div class="row">
 <input type="number" min="1" max="99" id="number" placeholder="N.º" aria-label="Dorsal verificado">
 <button id="confirm" class="primary">Confirmar dorsal</button>
+<button id="acceptVisual" hidden></button>
 <button id="unknown">Sin identificar</button><button id="exclude">No es jugadora</button>
 </div>
 <p id="overrideRow" hidden><label><input id="override" type="checkbox"> Verifiqué que es la misma jugadora durante todo el tramo, aunque el OCR leyó varios números.</label></p>
@@ -130,19 +131,29 @@ function validate(c,d){
   }
   if(i!==c.frames.length)throw Error("Faltan muestras al final del tramo.");
 }
+const fixedByKey=new Map();
+for(const c of data.fixed){
+  const k=(c.scope||c.side||"?")+"/"+c.number;
+  let fmap=fixedByKey.get(k);if(!fmap){fmap=new Map();fixedByKey.set(k,fmap)}
+  for(const f of c.frames)fmap.set(f,c.id);
+}
 function conflicts(){
-  const occupied=new Map();
-  function mark(c,n,f){
-    const id=(c.scope||c.side||"?")+"/"+n+"/"+f, other=occupied.get(id);
-    if(other!==undefined&&other!==c.id&&(decisions.has(other)||decisions.has(c.id)))
-      return "El #"+n+" coincide en T"+other+" y T"+c.id+" en F"+f+". Revisa el cruce antes de aplicar.";
-    occupied.set(id,c.id);
-  }
-  for(const c of data.fixed)if(!decisions.has(c.id))for(const f of c.frames)mark(c,c.number,f);
+  const decOccupied=new Map();
   for(const d of decisions.values()){
     const c=byId.get(d.id);
-    for(const p of spans(c,d))if(p.action==="confirm")for(const f of c.frames)if(f>=p.start&&f<=p.end){
-      const err=mark(c,p.number,f);if(err)return err;
+    for(const p of spans(c,d))if(p.action==="confirm"){
+      const k=(c.scope||c.side||"?")+"/"+p.number;
+      const fixedMap=fixedByKey.get(k);
+      let decMap=decOccupied.get(k);if(!decMap){decMap=new Map();decOccupied.set(k,decMap)}
+      for(const f of c.frames)if(f>=p.start&&f<=p.end){
+        const fOther=fixedMap&&fixedMap.get(f);
+        if(fOther!==undefined&&fOther!==c.id&&!decisions.has(fOther))
+          return "El #"+p.number+" coincide en T"+fOther+" y T"+c.id+" en F"+f+". Revisa el cruce antes de aplicar.";
+        const dOther=decMap.get(f);
+        if(dOther!==undefined&&dOther!==c.id)
+          return "El #"+p.number+" coincide en T"+dOther+" y T"+c.id+" en F"+f+". Revisa el cruce antes de aplicar.";
+        decMap.set(f,c.id);
+      }
     }
   }
   return "";
@@ -348,7 +359,11 @@ function show(i){
     $("title").textContent+=" · ID inicial "+label;
   }
   $("why").textContent=reasons[c.reason]||c.reason;
-  $("reads").textContent=(c.number?"Propuesta #"+c.number:"Sin propuesta")+" · "+(c.reads.map(([f,n])=>"#"+n+" en F"+f).join(", ")||"Sin lecturas locales");
+  const vp=c.visual_proposal;
+  const vpText=vp?(" · Propuesta visual C-RADIO #"+vp.number+" (cos "+vp.cosine+(vp.gap_s?" · ausencia "+vp.gap_s+"s":"")+")"):"";
+  $("reads").textContent=(c.number?"Propuesta #"+c.number:"Sin propuesta")+" · "+(c.reads.map(([f,n])=>"#"+n+" en F"+f).join(", ")||"Sin lecturas locales")+vpText;
+  $("acceptVisual").hidden=!vp;
+  if(vp)$("acceptVisual").textContent="Aceptar visual #"+vp.number+" (cos "+vp.cosine+")";
   summary();media(c);editor();
 }
 function commit(d){
@@ -358,6 +373,7 @@ function commit(d){
 }
 $("number").oninput=$("override").onchange=()=>editing=true;
 $("confirm").onclick=()=>commit({id:current().id,action:"confirm",number:Number($("number").value),override:$("override").checked});
+$("acceptVisual").onclick=()=>{const vp=current().visual_proposal;if(vp)commit({id:current().id,action:"confirm",number:Number(vp.number),override:values(current(),current()).size>1})};
 $("number").onkeydown=e=>{if(e.key==="Enter")$("confirm").click()};
 $("unknown").onclick=()=>commit({id:current().id,action:"unknown",number:null});
 $("exclude").onclick=()=>commit({id:current().id,action:"exclude",number:null});

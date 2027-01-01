@@ -6243,6 +6243,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             dorsals=dorsals, **_ann_kw)
     else:
         print("[supervision] video anotado omitido (--no-annotate)")
+        if human_review and previews is not None:
+            previews.capture_from_video(video_path)
     _annotation_s = time.perf_counter() - _t0_annotate if annotate else 0.0
 
     # Actualizar post_loop final (incluye birdseye/annotate si corrieron)

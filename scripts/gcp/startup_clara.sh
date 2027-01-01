@@ -413,7 +413,10 @@ if [[ "$SPOT_CHECKPOINT" == 1 ]]; then
 fi
 
 if [[ -n "${GEMINI_API_KEY}" ]]; then
-  DOCKER_BASE_ARGS+=(-e "GEMINI_API_KEY=${GEMINI_API_KEY}")
+  DOCKER_ENV_FILE="${SECRETS_DIR}/docker.env"
+  printf 'GEMINI_API_KEY=%s\n' "${GEMINI_API_KEY}" > "${DOCKER_ENV_FILE}"
+  chmod 0600 "${DOCKER_ENV_FILE}"
+  DOCKER_BASE_ARGS+=(--env-file "${DOCKER_ENV_FILE}")
 fi
 
 # Montar pesos de raiz (/app/yolo26*.pt, /app/sam3.pt, /app/court_best.pt) si existen en modelos/

@@ -163,6 +163,7 @@ for _z in "${_RAW_FALLBACK[@]}"; do
   _append_unique_zone "${_z}"
 done
 
+VM_SCOPES="${VM_SCOPES:-https://www.googleapis.com/auth/cloud-platform}"
 COMMON_GCLOUD_TAIL=(
   --machine-type="${MACHINE_TYPE}"
   --provisioning-model=SPOT
@@ -173,7 +174,7 @@ COMMON_GCLOUD_TAIL=(
   --image-project="${IMAGE_PROJECT}"
   --boot-disk-size=100GB
   --boot-disk-type=pd-balanced
-  --scopes=https://www.googleapis.com/auth/cloud-platform
+  --scopes="${VM_SCOPES}"
   --metadata="^|^startup-script-url=${STARTUP_GCS}|install-nvidia-driver=True|BUCKET=${BUCKET}|IMAGE_URI=${IMAGE_URI}|MATCH_ID=${MATCH_ID}|DRIVE_PATH=${DRIVE_PATH}|START_S=${START_S}|END_S=${END_S}|EXTRA_ARGS=${EXTRA_ARGS}|BENCHMARK_L4=${BENCHMARK_L4:-0}|OUTPUT_SUFFIX=${OUTPUT_SUFFIX:-}|SPOT_CHECKPOINT=${SPOT_CHECKPOINT:-0}|CLARA_CHECKPOINT_FRAMES=${CLARA_CHECKPOINT_FRAMES:-}|CLARA_VBALLNET_COMPACT=${CLARA_VBALLNET_COMPACT:-}|CLARA_OCR_QUOTA_MAX_WAIT_S=${CLARA_OCR_QUOTA_MAX_WAIT_S:-}|CLARA_OCR_QUOTA_MAX_ATTEMPTS=${CLARA_OCR_QUOTA_MAX_ATTEMPTS:-}"
 )
 

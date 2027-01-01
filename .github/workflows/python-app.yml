@@ -19,10 +19,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Set up Python 3.10
-      uses: actions/setup-python@v3
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
       with:
-        python-version: "3.10"
+        python-version: "3.12"
     - name: Install dependencies
       env:
         PIP_NO_CACHE_DIR: "1"
@@ -32,10 +32,12 @@ jobs:
         # GitHub-hosted Linux runners have no GPU. Keep CUDA in the L4 image.
         python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-    - name: Lint with flake8
+    - name: Lint Python and Shell scripts
       run: |
         # stop the build if there are Python syntax errors or undefined names
         flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        # verify Bash syntax on all GCP orchestration scripts
+        for f in scripts/gcp/*.sh; do bash -n "$f"; done
         # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
         flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
     - name: Test with pytest

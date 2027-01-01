@@ -23,6 +23,8 @@ Opciones:
   --max-retries <N>        Reemplazos automáticos ante preempción Spot (default: 2; 0=sin espera)
   --resume <SUFIJO>        Reanuda una corrida previa sin recompilar imagen
   --annotate               Genera video anotado (por defecto usa --no-annotate)
+  --human-review           Genera revision.html y miniaturas para revisión humana
+  --rally-engine           Ejecuta el Motor Balístico-Probabilístico 3D tras el tracking
   --comprobar              Verifica entradas y configuración sin lanzar VM ni build
 EOF
   exit 2
@@ -46,6 +48,8 @@ CHECKPOINT_FRAMES="${CLARA_CHECKPOINT_FRAMES:-600}"
 MAX_RETRIES="${MAX_RETRIES:-2}"
 RESUME_SUFFIX=""
 ANNOTATE="${ANNOTATE:-0}"
+HUMAN_REVIEW="${HUMAN_REVIEW:-0}"
+RALLY_ENGINE="${RALLY_ENGINE:-0}"
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -92,6 +96,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --annotate)
       ANNOTATE=1
+      shift
+      ;;
+    --human-review)
+      HUMAN_REVIEW=1
+      shift
+      ;;
+    --rally-engine)
+      RALLY_ENGINE=1
       shift
       ;;
     --comprobar)
@@ -183,6 +195,12 @@ ARGS=(
 )
 if [[ "$ANNOTATE" != 1 ]]; then
   ARGS+=(--no-annotate)
+fi
+if [[ "$HUMAN_REVIEW" == 1 ]]; then
+  ARGS+=(--human-review)
+fi
+if [[ "$RALLY_ENGINE" == 1 ]]; then
+  ARGS+=(--rally-engine)
 fi
 
 echo "Partido completo · $MATCH_ID · $SHA · $MACHINE_TYPE ($VCPUS vCPU) en $ZONE"

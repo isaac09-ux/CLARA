@@ -270,6 +270,23 @@ class Previews:
             if ok:
                 self.images[tid][frame] = base64.b64encode(buf).decode("ascii")
 
+    def capture_from_video(self, video_path):
+        """Captura miniaturas JPEG por lectura dispersa (útil cuando `--no-annotate` está activo)."""
+        if not self.at or not video_path:
+            return
+        import cv2
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return
+        try:
+            for target_f in sorted(self.at):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(target_f))
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    self.capture(int(target_f), frame, cv2)
+        finally:
+            cap.release()
+
 
 def _scope(row):
     ident = row.get("identity") or {}
@@ -295,6 +312,42 @@ def _rectangles(samples, size):
     return rectangles
 
 
+def _visual_proposals_by_track(metrics):
+    """Recopila propuestas visuales (C-RADIOv4 corto y ausencia larga) indexadas por track_id."""
+    reg = metrics.get("player_registry") or {}
+    players_by_pid = {
+        p.get("player_id"): p
+        for p in (reg.get("players") or ())
+        if isinstance(p, dict) and p.get("player_id")
+    }
+    out = {}
+    for prop in (reg.get("appearance_suggestions") or ()):
+        tid = prop.get("provisional_track_id")
+        pid = prop.get("candidate_player_id")
+        num = (players_by_pid.get(pid) or {}).get("number")
+        if tid is not None and num is not None:
+            out[int(tid)] = dict(
+                kind="appearance",
+                player_id=pid,
+                number=int(num),
+                cosine=round(float(prop.get("cosine") or 0.0), 3),
+                gap_s=None,
+            )
+    for prop in (reg.get("long_absence_suggestions") or ()):
+        tid = prop.get("provisional_track_id")
+        pid = prop.get("candidate_player_id")
+        num = (players_by_pid.get(pid) or {}).get("number")
+        if tid is not None and num is not None and int(tid) not in out:
+            out[int(tid)] = dict(
+                kind="long_absence",
+                player_id=pid,
+                number=int(num),
+                cosine=round(float(prop.get("centered_cosine") or prop.get("raw_cosine") or 0.0), 3),
+                gap_s=round(float(prop.get("gap_seconds") or 0.0), 1),
+            )
+    return out
+
+
 def write_review(out, metrics, images, clips=None, *, tracks=None):
     src = out / "scouting_data.json"
     review = metrics["human_review"]
@@ -302,6 +355,7 @@ def write_review(out, metrics, images, clips=None, *, tracks=None):
     scopes = {t["id"]: _scope(t) for t in metrics["tracks"]}
     rows = {t["id"]: t for t in metrics["tracks"]}
     size = metrics.get("frame_size_px")
+    visual_props = _visual_proposals_by_track(metrics)
     cases = []
     for c in review["cases"]:
         frames = samples[c["id"]]
@@ -310,8 +364,10 @@ def write_review(out, metrics, images, clips=None, *, tracks=None):
             reason = "inherited"  # Support existing exports without changing their digest.
         boxes = _rectangles(tracks[c["id"]], size) if tracks is not None else {}
         row = rows[c["id"]]
+        vprop = visual_props.get(int(c["id"]))
         cases.append(dict(c, reason=reason, frames=frames, scope=scopes[c["id"]], rects=boxes,
                           player_id=row.get("player_id"), player_status=row.get("player_status"),
+                          visual_proposal=vprop,
                           gap=_gap(frames, c["reads"], metrics.get("stride", 1))))
     fixed = [dict(id=t["id"], scope=scopes[t["id"]], frames=samples[t["id"]],
                   number=t["identity"]["number"])
@@ -319,6 +375,7 @@ def write_review(out, metrics, images, clips=None, *, tracks=None):
     payload = dict(version=VERSION, digest=hashlib.sha256(src.read_bytes()).hexdigest(),
                    video=metrics["video"], fps=metrics["fps"], total=metrics["total_frames"],
                    cases=cases, images=images, clips=clips or {}, fixed=fixed,
+                   suggestions_by_track={str(k): v for k, v in visual_props.items()},
                    note=metrics.get("demo", ""), size=size)
     template = Path(__file__).with_name("revision.html").read_text(encoding="utf-8")
     if template.count('id="review-data">/*PAYLOAD*/</script>') != 1:
@@ -403,12 +460,34 @@ def _clip_row(row, samples, fps, stride):
             segments.append([f, f])
         else:
             segments[-1][1] = f
+    obs_s = sum(b - a for a, b in segments) / fps if fps else 0.0
     row.update(samples=len(samples), raw_spans=spans, segments=segments,
-               seconds_tracked=round(sum(b-a for a, b in segments) / fps, 1),
+               seconds_tracked=round(obs_s, 1),
                overall_span_s=round((last-first) / fps, 1))
-    for key in ("reliability", "distance_m", "avg_speed_m_per_s", "dominant_zone",
-                "zone_profile_pct", "avg_court_pos_m", "avg_img_pos_px", "pose_stats",
-                "appearance_embedding"):
+    # Recalcular métricas espaciales del tramo desde sus muestras (sin heredar del padre).
+    pts = [(float(s["court_x"]), float(s["court_y"]), int(s["frame"]))
+           for s in samples
+           if s.get("court_x") is not None and s.get("court_y") is not None]
+    if pts:
+        dist_m = 0.0
+        for (x1, y1, f1), (x2, y2, f2) in zip(pts, pts[1:]):
+            if f2 - f1 <= stride:
+                dist_m += ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+        if "distance_m" in row:
+            row["distance_m"] = round(dist_m, 1)
+        if "avg_speed_m_per_s" in row:
+            row["avg_speed_m_per_s"] = round(dist_m / obs_s, 2) if obs_s > 0 else None
+        if "avg_court_pos_m" in row:
+            row["avg_court_pos_m"] = [
+                round(sum(p[0] for p in pts) / len(pts), 2),
+                round(sum(p[1] for p in pts) / len(pts), 2),
+            ]
+    else:
+        for key in ("distance_m", "avg_speed_m_per_s", "avg_court_pos_m"):
+            if key in row:
+                row[key] = None
+    for key in ("reliability", "dominant_zone", "zone_profile_pct",
+                "avg_img_pos_px", "pose_stats", "appearance_embedding"):
         if key in row:
             row[key] = None
 
@@ -520,21 +599,25 @@ def adjudicate(raw, decisions):
     return data
 
 
-def save_reviewed(folder, path):
+def save_reviewed(folder, path, *, overwrite: bool = False):
     raw = (folder / "scouting_data.json").read_bytes()
     result = adjudicate(raw, json.loads(path.read_bytes()))
     target = folder / "scouting_data.reviewed.json"
     payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    # Publish atomically, including on a concurrent second invocation.
+    # Publish atomically; preserve non-destructive default (`overwrite=False`), allow explicit re-save.
     import tempfile
     tmp = tempfile.NamedTemporaryFile(dir=folder, delete=False)
     tmp_path = Path(tmp.name)
     try:
         with tmp:
             tmp.write(payload.encode("utf-8"))
-        os.link(tmp_path, target)
+        if overwrite:
+            os.replace(tmp_path, target)
+        else:
+            os.link(tmp_path, target)
     finally:
-        tmp_path.unlink()
+        if tmp_path.exists():
+            tmp_path.unlink()
     return target
 
 
@@ -542,8 +625,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Aplicar una revisión de CLARA en una copia.")
     parser.add_argument("folder", type=Path, help="Directorio con scouting_data.json")
     parser.add_argument("decisions", type=Path, help="decisiones.json descargado de revision.html")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Reemplaza atómicamente una revisión previa (scouting_data.reviewed.json).")
     args = parser.parse_args()
     try:
-        print(save_reviewed(args.folder, args.decisions))
+        print(save_reviewed(args.folder, args.decisions, overwrite=args.overwrite))
     except (ValueError, KeyError, TypeError, OSError) as exc:
         parser.error(str(exc))

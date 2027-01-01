@@ -1390,15 +1390,28 @@ class VballNetPredictor:
             return dets[0] if dets else None
         return dets
 
-    def replay_step1(self, frame, frame_idx, detections):
-        """Recrear el anillo de nueve cuadros sin inferencia ni doble conteo."""
+    def replay_step1(self, frame, frame_idx, detections, *, materialize_pixels: bool = True):
+        """Recrear el anillo de nueve cuadros sin inferencia ni doble conteo.
+
+        Con `materialize_pixels=False` (cuadros anteriores a `resume_at - SEQ_LEN`),
+        valida y avanza los contadores exactos en O(1) sin ejecutar BGR→gris ni resize.
+        """
         if self.pred_step != 1 or self.input_stride != 1 or frame_idx != self.admitted_frames:
             raise ValueError("Checkpoint VballNet fuera de secuencia")
         eligible = frame_idx >= SEQ_LEN - 1
         if detections and (not eligible or len(detections) != 1
                            or detections[0]["frame"] != frame_idx - self.center):
             raise ValueError("Checkpoint VballNet con detección desfasada")
-        self._push_frame(frame, frame_idx)
+        if materialize_pixels:
+            self._push_frame(frame, frame_idx)
+        else:
+            self._next = (self._next + 1) % SEQ_LEN
+            self.buffer_indices.append(int(frame_idx))
+            self._buffer_shapes.append((int(frame.shape[0]), int(frame.shape[1])))
+            if len(self.buffer_indices) > SEQ_LEN:
+                self.buffer_indices.pop(0)
+                self._buffer_shapes.pop(0)
+            self.admitted_frames += 1
         if eligible:
             self.eligible_frames += 1
             self._last_evaluated_admitted = frame_idx - self.center

@@ -506,7 +506,7 @@ def _propagate_to_sibling_scouting(
             track["identity"] = deepcopy(verified_by_tid[tid])
     sibling["roster_detected"] = deepcopy(roster_detected)
     sibling["ocr_stitch_candidates"] = deepcopy(ocr_stitch_candidates)
-    _atomic_write_text(sibling_path, json.dumps(sibling, indent=2, ensure_ascii=False))
+    _atomic_write_text(sibling_path, json.dumps(sibling, ensure_ascii=False, separators=(",", ":")))
 
 
 def _propagate_to_scouting_rival(
@@ -561,7 +561,7 @@ def save_reviewed_scouting(
 
     _atomic_write_text(
         primary_path,
-        json.dumps(updated, indent=2, ensure_ascii=False),
+        json.dumps(updated, ensure_ascii=False, separators=(",", ":")),
     )
     updated_files = [primary_path.name]
 

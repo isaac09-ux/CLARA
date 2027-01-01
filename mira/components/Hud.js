@@ -60,6 +60,9 @@ export default function Hud() {
             {t.label}
           </button>
         ))}
+        <a href="/toques" className="nav-btn nav-link">
+          Revisar toques
+        </a>
       </nav>
 
       <div className="body">
