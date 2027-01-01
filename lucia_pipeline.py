@@ -524,7 +524,9 @@ def ingest_match(
     set_boundaries: str | list[int] | None = None,
     audio: bool = False,
     rally_engine: bool = False,
-    rally_engine_backend: str = "biomechanical_prior",
+    rally_engine_backend: str = "biomechanical",
+    scorer_weights: str | None = None,
+    dump_windows: str | None = None,
 ) -> dict:
     """Punto de entrada principal: ingesta de video a LUCIA.
 
@@ -768,13 +770,16 @@ def ingest_match(
     }
 
     # ── Motor Balístico-Probabilístico de Rally (opcional en pipeline) ──
-    if rally_engine:
+    if rally_engine or dump_windows:
         out_dir = Path(output_dir)
         scouting_json = out_dir / "scouting_data.json"
         if scouting_json.exists():
             from rally_engine import InteractionScorerConfig, RallyEngineConfig, run_rally_engine
             re_cfg = RallyEngineConfig(
-                scorer=InteractionScorerConfig(backend=rally_engine_backend)
+                scorer=InteractionScorerConfig(
+                    backend=rally_engine_backend,
+                    scorer_weights=scorer_weights,
+                )
             )
             enriched_path = out_dir / "scouting_data_enriched.json"
             enriched = run_rally_engine(
@@ -782,6 +787,9 @@ def ingest_match(
                 out_path=enriched_path,
                 audio_events_path=out_dir / "audio_events.json",
                 config=re_cfg,
+                dump_windows_dir=dump_windows,
+                match_id=video_path.stem,
+                device="cuda" if cuda_active_now else "cpu",
             )
             clara_metrics = enriched
             result["enriched_path"] = str(enriched_path)
@@ -1036,10 +1044,22 @@ Ejemplos:
         help="Ejecuta el Motor Balístico-Probabilístico 3D de Rally (scouting_data_enriched.json)."
     )
     p.add_argument(
+        "--scorer-backend",
         "--rally-engine-backend",
-        choices=["biomechanical_prior", "cross_attention"],
-        default="biomechanical_prior",
-        help="Backend del puntuador Balón-Esqueleto para --rally-engine."
+        dest="rally_engine_backend",
+        choices=["biomechanical", "shadow", "neural", "biomechanical_prior", "cross_attention"],
+        default="biomechanical",
+        help="Backend del puntuador Balón-Esqueleto para --rally-engine (default: biomechanical)."
+    )
+    p.add_argument(
+        "--scorer-weights",
+        default=None,
+        help="Ruta al checkpoint .safetensors del InteractionScorer neural (modos neural o shadow)."
+    )
+    p.add_argument(
+        "--dump-windows",
+        default=None,
+        help="Directorio donde exportar ventanas normalizadas (<match_id>_windows.npz + _meta.jsonl)."
     )
 
     return p
@@ -1116,6 +1136,8 @@ def main() -> None:
             audio=args.audio,
             rally_engine=args.rally_engine,
             rally_engine_backend=args.rally_engine_backend,
+            scorer_weights=args.scorer_weights,
+            dump_windows=args.dump_windows,
             fg_filter=not args.no_fg_filter,
             yolo_half=args.yolo_half,
             yolo_group_size=args.yolo_group_size,

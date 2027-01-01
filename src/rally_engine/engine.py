@@ -45,6 +45,7 @@ from .interaction_scorer import (
 from .poses import canonical_poses, load_raw_tracks_for_frames
 from .rally_decoder import DecodedRally, RallyDecoder
 from .vlm_gate import DiscrepancyWindow, VlmEntropyGate, VlmGateDecision
+from .window_dumper import MatchWindowDumper, sanitize_match_id
 
 VERSION = "1.0.0"
 
@@ -134,8 +135,11 @@ class RallyEngine:
         audio_events: dict[str, Any] | None = None,
         camera: MonocularCameraModel | None = None,
         judge_fn: Callable[[DiscrepancyWindow], dict[str, Any]] | None = None,
+        dump_windows_dir: str | Path | None = None,
+        match_id: str | None = None,
     ) -> dict[str, Any]:
         """Ejecuta el motor completo sobre un `scouting_data` y devuelve el dict enriquecido."""
+        self.scorer.reset_shadow_telemetry()
         data = copy.deepcopy(require_run_provenance(scouting_data))
         fps = float(data.get("fps") or 60.0)
         court_size, net_y = _resolve_net_y(data)
@@ -195,8 +199,29 @@ class RallyEngine:
         n_occluded = 0
         n_env_events = 0
 
+        dumper: MatchWindowDumper | None = None
+        if dump_windows_dir is not None:
+            resolved_mid = sanitize_match_id(
+                match_id
+                or data.get("match_id")
+                or (data.get("run") or {}).get("match_id")
+                or data.get("video")
+                or (data.get("run") or {}).get("run_id")
+            )
+            dumper = MatchWindowDumper(
+                dump_windows_dir,
+                resolved_mid,
+                fps=fps,
+                court_size_m=court_size,
+                net_y=net_y,
+                camera=cam,
+                scorer_config=self.config.scorer,
+                beam_margin_threshold=self.config.vlm_gate.beam_margin_threshold,
+            )
+
         for rid, cp_group in enumerate(cp_rallies):
             rally_scores: list[ChangepointScores] = []
+            rally_windows = []
             for cp in cp_group:
                 win = build_interaction_window(
                     cp,
@@ -213,6 +238,7 @@ class RallyEngine:
                 )
                 sc = self.scorer.score(win, cp, court_size_m=court_size, net_y=net_y)
                 rally_scores.append(sc)
+                rally_windows.append(win)
 
             decoded: DecodedRally = self.decoder.decode_rally(
                 rally_scores, rally_id=rid, fps=fps, net_y=net_y
@@ -241,7 +267,7 @@ class RallyEngine:
             margin_ser = _serialize_beam_margin(decision.beam_margin)
             label_src = "rally_engine_vlm_reanchored" if decision.reanchored else "rally_engine_viterbi"
 
-            for step, sc in zip(best.steps, rally_scores):
+            for step, sc, win in zip(best.steps, rally_scores, rally_windows):
                 cp = sc.changepoint
                 if step.entity_id in (ENTITY_NONE_NET, ENTITY_NONE_FLOOR):
                     n_env_events += 1
@@ -255,6 +281,16 @@ class RallyEngine:
                         "contact_prob": round(float(step.contact_prob), 4),
                         "changepoint_type": cp.changepoint_type,
                     })
+                    if dumper is not None:
+                        dumper.add_changepoint(
+                            rally_id=rid,
+                            window=win,
+                            scores=sc,
+                            step=step,
+                            decision=decision,
+                            best_beam=best,
+                            contact_prob=float(step.contact_prob),
+                        )
                     continue
 
                 if step.is_occluded:
@@ -266,6 +302,17 @@ class RallyEngine:
                     contact_prob = min(1.0, max(step.contact_prob, marginal) * cp.changepoint_confidence)
                 else:
                     contact_prob = min(1.0, max(step.contact_prob, sc.total_player_prob) * cp.changepoint_confidence)
+
+                if dumper is not None:
+                    dumper.add_changepoint(
+                        rally_id=rid,
+                        window=win,
+                        scores=sc,
+                        step=step,
+                        decision=decision,
+                        best_beam=best,
+                        contact_prob=float(contact_prob),
+                    )
 
                 is_real = (
                     not cp.is_interpolated
@@ -358,13 +405,25 @@ class RallyEngine:
                 r["touches_by_player"] = dict(r_by)
                 r["touches_by_track"] = dict(r_by)
 
+        window_dump_summary: dict[str, Any] | None = None
+        if dumper is not None:
+            dumper.add_hard_negatives(
+                ballistics=ballistics,
+                track_samples=tracks,
+                raw_poses=poses_canon,
+                track_meta=track_meta,
+                audio_events=audio,
+                pauses=pauses,
+            )
+            window_dump_summary = dumper.flush()
+
         data["touches"] = all_touches
         data["touch_rallies"] = rally_records
         data.update(global_counts)
         data["vlm_discrepancy_windows"] = vlm_windows
         data["rally_engine_version"] = VERSION
         data["rally_engine_config"] = self.config.to_dict()
-        data["rally_engine_summary"] = {
+        summary_dict: dict[str, Any] = {
             "version": VERSION,
             "camera_mode": ballistics.camera_mode,
             "camera_assumptions": ballistics.camera_assumptions,
@@ -377,6 +436,12 @@ class RallyEngine:
             "n_rallies_escalated_vlm": n_escalated,
             "n_rallies_reanchored": n_reanchored,
         }
+        shadow_stats = self.scorer.shadow_summary()
+        if shadow_stats is not None:
+            summary_dict["shadow_telemetry"] = shadow_stats
+        if window_dump_summary is not None:
+            summary_dict["window_dump"] = window_dump_summary
+        data["rally_engine_summary"] = summary_dict
         return data
 
 
@@ -388,6 +453,9 @@ def run_rally_engine(
     audio_events_path: str | Path | None = None,
     config: RallyEngineConfig | None = None,
     judge_fn: Callable[[DiscrepancyWindow], dict[str, Any]] | None = None,
+    dump_windows_dir: str | Path | None = None,
+    match_id: str | None = None,
+    device: str = "cpu",
 ) -> dict[str, Any]:
     """Punto de entrada sobre disco: lee `scouting_data.json` y escribe `scouting_data_enriched.json`."""
     src_path = Path(scouting_path)
@@ -400,12 +468,14 @@ def run_rally_engine(
     if audio_events_path is not None and Path(audio_events_path).exists():
         audio_events = json.loads(Path(audio_events_path).read_text(encoding="utf-8"))
 
-    engine = RallyEngine(config=config)
+    engine = RallyEngine(config=config, device=device)
     enriched = engine.process(
         data,
         raw_tracks_path=raw_tracks_path,
         audio_events=audio_events,
         judge_fn=judge_fn,
+        dump_windows_dir=dump_windows_dir,
+        match_id=match_id,
     )
     if out_path is not None:
         dest = Path(out_path)
@@ -423,11 +493,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--raw-tracks", help="Ruta opcional a raw_tracks.json")
     ap.add_argument("--audio", help="Ruta opcional a audio_events.json")
     ap.add_argument(
+        "--scorer-backend",
         "--backend",
-        choices=("biomechanical_prior", "cross_attention"),
-        default="biomechanical_prior",
-        help="Backend del puntuador Balón-Esqueleto",
+        dest="scorer_backend",
+        choices=("biomechanical", "shadow", "neural", "biomechanical_prior", "cross_attention"),
+        default="biomechanical",
+        help="Backend del puntuador Balón-Esqueleto (default: biomechanical)",
     )
+    ap.add_argument(
+        "--scorer-weights",
+        default=None,
+        help="Ruta al checkpoint .safetensors para --scorer-backend neural o shadow",
+    )
+    ap.add_argument(
+        "--dump-windows",
+        default=None,
+        help="Directorio para exportar ventanas normalizadas (<match_id>_windows.npz + _meta.jsonl)",
+    )
+    ap.add_argument("--match-id", default=None, help="Identificador de partido para --dump-windows")
+    ap.add_argument("--device", default="cpu", help="Dispositivo PyTorch para scorer neural (cpu/cuda)")
     ap.add_argument("--beam-margin-threshold", type=float, default=1.5)
     ap.add_argument("--net-height-m", type=float, default=2.24)
     args = ap.parse_args(argv)
@@ -436,7 +520,11 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out) if args.out else src.with_name("scouting_data_enriched.json")
     cfg = RallyEngineConfig(
         ballistics=BallisticsConfig(net_height_m=args.net_height_m),
-        scorer=InteractionScorerConfig(backend=args.backend, net_height_m=args.net_height_m),
+        scorer=InteractionScorerConfig(
+            backend=args.scorer_backend,
+            scorer_weights=args.scorer_weights,
+            net_height_m=args.net_height_m,
+        ),
         decoder=RallyDecoderConfig(net_height_m=args.net_height_m),
         vlm_gate=VlmGateConfig(beam_margin_threshold=args.beam_margin_threshold),
     )
@@ -446,6 +534,9 @@ def main(argv: list[str] | None = None) -> int:
         raw_tracks_path=args.raw_tracks,
         audio_events_path=args.audio,
         config=cfg,
+        dump_windows_dir=args.dump_windows,
+        match_id=args.match_id,
+        device=args.device,
     )
     s = enriched["rally_engine_summary"]
     print(

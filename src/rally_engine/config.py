@@ -35,9 +35,34 @@ class BallisticsConfig:
 
 
 @dataclass(frozen=True)
+class ModelConfig:
+    """Hiperparámetros exactos de `InteractionScorerNet` (contrato train_interaction_scorer.py)."""
+    d_model: int = 128
+    n_heads: int = 4
+    d_ff: int = 384
+    n_spatial_layers: int = 2
+    n_temporal_layers: int = 2
+    dropout: float = 0.0
+    window_frames: int = WINDOW_FRAMES
+    max_players: int = MAX_PLAYERS
+    ball_dim: int = 10
+    player_dim: int = 78
+    audio_dim: int = 4
+    event_dim: int = 10
+    num_who_classes: int = 15       # 0..11 jugadoras, 12=NONE_NET, 13=NONE_FLOOR, 14=FALSE_CP
+    num_action_classes: int = 8     # 0..6 acciones de jugadora, 7=NONE
+
+
+@dataclass(frozen=True)
 class InteractionScorerConfig:
     """Parámetros del puntuador espacio-temporal Balón-Esqueleto (static shapes)."""
-    backend: Literal["biomechanical_prior", "cross_attention"] = "biomechanical_prior"
+    backend: Literal[
+        "biomechanical",
+        "biomechanical_prior",
+        "shadow",
+        "neural",
+        "cross_attention",
+    ] = "biomechanical"
     window_frames: int = WINDOW_FRAMES
     max_players: int = MAX_PLAYERS
     num_keypoints: int = NUM_KEYPOINTS
@@ -57,6 +82,8 @@ class InteractionScorerConfig:
     cross_attention_dim: int = 64
     cross_attention_heads: int = 4
     cross_attention_checkpoint: str | None = None
+    scorer_weights: str | None = None
+    neural_model: ModelConfig = field(default_factory=ModelConfig)
 
 
 @dataclass(frozen=True)

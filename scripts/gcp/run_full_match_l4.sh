@@ -29,6 +29,9 @@ Opciones:
   --annotate               Genera video anotado (por defecto usa --no-annotate)
   --human-review           Genera revision.html y miniaturas para revisión humana
   --rally-engine           Ejecuta el Motor Balístico-Probabilístico 3D tras el tracking
+  --scorer-backend <modo>  Backend del InteractionScorer: biomechanical (default), shadow, neural
+  --scorer-weights <ruta>  Ruta al checkpoint .safetensors (en VM o /mnt/scratch/modelos/...)
+  --dump-windows <dir>     Exporta ventanas de entrenamiento (<match_id>_windows.npz + _meta.jsonl)
   --comprobar              Verifica entradas y configuración sin lanzar VM ni build
 EOF
   exit 2
@@ -58,6 +61,9 @@ RESUME_SUFFIX=""
 ANNOTATE="${ANNOTATE:-0}"
 HUMAN_REVIEW="${HUMAN_REVIEW:-0}"
 RALLY_ENGINE="${RALLY_ENGINE:-0}"
+SCORER_BACKEND="${SCORER_BACKEND:-biomechanical}"
+SCORER_WEIGHTS="${SCORER_WEIGHTS:-}"
+DUMP_WINDOWS="${DUMP_WINDOWS:-}"
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -134,6 +140,21 @@ while [[ $# -gt 0 ]]; do
       RALLY_ENGINE=1
       shift
       ;;
+    --scorer-backend)
+      [[ $# -ge 2 ]] || usage
+      SCORER_BACKEND="$2"
+      shift 2
+      ;;
+    --scorer-weights)
+      [[ $# -ge 2 ]] || usage
+      SCORER_WEIGHTS="$2"
+      shift 2
+      ;;
+    --dump-windows)
+      [[ $# -ge 2 ]] || usage
+      DUMP_WINDOWS="$2"
+      shift 2
+      ;;
     --comprobar)
       DRY_RUN=1
       shift
@@ -151,6 +172,14 @@ done
 }
 if [[ -n "$GPU_DRIVER_MODE" && ! "$GPU_DRIVER_MODE" =~ ^(auto|datacenter|grid-vws|grid-g4-vgpu)$ ]]; then
   echo "Usa --driver-mode auto, datacenter, grid-vws o grid-g4-vgpu" >&2
+  exit 2
+fi
+[[ "$SCORER_BACKEND" =~ ^(biomechanical|shadow|neural|biomechanical_prior|cross_attention)$ ]] || {
+  echo "Usa --scorer-backend biomechanical, shadow o neural" >&2
+  exit 2
+}
+if [[ "$SCORER_BACKEND" == "neural" && -z "$SCORER_WEIGHTS" ]]; then
+  echo "ERROR: --scorer-backend neural requiere --scorer-weights <ruta.safetensors>" >&2
   exit 2
 fi
 [[ "$CHECKPOINT_FRAMES" =~ ^[0-9]+$ && "$CHECKPOINT_FRAMES" -ge 1 && "$CHECKPOINT_FRAMES" -le 1800 ]] || {
@@ -247,8 +276,14 @@ fi
 if [[ "$HUMAN_REVIEW" == 1 ]]; then
   ARGS+=(--human-review)
 fi
-if [[ "$RALLY_ENGINE" == 1 ]]; then
-  ARGS+=(--rally-engine)
+if [[ "$RALLY_ENGINE" == 1 || -n "$DUMP_WINDOWS" || "$SCORER_BACKEND" != "biomechanical" ]]; then
+  ARGS+=(--rally-engine --scorer-backend "$SCORER_BACKEND")
+  if [[ -n "$SCORER_WEIGHTS" ]]; then
+    ARGS+=(--scorer-weights "$SCORER_WEIGHTS")
+  fi
+  if [[ -n "$DUMP_WINDOWS" ]]; then
+    ARGS+=(--dump-windows "$DUMP_WINDOWS")
+  fi
 fi
 
 echo "Partido completo · $MATCH_ID · $SHA · gpu=$GPU_PROFILE (${MACHINE_TYPE:-auto}, driver=${GPU_DRIVER_MODE:-auto}) en $ZONE"

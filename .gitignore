@@ -121,3 +121,9 @@ scratchpad/cloudflared.exe
 scratchpad/llamacpp/
 scratchpad/cf_tunnel.log.viejo
 material_fivb/
+
+# Ola 5: entrenamiento neural, checkpoints y datasets sharded
+checkpoints/
+datasets/
+*.safetensors
+*.parquet
