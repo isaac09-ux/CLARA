@@ -13,9 +13,7 @@ Ejecutar:
 """
 
 import json
-import os
 import sys
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -141,9 +139,9 @@ class TestHDR(unittest.TestCase):
         self.assertEqual(vp._preprocess_reasons(info), ["hdr", "escala"])
         chain = vp._build_filter_chain(info)
         self.assertIn("tonemap", chain)
-        self.assertIn("scale=3840:-2", chain)
-        # tonemap primero, escala después
-        self.assertLess(chain.index("tonemap"), chain.index("scale=3840"))
+        self.assertIn("zscale=3840:-2:f=spline36", chain)
+        # Escala en luz lineal PRIMERO (4x-16x menos píxeles), tonemap después
+        self.assertLess(chain.index("zscale=3840:-2"), chain.index("tonemap"))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -675,18 +673,21 @@ class TestGCPBatchPreprocessor(unittest.TestCase):
         info = {"width": 3840, "height": 2160, "duration": 60.0, "fps": 60.0,
                 "codec": "h264", "size_mb": 1000.0, "bitrate": None, "is_hdr": False}
         self.assertEqual(vp._preprocess_reasons(info, max_height=1080), ["escala"])
-        self.assertEqual(vp._build_filter_chain(info, max_height=1080), "scale=-2:1080")
+        self.assertEqual(
+            vp._build_filter_chain(info, max_height=1080),
+            "scale=-2:1080:flags=lanczos",
+        )
         with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=False):
             _, cmd, _ = self._run_preprocess(info, max_height=1080)
         self.assertIn("-vf", cmd)
-        self.assertEqual(cmd[cmd.index("-vf") + 1], "scale=-2:1080")
+        self.assertEqual(cmd[cmd.index("-vf") + 1], "scale=-2:1080:flags=lanczos")
 
     def test_no_faststart_y_timeout_cero(self):
         info = {"width": 3840, "height": 2160, "duration": 3600.0, "fps": 60.0,
                 "codec": "hevc", "size_mb": 50000.0, "bitrate": None, "is_hdr": True}
         with mock.patch("video_preprocessor._has_nvidia_cuda", return_value=False):
             _, cmd, mock_proc = self._run_preprocess(
-                info, faststart=False, timeout_s=0
+                info, faststart=False, timeout_s=0, workers=1
             )
         self.assertNotIn("-movflags", cmd)
         self.assertNotIn("+faststart", cmd)
@@ -742,6 +743,449 @@ class TestGCPBatchPreprocessor(unittest.TestCase):
         self.assertTrue(args.no_faststart)
         self.assertEqual(args.timeout_s, 0)
         self.assertTrue(args.strict_disk)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Tests: Preprocesador v2 (NVDEC/scale_cuda, HDR híbrido, VFR→CFR, stream copy,
+#  fallback GPU→CPU, calidad BT.709/AQ/GOP y paralelización por segmentos)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestPreprocessorV2AccelerationAndQuality(unittest.TestCase):
+    """Cubre las optimizaciones de velocidad y confiabilidad de v2 sin GPU real."""
+
+    def setUp(self):
+        vp._clear_capabilities_cache()
+
+    def tearDown(self):
+        vp._clear_capabilities_cache()
+
+    def _caps_stock_l4(self, *, libplacebo: bool = False):
+        return {
+            "hwaccels": frozenset({"cuda", "vulkan"} if libplacebo else {"cuda"}),
+            "has_cuda": True,
+            "has_vulkan": libplacebo,
+            "has_scale_cuda": True,
+            "has_libplacebo": libplacebo,
+            "has_zscale": True,
+            "has_tonemap": True,
+            "has_hwdownload": True,
+            "has_nvenc": True,
+            "has_libx264": True,
+        }
+
+    def test_vfr_detection_distingue_vfr_real_de_ntsc_cfr(self):
+        """Diferencia >1 % activa is_vfr; NTSC 30000/1001 vs 30/1 (0.1 %) NO."""
+        probe_vfr = json.dumps({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "duration": "60.0",
+                    "avg_frame_rate": "57200/1000",
+                    "r_frame_rate": "60/1",
+                    "codec_name": "h264",
+                    "pix_fmt": "yuv420p",
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                },
+            ],
+            "format": {"duration": "60.0", "size": "104857600", "bit_rate": "12000000"},
+        })
+        probe_ntsc = json.dumps({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "duration": "60.0",
+                    "avg_frame_rate": "30000/1001",
+                    "r_frame_rate": "30/1",
+                    "codec_name": "h264",
+                    "pix_fmt": "yuv420p",
+                }
+            ],
+            "format": {"duration": "60.0", "size": "52428800", "bit_rate": "6000000"},
+        })
+        with mock.patch("video_preprocessor.shutil.which", return_value="/usr/bin/ffprobe"), \
+             mock.patch.object(Path, "exists", return_value=True):
+            with mock.patch("video_preprocessor.subprocess.run",
+                            return_value=mock.MagicMock(returncode=0, stderr="", stdout=probe_vfr)):
+                info_vfr = vp.get_video_info(Path("/fake/vfr.mp4"))
+            with mock.patch("video_preprocessor.subprocess.run",
+                            return_value=mock.MagicMock(returncode=0, stderr="", stdout=probe_ntsc)):
+                info_ntsc = vp.get_video_info(Path("/fake/ntsc.mp4"))
+
+        self.assertTrue(info_vfr["is_vfr"])
+        self.assertAlmostEqual(info_vfr["r_fps"], 60.0, places=2)
+        self.assertTrue(info_vfr["has_audio"])
+        self.assertEqual(info_vfr["audio_codec"], "aac")
+        self.assertEqual(vp._preprocess_reasons(info_vfr), ["vfr"])
+        self.assertEqual(vp._preprocess_reasons(info_vfr, fix_vfr=False), [])
+
+        self.assertFalse(info_ntsc["is_vfr"])
+        self.assertFalse(info_ntsc["has_audio"])
+        self.assertIsNone(info_ntsc["audio_codec"])
+        self.assertEqual(vp._preprocess_reasons(info_ntsc), [])
+
+    def test_rotation_y_pix_fmt_no_estandar_se_detectan(self):
+        probe_rot = json.dumps({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "duration": "10.0",
+                    "avg_frame_rate": "60/1",
+                    "r_frame_rate": "60/1",
+                    "codec_name": "hevc",
+                    "pix_fmt": "yuv420p10le",
+                    "side_data_list": [{"rotation": -90}],
+                }
+            ],
+            "format": {"duration": "10.0", "size": "10485760"},
+        })
+        with mock.patch("video_preprocessor.shutil.which", return_value="/usr/bin/ffprobe"), \
+             mock.patch("video_preprocessor.subprocess.run",
+                        return_value=mock.MagicMock(returncode=0, stderr="", stdout=probe_rot)), \
+             mock.patch.object(Path, "exists", return_value=True):
+            info = vp.get_video_info(Path("/fake/rot.mp4"))
+        self.assertEqual(info["rotation"], 270)
+        self.assertTrue(info["is_nonstandard_pix_fmt"])
+        self.assertEqual(vp._preprocess_reasons(info), ["pix_fmt", "rotacion"])
+
+    def test_tier0_stream_copy_en_recorte_sdr_cfr_y_opt_out(self):
+        info = {
+            "width": 1920, "height": 1080, "duration": 1800.0, "fps": 60.0,
+            "r_fps": 60.0, "is_vfr": False, "codec": "h264", "pix_fmt": "yuv420p",
+            "is_hdr": False, "has_audio": True, "audio_codec": "aac", "rotation": 0,
+        }
+        tiers_copy = vp._plan_transcode_tiers(
+            info, ["recorte"], preferred_codec="h264_nvenc",
+            caps=self._caps_stock_l4(), allow_stream_copy=True,
+        )
+        self.assertEqual(tiers_copy[0].name, "stream_copy")
+        self.assertTrue(tiers_copy[0].stream_copy)
+
+        cmd = vp._build_ffmpeg_cmd(
+            "/usr/bin/ffmpeg", Path("in.mp4"), Path("out.mp4"),
+            tiers_copy[0].vf_chain, tiers_copy[0].codec,
+            start_s=60.0, end_s=120.0, stream_copy=True,
+            has_audio=True, audio_codec="aac",
+        )
+        self.assertIn("-c:v", cmd)
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+        self.assertIn("-avoid_negative_ts", cmd)
+        self.assertNotIn("-vf", cmd)
+
+        # Opt-out (--no-stream-copy) desactiva Tier 0 y usa NVDEC zero-copy
+        tiers_acc = vp._plan_transcode_tiers(
+            info, ["recorte"], preferred_codec="h264_nvenc",
+            caps=self._caps_stock_l4(), allow_stream_copy=False,
+        )
+        self.assertEqual(tiers_acc[0].name, "gpu_zerocopy_sdr")
+
+    def test_tier1_gpu_zerocopy_sdr_y_calidad_nvenc(self):
+        info = {
+            "width": 3840, "height": 2160, "duration": 120.0, "fps": 60.0,
+            "r_fps": 60.0, "is_vfr": False, "codec": "hevc", "pix_fmt": "yuv420p",
+            "is_hdr": False, "has_audio": True, "audio_codec": "aac", "rotation": 0,
+        }
+        tiers = vp._plan_transcode_tiers(
+            info, ["escala"], max_height=1080, preferred_codec="h264_nvenc",
+            caps=self._caps_stock_l4(), nvenc_gpu=1,
+        )
+        self.assertEqual(
+            [t.name for t in tiers],
+            ["gpu_zerocopy_sdr", "cpu_vf_nvenc", "cpu_x264"],
+        )
+        t0 = tiers[0]
+        self.assertTrue(t0.hw_output_frames)
+        self.assertEqual(
+            t0.hwaccel_args,
+            ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-hwaccel_device", "1"),
+        )
+        self.assertIn("scale_cuda=w=-2:h=1080:format=nv12:interp_algo=lanczos", t0.vf_chain)
+
+        cmd = vp._build_ffmpeg_cmd(
+            "/usr/bin/ffmpeg", Path("4k.mp4"), Path("4k_clara.mp4"),
+            t0.vf_chain, t0.codec, output_height=1080, nvenc_gpu=1,
+            hwaccel_args=t0.hwaccel_args, hw_output_frames=t0.hw_output_frames,
+            audio_codec="aac", has_audio=True, target_fps=60.0, force_cfr=True,
+        )
+        # -hwaccel va antes de -i; VRAM zero-copy omite -pix_fmt yuv420p
+        self.assertLess(cmd.index("-hwaccel"), cmd.index("-i"))
+        self.assertNotIn("-pix_fmt", cmd)
+        # Calidad NVENC + BT.709 + GOP <= 2s + CFR + audio stream copy
+        self.assertIn("-spatial-aq", cmd)
+        self.assertEqual(cmd[cmd.index("-spatial-aq") + 1], "1")
+        self.assertEqual(cmd[cmd.index("-aq-strength") + 1], "8")
+        self.assertEqual(cmd[cmd.index("-rc-lookahead") + 1], "20")
+        self.assertEqual(cmd[cmd.index("-tune") + 1], "hq")
+        self.assertEqual(cmd[cmd.index("-g") + 1], "120")
+        self.assertEqual(cmd[cmd.index("-bf") + 1], "2")
+        self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
+        self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
+        self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
+        self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
+        self.assertEqual(cmd[cmd.index("-fps_mode") + 1], "cfr")
+        self.assertEqual(cmd[cmd.index("-r") + 1], "60")
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+
+    def test_tier2_gpu_hybrid_hdr_stock_y_tier1_libplacebo(self):
+        info_hdr_4k = {
+            "width": 3840, "height": 2160, "duration": 120.0, "fps": 60.0,
+            "codec": "hevc", "pix_fmt": "yuv420p10le",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+            "is_hdr": True, "has_audio": True, "audio_codec": "opus", "rotation": 0,
+        }
+        # Stock Ubuntu 24.04 (sin libplacebo): Tier 2 híbrido 10-bit
+        tiers_stock = vp._plan_transcode_tiers(
+            info_hdr_4k, ["hdr", "escala"], max_height=1080,
+            preferred_codec="h264_nvenc", caps=self._caps_stock_l4(libplacebo=False),
+        )
+        self.assertEqual(
+            [t.name for t in tiers_stock],
+            ["gpu_hybrid_hdr", "cpu_vf_nvenc", "cpu_linear_hdr"],
+        )
+        vf_hyb = tiers_stock[0].vf_chain
+        self.assertIn("scale_cuda=w=-2:h=1080:format=p010le:interp_algo=lanczos", vf_hyb)
+        self.assertIn("hwdownload,format=p010le", vf_hyb)
+        self.assertIn("tonemap=hable:desat=0", vf_hyb)
+        self.assertLess(vf_hyb.index("scale_cuda"), vf_hyb.index("tonemap"))
+
+        # Audio no-AAC (opus) se transcodifica a AAC 128k; sin audio emite -an
+        cmd_opus = vp._build_ffmpeg_cmd(
+            "/usr/bin/ffmpeg", Path("h.mp4"), Path("h_clara.mp4"),
+            vf_hyb, "h264_nvenc", audio_codec="opus", has_audio=True,
+        )
+        self.assertEqual(cmd_opus[cmd_opus.index("-c:a") + 1], "aac")
+        cmd_noaudio = vp._build_ffmpeg_cmd(
+            "/usr/bin/ffmpeg", Path("h.mp4"), Path("h_clara.mp4"),
+            vf_hyb, "h264_nvenc", audio_codec=None, has_audio=False,
+        )
+        self.assertIn("-an", cmd_noaudio)
+        self.assertNotIn("-c:a", cmd_noaudio)
+
+        # Con libplacebo + vulkan disponibles: Tier 1-HDR precede al híbrido
+        tiers_lp = vp._plan_transcode_tiers(
+            info_hdr_4k, ["hdr", "escala"], max_height=1080,
+            preferred_codec="h264_nvenc", caps=self._caps_stock_l4(libplacebo=True),
+        )
+        self.assertEqual(
+            [t.name for t in tiers_lp],
+            ["gpu_zerocopy_hdr", "gpu_hybrid_hdr", "cpu_vf_nvenc", "cpu_linear_hdr"],
+        )
+        self.assertIn("libplacebo=w=-2:h=1080", tiers_lp[0].vf_chain)
+        self.assertIn("tonemapping=hable", tiers_lp[0].vf_chain)
+
+    def test_nvdec_rechaza_h264_10bit_y_422(self):
+        self.assertTrue(vp._is_nvdec_compatible("hevc", "yuv420p10le"))
+        self.assertTrue(vp._is_nvdec_compatible("h264", "yuv420p"))
+        self.assertFalse(vp._is_nvdec_compatible("h264", "yuv420p10le"))
+        self.assertFalse(vp._is_nvdec_compatible("hevc", "yuv422p10le"))
+        self.assertFalse(vp._is_nvdec_compatible("prores", "yuv422p10le"))
+
+    def test_fallback_automatico_gpu_fallido_a_cpu(self):
+        """Si el tier GPU falla en runtime, reintenta automáticamente en el siguiente tier."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "clip4k.mp4"
+            src.write_bytes(b"fake-video")
+            out_expected = Path(tmp) / "clip4k_clara.mp4"
+
+            orig_info = {
+                "width": 3840, "height": 2160, "duration": 60.0, "fps": 60.0,
+                "r_fps": 60.0, "is_vfr": False, "codec": "hevc",
+                "pix_fmt": "yuv420p", "size_mb": 200.0, "bitrate": None,
+                "is_hdr": False, "has_audio": True, "audio_codec": "aac", "rotation": 0,
+            }
+            out_info = dict(orig_info, width=1920, height=1080, codec="h264", size_mb=80.0)
+
+            seen_cmds: list[list[str]] = []
+
+            def _fake_popen(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                proc = mock.MagicMock()
+                if len(seen_cmds) == 1:
+                    # 1er intento (gpu_zerocopy_sdr) falla por driver/NVDEC
+                    proc.returncode = 1
+                    proc.stdout = ["Cannot load libnvcuvid.so.1\n"]
+                else:
+                    # 2do intento (cpu_vf_nvenc) triunfa y escribe el archivo
+                    Path(cmd[-1]).write_bytes(b"valid-mp4-bytes")
+                    proc.returncode = 0
+                    proc.stdout = []
+                return proc
+
+            with mock.patch("video_preprocessor.get_video_info", side_effect=[orig_info, out_info]), \
+                 mock.patch("video_preprocessor.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch("video_preprocessor.shutil.disk_usage",
+                            return_value=mock.MagicMock(free=100 * 1024**3)), \
+                 mock.patch("video_preprocessor._has_nvidia_cuda", return_value=True), \
+                 mock.patch("video_preprocessor._nvidia_gpu_count", return_value=1), \
+                 mock.patch("video_preprocessor._ffmpeg_has_nvenc", return_value=True), \
+                 mock.patch("video_preprocessor._probe_ffmpeg_capabilities",
+                            return_value=self._caps_stock_l4()), \
+                 mock.patch("video_preprocessor.subprocess.Popen", side_effect=_fake_popen):
+                res = vp.preprocess_video(src, max_height=1080, encoder="auto", workers=1)
+
+            self.assertEqual(res, out_expected)
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("-hwaccel", seen_cmds[0])
+            self.assertNotIn("-hwaccel", seen_cmds[1])
+            self.assertIn("h264_nvenc", seen_cmds[1])
+
+    def test_resolve_workers_matriz_y_validacion(self):
+        self.assertEqual(vp._resolve_workers("auto", 120.0, "h264_nvenc", gpu_count=1), 1)
+        self.assertEqual(vp._resolve_workers("auto", 600.0, "h264_nvenc", gpu_count=1), 2)
+        self.assertEqual(vp._resolve_workers("auto", 600.0, "h264_nvenc", gpu_count=2), 4)
+        self.assertEqual(
+            vp._resolve_workers("auto", 600.0, "copy", allow_parallel=False), 1
+        )
+        with mock.patch("video_preprocessor.os.cpu_count", return_value=16):
+            self.assertEqual(vp._resolve_workers("auto", 600.0, "libx264"), 4)
+        with mock.patch("video_preprocessor.os.cpu_count", return_value=4):
+            self.assertEqual(vp._resolve_workers("auto", 600.0, "libx264"), 1)
+        with self.assertRaises(ValueError):
+            vp._resolve_workers("0", 600.0, "libx264")
+        with self.assertRaises(ValueError):
+            vp._resolve_workers(99, 600.0, "libx264")
+
+    def test_paralelizacion_workers_2_divide_concatena_y_limpia(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "partido_largo.mp4"
+            src.write_bytes(b"raw")
+            orig_info = {
+                "width": 3840, "height": 2160, "duration": 600.0, "fps": 60.0,
+                "r_fps": 60.0, "is_vfr": False, "codec": "hevc",
+                "pix_fmt": "yuv420p", "size_mb": 400.0, "bitrate": None,
+                "is_hdr": False, "has_audio": True, "audio_codec": "aac", "rotation": 0,
+            }
+            out_info = dict(orig_info, width=1920, height=1080, codec="h264", size_mb=150.0)
+            seen_cmds: list[list[str]] = []
+
+            def _fake_popen(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"chunk-or-final-mp4")
+                proc = mock.MagicMock()
+                proc.returncode = 0
+                proc.stdout = []
+                return proc
+
+            with mock.patch("video_preprocessor.get_video_info", side_effect=[orig_info, out_info]), \
+                 mock.patch("video_preprocessor.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch("video_preprocessor.shutil.disk_usage",
+                            return_value=mock.MagicMock(free=200 * 1024**3)), \
+                 mock.patch("video_preprocessor._has_nvidia_cuda", return_value=True), \
+                 mock.patch("video_preprocessor._nvidia_gpu_count", return_value=2), \
+                 mock.patch("video_preprocessor._ffmpeg_has_nvenc", return_value=True), \
+                 mock.patch("video_preprocessor._probe_ffmpeg_capabilities",
+                            return_value=self._caps_stock_l4()), \
+                 mock.patch("video_preprocessor.subprocess.Popen", side_effect=_fake_popen):
+                out = vp.preprocess_video(src, max_height=1080, encoder="auto", workers=2)
+
+            self.assertEqual(out, Path(tmp) / "partido_largo_clara.mp4")
+            self.assertTrue(out.exists())
+            # 2 chunks + 1 concat = 3 llamadas ffmpeg
+            self.assertEqual(len(seen_cmds), 3)
+            concat_cmd = seen_cmds[-1]
+            self.assertIn("concat", concat_cmd)
+            self.assertEqual(concat_cmd[concat_cmd.index("-c") + 1], "copy")
+
+            chunk_cmds = seen_cmds[:2]
+            gpus_used = {c[c.index("-gpu") + 1] for c in chunk_cmds}
+            self.assertEqual(gpus_used, {"0", "1"})
+            for c in chunk_cmds:
+                self.assertIn("-video_track_timescale", c)
+                self.assertIn("90000", c)
+
+            # Directorio temporal .clara_chunks_* debe haber sido eliminado
+            leftovers = list(Path(tmp).glob(".clara_chunks_*"))
+            self.assertEqual(leftovers, [])
+
+    def test_cli_argparser_flags_v2_y_startup_clara(self):
+        args = vp._build_argparser().parse_args([
+            "partido.mp4", "--workers", "2", "--no-fix-vfr", "--no-stream-copy",
+        ])
+        self.assertEqual(args.workers, "2")
+        self.assertTrue(args.no_fix_vfr)
+        self.assertTrue(args.no_stream_copy)
+
+        startup_txt = (_PROJECT_ROOT / "scripts" / "gcp" / "startup_clara.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("--workers", startup_txt)
+        self.assertIn("PREPROC_WORKERS", startup_txt)
+
+    def test_integracion_sintetica_real_hdr_y_chunks_si_hay_ffmpeg(self):
+        """Prueba real con ffmpeg/ffprobe sintético: HDR→SDR 720p→360p + concat 2 workers."""
+        import shutil
+        import subprocess
+        import tempfile
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg/ffprobe no disponibles en PATH.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Sintético HDR10 1280x720 -> preprocesado CPU a 360p SDR BT.709
+            hdr_src = Path(tmp) / "synth_hdr.mp4"
+            gen_hdr = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "lavfi",
+                    "-i", (
+                        "testsrc2=size=640x360:rate=30:duration=1.5,"
+                        "format=yuv420p10le,"
+                        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+                    ),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+                    "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+                    "-colorspace", "bt2020nc",
+                    str(hdr_src),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if gen_hdr.returncode != 0:
+                self.skipTest(f"libx264 10-bit no disponible para generar HDR sintético: {gen_hdr.stderr}")
+
+            hdr_out = vp.preprocess_video(
+                hdr_src, max_height=240, encoder="cpu", workers=1, faststart=True
+            )
+            out_info = vp.get_video_info(hdr_out)
+            self.assertFalse(out_info["is_hdr"])
+            self.assertEqual(out_info["height"], 240)
+            self.assertEqual(out_info["color_primaries"], "bt709")
+            self.assertEqual(out_info["pix_fmt"], "yuv420p")
+
+            # 2) Sintético SDR 12s con audio AAC -> preprocesado paralelo con workers=2
+            sdr_src = Path(tmp) / "synth_12s.mp4"
+            gen_sdr = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=12",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k",
+                    str(sdr_src),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(gen_sdr.returncode, 0, gen_sdr.stderr)
+            par_out = vp.preprocess_video(
+                sdr_src, max_height=240, encoder="cpu", preset="ultrafast",
+                workers=2, faststart=True,
+            )
+            par_info = vp.get_video_info(par_out)
+            self.assertEqual(par_info["height"], 240)
+            self.assertTrue(par_info["has_audio"])
+            self.assertAlmostEqual(par_info["duration"], 12.0, delta=0.6)
+            self.assertEqual(list(Path(tmp).glob(".clara_chunks_*")), [])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

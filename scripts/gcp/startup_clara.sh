@@ -524,10 +524,13 @@ else
     PREPROC_ENCODER="cpu"
     log "NVENC no disponible en esta GPU/host; usando --encoder cpu (libx264) para pre-proceso."
   fi
+  PREPROC_WORKERS="$(meta_attr CLARA_PREPROC_WORKERS)"
+  PREPROC_WORKERS="${PREPROC_WORKERS:-auto}"
   PREPROC_ARGS=(
     /app/video_preprocessor.py
     "${RAW_LOCAL}"
     --encoder "${PREPROC_ENCODER}"
+    --workers "${PREPROC_WORKERS}"
     --max-height 1080
     --no-faststart
     --timeout 0
@@ -539,7 +542,7 @@ else
     PREPROC_ARGS+=(--hasta "${END_S}")
   fi
 
-  log "Ejecutando video_preprocessor.py (--encoder ${PREPROC_ENCODER})..."
+  log "Ejecutando video_preprocessor.py (--encoder ${PREPROC_ENCODER}, --workers ${PREPROC_WORKERS})..."
   PREPROC_LOG="${SCRATCH}/tmp/preproc_stdout.log"
   docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${PREPROC_ARGS[@]}" 2>&1 | tee "${PREPROC_LOG}"
 
