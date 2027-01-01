@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # =============================================================================
-# startup_clara.sh — Runner efimero en VM Spot GCP (NVIDIA L4 + Local SSD NVMe)
+# startup_clara.sh — Runner efimero en VM Spot GCP (multi-GPU NVIDIA: L4, T4,
+# G4/vGPU, A100, H100; drivers Datacenter CUDA o GCP GRID/vWS + Local SSD/disco)
 # =============================================================================
 # Flujo:
 #   1. Lee metadatos de instancia (BUCKET, IMAGE_URI, MATCH_ID, DRIVE_PATH,
@@ -45,8 +46,19 @@ START_S="$(meta_attr START_S)"
 END_S="$(meta_attr END_S)"
 EXTRA_ARGS="$(meta_attr EXTRA_ARGS)"
 BENCHMARK_L4="$(meta_attr BENCHMARK_L4)"
+GPU_PROFILE="$(meta_attr GPU_PROFILE)"
+GPU_DRIVER_MODE="$(meta_attr GPU_DRIVER_MODE)"
+GPU_ACCELERATOR="$(meta_attr GPU_ACCELERATOR)"
+INSTALL_DRIVER_GCS="$(meta_attr INSTALL_DRIVER_GCS)"
+GRID_DRIVER_URI="$(meta_attr GRID_DRIVER_URI)"
+GRID_DRIVER_VERSION="$(meta_attr GRID_DRIVER_VERSION)"
+GRID_DISABLE_GSP="$(meta_attr GRID_DISABLE_GSP)"
+GRID_LICENSE_SERVER="$(meta_attr GRID_LICENSE_SERVER)"
+GRID_TOKEN_GCS="$(meta_attr GRID_TOKEN_GCS)"
 
 VM_NAME="$(meta instance/name)"
+VM_MACHINE_TYPE_FULL="$(meta instance/machine-type)"
+VM_MACHINE_TYPE="${VM_MACHINE_TYPE_FULL##*/}"
 OUTPUT_PREFIX="out/${MATCH_ID}"
 OUTPUT_SUFFIX="$(meta_attr OUTPUT_SUFFIX)"
 if [[ -n "$OUTPUT_SUFFIX" ]]; then
@@ -178,22 +190,23 @@ for req in BUCKET IMAGE_URI MATCH_ID; do
 done
 
 log "Inicio de corrida: MATCH_ID=${MATCH_ID} BUCKET=${BUCKET} IMAGE=${IMAGE_URI}"
-log "VM=${VM_NAME} ZONE=${VM_ZONE} START_S=${START_S:-none} END_S=${END_S:-none}"
+log "VM=${VM_NAME} ZONE=${VM_ZONE} MACHINE=${VM_MACHINE_TYPE:-unknown} PROFILE=${GPU_PROFILE:-l4} DRIVER_MODE=${GPU_DRIVER_MODE:-auto} START_S=${START_S:-none} END_S=${END_S:-none}"
 
-# 2. Formatear y montar Local SSD NVMe en /mnt/scratch
+# 2. Formatear y montar Local SSD NVMe en /mnt/scratch (con respaldo a disco de sistema si no hay NVMe, ej. G4 vGPU fraccional)
 NVME_DEV="/dev/disk/by-id/google-local-nvme-ssd-0"
-if [[ ! -b "${NVME_DEV}" ]]; then
-  log "ERROR: no se encontro el disco Local SSD NVMe en ${NVME_DEV}."
-  exit 3
-fi
-
 mkdir -p "${SCRATCH}"
-if ! mountpoint -q "${SCRATCH}"; then
-  if ! blkid "${NVME_DEV}" >/dev/null 2>&1; then
-    log "Formateando ${NVME_DEV} como ext4..."
-    mkfs.ext4 -F "${NVME_DEV}"
+if [[ -b "${NVME_DEV}" ]]; then
+  if ! mountpoint -q "${SCRATCH}"; then
+    if ! blkid "${NVME_DEV}" >/dev/null 2>&1; then
+      log "Formateando ${NVME_DEV} como ext4..."
+      mkfs.ext4 -F "${NVME_DEV}"
+    fi
+    mount -o discard,defaults "${NVME_DEV}" "${SCRATCH}"
+    chmod 0777 "${SCRATCH}"
   fi
-  mount -o discard,defaults "${NVME_DEV}" "${SCRATCH}"
+else
+  AVAIL_GB="$(df -BG "${SCRATCH}" 2>/dev/null | awk 'NR==2 {print $4}')"
+  log "AVISO: no hay Local SSD NVMe en ${NVME_DEV}; usando disco de sistema en ${SCRATCH} (libre=${AVAIL_GB:-?})."
   chmod 0777 "${SCRATCH}"
 fi
 
@@ -209,20 +222,60 @@ mkdir -p \
   "${SCRATCH}/cache/torch" \
   "${SCRATCH}/cache/ultralytics"
 
-# 3. Verificar GPU(s) NVIDIA y asegurar Docker + NVIDIA Container Toolkit
-if ! command -v nvidia-smi >/dev/null 2>&1; then
-  log "ERROR: nvidia-smi no disponible en la imagen de VM."
+# 3. Verificar o instalar driver NVIDIA (Datacenter CUDA, GCP GRID/vWS o G4 vGPU fraccional) y Docker + Toolkit
+NEED_DRIVER_INSTALL=0
+if [[ "${GPU_DRIVER_MODE}" == "grid-vws" || "${GPU_DRIVER_MODE}" == "grid-g4-vgpu" ]]; then
+  NEED_DRIVER_INSTALL=1
+elif [[ "${VM_MACHINE_TYPE}" =~ ^g4-standard-(6|12|24)$ || "${GPU_ACCELERATOR}" == *"-vws"* ]]; then
+  NEED_DRIVER_INSTALL=1
+elif ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+  NEED_DRIVER_INSTALL=1
+fi
+
+if [[ "${NEED_DRIVER_INSTALL}" -eq 1 ]]; then
+  DRIVER_SCRIPT_LOCAL="/tmp/install_nvidia_driver.sh"
+  DRIVER_SRC="${INSTALL_DRIVER_GCS:-gs://${BUCKET}/scripts/install_nvidia_driver.sh}"
+  log "Instalando/verificando driver NVIDIA (modo=${GPU_DRIVER_MODE:-auto}, máquina=${VM_MACHINE_TYPE:-unknown}, fuente=${DRIVER_SRC})..."
+  if ! gcloud storage cp "${DRIVER_SRC}" "${DRIVER_SCRIPT_LOCAL}" --quiet; then
+    log "ERROR: no se pudo descargar install_nvidia_driver.sh desde ${DRIVER_SRC}."
+    exit 4
+  fi
+  chmod +x "${DRIVER_SCRIPT_LOCAL}"
+  DRIVER_ARGS=(--mode "${GPU_DRIVER_MODE:-auto}")
+  [[ -n "${VM_MACHINE_TYPE}" ]] && DRIVER_ARGS+=(--machine-type "${VM_MACHINE_TYPE}")
+  [[ -n "${GPU_ACCELERATOR}" ]] && DRIVER_ARGS+=(--accelerator "${GPU_ACCELERATOR}")
+  [[ -n "${GRID_DRIVER_URI}" ]] && DRIVER_ARGS+=(--grid-uri "${GRID_DRIVER_URI}")
+  [[ -n "${GRID_DRIVER_VERSION}" ]] && DRIVER_ARGS+=(--grid-version "${GRID_DRIVER_VERSION}")
+  [[ -n "${GRID_DISABLE_GSP}" ]] && DRIVER_ARGS+=(--disable-gsp "${GRID_DISABLE_GSP}")
+  [[ -n "${GRID_LICENSE_SERVER}" ]] && DRIVER_ARGS+=(--license-server "${GRID_LICENSE_SERVER}")
+  [[ -n "${GRID_TOKEN_GCS}" ]] && DRIVER_ARGS+=(--token-gcs "${GRID_TOKEN_GCS}")
+  bash "${DRIVER_SCRIPT_LOCAL}" "${DRIVER_ARGS[@]}"
+  rm -f "${DRIVER_SCRIPT_LOCAL}"
+fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+  log "ERROR: nvidia-smi no disponible o sin GPU activa en la VM."
   exit 4
 fi
 nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader
+FIRST_GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1)"
 GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
 if [[ "${GPU_COUNT}" -ge 2 ]]; then
-  log "Modo Multi-GPU detectado (${GPU_COUNT} GPUs, $(nproc) vCPUs): GPU 0=YOLO26x-Pose | GPU 1=VBallNet+ReID/Aux+NVENC | CPU=ByteTrack/Analítica"
+  log "Modo Multi-GPU detectado (${GPU_COUNT} GPUs, ${FIRST_GPU_NAME}, $(nproc) vCPUs): GPU 0=YOLO26x-Pose | GPU 1=VBallNet+ReID/Aux+NVENC | CPU=ByteTrack/Analítica"
 else
-  log "Modo 1 GPU detectado (${GPU_COUNT} GPU, $(nproc) vCPUs)"
+  log "Modo 1 GPU detectado (${GPU_COUNT} GPU, ${FIRST_GPU_NAME}, $(nproc) vCPUs)"
+fi
+
+# Detectar GPUs de cómputo puro sin bloque de silicio NVENC (A100, H100, H200, B200, A30)
+GPU_HAS_NVENC=1
+NVENC_LIB=""
+if [[ "${FIRST_GPU_NAME}" =~ (A100|H100|H200|B200|A30) ]]; then
+  GPU_HAS_NVENC=0
+  log "GPU de cómputo puro (${FIRST_GPU_NAME}): sin silicio NVENC; se omite libnvidia-encode y el pre-proceso usará CPU (libx264)."
 fi
 
 # Verificar libnvidia-encode.so.1 en el host (necesario para h264_nvenc en contenedores)
+if [[ "${GPU_HAS_NVENC}" -eq 1 ]]; then
 NVENC_LIB="$(ldconfig -p | awk '/libnvidia-encode\.so\.1/ {if (!f) f=$NF} END {print f}')"
 if [[ -n "${NVENC_LIB}" ]]; then
   log "NVENC host OK: ${NVENC_LIB}"
@@ -276,6 +329,7 @@ else
   else
     log "AVISO: libnvidia-encode.so.1 sigue ausente en el host tras instalar ${ENCODE_PKG:-ningun paquete}."
   fi
+fi
 fi
 
 NEED_DOCKER_CONFIG=0
@@ -465,10 +519,15 @@ else
     gcloud storage cp "${RAW_LOCAL}" "${RAW_GCS}" --quiet
   fi
 
+  PREPROC_ENCODER="nvenc"
+  if [[ "${GPU_HAS_NVENC}" -ne 1 || -z "${NVENC_LIB}" ]]; then
+    PREPROC_ENCODER="cpu"
+    log "NVENC no disponible en esta GPU/host; usando --encoder cpu (libx264) para pre-proceso."
+  fi
   PREPROC_ARGS=(
     /app/video_preprocessor.py
     "${RAW_LOCAL}"
-    --encoder nvenc
+    --encoder "${PREPROC_ENCODER}"
     --max-height 1080
     --no-faststart
     --timeout 0
@@ -480,7 +539,7 @@ else
     PREPROC_ARGS+=(--hasta "${END_S}")
   fi
 
-  log "Ejecutando video_preprocessor.py en GPU (NVENC)..."
+  log "Ejecutando video_preprocessor.py (--encoder ${PREPROC_ENCODER})..."
   PREPROC_LOG="${SCRATCH}/tmp/preproc_stdout.log"
   docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${PREPROC_ARGS[@]}" 2>&1 | tee "${PREPROC_LOG}"
 

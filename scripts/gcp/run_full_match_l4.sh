@@ -17,7 +17,11 @@ Opciones:
                            (default: <MATCH_ID>_cal.json)
   --start <seg>            Segundo de inicio opcional para recorte NVENC
   --end <seg>              Segundo de fin opcional para recorte NVENC
-  --vcpus <8|16|24|32>     vCPUs visibles en la VM g2-standard (default: 32)
+  --vcpus <8|16|24|32>     vCPUs visibles en la VM g2-standard (default: 32; aplica en l4/l4-vws)
+  --gpu <perfil>           Perfil GPU GCP: l4 (default), l4-vws, t4, t4-vws, g4-vgpu, g4, a100, h100
+  --driver-mode <modo>     Driver NVIDIA: auto, datacenter, grid-vws, grid-g4-vgpu
+  --grid-driver-uri <uri>  URI explícita (gs:// o https://) del instalador .run GRID/vGPU
+  --grid-driver-version <v> Filtro de versión GRID/vGPU en GCS (ej. 570.148 o vGPU18)
   --max-duration <dur>     Límite máximo de la VM Spot (default: 6h)
   --checkpoint-frames <N>  Cuadros por bloque durable en GCS (default: 600)
   --max-retries <N>        Reemplazos automáticos ante preempción Spot (default: 2; 0=sin espera)
@@ -43,6 +47,10 @@ CAL_FILE="${MATCH_ID}_cal.json"
 START_S=""
 END_S=""
 VCPUS="${VCPUS:-32}"
+GPU_PROFILE="${GPU_PROFILE:-l4}"
+GPU_DRIVER_MODE="${GPU_DRIVER_MODE:-}"
+GRID_DRIVER_URI="${GRID_DRIVER_URI:-}"
+GRID_DRIVER_VERSION="${GRID_DRIVER_VERSION:-}"
 MAX_RUN_DURATION="${MAX_RUN_DURATION:-6h}"
 CHECKPOINT_FRAMES="${CLARA_CHECKPOINT_FRAMES:-600}"
 MAX_RETRIES="${MAX_RETRIES:-2}"
@@ -72,6 +80,26 @@ while [[ $# -gt 0 ]]; do
     --vcpus)
       [[ $# -ge 2 ]] || usage
       VCPUS="$2"
+      shift 2
+      ;;
+    --gpu)
+      [[ $# -ge 2 ]] || usage
+      GPU_PROFILE="$2"
+      shift 2
+      ;;
+    --driver-mode)
+      [[ $# -ge 2 ]] || usage
+      GPU_DRIVER_MODE="$2"
+      shift 2
+      ;;
+    --grid-driver-uri)
+      [[ $# -ge 2 ]] || usage
+      GRID_DRIVER_URI="$2"
+      shift 2
+      ;;
+    --grid-driver-version)
+      [[ $# -ge 2 ]] || usage
+      GRID_DRIVER_VERSION="$2"
       shift 2
       ;;
     --max-duration)
@@ -117,6 +145,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$VCPUS" =~ ^(8|16|24|32)$ ]] || { echo "Usa --vcpus 8, 16, 24 o 32" >&2; exit 2; }
+[[ "$GPU_PROFILE" =~ ^(l4|l4-vws|t4|t4-vws|g4-vgpu|g4|a100|h100)$ ]] || {
+  echo "Usa --gpu l4, l4-vws, t4, t4-vws, g4-vgpu, g4, a100 o h100" >&2
+  exit 2
+}
+if [[ -n "$GPU_DRIVER_MODE" && ! "$GPU_DRIVER_MODE" =~ ^(auto|datacenter|grid-vws|grid-g4-vgpu)$ ]]; then
+  echo "Usa --driver-mode auto, datacenter, grid-vws o grid-g4-vgpu" >&2
+  exit 2
+fi
 [[ "$CHECKPOINT_FRAMES" =~ ^[0-9]+$ && "$CHECKPOINT_FRAMES" -ge 1 && "$CHECKPOINT_FRAMES" -le 1800 ]] || {
   echo "Usa --checkpoint-frames entre 1 y 1800" >&2
   exit 2
@@ -131,11 +167,23 @@ export PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project)}"
 [[ -n "$PROJECT_ID" && "$PROJECT_ID" != "(unset)" ]] || { echo "Falta PROJECT_ID" >&2; exit 2; }
 export BUCKET="${BUCKET:-clara-scouting-$PROJECT_ID}"
 export REGION="${REGION:-us-central1}" REPO="${REPO:-clara-repo}" ZONE="${ZONE:-us-west1-b}"
-export MACHINE_TYPE="g2-standard-$VCPUS"
+export GPU_PROFILE
+if [[ -n "$GPU_DRIVER_MODE" ]]; then
+  export GPU_DRIVER_MODE
+fi
+if [[ -n "$GRID_DRIVER_URI" ]]; then
+  export GRID_DRIVER_URI
+fi
+if [[ -n "$GRID_DRIVER_VERSION" ]]; then
+  export GRID_DRIVER_VERSION
+fi
 export CLARA_VISIBLE_CORES=""
-if [[ "$VCPUS" == 24 ]]; then
-  MACHINE_TYPE=g2-standard-32
-  CLARA_VISIBLE_CORES=12
+if [[ "$GPU_PROFILE" == "l4" || "$GPU_PROFILE" == "l4-vws" ]]; then
+  export MACHINE_TYPE="${MACHINE_TYPE:-g2-standard-$VCPUS}"
+  if [[ "$VCPUS" == 24 && "$MACHINE_TYPE" == "g2-standard-24" ]]; then
+    MACHINE_TYPE=g2-standard-32
+    CLARA_VISIBLE_CORES=12
+  fi
 fi
 export MAX_RUN_DURATION
 export BENCHMARK_L4=0
@@ -171,7 +219,7 @@ git archive "$SHA" -- src scripts lucia_pipeline.py video_preprocessor.py match_
   Dockerfile.gcp cloudbuild.yaml .dockerignore | tar -x -C "$WORK"
 cd "$WORK"
 
-for req in scripts/gcp/Dockerfile.etapa3 src/spot_checkpoint.py src/player_registry.py src/radio_embedder.py; do
+for req in scripts/gcp/Dockerfile.etapa3 scripts/gcp/install_nvidia_driver.sh src/spot_checkpoint.py src/player_registry.py src/radio_embedder.py; do
   test -s "$req" || { echo "Falta $req en el commit $SHA" >&2; exit 2; }
 done
 
@@ -203,7 +251,7 @@ if [[ "$RALLY_ENGINE" == 1 ]]; then
   ARGS+=(--rally-engine)
 fi
 
-echo "Partido completo · $MATCH_ID · $SHA · $MACHINE_TYPE ($VCPUS vCPU) en $ZONE"
+echo "Partido completo · $MATCH_ID · $SHA · gpu=$GPU_PROFILE (${MACHINE_TYPE:-auto}, driver=${GPU_DRIVER_MODE:-auto}) en $ZONE"
 echo "Límite VM: $MAX_RUN_DURATION · Checkpoint: cada $CHECKPOINT_FRAMES cuadros ($CHECKPOINTS)"
 echo "Salida: $OUTPUT/"
 echo "Reanudar: bash scripts/gcp/run_full_match_l4.sh $MATCH_ID --cal $CAL_FILE --resume $OUTPUT_SUFFIX"
