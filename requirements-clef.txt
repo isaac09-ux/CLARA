@@ -1,0 +1,16 @@
+# Dependencias aisladas para los árbitros multimodales Cloudflare Clef (clef-flash / clef-2).
+# Instalar en un entorno/contenedor separado del bucle base de 24 FPS para no alterar
+# requirements.txt ni requirements-gcp.txt.
+#
+# clef-2 requiere Qwen4MoeForConditionalGeneration (transformers >= 5.26.0.dev0) y xgrammar.
+# Si instalas desde GitHub para el soporte Qwen4Moe más reciente:
+#   pip install "git+https://github.com/huggingface/transformers.git"
+transformers>=5.26.0.dev0
+xgrammar>=0.1.18
+peft>=0.14.0
+accelerate>=1.2.0
+huggingface-hub>=1.0
+safetensors>=0.5
+pillow>=10.0.0
+numpy>=1.26,<2
+torch>=2.5.0
