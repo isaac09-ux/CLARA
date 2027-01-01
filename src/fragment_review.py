@@ -176,6 +176,10 @@ def partition(tracks, identities, meta, origins, fps, stride, width, net, confir
                            review_source_id=tid)
             if "net_blocked_frames" in ident:
                 current["net_blocked_frames"] = [f for f in ident["net_blocked_frames"] if f in frames]
+            if event or len(pieces) > 1:
+                # The pre-veto OCR and the motion check belonged to the whole parent.
+                current.pop("net_ocr_before_veto", None)
+                current.pop("net_start_support", None)
             if len(pieces) > 1:
                 current.update(votes=votes, total_crops=len(entries), distinct_numbers=values,
                                weight=round(float(ident.get("weight") or 0) * votes /

@@ -68,7 +68,7 @@ import numpy as np
 
 from spot_checkpoint import CheckpointError
 from ocr_quota import QuotaGate, throttled
-from jersey_net import net_over_print
+from jersey_net import continuous_net_start, net_over_print
 
 # Default Vertex AI configuration (Paid Tier ONLY — never Free Tier).
 DEFAULT_ID_MODEL = "gemini-helium"
@@ -1766,6 +1766,89 @@ def _is_fragment_eligible_for_identity_merge(
     return True, scope_key, num
 
 
+def _net_start_witness(tid, results, meta, tracks, fps, votes):
+    """An initially obscured piece must earn its own votes before any stitch.
+
+    A separate, clean piece can corroborate the number, never lend votes,
+    confidence or an embedding. A shared raw tracker ID is not evidence.
+    """
+    row = results[tid]
+    info = meta.get(tid, {})
+    ok, scope, number = _is_fragment_eligible_for_identity_merge(row, info)
+    if (not ok or row.get("partial_digit_exception") or row.get("second_choice") is not None
+            or set(row["distinct_numbers"]) != {number} or info.get("scope_stable") is not True):
+        return None
+    samples = tracks.get(tid)
+    if (not continuous_net_start(samples, row["net_blocked_frames"], votes, fps)
+            or info.get("frames") != {s["frame"] for s in samples}):
+        return None
+    start, end = samples[0]["frame"], samples[-1]["frame"]
+    witnesses = []
+    intervals = {}
+    for other, ident in results.items():
+        if other == tid or ident.get("number") != number:
+            continue
+        other_meta = meta.get(other, {})
+        if resolve_identity_scope(other_meta, ident)[0] != scope:
+            continue
+        frames = other_meta.get("frames")
+        if not frames:
+            return None
+        lo, hi = min(frames), max(frames)
+        intervals[other] = (lo, hi)
+        if lo <= end and hi >= start:
+            return None  # Do not displace a rival with a one-sided read.
+        if (ident.get("net_blocked_frames") or ident.get("partial_digit_exception")
+                or set(ident.get("distinct_numbers") or ()) != {number}
+                or ident.get("second_choice") is not None or other_meta.get("scope_stable") is not True
+                or not _is_fragment_eligible_for_identity_merge(ident, other_meta)[0]):
+            continue
+        exact = {e["frame"] for e in ident.get("per_image", ())
+                 if e.get("legible") and e.get("reading") == number and e["frame"] in frames}
+        gap = max(start - hi, lo - end)
+        if len(exact) >= 2 and gap <= 2 * fps:
+            witnesses.append((gap, other))
+    # Neither piece may depend on winning a subsequent same-number conflict.
+    for _, witness in sorted(witnesses):
+        lo, hi = intervals[witness]
+        if all(t == witness or b < lo or hi < a for t, (a, b) in intervals.items()):
+            return witness
+    return None
+
+
+def _guard_net_results(results, meta, tracks=None, fps=None):
+    """Check the full batch before conflicts. Quarantines cannot support each other."""
+    pending = []
+    for tid, result in results.items():
+        blocked = result.get("net_blocked_frames")
+        if not blocked or result["mixed_identities"]:
+            continue
+        number = result["number"]
+        votes = {e["frame"] for e in result["per_image"]
+                 if e.get("legible") and e.get("reading") == number}
+        if number is not None and votes and min(votes) < blocked[0] and max(votes) > blocked[-1]:
+            continue
+        witness = (_net_start_witness(tid, results, meta, tracks, fps, votes)
+                   if tracks and number is not None and len(votes) >= 2 else None)
+        if witness is not None:
+            result["net_start_support"] = [dict(track=tid, witness=witness, votes=sorted(votes))]
+        else:
+            pending.append(result)
+    for result in pending:
+        # Audit only. The registry must never count this quarantined confidence.
+        result["net_ocr_before_veto"] = {
+            k: result.get(k) for k in ("confidence", "confirmed_frames", "auto_merge_eligible",
+                                       "needs_review", "second_choice")
+        }
+        result.update(
+            proposed_number=result["number"], number=None, name="desconocida",
+            confidence=0., weight=0., votes=0, confirmed_frames=0,
+            second_choice=None, needs_review=True, continuity_pending=True,
+            review_reason="net_occlusion", auto_merge_eligible=False,
+            reason=(result["reason"] + " | Red sobre el dorsal sin confirmación a ambos lados.").strip(" |"),
+        )
+
+
 def confirmed_dorsal(ident):
     """A visible jersey label needs exact evidence, not a second choice."""
     if not ident:
@@ -1866,6 +1949,9 @@ def _merge_identity_records(
     blocked = sorted({f for _, member in members for f in member.get("net_blocked_frames", ())})
     if blocked:
         merged["net_blocked_frames"] = blocked
+    support = [proof for _, member in members for proof in member.get("net_start_support", ())]
+    if support:
+        merged["net_start_support"] = support
     merged.update({
         "number": num,
         "name": first_ident.get("name") or f"#{num}",
@@ -2763,21 +2849,7 @@ class JerseyIdentifier:
         self._bump_resolve_stat("net_blocked_frames", len(blocked))
         self._bump_resolve_stat("net_replacement_frames", replacements)
         result["net_blocked_frames"] = blocked
-        # A clean prefix alone cannot explain a hidden suffix (or vice versa).
-        # Never overrule a mixed verdict or manufacture an identity switch.
-        number = result["number"]
-        votes = {e["frame"] for e in result["per_image"]
-                 if e.get("legible") and e.get("reading") == number}
-        if not result["mixed_identities"] and not (
-            number is not None and votes and min(votes) < blocked[0] and max(votes) > blocked[-1]
-        ):
-            result.update(
-                proposed_number=number, number=None, name="desconocida",
-                confidence=0., weight=0., votes=0, confirmed_frames=0,
-                second_choice=None, needs_review=True, continuity_pending=True,
-                review_reason="net_occlusion", auto_merge_eligible=False,
-                reason=(result["reason"] + " | Red sobre el dorsal sin confirmación a ambos lados.").strip(" |"),
-            )
+        # Finalize the veto after joining the workers, before resolving conflicts.
         return result
 
     def _read_selected_track(
@@ -3018,6 +3090,7 @@ class JerseyIdentifier:
         fps: float | None = None,
         *,
         close_harvest: bool = True,
+        physical_tracks: dict[int, list[dict[str, Any]]] | None = None,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
         """Resolve surviving post-stitch tracks via Vertex AI Gemini Helium,
         cleaning up the temporary spilled harvest directory when finished.
@@ -3117,6 +3190,7 @@ class JerseyIdentifier:
 
         self.last_resolve_stats["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
+        _guard_net_results(identities, tracks_meta_norm, physical_tracks, fps)
         # Global per-scope simultaneous overlap conflict resolution.
         resolve_side_conflicts(identities, tracks_meta_norm, roster=self.roster)
 
@@ -3203,6 +3277,8 @@ class JerseyIdentifier:
                     for fut in as_completed(fut_map):
                         fresh_by_tid[fut_map[fut]] = fut.result()
 
+            # After an identity switch never use a parent or sibling as support.
+            _guard_net_results(fresh_by_tid, meta_norm)
             for tid, fresh in fresh_by_tid.items():
                 meta = meta_norm.get(tid, {})
                 sc, st, _ = resolve_identity_scope(meta, fresh)
@@ -3220,6 +3296,7 @@ class JerseyIdentifier:
                         prev["net_blocked_frames"] = fresh["net_blocked_frames"]
                     if fresh.get("review_reason") == "net_occlusion":
                         prev["review_reason"] = "net_occlusion"
+                        prev["net_ocr_before_veto"] = fresh["net_ocr_before_veto"]
                     prev.update({
                         "continuity_pending": True,
                         "needs_review": True,

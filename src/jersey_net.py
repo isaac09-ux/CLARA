@@ -1,4 +1,6 @@
 """Conservative veto for a dark net cord crossing dark print on a light jersey."""
+from math import dist, isfinite
+
 import cv2
 import numpy as np
 
@@ -50,3 +52,51 @@ def net_over_print(bgr: np.ndarray) -> bool:
                 if min(top.mean(), bottom.mean()) >= 150:
                     return True
     return False
+
+
+def continuous_net_start(samples, blocked, votes, fps):
+    """Check motion only. Never infer a jersey number from a box or a pose.
+
+    Accept only short, frame-by-frame tracks starting behind the cord. The
+    caller must also verify OCR confidence, scope and independent support.
+    Never extrapolate from an early read into an obscured ending.
+    """
+    if not samples or not blocked or len(votes) < 2 or not fps or not isfinite(fps) or fps < 1:
+        return False
+    first = samples[0].get("frame")
+    fragment = samples[0].get("_fragment")
+    if (not isinstance(first, (int, np.integer)) or fragment is None or min(blocked) != first
+            or len(samples) > 2 * fps or max(blocked) - first > .5 * fps
+            or min(votes) <= max(blocked) or max(votes) - min(votes) < .1 * fps
+            or max(votes) >= first + len(samples)):
+        return False
+
+    # Same scale-relative step used to flag pose/foot jumps in identity_switch.
+    # Here a single large step or missing measurement is enough to abstain.
+    from identity_switch import torso_center
+    prev = None
+    for f, sample in enumerate(samples, first):
+        if (sample.get("frame") != f or sample.get("_fragment") != fragment
+                or "_dive_anchor" in sample or sample.get("is_interpolated")
+                or not sample.get("pose")):
+            return False
+        try:
+            box = sample.get("bbox")
+            if box is None or len(box) != 4 or not all(map(isfinite, box)):
+                return False
+            torso = torso_center(sample)
+        except (IndexError, KeyError, TypeError, ValueError):
+            # Incomplete detector records cannot invalidate other OCR results.
+            return False
+        x1, y1, x2, y2 = box
+        h = y2 - y1
+        if (x2 <= x1 or h <= 0 or torso is None or not all(map(isfinite, torso))):
+            return False
+        feet = ((x1+x2)/2, y2)
+        if prev is not None:
+            height, center, base = prev
+            limit = .12 * min(height, h)
+            if max(abs(h-height), dist(center, torso), dist(base, feet)) >= limit:
+                return False
+        prev = h, torso, feet
+    return True
