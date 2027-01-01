@@ -139,9 +139,9 @@ class TestHDR(unittest.TestCase):
         self.assertEqual(vp._preprocess_reasons(info), ["hdr", "escala"])
         chain = vp._build_filter_chain(info)
         self.assertIn("tonemap", chain)
-        self.assertIn("zscale=3840:-2:f=spline36", chain)
-        # Escala en luz lineal PRIMERO (4x-16x menos píxeles), tonemap después
-        self.assertLess(chain.index("zscale=3840:-2"), chain.index("tonemap"))
+        self.assertIn("zscale=w=3840:h=-2:f=spline36:t=linear:npl=100", chain)
+        # Escala fusionada en luz lineal PRIMERO (sin buffer 4K/8K float32), tonemap después
+        self.assertLess(chain.index("w=3840:h=-2"), chain.index("tonemap"))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1046,9 +1046,11 @@ class TestPreprocessorV2AccelerationAndQuality(unittest.TestCase):
         self.assertEqual(
             vp._resolve_workers("auto", 600.0, "copy", allow_parallel=False), 1
         )
-        with mock.patch("video_preprocessor.os.cpu_count", return_value=16):
+        with mock.patch("video_preprocessor.os.cpu_count", return_value=32):
             self.assertEqual(vp._resolve_workers("auto", 600.0, "libx264"), 4)
-        with mock.patch("video_preprocessor.os.cpu_count", return_value=4):
+        with mock.patch("video_preprocessor.os.cpu_count", return_value=16):
+            self.assertEqual(vp._resolve_workers("auto", 600.0, "libx264"), 2)
+        with mock.patch("video_preprocessor.os.cpu_count", return_value=12):
             self.assertEqual(vp._resolve_workers("auto", 600.0, "libx264"), 1)
         with self.assertRaises(ValueError):
             vp._resolve_workers("0", 600.0, "libx264")
@@ -1121,6 +1123,22 @@ class TestPreprocessorV2AccelerationAndQuality(unittest.TestCase):
         )
         self.assertIn("--workers", startup_txt)
         self.assertIn("PREPROC_WORKERS", startup_txt)
+        self.assertIn("BENCHMARK_PREPROC", startup_txt)
+
+        bench_sh = _PROJECT_ROOT / "scripts" / "gcp" / "run_bench_preproc_l4.sh"
+        self.assertNotIn(b"\r\n", bench_sh.read_bytes())
+        bench_txt = bench_sh.read_text(encoding="utf-8")
+        for tok in ("--comprobar", "--ejecutar", "--resultado", "BENCHMARK_PREPROC=1", "benchmark_preproc_l4.py"):
+            self.assertIn(tok, bench_txt)
+
+        from scripts.gcp import benchmark_preproc_l4 as bp
+        v1_cmd = bp._build_v1_cmd(
+            "/usr/bin/ffmpeg", Path("in.mp4"), Path("out.mp4"),
+            is_hdr=True, scale_1080=True, codec="h264_nvenc",
+        )
+        self.assertIn("h264_nvenc", v1_cmd)
+        self.assertNotIn("-hwaccel", v1_cmd)
+        self.assertIn("tonemap=hable:desat=0", " ".join(v1_cmd))
 
     def test_integracion_sintetica_real_hdr_y_chunks_si_hay_ffmpeg(self):
         """Prueba real con ffmpeg/ffprobe sintético: HDR→SDR 720p→360p + concat 2 workers."""

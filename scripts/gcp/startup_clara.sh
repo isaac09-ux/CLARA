@@ -46,6 +46,8 @@ START_S="$(meta_attr START_S)"
 END_S="$(meta_attr END_S)"
 EXTRA_ARGS="$(meta_attr EXTRA_ARGS)"
 BENCHMARK_L4="$(meta_attr BENCHMARK_L4)"
+BENCHMARK_PREPROC="$(meta_attr BENCHMARK_PREPROC)"
+PREPROC_BENCH_RAW_GCS="$(meta_attr PREPROC_BENCH_RAW_GCS)"
 GPU_PROFILE="$(meta_attr GPU_PROFILE)"
 GPU_DRIVER_MODE="$(meta_attr GPU_DRIVER_MODE)"
 GPU_ACCELERATOR="$(meta_attr GPU_ACCELERATOR)"
@@ -68,6 +70,9 @@ RUNNER=/app/lucia_pipeline.py
 if [[ "${BENCHMARK_L4}" == 1 ]]; then
   OUTPUT_PREFIX="benchmarks/${VM_NAME}"
   RUNNER=/app/scripts/gcp/benchmark_l4.py
+elif [[ "${BENCHMARK_PREPROC}" == 1 ]]; then
+  OUTPUT_PREFIX="benchmarks/${VM_NAME}"
+  RUNNER=/app/scripts/gcp/benchmark_preproc_l4.py
 fi
 VM_ZONE_FULL="$(meta instance/zone)"
 VM_ZONE="${VM_ZONE_FULL##*/}"
@@ -399,21 +404,26 @@ log "Descargando imagen ${IMAGE_URI}..."
 docker pull "${IMAGE_URI}"
 
 # 6. Sincronizar pesos y caches de modelos desde GCS al NVMe
-log "Sincronizando gs://${BUCKET}/modelos/ -> ${SCRATCH}/modelos/..."
-gcloud storage rsync -r "gs://${BUCKET}/modelos/" "${SCRATCH}/modelos/" --quiet || \
-  log "AVISO: gs://${BUCKET}/modelos/ vacio o inaccesible; se descargaran pesos faltantes en runtime."
-mkdir -p "${SCRATCH}/modelos/panns_data" "${TRT_ENGINES_LOCAL}"
-log "Sincronizando cache de engines TensorRT gs://${BUCKET}/modelos/engines/ -> ${TRT_ENGINES_LOCAL}/..."
-gcloud storage rsync -r "gs://${BUCKET}/modelos/engines/" "${TRT_ENGINES_LOCAL}/" --quiet || \
-  log "AVISO: gs://${BUCKET}/modelos/engines/ vacio o inexistente; se exportara en runtime si aplica."
-if [[ "${EXTRA_ARGS}" == *"--vit"* ]]; then
-  log "Sincronizando cache HuggingFace gs://${BUCKET}/cache/hf/ -> ${HF_CACHE_LOCAL}/..."
-  (gcloud storage rsync -r --preserve-symlinks "gs://${BUCKET}/cache/hf/" "${HF_CACHE_LOCAL}/" --quiet 2>/dev/null \
-    || gcloud storage rsync -r "gs://${BUCKET}/cache/hf/" "${HF_CACHE_LOCAL}/" --quiet) || \
-    log "AVISO: gs://${BUCKET}/cache/hf/ vacio o inexistente; se descargara desde HuggingFace."
-  log "Sincronizando cache Numba gs://${BUCKET}/cache/numba/ -> ${NUMBA_CACHE_LOCAL}/..."
-  gcloud storage rsync -r "gs://${BUCKET}/cache/numba/" "${NUMBA_CACHE_LOCAL}/" --quiet || \
-    log "AVISO: gs://${BUCKET}/cache/numba/ vacio o inexistente; se compilara en runtime."
+if [[ "${BENCHMARK_PREPROC}" != 1 ]]; then
+  log "Sincronizando gs://${BUCKET}/modelos/ -> ${SCRATCH}/modelos/..."
+  gcloud storage rsync -r "gs://${BUCKET}/modelos/" "${SCRATCH}/modelos/" --quiet || \
+    log "AVISO: gs://${BUCKET}/modelos/ vacio o inaccesible; se descargaran pesos faltantes en runtime."
+  mkdir -p "${SCRATCH}/modelos/panns_data" "${TRT_ENGINES_LOCAL}"
+  log "Sincronizando cache de engines TensorRT gs://${BUCKET}/modelos/engines/ -> ${TRT_ENGINES_LOCAL}/..."
+  gcloud storage rsync -r "gs://${BUCKET}/modelos/engines/" "${TRT_ENGINES_LOCAL}/" --quiet || \
+    log "AVISO: gs://${BUCKET}/modelos/engines/ vacio o inexistente; se exportara en runtime si aplica."
+  if [[ "${EXTRA_ARGS}" == *"--vit"* ]]; then
+    log "Sincronizando cache HuggingFace gs://${BUCKET}/cache/hf/ -> ${HF_CACHE_LOCAL}/..."
+    (gcloud storage rsync -r --preserve-symlinks "gs://${BUCKET}/cache/hf/" "${HF_CACHE_LOCAL}/" --quiet 2>/dev/null \
+      || gcloud storage rsync -r "gs://${BUCKET}/cache/hf/" "${HF_CACHE_LOCAL}/" --quiet) || \
+      log "AVISO: gs://${BUCKET}/cache/hf/ vacio o inexistente; se descargara desde HuggingFace."
+    log "Sincronizando cache Numba gs://${BUCKET}/cache/numba/ -> ${NUMBA_CACHE_LOCAL}/..."
+    gcloud storage rsync -r "gs://${BUCKET}/cache/numba/" "${NUMBA_CACHE_LOCAL}/" --quiet || \
+      log "AVISO: gs://${BUCKET}/cache/numba/ vacio o inexistente; se compilara en runtime."
+  fi
+else
+  mkdir -p "${SCRATCH}/modelos/panns_data" "${TRT_ENGINES_LOCAL}"
+  log "Modo BENCHMARK_PREPROC=1: omitiendo descarga de pesos ML y engines TensorRT."
 fi
 
 # Construir volumenes y variables exactas esperadas por CLARA (WORKDIR=/app)
@@ -481,6 +491,39 @@ for w in yolo26m.pt yolo26l.pt yolo26x.pt yolo26x-pose.pt yolo26m-pose.pt sam3.p
     DOCKER_BASE_ARGS+=(-v "${SCRATCH}/modelos/${w}:/app/${w}:ro")
   fi
 done
+
+# Modo dedicado: Benchmark A/B del preprocesador de video v2 en GPU (sin inferencia ML)
+if [[ "${BENCHMARK_PREPROC}" == 1 ]]; then
+  OUT_LOCAL="${SCRATCH}/out/${MATCH_ID}"
+  mkdir -p "${OUT_LOCAL}" "${SCRATCH}/raw"
+  BENCH_ENCODER="nvenc"
+  if [[ "${GPU_HAS_NVENC}" -ne 1 || -z "${NVENC_LIB}" ]]; then
+    BENCH_ENCODER="cpu"
+    log "NVENC no disponible en esta GPU/host; corriendo benchmark preproc con --encoder cpu."
+  fi
+  BENCH_ARGS=(
+    /app/scripts/gcp/benchmark_preproc_l4.py
+    --out "${OUT_LOCAL}"
+    --encoder "${BENCH_ENCODER}"
+  )
+  if [[ -n "${PREPROC_BENCH_RAW_GCS}" ]]; then
+    BENCH_RAW_LOCAL="${SCRATCH}/raw/bench_raw.mp4"
+    log "Descargando video raw para benchmark: ${PREPROC_BENCH_RAW_GCS} -> ${BENCH_RAW_LOCAL}..."
+    gcloud storage cp "${PREPROC_BENCH_RAW_GCS}" "${BENCH_RAW_LOCAL}" --quiet
+    BENCH_ARGS+=(--raw-video "${BENCH_RAW_LOCAL}")
+  fi
+  if [[ -n "${EXTRA_ARGS}" ]]; then
+    # shellcheck disable=SC2206
+    EXTRA_ARR=( ${EXTRA_ARGS} )
+    BENCH_ARGS+=("${EXTRA_ARR[@]}")
+  fi
+  log "Ejecutando ${BENCH_ARGS[*]}"
+  rc=0
+  docker run "${DOCKER_BASE_ARGS[@]}" "${IMAGE_URI}" "${BENCH_ARGS[@]}" || rc=$?
+  log "Subiendo reporte a gs://${BUCKET}/${OUTPUT_PREFIX}/..."
+  gcloud storage rsync -r "${OUT_LOCAL}/" "gs://${BUCKET}/${OUTPUT_PREFIX}/" --quiet
+  exit "${rc}"
+fi
 
 # 7. Checkpoint de pre-procesamiento
 PREPROC_GCS="gs://${BUCKET}/preproc/${MATCH_ID}_clara.mp4"

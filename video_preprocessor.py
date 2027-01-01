@@ -413,11 +413,19 @@ def _compute_scale_dims(
     return (str(target_width), "-2")
 
 
-def _hdr_zscale_linear_in(info: dict) -> str:
-    """Prefijo zscale hacia luz lineal, añadiendo pistas BT.2020/PQ si faltan."""
-    if info.get("color_transfer"):
-        return "zscale=t=linear:npl=100"
-    return "zscale=tin=smpte2084:pin=bt2020:min=bt2020nc:t=linear:npl=100"
+def _hdr_zscale_linear_in(
+    info: dict,
+    scale_dims: tuple[str, str] | None = None,
+) -> str:
+    """Prefijo zscale hacia luz lineal (fusionando escala spline36 si aplica)."""
+    parts: list[str] = []
+    if scale_dims is not None:
+        w, h = scale_dims
+        parts.extend([f"w={w}", f"h={h}", "f=spline36"])
+    if not info.get("color_transfer"):
+        parts.extend(["tin=smpte2084", "pin=bt2020", "min=bt2020nc"])
+    parts.extend(["t=linear", "npl=100"])
+    return "zscale=" + ":".join(parts)
 
 
 def _build_filter_chain(
@@ -436,17 +444,9 @@ def _build_filter_chain(
         info, target_width=target_width, max_height=max_height
     )
     if "hdr" in reasons:
-        hdr_in = _hdr_zscale_linear_in(info)
-        if scale_dims is not None:
-            w, h = scale_dims
-            # Escalar en luz lineal (spline36) ANTES de tonemap: 4x-16x menos
-            # píxeles en hable y sin halos/oscurecimiento de escalado en gamma.
-            return (
-                f"{hdr_in},format=gbrpf32le,"
-                f"zscale={w}:{h}:f=spline36,"
-                "tonemap=hable:desat=0,"
-                "zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
-            )
+        # Fusiona escala spline36 + linearización en un solo paso libzimg (sin
+        # buffer intermedio 4K/8K float32; ~2.35x más rápido en CPU que tonemap 4K).
+        hdr_in = _hdr_zscale_linear_in(info, scale_dims=scale_dims)
         return (
             f"{hdr_in},format=gbrpf32le,"
             "tonemap=hable:desat=0,"
@@ -842,8 +842,12 @@ def _resolve_workers(
                 if gpu_count >= 2:
                     return min(4, gpu_count * 2)
                 return 2
+            # En CPU libx264 escala bien hasta ~12-16 hilos en un solo proceso;
+            # paralelizar chunks solo conviene en >=16 vCPUs (con -threads acotado).
             cpus = os.cpu_count() or 4
-            return max(1, min(4, cpus // 4))
+            if cpus < 16:
+                return 1
+            return max(2, min(4, cpus // 8))
         try:
             n = int(raw)
         except ValueError as exc:
@@ -893,6 +897,8 @@ def _build_ffmpeg_cmd(
     force_cfr: bool = False,
     gop_frames: int | None = None,
     video_timescale: int | None = None,
+    threads: int | None = None,
+    filter_threads: int | None = None,
 ) -> list[str]:
     """Construye el comando ffmpeg completo (puro, testeable sin ejecutar)."""
     is_copy = stream_copy or codec == "copy"
@@ -919,6 +925,8 @@ def _build_ffmpeg_cmd(
     else:
         if vf_chain:
             cmd += ["-vf", vf_chain]
+            if filter_threads is not None and filter_threads > 0 and not hw_output_frames:
+                cmd += ["-filter_threads", str(int(filter_threads))]
         if force_cfr:
             cmd += ["-fps_mode", "cfr"]
             if target_fps is not None and target_fps > 0:
@@ -964,6 +972,8 @@ def _build_ffmpeg_cmd(
                 "-g", str(int(gop_frames)),
                 "-bf", "2",
             ]
+            if threads is not None and threads > 0:
+                cmd += ["-threads", str(int(threads))]
 
         if not hw_output_frames:
             cmd += ["-pix_fmt", "yuv420p"]
@@ -1089,6 +1099,8 @@ def _execute_tiers_with_fallback(
     wait_timeout: int | None,
     show_progress: bool = True,
     video_timescale: int | None = None,
+    threads: int | None = None,
+    filter_threads: int | None = None,
 ) -> TranscodeTier:
     """Ejecuta la escalera de tiers en orden y cae al siguiente si ffmpeg falla."""
     last_err: Exception | None = None
@@ -1115,6 +1127,8 @@ def _execute_tiers_with_fallback(
             target_fps=target_fps,
             force_cfr=force_cfr,
             video_timescale=video_timescale,
+            threads=threads,
+            filter_threads=filter_threads,
         )
         try:
             _run_ffmpeg_process(
@@ -1205,6 +1219,8 @@ def _run_parallel_chunks(
         chunk_paths: list[Path | None] = [None] * workers
         used_tiers: list[str] = [""] * workers
 
+        per_worker_threads = max(2, (os.cpu_count() or 4) // workers)
+
         def _process_chunk(seg: tuple[int, float, float]) -> tuple[int, Path, str]:
             idx, seg_start, seg_end = seg
             if preferred_codec == "h264_nvenc":
@@ -1248,6 +1264,8 @@ def _run_parallel_chunks(
                 wait_timeout=wait_timeout,
                 show_progress=False,
                 video_timescale=_CHUNK_VIDEO_TIMESCALE,
+                threads=per_worker_threads,
+                filter_threads=per_worker_threads,
             )
             return idx, chunk_out, tier.name
 
