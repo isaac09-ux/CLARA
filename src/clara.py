@@ -37,6 +37,7 @@ Selectores de pose:
   --pose none      (solo bounding boxes)
 """
 import cv2
+import gc
 import numpy as np
 import bisect
 import hashlib
@@ -549,14 +550,18 @@ class _BatchBallSlice:
 
 def _ordered_inference(reader, total_frames, group_size, track, detect_ball, ball_stride,
                        *, prepare=None, flush_ball=None, replay=None, finish_track=None,
-                       detect_ball_batch=None):
-    """Un hilo por modelo con estado y a lo sumo dos grupos en vuelo.
+                       detect_ball_batch=None, prepare_track=None, release_track=None,
+                       prepare_ball_batch=None, release_ball_batch=None):
+    """Un hilo por modelo con estado y hasta tres grupos en vuelo.
 
     El consumidor recibe cuadros en orden estricto 0, 1, ..., N-1.
     Cuando `finish_track` se provee (p.ej. `CudaBatchedYoloPoseAdapter`), un 3er
     worker dedicado (`assoc`) ejecuta postprocesado + ByteTrack/Deep OC-SORT en CPU
     (con ReID en GPU 1 en multi-GPU) solapado tanto con el forward GPU 0 del lote
     siguiente (`yolo`) como con VBallNet (`ball`).
+    Cuando `prepare_track` / `prepare_ball_batch` se proveen, hilos CPU dedicados
+    (`yprep` / `bprep`) preparan el lote `k+1` en slots pinned ping-pong mientras
+    la GPU ejecuta el lote `k` (0 ms de espera CPU antes del lanzamiento GPU).
     Cuando `detect_ball_batch` se provee y `ball_stride == 1`, VBallNet procesa el
     lote completo de ventanas deslizantes en una sola llamada GPU sin omitir frames.
     Si `flush_ball` se provee, se ejecuta en el MISMO worker de balón solo tras
@@ -566,66 +571,114 @@ def _ordered_inference(reader, total_frames, group_size, track, detect_ball, bal
 
     pending = deque()
     max_inflight = 3 if (group_size > 1 or finish_track is not None) else 1
+    abort_event = threading.Event()
     assoc_ctx = (
         ThreadPoolExecutor(1, thread_name_prefix="clara-assoc")
         if finish_track is not None else nullcontext(None)
     )
-    with ThreadPoolExecutor(1) as yolo, ThreadPoolExecutor(1) as ball, assoc_ctx as assoc:
-        if prepare is not None:
-            prepare(yolo, ball)
-        start = 0
-        if replay is not None:
-            start = yield from replay()
-        while start < total_frames or pending:
-            while start < total_frames and len(pending) < max_inflight:
-                t0 = time.perf_counter()
-                frames = []
-                for i in range(start, min(start + group_size, total_frames)):
-                    frame = reader.get()
-                    if frame is None:
-                        raise RuntimeError(f"Video incompleto: decodificados {i}/{total_frames} frames")
-                    frames.append(frame)
-                decode_s = time.perf_counter() - t0
-                if finish_track is not None:
-                    fwd_fut = yolo.submit(track, frames)
+    yprep_ctx = (
+        ThreadPoolExecutor(1, thread_name_prefix="clara-yprep")
+        if (prepare_track is not None and finish_track is not None) else nullcontext(None)
+    )
+    bprep_ctx = (
+        ThreadPoolExecutor(1, thread_name_prefix="clara-bprep")
+        if (prepare_ball_batch is not None and detect_ball_batch is not None and ball_stride == 1)
+        else nullcontext(None)
+    )
+    with (
+        ThreadPoolExecutor(1, thread_name_prefix="clara-yolo") as yolo,
+        ThreadPoolExecutor(1, thread_name_prefix="clara-ball") as ball,
+        assoc_ctx as assoc,
+        yprep_ctx as yprep,
+        bprep_ctx as bprep,
+    ):
+        try:
+            if prepare is not None:
+                prepare(yolo, ball)
+            start = 0
+            if replay is not None:
+                start = yield from replay()
+            while start < total_frames or pending:
+                while start < total_frames and len(pending) < max_inflight:
+                    t0 = time.perf_counter()
+                    frames = []
+                    for i in range(start, min(start + group_size, total_frames)):
+                        frame = reader.get()
+                        if frame is None:
+                            raise RuntimeError(f"Video incompleto: decodificados {i}/{total_frames} frames")
+                        frames.append(frame)
+                    decode_s = time.perf_counter() - t0
+                    if finish_track is not None:
+                        if yprep is not None:
+                            prep_fut = yprep.submit(prepare_track, frames, abort_event)
 
-                    def _chain_assoc(fwd_future, batch_frames):
-                        preds, fwd_s = fwd_future.result()
-                        results, assoc_s = finish_track(preds, batch_frames)
-                        return results, (fwd_s + assoc_s)
+                            def _run_prepared_yolo(pf):
+                                prep_obj = pf.result()
+                                if abort_event.is_set():
+                                    if release_track is not None:
+                                        release_track(prep_obj)
+                                    raise RuntimeError("Inferencia YOLO abortada")
+                                return track(prep_obj)
 
-                    tracked = assoc.submit(_chain_assoc, fwd_fut, frames)
-                else:
-                    tracked = yolo.submit(track, frames)
-                    if start == 0 and group_size > 1:
-                        # Durante la captura CUDA no se permite otra inferencia en paralelo.
-                        tracked.result()
-                if detect_ball_batch is not None and ball_stride == 1 and len(frames) > 1:
-                    batch_ball_fut = ball.submit(detect_ball_batch, frames, start)
-                    balls = [
-                        _BatchBallSlice(batch_ball_fut, idx, len(frames))
-                        for idx in range(len(frames))
-                    ]
-                else:
-                    balls = [
-                        ball.submit(detect_ball, img, i)
-                        if detect_ball is not None and i % ball_stride == 0 else None
-                        for i, img in enumerate(frames, start)
-                    ]
-                pending.append((start, frames, decode_s, tracked, balls))
-                start += len(frames)
+                            fwd_fut = yolo.submit(_run_prepared_yolo, prep_fut)
+                        else:
+                            fwd_fut = yolo.submit(track, frames)
 
-            first, images, decode_s, tracked, balls = pending.popleft()
-            results, track_s = tracked.result()
-            if len(results) != len(images):
-                raise RuntimeError(f"YOLO devolvió {len(results)} resultados para {len(images)} frames")
-            for offset, (img, result, future) in enumerate(zip(images, results, balls)):
-                if (group_size > 1 or finish_track is not None) and getattr(result, "orig_img", img) is not img:
-                    raise RuntimeError("YOLO alteró el orden de los frames")
-                yield (first + offset, img, result, future, decode_s / len(images),
-                       track_s / len(images), offset == 0)
-        if flush_ball is not None:
-            ball.submit(flush_ball).result()
+                        def _chain_assoc(fwd_future, batch_frames):
+                            preds, fwd_s = fwd_future.result()
+                            results, assoc_s = finish_track(preds, batch_frames)
+                            return results, (fwd_s + assoc_s)
+
+                        tracked = assoc.submit(_chain_assoc, fwd_fut, frames)
+                    else:
+                        tracked = yolo.submit(track, frames)
+                        if start == 0 and group_size > 1:
+                            # Durante la captura CUDA no se permite otra inferencia en paralelo.
+                            tracked.result()
+                    if detect_ball_batch is not None and ball_stride == 1 and len(frames) > 1:
+                        if bprep is not None:
+                            bprep_fut = bprep.submit(prepare_ball_batch, frames, abort_event)
+
+                            def _run_prepared_ball(bpf, batch_start):
+                                prep_obj = bpf.result()
+                                if abort_event.is_set():
+                                    if release_ball_batch is not None:
+                                        release_ball_batch(prep_obj)
+                                    raise RuntimeError("Inferencia VBallNet abortada")
+                                return detect_ball_batch(prep_obj, batch_start)
+
+                            batch_ball_fut = ball.submit(_run_prepared_ball, bprep_fut, start)
+                        else:
+                            batch_ball_fut = ball.submit(detect_ball_batch, frames, start)
+                        balls = [
+                            _BatchBallSlice(batch_ball_fut, idx, len(frames))
+                            for idx in range(len(frames))
+                        ]
+                    else:
+                        balls = [
+                            ball.submit(detect_ball, img, i)
+                            if detect_ball is not None and i % ball_stride == 0 else None
+                            for i, img in enumerate(frames, start)
+                        ]
+                    pending.append((start, frames, decode_s, tracked, balls))
+                    start += len(frames)
+
+                first, images, decode_s, tracked, balls = pending.popleft()
+                results, track_s = tracked.result()
+                if len(results) != len(images):
+                    raise RuntimeError(f"YOLO devolvió {len(results)} resultados para {len(images)} frames")
+                for offset, (img, result, future) in enumerate(zip(images, results, balls)):
+                    if (group_size > 1 or finish_track is not None) and getattr(result, "orig_img", img) is not img:
+                        raise RuntimeError("YOLO alteró el orden de los frames")
+                    yield (first + offset, img, result, future, decode_s / len(images),
+                           track_s / len(images), offset == 0)
+            if flush_ball is not None:
+                ball.submit(flush_ball).result()
+        except BaseException:
+            abort_event.set()
+            raise
+        finally:
+            abort_event.set()
 
 
 class InferenceWorker:
@@ -768,6 +821,48 @@ def court_roi_polygon(H, court_w, court_h, ppm, margin_m=2.0):
     return np.round(img_pts).astype(np.int32)
 
 
+def _prepare_polygon_f32(polygon):
+    """Convierte un polígono una sola vez al formato `(N, 1, 2) float32` esperado por OpenCV."""
+    if polygon is None:
+        return None
+    if (
+        isinstance(polygon, np.ndarray)
+        and polygon.dtype == np.float32
+        and polygon.ndim == 3
+        and polygon.shape[1:] == (1, 2)
+    ):
+        return polygon
+    return np.asarray(polygon, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def _unpack_result_boxes(boxes):
+    """Desempaca `(cls, xyxy, confs, ids)` con un solo acceso a `boxes.data` cuando está disponible."""
+    data = getattr(boxes, "data", None)
+    if data is not None:
+        arr = data.detach().cpu().numpy() if hasattr(data, "detach") else np.asarray(data)
+        if arr.ndim == 2:
+            if arr.shape[1] == 7 and getattr(boxes, "is_track", False):
+                return (
+                    arr[:, 6].astype(np.int64).tolist(),
+                    arr[:, :4],
+                    arr[:, 5].tolist(),
+                    arr[:, 4].astype(np.int64).tolist(),
+                )
+            if arr.shape[1] == 6:
+                return (
+                    arr[:, 5].astype(np.int64).tolist(),
+                    arr[:, :4],
+                    arr[:, 4].tolist(),
+                    [None] * len(arr),
+                )
+    cls = boxes.cls.int().cpu().tolist()
+    xyxy = boxes.xyxy.cpu().numpy()
+    confs = boxes.conf.cpu().tolist()
+    ids = (boxes.id.int().cpu().tolist()
+           if getattr(boxes, "id", None) is not None else [None] * len(cls))
+    return cls, xyxy, confs, ids
+
+
 def point_in_polygon(px, py, polygon):
     """True si (px,py) cae dentro del polígono (o si no hay polígono).
 
@@ -779,7 +874,7 @@ def point_in_polygon(px, py, polygon):
     """
     if polygon is None:
         return True
-    poly = np.asarray(polygon, dtype=np.float32).reshape(-1, 1, 2)
+    poly = _prepare_polygon_f32(polygon)
     return cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0
 
 
@@ -4105,10 +4200,22 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if (journal is not None and cuda_batched_pose) else None
     )
 
-    def _run_yolo_forward_timed(images):
+    _yolo_async_prep = bool(
+        cuda_batched_pose
+        and hasattr(person_model, "prepare_chunk")
+        and hasattr(person_model, "forward_prepared")
+    )
+
+    def _prepare_yolo_batch(images, abort_event):
+        return person_model.prepare_chunk(images, abort_event=abort_event)
+
+    def _run_yolo_forward_timed(images_or_prepared):
         nonlocal _forward_s
         _t0 = time.perf_counter()
-        _preds = person_model.forward_chunk(images)
+        if _yolo_async_prep:
+            _preds = person_model.forward_prepared(images_or_prepared)
+        else:
+            _preds = person_model.forward_chunk(images_or_prepared)
         dt = time.perf_counter() - _t0
         _forward_s += dt
         return _preds, dt
@@ -4156,10 +4263,27 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _dets = [_det]
         return _dets, _dt
 
-    def _run_vball_batch_timed(images, start_idx):
+    _vball_async_prep = bool(
+        vballnet_predictor is not None
+        and rf_ball is None
+        and vballnet_batch > 1
+        and vballnet_stride == 1
+        and vballnet_pred_step == 1
+        and hasattr(vballnet_predictor, "prepare_batch")
+        and hasattr(vballnet_predictor, "update_prepared_batch")
+    )
+
+    def _prepare_vball_batch(images, abort_event):
+        return vballnet_predictor.prepare_batch(images, abort_event=abort_event)
+
+    def _run_vball_batch_timed(images_or_prepared, start_idx):
         _t0 = time.perf_counter()
-        _indices = list(range(start_idx, start_idx + len(images)))
-        _per_frame = vballnet_predictor.update_batch(images, _indices)
+        if _vball_async_prep:
+            _indices = list(range(start_idx, start_idx + images_or_prepared.n))
+            _per_frame = vballnet_predictor.update_prepared_batch(images_or_prepared, _indices)
+        else:
+            _indices = list(range(start_idx, start_idx + len(images_or_prepared)))
+            _per_frame = vballnet_predictor.update_batch(images_or_prepared, _indices)
         return _per_frame, (time.perf_counter() - _t0)
 
     _vball_flushed_holder = []
@@ -4225,9 +4349,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     #   - out/progress.json cada ~2 s (parseable por UI/agente/monitor).
     _prog_t0 = None
     _prog_last_json = _prog_last_print = float("-inf")
+    _prog_prev_print_done = 0
+    _prog_prev_print_t = None
 
     def _prepare_inference(yolo_worker, ball_worker):
-        nonlocal _prog_t0
+        nonlocal _prog_t0, _prog_prev_print_t
         if rf_pose:
             yolo_worker.submit(person_model.warmup, (Hf, W, 3)).result()
         if rf_ball is not None:
@@ -4235,12 +4361,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _warmup_gpu(yolo_worker, ball_worker, person_model, vballnet_predictor,
                     (Hf, W, 3), _yolo_kw, _eff_yolo_trt)
         _prog_t0 = time.perf_counter()
+        _prog_prev_print_t = _prog_t0
 
     def _replay():
-        nonlocal _prog_t0, _t_yolo_s, _t_vball_s, _t_decode_s
+        nonlocal _prog_t0, _prog_prev_print_done, _prog_prev_print_t, _t_yolo_s, _t_vball_s, _t_decode_s
         yield from journal.replay(reader, person_model, vballnet_predictor, tracker_check)
         if journal.resume_at:
             _prog_t0 -= journal.previous_s
+            _prog_prev_print_done = journal.resume_at
+            _prog_prev_print_t = time.perf_counter()
             _t_yolo_s = journal.prior_timing["yolo"]
             _t_vball_s = journal.prior_timing["vball"]
             _t_decode_s = journal.prior_timing["decode"]
@@ -4249,7 +4378,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     def _publish_progress(_done):
         if journal and _done <= journal.resume_at:
             return
-        nonlocal _prog_last_json, _prog_last_print
+        nonlocal _prog_last_json, _prog_last_print, _prog_prev_print_done, _prog_prev_print_t
         # El coste del primer grupo ya se pagó entero al recibir su primer cuadro.
         if _done < min(_eff_loop_batch_size, total_frames):
             return
@@ -4278,11 +4407,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             except OSError:
                 pass  # el progreso nunca debe tumbar el análisis
             if _now - _prog_last_print >= 10.0 or _done == total_frames:
+                _inst_dt = max(_now - (_prog_prev_print_t or _prog_t0), 1e-6)
+                _inst_fps = (_done - _prog_prev_print_done) / _inst_dt
+                _prog_prev_print_done = _done
+                _prog_prev_print_t = _now
                 _prog_last_print = _now
+                _ms = _live_timing["ms_per_frame"]
                 print(f"[progreso] {_done}/{total_frames} "
                       f"({100.0 * _done / total_frames:.1f}%) · "
                       f"{_fps_ef:.1f} fps efectivos · "
-                      f"ETA {_eta_s // 60}m{_eta_s % 60:02d}s",
+                      f"ETA {_eta_s // 60}m{_eta_s % 60:02d}s"
+                      f" | inst {_inst_fps:.1f} fps · "
+                      f"yolo {_ms.get(_track_stage, 0.0):.1f}ms · "
+                      f"vball {_ms.get('vballnet', 0.0):.1f}ms · "
+                      f"dec {_ms.get('decode', 0.0):.1f}ms",
                       flush=True)
 
     reader = AsyncFrameReader(video_path).start()
@@ -4314,9 +4452,21 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         flush_ball=_flush_cb, replay=_replay if journal else None,
         finish_track=(_run_yolo_assoc_timed if cuda_batched_pose else None),
         detect_ball_batch=ball_batch_step,
+        prepare_track=(_prepare_yolo_batch if _yolo_async_prep else None),
+        release_track=(getattr(person_model, "release_prepared", None) if _yolo_async_prep else None),
+        prepare_ball_batch=(_prepare_vball_batch if _vball_async_prep else None),
+        release_ball_batch=(getattr(vballnet_predictor, "release_prepared", None) if _vball_async_prep else None),
     )
     _diag_mid_idx = (total_frames // 2) if (save_diagnostic and total_frames > 0) else -1
     _diag_mid_frame = None
+    roi_poly_f32 = _prepare_polygon_f32(roi_poly)
+    # Pausar el GC cíclico durante el bucle caliente evita pausas stop-the-world
+    # de varios segundos al crecer `raw_tracks` en partidos de 15-120 min (el
+    # refcounting sigue liberando cada frame/tensor temporal al instante).
+    _gc_was_enabled = gc.isenabled()
+    if _gc_was_enabled:
+        gc.collect()
+        gc.disable()
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
             if frame_idx != _prev_tracked_idx + 1:
@@ -4396,6 +4546,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
             if track_court and use_roi:
                 roi_poly = court_roi_polygon(H, court_w, court_h, ppm, roi_margin_m)
+                roi_poly_f32 = _prepare_polygon_f32(roi_poly)
 
             # Detector dedicado de balón YOLO: corre en TODOS los frames muestreados,
             # independientemente de si el detector de personas/pose devolvió cajas.
@@ -4497,12 +4648,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             if r.boxes is not None:
                 if _court_boxes is not None:
                     cls, xyxy = _court_boxes
+                    confs = r.boxes.conf.cpu().tolist()
+                    ids = (r.boxes.id.int().cpu().tolist()
+                           if r.boxes.id is not None else [None] * len(cls))
                 else:
-                    cls = r.boxes.cls.int().cpu().tolist()
-                    xyxy = r.boxes.xyxy.cpu().numpy()
-                confs = r.boxes.conf.cpu().tolist()
-                ids = (r.boxes.id.int().cpu().tolist()
-                       if r.boxes.id is not None else [None] * len(cls))
+                    cls, xyxy, confs, ids = _unpack_result_boxes(r.boxes)
 
                 # Pose de una pasada (YOLO26x-pose GPU o RF-DETR): desempacado CPU
                 # UNA sola vez por frame e indexado con el índice crudo `i` de `r.boxes`.
@@ -4574,7 +4724,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                             foot_x, foot_y = ground_pts[i]
                         else:
                             foot_x, foot_y = (x1 + x2) / 2.0, y2
-                        if not point_in_polygon(foot_x, foot_y, roi_poly):
+                        if not point_in_polygon(foot_x, foot_y, roi_poly_f32):
                             rejected_counts["fg_outside_roi"] += 1
                             continue
                         sample = {
@@ -4688,6 +4838,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             vballnet_predictor.close()
         if journal is not None:
             journal.close()
+        if _gc_was_enabled:
+            gc.enable()
+            gc.collect()
 
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
@@ -6274,8 +6427,17 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _end_fps = _frames_read / max(_elapsed_s, 1e-6)
     predictor = getattr(person_model, "predictor", None)
     vball_session = getattr(vballnet_predictor, "session", None)
+    _ms_end = metrics["timing"]["ms_per_frame"]
+    _fwd_assoc_tag = (
+        f" (fwd {_forward_s * 1000.0 / max(_frames_read, 1):.1f} + "
+        f"assoc {_assoc_s * 1000.0 / max(_frames_read, 1):.1f})"
+        if cuda_batched_pose else ""
+    )
     print(f"[rendimiento] {_frames_read} frames · bucle {_loop_fps:.2f} fps · "
-          f"con posprocesado {_end_fps:.2f} fps ({_elapsed_s:.3f} s)")
+          f"con posprocesado {_end_fps:.2f} fps ({_elapsed_s:.3f} s) · "
+          f"yolo {_ms_end.get(_track_stage, 0.0):.1f}ms{_fwd_assoc_tag} · "
+          f"vball {_ms_end.get('vballnet', 0.0):.1f}ms · "
+          f"dec {_ms_end.get('decode', 0.0):.1f}ms")
     try:
         (out / "progress.json").write_text(json.dumps({
             "frame": _frames_read,

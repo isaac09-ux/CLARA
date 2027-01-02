@@ -3,8 +3,11 @@
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 import math
+import queue
+import threading
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import torch
 from ultralytics.data.augment import LetterBox
@@ -386,7 +389,19 @@ def _build_indexed_tracker(tracker_cfg: dict, *, reid_device=None):
             f"Adaptador de pose soporta 'bytetrack' o 'deepocsort'; recibido tracker_type={tracker_type!r}."
         )
 
-    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.trackers.byte_tracker import BYTETracker, TrackState
+    from ultralytics.trackers.utils.kalman_filter import KalmanFilterXYAH
+
+    # Índices fuera de los 4 bloques 2x2 (i, i+4) de una covarianza 8x8 de KalmanFilterXYAH.
+    _off_mask = np.ones((8, 8), dtype=bool)
+    for _i in range(4):
+        _off_mask[_i, _i] = False
+        _off_mask[_i, _i + 4] = False
+        _off_mask[_i + 4, _i] = False
+        _off_mask[_i + 4, _i + 4] = False
+    _OFF_R, _OFF_C = np.nonzero(_off_mask)
+    _DIAG_POS = (0, 1, 2, 3)
+    _DIAG_VEL = (4, 5, 6, 7)
 
     class IndexedByteTracker(BYTETracker):
         def init_track(self, results, *args, **kwargs):
@@ -399,6 +414,98 @@ def _build_indexed_tracker(tracker_cfg: dict, *, reid_device=None):
                     detection.idx = int(idx_val)
             return detections
 
+        def _apply_matches(self, matches, pool, detections, activated, refind):
+            n = len(matches)
+            if (
+                n == 0
+                or hasattr(self, "gmc")
+                or type(self.kalman_filter) is not KalmanFilterXYAH
+            ):
+                return super()._apply_matches(matches, pool, detections, activated, refind)
+
+            tracks = [pool[int(it)] for it, _ in matches]
+            dets = [detections[int(id_)] for _, id_ in matches]
+            if any(
+                t.mean is None
+                or t.covariance is None
+                or t.covariance.shape != (8, 8)
+                or t.kalman_filter is not self.kalman_filter
+                or np.any(t.covariance[_OFF_R, _OFF_C])
+                for t in tracks
+            ):
+                return super()._apply_matches(matches, pool, detections, activated, refind)
+
+            # Actualización exacta vectorizada de los 4 bloques 2x2 independientes (x, y, a, h).
+            means = np.empty((n, 8), dtype=np.float64)
+            p00 = np.empty((n, 4), dtype=np.float64)
+            p01 = np.empty((n, 4), dtype=np.float64)
+            p10 = np.empty((n, 4), dtype=np.float64)
+            p11 = np.empty((n, 4), dtype=np.float64)
+            meas = np.empty((n, 4), dtype=np.float64)
+            for k, (t, d) in enumerate(zip(tracks, dets)):
+                means[k] = t.mean
+                c = t.covariance
+                p00[k, 0], p00[k, 1], p00[k, 2], p00[k, 3] = c[0, 0], c[1, 1], c[2, 2], c[3, 3]
+                p01[k, 0], p01[k, 1], p01[k, 2], p01[k, 3] = c[0, 4], c[1, 5], c[2, 6], c[3, 7]
+                p10[k, 0], p10[k, 1], p10[k, 2], p10[k, 3] = c[4, 0], c[5, 1], c[6, 2], c[7, 3]
+                p11[k, 0], p11[k, 1], p11[k, 2], p11[k, 3] = c[4, 4], c[5, 5], c[6, 6], c[7, 7]
+                tlwh = d._tlwh if d.mean is None else d.tlwh
+                w_d = float(tlwh[2])
+                h_d = float(tlwh[3])
+                meas[k, 0] = float(tlwh[0]) + w_d * 0.5
+                meas[k, 1] = float(tlwh[1]) + h_d * 0.5
+                meas[k, 2] = w_d / h_d
+                meas[k, 3] = h_d
+
+            sp = self.kalman_filter._std_weight_position * means[:, 3]
+            sp2 = sp * sp
+            r = np.empty((n, 4), dtype=np.float64)
+            r[:, 0] = sp2
+            r[:, 1] = sp2
+            r[:, 2] = 0.01
+            r[:, 3] = sp2
+
+            s = p00 + r
+            k0 = p00 / s
+            k1 = p10 / s
+            innov = meas - means[:, :4]
+            new_means = means.copy()
+            new_means[:, :4] += k0 * innov
+            new_means[:, 4:] += k1 * innov
+
+            # Fórmula exacta P - K S K^T para cada bloque 2x2 (S = p00 + r, K = [p00/S; p10/S]).
+            np00 = p00 - k0 * s * k0
+            np01 = p01 - k0 * s * k1
+            np10 = p10 - k1 * s * k0
+            np11 = p11 - k1 * s * k1
+
+            fid = self.frame_id
+            for k, (t, d) in enumerate(zip(tracks, dets)):
+                t.mean = new_means[k]
+                c = t.covariance
+                if not c.flags.writeable:
+                    c = np.zeros((8, 8), dtype=np.float64)
+                    t.covariance = c
+                c[0, 0], c[1, 1], c[2, 2], c[3, 3] = np00[k, 0], np00[k, 1], np00[k, 2], np00[k, 3]
+                c[0, 4], c[1, 5], c[2, 6], c[3, 7] = np01[k, 0], np01[k, 1], np01[k, 2], np01[k, 3]
+                c[4, 0], c[5, 1], c[6, 2], c[7, 3] = np10[k, 0], np10[k, 1], np10[k, 2], np10[k, 3]
+                c[4, 4], c[5, 5], c[6, 6], c[7, 7] = np11[k, 0], np11[k, 1], np11[k, 2], np11[k, 3]
+                t.frame_id = fid
+                t.score = d.score
+                t.cls = d.cls
+                t.angle = d.angle
+                t.idx = d.idx
+                if t.state == TrackState.Tracked:
+                    t.tracklet_len += 1
+                    t.state = TrackState.Tracked
+                    t.is_activated = True
+                    activated.append(t)
+                else:
+                    t.tracklet_len = 0
+                    t.state = TrackState.Tracked
+                    t.is_activated = True
+                    refind.append(t)
+
     cfg.setdefault("tracker_type", "bytetrack")
     cfg.setdefault("track_high_thresh", 0.25)
     cfg.setdefault("track_low_thresh", 0.1)
@@ -407,6 +514,46 @@ def _build_indexed_tracker(tracker_cfg: dict, *, reid_device=None):
     cfg.setdefault("match_thresh", 0.8)
     cfg.setdefault("fuse_score", True)
     return IndexedByteTracker(args=SimpleNamespace(**cfg))
+
+
+def _compute_letterbox_params(
+    frame_hw: tuple[int, int],
+    new_hw: tuple[int, int],
+) -> tuple[int, int, int, int, int, int]:
+    """Parámetros exactos `(new_w, new_h, top, bottom, left, right)` de Ultralytics LetterBox(auto=False)."""
+    h0, w0 = int(frame_hw[0]), int(frame_hw[1])
+    nh, nw = int(new_hw[0]), int(new_hw[1])
+    r = min(nh / h0, nw / w0)
+    unpad_w, unpad_h = round(w0 * r), round(h0 * r)
+    dw = (nw - unpad_w) / 2.0
+    dh = (nh - unpad_h) / 2.0
+    top, bottom = round(dh - 0.1), round(dh + 0.1)
+    left, right = round(dw - 0.1), round(dw + 0.1)
+    return unpad_w, unpad_h, top, bottom, left, right
+
+
+class _UploadSlot:
+    """Buffer pinned reutilizable pre-relleno con 114 para letterbox zero-copy."""
+
+    __slots__ = ("tensor", "np", "dirty_partial")
+
+    def __init__(self, shape: tuple[int, int, int, int], *, pin_memory: bool):
+        self.tensor = torch.full(
+            shape, 114, dtype=torch.uint8, device="cpu", pin_memory=pin_memory
+        )
+        self.np = self.tensor.numpy()
+        self.dirty_partial = False
+
+
+class _PreparedYoloBatch:
+    """Lote CPU ya letterboxeado en buffer pinned listo para H2D + forward GPU."""
+
+    __slots__ = ("slot", "n_valid", "released")
+
+    def __init__(self, slot: _UploadSlot, n_valid: int):
+        self.slot = slot
+        self.n_valid = int(n_valid)
+        self.released = False
 
 
 # =============================================================================
@@ -553,8 +700,15 @@ class CudaBatchedYoloPoseAdapter:
         self._letterbox: LetterBox | None = None
         self._upload: torch.Tensor | None = None
         self._upload_np: np.ndarray | None = None
+        self._upload_slots: list[_UploadSlot] | None = None
+        self._free_slots: queue.Queue | None = None
+        self._lb_params_hw: tuple[int, int] | None = None
+        self._lb_params: tuple[int, int, int, int, int, int] | None = None
         self._bgr_gpu: torch.Tensor | None = None
         self._input_gpu: torch.Tensor | None = None
+        self._out_pin: torch.Tensor | None = None
+        self._stream = None
+        self._trt_fast = None
         self._prep_pool: ThreadPoolExecutor | None = None
         if self.batch_size > 1:
             self._prep_pool = ThreadPoolExecutor(
@@ -571,7 +725,7 @@ class CudaBatchedYoloPoseAdapter:
         self._device_bound = False
 
     def close(self) -> None:
-        pool = self._prep_pool
+        pool = getattr(self, "_prep_pool", None)
         self._prep_pool = None
         if pool is not None:
             pool.shutdown(wait=False)
@@ -608,6 +762,83 @@ class CudaBatchedYoloPoseAdapter:
                 pass
         self._device_bound = True
 
+    def _ensure_cuda_fast_path(self):
+        """Inicializa CUDA Stream dedicado y ejecución directa TRT `execute_async_v3` si aplica."""
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            self._stream = None
+            self._trt_fast = False
+            return False
+        if getattr(self, "_stream", None) is None:
+            self._stream = torch.cuda.Stream(device=self.device)
+        cached = getattr(self, "_trt_fast", None)
+        if cached is not None:
+            return cached
+
+        trt_be = None
+        for cand in (getattr(self.backend, "backend", None), self.backend):
+            if (
+                cand is not None
+                and hasattr(cand, "context")
+                and isinstance(getattr(cand, "bindings", None), Mapping)
+                and getattr(cand, "output_names", None)
+            ):
+                trt_be = cand
+                break
+
+        if trt_be is None or getattr(trt_be, "dynamic", True):
+            self._trt_fast = False
+            return False
+
+        bindings = trt_be.bindings
+        in_name = "images" if "images" in bindings else None
+        if in_name is None:
+            self._trt_fast = False
+            return False
+
+        in_bind = bindings[in_name]
+        expected_shape = (
+            (self.batch_size, 3, self.static_hw[0], self.static_hw[1])
+            if self.static_hw is not None else None
+        )
+        if expected_shape is not None and tuple(getattr(in_bind, "shape", ())) != expected_shape:
+            self._trt_fast = False
+            return False
+        in_bind_dtype = getattr(in_bind, "dtype", None)
+        expected_np_dtype = np.float16 if self.fp16 else np.float32
+        if in_bind_dtype is not None and np.dtype(in_bind_dtype) != np.dtype(expected_np_dtype):
+            self._trt_fast = False
+            return False
+
+        out_names = sorted(trt_be.output_names)
+        if not out_names or any(name not in bindings for name in out_names):
+            self._trt_fast = False
+            return False
+
+        ctx = trt_be.context
+        is_trt10 = bool(getattr(trt_be, "is_trt10", False)) and hasattr(ctx, "execute_async_v3")
+        if not is_trt10 and not hasattr(ctx, "execute_async_v2"):
+            self._trt_fast = False
+            return False
+
+        out_ptrs = [(name, int(bindings[name].ptr)) for name in out_names]
+        primary_out = bindings[out_names[0]].data
+        binding_addrs = getattr(trt_be, "binding_addrs", None)
+        addr_keys = list(binding_addrs.keys()) if isinstance(binding_addrs, Mapping) else None
+        if not is_trt10 and (addr_keys is None or in_name not in addr_keys):
+            self._trt_fast = False
+            return False
+
+        self._trt_fast = {
+            "context": ctx,
+            "is_trt10": is_trt10,
+            "in_name": in_name,
+            "out_ptrs": out_ptrs,
+            "primary_out": primary_out,
+            "addr_list": (list(binding_addrs.values()) if addr_keys is not None else None),
+            "in_addr_idx": (addr_keys.index(in_name) if addr_keys is not None else 0),
+        }
+        return self._trt_fast
+
     def _ensure_static_buffers(self, frame_hw: tuple[int, int]) -> tuple[int, int]:
         if self.static_hw is None:
             if self.rect:
@@ -624,16 +855,26 @@ class CudaBatchedYoloPoseAdapter:
                 auto=False,
                 stride=self.max_stride,
             )
+        hw_key = (int(frame_hw[0]), int(frame_hw[1]))
+        if getattr(self, "_lb_params_hw", None) != hw_key:
+            self._lb_params_hw = hw_key
+            self._lb_params = _compute_letterbox_params(hw_key, self.static_hw)
         buf_shape = (self.batch_size, self.static_hw[0], self.static_hw[1], 3)
-        if self._upload is None or tuple(self._upload.shape) != buf_shape:
+        if (
+            self._upload is None
+            or tuple(self._upload.shape) != buf_shape
+            or getattr(self, "_upload_slots", None) is None
+        ):
             use_pin = (self.device.type == "cuda" and torch.cuda.is_available())
-            self._upload = torch.empty(
-                buf_shape,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=use_pin,
-            )
-            self._upload_np = self._upload.numpy()
+            # 4 slots (>= max_inflight + 1) para solapar CPU resize(k+1) con GPU forward(k) sin deadlock.
+            slots = [_UploadSlot(buf_shape, pin_memory=use_pin) for _ in range(4)]
+            free_q: queue.Queue = queue.Queue(maxsize=len(slots))
+            for s in slots:
+                free_q.put(s)
+            self._upload_slots = slots
+            self._free_slots = free_q
+            self._upload = slots[0].tensor
+            self._upload_np = slots[0].np
             self._bgr_gpu = torch.empty(
                 buf_shape,
                 dtype=torch.uint8,
@@ -644,84 +885,206 @@ class CudaBatchedYoloPoseAdapter:
                 dtype=(torch.float16 if self.fp16 else torch.float32),
                 device=self.device,
             )
+            self._out_pin = None
         return self.static_hw
+
+    def _fill_upload_slot(self, slot: _UploadSlot, chunk: list[np.ndarray]) -> None:
+        n = len(chunk)
+        if slot.dirty_partial:
+            slot.np.fill(114)
+            slot.dirty_partial = False
+        dst = slot.np
+        lb = self._letterbox
+        exp_hw = getattr(self, "_lb_params_hw", None)
+        lb_params = getattr(self, "_lb_params", None)
+        assert lb is not None
+
+        def _resize_one(pair):
+            idx, img = pair
+            if (
+                lb_params is not None
+                and exp_hw is not None
+                and img.ndim == 3
+                and img.shape[2] == 3
+                and img.shape[:2] == exp_hw
+            ):
+                unpad_w, unpad_h, top, _bottom, left, _right = lb_params
+                roi = dst[idx, top:top + unpad_h, left:left + unpad_w]
+                if exp_hw[1] == unpad_w and exp_hw[0] == unpad_h:
+                    roi[:] = img
+                elif roi.flags.c_contiguous:
+                    cv2.resize(img, (unpad_w, unpad_h), dst=roi, interpolation=cv2.INTER_LINEAR)
+                else:
+                    roi[:] = cv2.resize(img, (unpad_w, unpad_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                dst[idx] = lb(image=img)
+
+        pool = getattr(self, "_prep_pool", None)
+        if n > 1 and pool is not None:
+            list(pool.map(_resize_one, enumerate(chunk)))
+        else:
+            for pair in enumerate(chunk):
+                _resize_one(pair)
+
+        if n < self.batch_size:
+            dst[n:] = 0
+            slot.dirty_partial = True
+
+    def _upload_slot_to_input_gpu(self, slot: _UploadSlot) -> torch.Tensor:
+        assert self._bgr_gpu is not None and self._input_gpu is not None
+        self._bgr_gpu.copy_(slot.tensor, non_blocking=(self.device.type == "cuda"))
+        # Conversión BGR->RGB + normalización /255.0 bit-exacta (FP32 y FP16) sin tensor temporal.
+        torch.div(self._bgr_gpu[..., 2], 255.0, out=self._input_gpu[:, 0])
+        torch.div(self._bgr_gpu[..., 1], 255.0, out=self._input_gpu[:, 1])
+        torch.div(self._bgr_gpu[..., 0], 255.0, out=self._input_gpu[:, 2])
+        return self._input_gpu
 
     def _prepare_batch_tensor(self, chunk: list[np.ndarray]) -> torch.Tensor:
         n = len(chunk)
         if not (1 <= n <= self.batch_size):
             raise ValueError(f"Tamaño de sub-lote inválido: {n} (B={self.batch_size})")
         self._ensure_static_buffers(chunk[0].shape[:2])
-        assert (
-            self._letterbox is not None and self._upload is not None
-            and self._upload_np is not None and self._bgr_gpu is not None
-            and self._input_gpu is not None
-        )
+        slots = getattr(self, "_upload_slots", None)
+        assert slots is not None
+        slot = slots[0]
+        self._fill_upload_slot(slot, chunk)
+        return self._upload_slot_to_input_gpu(slot)
 
-        lb = self._letterbox
-        dst = self._upload_np
-        if n > 1 and self._prep_pool is not None:
-            def _resize_one(pair):
-                idx, img = pair
-                dst[idx] = lb(image=img)
+    def prepare_chunk(
+        self,
+        chunk: list[np.ndarray],
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> _PreparedYoloBatch:
+        """Prepara el lote en CPU sobre un slot pinned libre (solapable con forward GPU anterior)."""
+        n = len(chunk)
+        if not (1 <= n <= self.batch_size):
+            raise ValueError(f"Tamaño de sub-lote inválido: {n} (B={self.batch_size})")
+        self._ensure_static_buffers(chunk[0].shape[:2])
+        free_q = self._free_slots
+        assert free_q is not None
+        while True:
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Preparación de lote YOLO cancelada por error en el pipeline")
+            try:
+                slot = free_q.get(timeout=0.05)
+                break
+            except queue.Empty:
+                continue
+        try:
+            self._fill_upload_slot(slot, chunk)
+        except BaseException:
+            free_q.put(slot)
+            raise
+        return _PreparedYoloBatch(slot, n)
 
-            list(self._prep_pool.map(_resize_one, enumerate(chunk)))
-        else:
-            for idx, img in enumerate(chunk):
-                dst[idx] = lb(image=img)
+    def release_prepared(self, prepared: _PreparedYoloBatch | None) -> None:
+        """Devuelve un slot pinned al pool de forma idempotente."""
+        if prepared is None or prepared.released:
+            return
+        prepared.released = True
+        free_q = getattr(self, "_free_slots", None)
+        if free_q is not None:
+            free_q.put(prepared.slot)
 
-        if n < self.batch_size:
-            dst[n:] = 0
-
-        self._bgr_gpu.copy_(self._upload, non_blocking=(self.device.type == "cuda"))
-        self._input_gpu.copy_(self._bgr_gpu.permute(0, 3, 1, 2).flip(1))
-        self._input_gpu.div_(255.0)
-        return self._input_gpu
+    def _run_backend_on_input(self, x: torch.Tensor) -> torch.Tensor:
+        trt_fast = self._ensure_cuda_fast_path()
+        if trt_fast:
+            ctx = trt_fast["context"]
+            stream_ptr = int(self._stream.cuda_stream)
+            if trt_fast["is_trt10"]:
+                ctx.set_tensor_address(trt_fast["in_name"], int(x.data_ptr()))
+                for name, ptr in trt_fast["out_ptrs"]:
+                    ctx.set_tensor_address(name, ptr)
+                if not ctx.execute_async_v3(stream_ptr):
+                    raise RuntimeError("TensorRT execute_async_v3 falló en YOLO")
+            else:
+                addrs = trt_fast["addr_list"]
+                addrs[trt_fast["in_addr_idx"]] = int(x.data_ptr())
+                if not ctx.execute_async_v2(addrs, stream_ptr):
+                    raise RuntimeError("TensorRT execute_async_v2 falló en YOLO")
+            return trt_fast["primary_out"]
+        return _prediction(self.backend(x))
 
     def warmup(self, frame_shape: tuple[int, int, int]) -> bool:
         """Calienta el engine TensorRT/CUDA con la forma estática exacta `[B, 3, H_net, W_net]`."""
         self._bind_cuda_device_for_thread()
         hw = self._ensure_static_buffers((int(frame_shape[0]), int(frame_shape[1])))
-        dummy = torch.zeros(
-            (self.batch_size, 3, hw[0], hw[1]),
-            dtype=(torch.float16 if self.fp16 else torch.float32),
-            device=self.device,
-        )
+        self._ensure_cuda_fast_path()
+        assert self._input_gpu is not None
+        self._input_gpu.zero_()
+        stream = getattr(self, "_stream", None)
         with torch.no_grad():
-            for _ in range(2):
-                out = _prediction(self.backend(dummy))
-                _ = out[:1].detach().to(device="cpu", dtype=torch.float32)
-        if self.device.type == "cuda" and torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize(self.device)
-            except TypeError:
-                torch.cuda.synchronize()
+            if stream is not None:
+                with torch.cuda.device(self.device), torch.cuda.stream(stream):
+                    for _ in range(2):
+                        out = self._run_backend_on_input(self._input_gpu)
+                        if getattr(self, "_out_pin", None) is None or tuple(self._out_pin.shape) != tuple(out.shape):
+                            self._out_pin = torch.empty(
+                                out.shape, dtype=torch.float32, device="cpu", pin_memory=True
+                            )
+                        self._out_pin[:1].copy_(out[:1], non_blocking=True)
+                stream.synchronize()
+            else:
+                for _ in range(2):
+                    out = _prediction(self.backend(self._input_gpu))
+                    _ = out[:1].detach().to(device="cpu", dtype=torch.float32)
         self.warmed_up = True
         return True
+
+    def forward_prepared(self, prepared: _PreparedYoloBatch) -> torch.Tensor:
+        """Ejecuta H2D + prep GPU + forward TRT async + D2H pinned y recicla el slot pinned."""
+        try:
+            if not getattr(self, "_device_bound", False):
+                self._bind_cuda_device_for_thread()
+            n_valid = prepared.n_valid
+            assert self.static_hw is not None
+            expected = (self.batch_size, 3, self.static_hw[0], self.static_hw[1])
+            stream = getattr(self, "_stream", None)
+            if stream is None and self.device.type == "cuda" and torch.cuda.is_available():
+                self._ensure_cuda_fast_path()
+                stream = getattr(self, "_stream", None)
+
+            with torch.no_grad():
+                if stream is not None:
+                    with torch.cuda.device(self.device), torch.cuda.stream(stream):
+                        x = self._upload_slot_to_input_gpu(prepared.slot)
+                        if tuple(x.shape) != expected:
+                            raise RuntimeError(
+                                f"Invariante de forma estática CUDA/TRT violada: {tuple(x.shape)} != {expected}"
+                            )
+                        out = self._run_backend_on_input(x)
+                        if getattr(self, "_out_pin", None) is None or tuple(self._out_pin.shape) != tuple(out.shape):
+                            self._out_pin = torch.empty(
+                                out.shape, dtype=torch.float32, device="cpu", pin_memory=True
+                            )
+                        self._out_pin[:n_valid].copy_(out[:n_valid], non_blocking=True)
+                    stream.synchronize()
+                    preds_cpu = self._out_pin[:n_valid].clone()
+                else:
+                    x = self._upload_slot_to_input_gpu(prepared.slot)
+                    if tuple(x.shape) != expected:
+                        raise RuntimeError(
+                            f"Invariante de forma estática CUDA/TRT violada: {tuple(x.shape)} != {expected}"
+                        )
+                    out = _prediction(self.backend(x))
+                    preds_cpu = out[:n_valid].detach().to(device="cpu", dtype=torch.float32)
+            self.forward_calls += 1
+            self.last_forward_shape = expected
+            return preds_cpu
+        finally:
+            self.release_prepared(prepared)
 
     def forward_chunk(self, chunk: list[np.ndarray]) -> torch.Tensor:
         """Ejecuta el forward estático en GPU 0 y devuelve solo `[:n_valid]` en CPU float32.
 
-        La copia D2H síncrona del tensor compacto garantiza que el buffer de entrada `_upload`
-        y el binding de salida de TensorRT quedan 100% libres antes del siguiente lote `k+1`.
+        La copia D2H en el stream dedicado garantiza que el slot pinned y el binding de salida
+        de TensorRT quedan 100% libres antes del siguiente lote `k+1`.
         """
         if not chunk:
             raise ValueError("forward_chunk recibió un lote vacío")
-        if not self._device_bound:
-            self._bind_cuda_device_for_thread()
-        n_valid = len(chunk)
-        x = self._prepare_batch_tensor(chunk)
-        assert self.static_hw is not None
-        expected = (self.batch_size, 3, self.static_hw[0], self.static_hw[1])
-        if tuple(x.shape) != expected:
-            raise RuntimeError(
-                f"Invariante de forma estática CUDA/TRT violada: {tuple(x.shape)} != {expected}"
-            )
-        with torch.no_grad():
-            out = _prediction(self.backend(x))
-            preds_cpu = out[:n_valid].detach().to(device="cpu", dtype=torch.float32)
-        self.forward_calls += 1
-        self.last_forward_shape = expected
-        return preds_cpu
+        prepared = self.prepare_chunk(chunk)
+        return self.forward_prepared(prepared)
 
     def finish_track_chunk(
         self,

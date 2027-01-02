@@ -23,10 +23,13 @@ import csv
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import math
 import os as _os
 from pathlib import Path
+import queue
 import re as _re
 import shutil as _shutil
+import threading
 from types import SimpleNamespace as _SimpleNamespace
 
 import cv2
@@ -372,6 +375,15 @@ class _VballNetTrtSession:
             device="cpu",
             pin_memory=True,
         )
+        self._valid_mask_gpu = None
+        self._valid_mask_empty = False
+        self._u8_gpu = None
+        self._ring_tmp = None
+        self._peak_gpu = None
+        self._peak_pin = None
+        self._b_idx = None
+        self._neg_inf_gpu = None
+        self._nan_gpu = None
 
     def _build_engine_file(self, trt, logger) -> None:
         builder = trt.Builder(logger)
@@ -452,6 +464,148 @@ class _VballNetTrtSession:
         if tuple(self._out_gpu.shape[1:]) != (2 * SEQ_LEN, MODEL_H, MODEL_W):
             raise ValueError("La ruta compacta requiere los 18 mapas de V4c")
         return self._in_pin.view(-1, MODEL_H, MODEL_W)[:batch + SEQ_LEN - 1].numpy()
+
+    def set_valid_mask(self, mask_bool: np.ndarray | None) -> None:
+        """Sube una sola vez la máscara booleana `ball_valid_region` a GPU para decodificación directa."""
+        if mask_bool is None:
+            self._valid_mask_gpu = None
+            self._valid_mask_empty = False
+            return
+        arr = np.asarray(mask_bool, dtype=bool)
+        if not np.any(arr):
+            self._valid_mask_gpu = None
+            self._valid_mask_empty = True
+            return
+        import torch as _t
+        self._valid_mask_empty = False
+        self._valid_mask_gpu = _t.as_tensor(arr, dtype=_t.bool, device=self.device)
+
+    def _ensure_ring_decode_buffers(self, hh: int, hw: int) -> None:
+        import torch as _t
+        ring_len = self.max_batch + SEQ_LEN - 1
+        planes = self._in_pin.view(-1, MODEL_H, MODEL_W)
+        if not hasattr(self, "_unique_gpu") or tuple(self._unique_gpu.shape) != (ring_len, MODEL_H, MODEL_W):
+            self._unique_gpu = self._torch.empty_like(planes[:ring_len], device=self.device)
+        if getattr(self, "_ring_tmp", None) is None or tuple(self._ring_tmp.shape) != (SEQ_LEN - 1, MODEL_H, MODEL_W):
+            self._ring_tmp = _t.empty((SEQ_LEN - 1, MODEL_H, MODEL_W), dtype=_t.float32, device=self.device)
+        if getattr(self, "_u8_gpu", None) is None or tuple(self._u8_gpu.shape) != (self.max_batch, MODEL_H, MODEL_W):
+            self._u8_gpu = _t.empty((self.max_batch, MODEL_H, MODEL_W), dtype=_t.uint8, device=self.device)
+        if getattr(self, "_peak_gpu", None) is None or tuple(self._peak_gpu.shape) != (self.max_batch, 9):
+            use_pin = (str(self.device).startswith("cuda") and _t.cuda.is_available())
+            self._peak_gpu = _t.empty((self.max_batch, 9), dtype=_t.float32, device=self.device)
+            self._peak_pin = _t.empty((self.max_batch, 9), dtype=_t.float32, device="cpu", pin_memory=use_pin)
+            self._b_idx = _t.arange(self.max_batch, dtype=_t.long, device=self.device)
+            self._neg_inf_gpu = _t.tensor(float("-inf"), dtype=_t.float32, device=self.device)
+            self._nan_gpu = _t.tensor(float("nan"), dtype=_t.float32, device=self.device)
+
+    def execute_ring_and_decode(
+        self,
+        u8_pin_tensor,
+        bsz: int,
+        *,
+        start_offset: int = 0,
+        seed_planes: np.ndarray | None = None,
+        threshold: float = HEATMAP_THRESHOLD,
+        has_radius: bool = True,
+    ) -> np.ndarray | None:
+        """Ejecuta B ventanas deslizantes FP32 desde anillo GPU + subida uint8 mínima y devuelve [B, 9] picos.
+
+        - H2D: solo `bsz` planos uint8 (`589 KB` para B=4 vs `7.1 MB` compact / `21.2 MB` base).
+        - D2H: solo `[bsz, 9]` escalares FP32 (`144 bytes` para B=4 vs `4.7 MB` compact / `42.5 MB` base).
+        - Mantiene estrictamente el binding TRT FP32 `[B, 9, H, W]` y la misma aritmética IEEE-754.
+        """
+        if not self._dynamic_batch or not 1 <= bsz <= self.max_batch:
+            raise ValueError("Lote compacto fuera del perfil dinámico de VBallNet")
+        if tuple(self._out_gpu.shape[1:]) != (2 * SEQ_LEN, MODEL_H, MODEL_W):
+            raise ValueError("La ruta compacta requiere los 18 mapas de V4c")
+        import torch as _t
+        hh, hw = int(self._out_gpu.shape[2]), int(self._out_gpu.shape[3])
+        self._ensure_ring_decode_buffers(hh, hw)
+
+        hist = SEQ_LEN - 1
+        with self._torch.cuda.device(self.device), self._torch.cuda.stream(self._stream):
+            if seed_planes is not None:
+                seed_view = self._in_pin.view(-1, MODEL_H, MODEL_W)[:hist]
+                np.copyto(seed_view.numpy(), seed_planes)
+                self._unique_gpu[:hist].copy_(seed_view, non_blocking=True)
+
+            u8_src = u8_pin_tensor[start_offset:start_offset + bsz]
+            u8_dst = self._u8_gpu[:bsz]
+            u8_dst.copy_(u8_src, non_blocking=True)
+            _t.div(u8_dst, 255.0, out=self._unique_gpu[hist:hist + bsz])
+
+            in_view = self._in_gpu[:bsz]
+            out_view = self._out_gpu[:bsz]
+            unique = self._unique_gpu[:hist + bsz]
+            in_view.copy_(unique.unfold(0, SEQ_LEN, 1).movedim(-1, 1))
+
+            if self._is_trt10:
+                if self._dynamic_batch:
+                    self._context.set_input_shape(
+                        self._in_name, (bsz, SEQ_LEN, MODEL_H, MODEL_W)
+                    )
+                self._context.set_tensor_address(self._in_name, int(in_view.data_ptr()))
+                self._context.set_tensor_address(self._out_name, int(out_view.data_ptr()))
+                if not self._context.execute_async_v3(self._stream.cuda_stream):
+                    raise RuntimeError("TensorRT execute_async_v3 falló en VBallNet")
+            else:
+                if self._dynamic_batch:
+                    in_idx = self._engine.get_binding_index(self._in_name)
+                    self._context.set_binding_shape(
+                        in_idx, (bsz, SEQ_LEN, MODEL_H, MODEL_W)
+                    )
+                if not self._context.execute_async_v2(
+                    [int(in_view.data_ptr()), int(out_view.data_ptr())],
+                    self._stream.cuda_stream,
+                ):
+                    raise RuntimeError("TensorRT execute_async_v2 falló en VBallNet")
+
+            # Desplazar los últimos 8 planos vía buffer intermedio (evita solapamiento UB en CUDA).
+            self._ring_tmp.copy_(self._unique_gpu[bsz:bsz + hist])
+            self._unique_gpu[:hist].copy_(self._ring_tmp)
+
+            if getattr(self, "_valid_mask_empty", False):
+                self._stream.synchronize()
+                return None
+
+            center_slot = SEQ_LEN // 2
+            prob = out_view[:, center_slot]  # [bsz, hh, hw]
+            rad = out_view[:, SEQ_LEN + center_slot] if has_radius else None
+            vmask = getattr(self, "_valid_mask_gpu", None)
+            if vmask is not None:
+                if tuple(vmask.shape) != (hh, hw):
+                    raise ValueError(
+                        f"valid_mask incompatible: shape={tuple(vmask.shape)} != heatmap {(hh, hw)}"
+                    )
+                eff = _t.where(vmask, prob, self._neg_inf_gpu)
+            else:
+                eff = prob
+
+            flat = eff.reshape(bsz, -1)
+            peaks, flat_idx = flat.max(dim=1)
+            has_nan = _t.isnan(flat).any(dim=1)
+            peaks = _t.where(has_nan, self._nan_gpu, peaks)
+
+            areas = (prob > (float(threshold) * 0.5)).sum(dim=(1, 2))
+            ys = _t.div(flat_idx, hw, rounding_mode="floor")
+            xs = flat_idx - ys * hw
+            b_idx = self._b_idx[:bsz]
+
+            pk = self._peak_gpu[:bsz]
+            pk[:, 0] = peaks
+            pk[:, 1] = ys.to(_t.float32)
+            pk[:, 2] = xs.to(_t.float32)
+            pk[:, 3] = prob[b_idx, ys, (xs - 1).clamp(min=0)]
+            pk[:, 4] = prob[b_idx, ys, (xs + 1).clamp(max=hw - 1)]
+            pk[:, 5] = prob[b_idx, (ys - 1).clamp(min=0), xs]
+            pk[:, 6] = prob[b_idx, (ys + 1).clamp(max=hh - 1), xs]
+            pk[:, 7] = areas.to(_t.float32)
+            pk[:, 8] = rad[b_idx, ys, xs] if rad is not None else -1.0
+
+            dest = self._peak_pin[:bsz]
+            dest.copy_(pk, non_blocking=True)
+        self._stream.synchronize()
+        return dest.numpy()
 
     def _execute(self, bsz: int, *, compact: bool) -> np.ndarray:
         """Usa los buffers de la sesión. La vista devuelta vence en la próxima llamada."""
@@ -864,9 +1018,79 @@ def _subpixel_offset(left, center, right):
     return max(-0.5, min(0.5, float(off)))
 
 
+def _decode_peak_scalars(
+    row: np.ndarray,
+    hh: int,
+    hw: int,
+    threshold: float,
+    orig_w=None,
+    orig_h=None,
+    *,
+    has_radius: bool = False,
+):
+    """Construye el dict de detección exacto a partir de los 9 escalares extraídos en GPU."""
+    peak = float(row[0])
+    if not math.isfinite(peak) or peak < threshold:
+        return None
+    y_idx = int(row[1])
+    x_idx = int(row[2])
+    dx = _subpixel_offset(
+        float(row[3]) if x_idx > 0 else None,
+        peak,
+        float(row[4]) if x_idx < hw - 1 else None,
+    )
+    dy = _subpixel_offset(
+        float(row[5]) if y_idx > 0 else None,
+        peak,
+        float(row[6]) if y_idx < hh - 1 else None,
+    )
+    x_sub = float(x_idx) + dx
+    y_sub = float(y_idx) + dy
+
+    area = int(row[7])
+    radius_model = max(2.0, math.sqrt(area / math.pi)) if area > 0 else 3.0
+    if orig_w is not None and orig_h is not None:
+        x = x_sub * orig_w / hw
+        y = y_sub * orig_h / hh
+        radius = float(radius_model) * orig_w / hw
+    else:
+        x = x_sub
+        y = y_sub
+        radius = float(radius_model)
+
+    det = {
+        "x": x,
+        "y": y,
+        "radius": radius,
+        "confidence": peak,
+        "area": area,
+        "peak": peak,
+    }
+    if has_radius:
+        r_raw = float(row[8])
+        if math.isfinite(r_raw) and r_raw >= 0.0:
+            scale_w = float(orig_w) if orig_w is not None else float(hw)
+            det["v4c_radius_px"] = r_raw * scale_w
+    return det
+
+
+def _mask_rectangular_bbox(mask_bool: np.ndarray | None) -> tuple[int, int, int, int] | None:
+    """Devuelve `(y0, y1, x0, x1)` si `mask_bool` es un rectángulo exacto no vacío, si no None."""
+    if mask_bool is None or mask_bool.ndim != 2:
+        return None
+    ys, xs = np.nonzero(mask_bool)
+    if ys.size == 0:
+        return None
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    if ys.size == (y1 - y0) * (x1 - x0):
+        return (y0, y1, x0, x1)
+    return None
+
+
 def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
                           orig_w=None, orig_h=None, radius_map=None,
-                          valid_mask=None):
+                          valid_mask=None, *, valid_bbox=None):
     """Convierte un mapa de probabilidad del modelo en (x, y, radius) en coords originales.
 
     Returns None si no hay detección sobre el umbral.
@@ -888,8 +1112,15 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
             f"Heatmap de probabilidad inválido: shape={getattr(heatmap, 'shape', None)}"
         )
 
+    hh, hw = heatmap.shape[:2]
+    y_off = 0
+    x_off = 0
     eff_map = heatmap
-    if valid_mask is not None:
+    if valid_bbox is not None:
+        y0, y1, x0, x1 = valid_bbox
+        eff_map = heatmap[y0:y1, x0:x1]
+        y_off, x_off = y0, x0
+    elif valid_mask is not None:
         if valid_mask.shape != heatmap.shape:
             raise ValueError(
                 f"valid_mask incompatible: shape={valid_mask.shape} != heatmap {heatmap.shape}"
@@ -898,13 +1129,17 @@ def _postprocess_heatmap(heatmap, threshold=HEATMAP_THRESHOLD,
             return None
         eff_map = np.where(valid_mask, heatmap, -np.inf)
 
-    peak = float(eff_map.max())
+    # Un solo barrido: en NumPy `argmax` devuelve el índice del primer NaN si existe,
+    # así que `eff_map.flat[flat_idx]` reproduce exactamente `eff_map.max()` + `argmax`.
+    flat_idx = int(np.argmax(eff_map))
+    peak = float(eff_map.flat[flat_idx])
     if not np.isfinite(peak) or peak < threshold:
         return None
 
     # Pico del cluster más fuerte dentro de la región válida: argmax entero + refinamiento sub-píxel.
-    y_idx, x_idx = np.unravel_index(np.argmax(eff_map), eff_map.shape)
-    hh, hw = heatmap.shape[:2]
+    ey, ex = divmod(flat_idx, eff_map.shape[1])
+    y_idx = ey + y_off
+    x_idx = ex + x_off
 
     # Refinamiento sub-píxel: ajusta una parábola 1D a los 3 vecinos del pico en
     # cada eje y toma su vértice. Quita el ruido de cuantización (~0.5px) del
@@ -992,7 +1227,7 @@ def build_heatmap_valid_mask(polygon_img, orig_w: int, orig_h: int,
 
 def decode_vballnet_slot(output: np.ndarray, slot: int, spec: VballNetModelSpec,
                          threshold: float, orig_w=None, orig_h=None, *, batch_idx: int = 0,
-                         valid_mask=None):
+                         valid_mask=None, valid_bbox=None):
     """Decodifica un plano temporal `slot` (0..SEQ_LEN-1) según el contrato validado."""
     if not 0 <= slot < SEQ_LEN:
         raise ValueError(f"Slot temporal fuera de rango: {slot} (esperado 0..{SEQ_LEN - 1})")
@@ -1000,8 +1235,35 @@ def decode_vballnet_slot(output: np.ndarray, slot: int, spec: VballNetModelSpec,
     radius_map = output[batch_idx, SEQ_LEN + slot] if spec.has_radius_maps else None
     return _postprocess_heatmap(
         heatmap, threshold=threshold, orig_w=orig_w, orig_h=orig_h,
-        radius_map=radius_map, valid_mask=valid_mask,
+        radius_map=radius_map, valid_mask=valid_mask, valid_bbox=valid_bbox,
     )
+
+
+class _VballPrepSlot:
+    """Buffer pinned uint8 `[max_batch, MODEL_H, MODEL_W]` reutilizable para preprocesado asíncrono."""
+
+    __slots__ = ("tensor", "np")
+
+    def __init__(self, max_batch: int, h: int, w: int, *, pin_memory: bool):
+        if pin_memory:
+            import torch as _t
+            self.tensor = _t.empty((max_batch, h, w), dtype=_t.uint8, device="cpu", pin_memory=True)
+            self.np = self.tensor.numpy()
+        else:
+            self.np = np.empty((max_batch, h, w), dtype=np.uint8)
+            self.tensor = None
+
+
+class _PreparedVballBatch:
+    """Lote CPU ya convertido a gris + INTER_AREA (uint8) listo para VBallNet."""
+
+    __slots__ = ("slot", "shapes", "n", "released")
+
+    def __init__(self, slot: _VballPrepSlot, shapes: list[tuple[int, int]], n: int):
+        self.slot = slot
+        self.shapes = shapes
+        self.n = int(n)
+        self.released = False
 
 
 class VballNetPredictor:
@@ -1083,7 +1345,7 @@ class VballNetPredictor:
         )
         self._supports_dynamic_batch = _dim_is_dynamic_batch(self.model_spec.input_shape[0])
         self._compact = (
-            _os.environ.get("CLARA_VBALLNET_COMPACT") == "1"
+            _os.environ.get("CLARA_VBALLNET_COMPACT", "1") != "0"
             and self.trt_active and self._supports_dynamic_batch
             and self.model_spec.has_radius_maps and self.input_stride == self.pred_step == 1
         )
@@ -1094,10 +1356,17 @@ class VballNetPredictor:
             ThreadPoolExecutor(max_workers=min(4, self.batch_size), thread_name_prefix="vball-pre")
             if self.batch_size > 1 else None
         )
+        self._tls = threading.local()
+        self._prep_slots: list[_VballPrepSlot] | None = None
+        self._free_prep_slots: queue.Queue | None = None
+        self._prep_slot_cap = 0
 
         # Anillo con copia contigua: cada ventana de nueve planos es una vista
         # C-contigua. Solo se escribe el plano nuevo en vez de apilar los nueve.
         self._planes = np.empty((2 * SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
+        self._planes_u8 = np.empty((2 * SEQ_LEN, MODEL_H, MODEL_W), dtype=np.uint8)
+        self._planes_f32_dirty = False
+        self._gpu_ring_synced = False
         self._next = 0
         self.buffer_indices = []
         self._buffer_shapes = []
@@ -1114,6 +1383,8 @@ class VballNetPredictor:
         self._pending_boundary = None  # tuple(admitted_idx, det_or_None) | None
         self._flushed = False
         self._valid_mask = None        # máscara opcional de ball_valid_region en (MODEL_H, MODEL_W)
+        self._valid_mask_empty = False
+        self._valid_bbox = None        # (y0, y1, x0, x1) si _valid_mask es rectángulo exacto
 
         if verbose:
             _log_vballnet_model_once(
@@ -1127,9 +1398,14 @@ class VballNetPredictor:
 
     def set_valid_region(self, polygon_img, orig_w: int, orig_h: int) -> None:
         """Restringe el `argmax` del heatmap al polígono `ball_valid_region` de nuestra cancha."""
-        self._valid_mask = build_heatmap_valid_mask(
+        mask = build_heatmap_valid_mask(
             polygon_img, int(orig_w), int(orig_h), MODEL_H, MODEL_W
         )
+        self._valid_mask = mask
+        self._valid_mask_empty = bool(mask is not None and not np.any(mask))
+        self._valid_bbox = _mask_rectangular_bbox(mask)
+        if hasattr(self.session, "set_valid_mask"):
+            self.session.set_valid_mask(mask)
 
     def model_metadata(self) -> dict:
         """Metadatos serializables del modelo/contrato validado."""
@@ -1187,9 +1463,16 @@ class VballNetPredictor:
                 self.providers = list(get_providers())
             if not is_trt and "CUDAExecutionProvider" not in self.providers:
                 raise RuntimeError(f"ORT desactivó CUDA durante el warmup. Activo: {self.providers}")
+        self._gpu_ring_synced = False
         return True
 
+    def _ensure_planes_f32(self) -> None:
+        if getattr(self, "_planes_f32_dirty", False):
+            np.divide(self._planes_u8, 255.0, out=self._planes, dtype=np.float32)
+            self._planes_f32_dirty = False
+
     def _run_current_window(self) -> np.ndarray:
+        self._ensure_planes_f32()
         input_tensor = self._planes[None, self._next:self._next + SEQ_LEN]
         raw_out = self.session.run(None, {self.input_name: input_tensor})[0]
         self.forward_calls += 1
@@ -1200,6 +1483,7 @@ class VballNetPredictor:
             raise RuntimeError(
                 "VballNetPredictor.update() llamado después de flush()."
             )
+        self._ensure_planes_f32()
         self._planes[self._next] = proc
         self._planes[self._next + SEQ_LEN] = proc
         self._next = (self._next + 1) % SEQ_LEN
@@ -1209,6 +1493,94 @@ class VballNetPredictor:
             self.buffer_indices.pop(0)
             self._buffer_shapes.pop(0)
         self.admitted_frames += 1
+        self._gpu_ring_synced = False
+
+    def _push_preprocessed_u8(self, proc_u8: np.ndarray, frame_idx: int, shape_hw: tuple[int, int]):
+        if self._flushed:
+            raise RuntimeError(
+                "VballNetPredictor.update() llamado después de flush()."
+            )
+        self._planes_u8[self._next] = proc_u8
+        self._planes_u8[self._next + SEQ_LEN] = proc_u8
+        self._planes_f32_dirty = True
+        self._next = (self._next + 1) % SEQ_LEN
+        self.buffer_indices.append(int(frame_idx))
+        self._buffer_shapes.append((int(shape_hw[0]), int(shape_hw[1])))
+        if len(self.buffer_indices) > SEQ_LEN:
+            self.buffer_indices.pop(0)
+            self._buffer_shapes.pop(0)
+        self.admitted_frames += 1
+
+    def _ensure_prep_slots(self, min_cap: int) -> queue.Queue:
+        cap = max(int(min_cap), int(self.batch_size))
+        if getattr(self, "_free_prep_slots", None) is None or self._prep_slot_cap < cap:
+            use_pin = False
+            if self.trt_active:
+                try:
+                    import torch as _t
+                    use_pin = bool(_t.cuda.is_available() and str(getattr(self.session, "device", "")).startswith("cuda"))
+                except Exception:
+                    use_pin = False
+            slots = [_VballPrepSlot(cap, MODEL_H, MODEL_W, pin_memory=use_pin) for _ in range(4)]
+            free_q: queue.Queue = queue.Queue(maxsize=len(slots))
+            for s in slots:
+                free_q.put(s)
+            self._prep_slots = slots
+            self._free_prep_slots = free_q
+            self._prep_slot_cap = cap
+        return self._free_prep_slots
+
+    def _preprocess_to_u8(self, frame_bgr: np.ndarray, dst_u8: np.ndarray) -> None:
+        h, w = frame_bgr.shape[:2]
+        gray_buf = getattr(self._tls, "gray_buf", None)
+        if gray_buf is None or gray_buf.shape != (h, w):
+            gray_buf = np.empty((h, w), dtype=np.uint8)
+            self._tls.gray_buf = gray_buf
+        cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY, dst=gray_buf)
+        cv2.resize(gray_buf, (MODEL_W, MODEL_H), dst=dst_u8, interpolation=cv2.INTER_AREA)
+
+    def prepare_batch(
+        self,
+        frames: list[np.ndarray],
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> _PreparedVballBatch:
+        """Convierte y reescala un lote a uint8 `(n, MODEL_H, MODEL_W)` sobre un slot pinned libre."""
+        n = len(frames)
+        free_q = self._ensure_prep_slots(max(1, n))
+        while True:
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Preparación de lote VBallNet cancelada por error en el pipeline")
+            try:
+                slot = free_q.get(timeout=0.05)
+                break
+            except queue.Empty:
+                continue
+        try:
+            shapes = [(int(f.shape[0]), int(f.shape[1])) for f in frames]
+            dst = slot.np
+            if n > 1 and self._prep_pool is not None:
+                def _one(pair):
+                    idx, img = pair
+                    self._preprocess_to_u8(img, dst[idx])
+
+                list(self._prep_pool.map(_one, enumerate(frames)))
+            else:
+                for idx, img in enumerate(frames):
+                    self._preprocess_to_u8(img, dst[idx])
+        except BaseException:
+            free_q.put(slot)
+            raise
+        return _PreparedVballBatch(slot, shapes, n)
+
+    def release_prepared(self, prepared: _PreparedVballBatch | None) -> None:
+        """Devuelve un slot uint8 al pool de forma idempotente."""
+        if prepared is None or prepared.released:
+            return
+        prepared.released = True
+        free_q = getattr(self, "_free_prep_slots", None)
+        if free_q is not None:
+            free_q.put(prepared.slot)
 
     def _push_frame(self, frame, frame_idx):
         self._push_preprocessed(
@@ -1246,10 +1618,13 @@ class VballNetPredictor:
                 continue
 
             orig_h, orig_w = self._buffer_shapes[slot]
-            det = decode_vballnet_slot(
-                output, slot, self.model_spec, self.threshold, orig_w, orig_h,
-                valid_mask=self._valid_mask,
-            )
+            if self._valid_mask_empty:
+                det = None
+            else:
+                det = decode_vballnet_slot(
+                    output, slot, self.model_spec, self.threshold, orig_w, orig_h,
+                    valid_mask=self._valid_mask, valid_bbox=self._valid_bbox,
+                )
             if det is not None:
                 det["frame"] = self.buffer_indices[slot]
 
@@ -1274,10 +1649,13 @@ class VballNetPredictor:
                 return []
             output = self._run_current_window()
             orig_h, orig_w = self._buffer_shapes[self.center]
-            det = decode_vballnet_slot(
-                output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
-                valid_mask=self._valid_mask,
-            )
+            if self._valid_mask_empty:
+                det = None
+            else:
+                det = decode_vballnet_slot(
+                    output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
+                    valid_mask=self._valid_mask, valid_bbox=self._valid_bbox,
+                )
             self.eligible_frames += 1
             self._last_evaluated_admitted = max_eligible
             if det is not None:
@@ -1300,6 +1678,148 @@ class VballNetPredictor:
             )
         return emitted
 
+    def update_prepared_batch(
+        self,
+        prepared: _PreparedVballBatch,
+        frame_indices: list[int],
+    ) -> list[list[dict]]:
+        """Ejecuta VBallNet sobre un lote ya preprocesado (`prepare_batch`) y recicla el slot."""
+        try:
+            n = prepared.n
+            if n == 0:
+                return []
+            if n != len(frame_indices):
+                raise ValueError("frames y frame_indices deben tener la misma longitud")
+            per_frame: list[list[dict]] = [[] for _ in range(n)]
+            u8_arr = prepared.slot.np[:n]
+            shapes = prepared.shapes
+
+            use_ring_decode = (
+                self._compact
+                and n <= self.session.max_batch
+                and hasattr(self.session, "execute_ring_and_decode")
+            )
+
+            if use_ring_decode:
+                hist = SEQ_LEN - 1
+                win_meta: list[tuple[int, int, int, int]] = []
+                seed_planes: np.ndarray | None = None
+                for j, (shape_hw, fidx) in enumerate(zip(shapes, frame_indices)):
+                    if not self._gpu_ring_synced and len(self.buffer_indices) >= hist and not win_meta:
+                        # Capturar los 8 planos previos exactos ANTES de sobreescribir el plano más viejo.
+                        self._ensure_planes_f32()
+                        if len(self.buffer_indices) == hist:
+                            start_ring = (self._next - hist) % SEQ_LEN
+                        else:
+                            # len == SEQ_LEN: los 8 más recientes están en [self._next + 1 : self._next + SEQ_LEN]
+                            start_ring = (self._next + 1) % SEQ_LEN
+                        seed_planes = self._planes[start_ring:start_ring + hist].copy()
+                    self._push_preprocessed_u8(u8_arr[j], int(fidx), shape_hw)
+                    if len(self.buffer_indices) == SEQ_LEN:
+                        orig_h, orig_w = self._buffer_shapes[self.center]
+                        win_meta.append((j, self.buffer_indices[self.center], orig_h, orig_w))
+
+                w_count = len(win_meta)
+                if w_count == 0:
+                    return per_frame
+
+                import torch as _t
+                u8_tensor = (
+                    prepared.slot.tensor
+                    if prepared.slot.tensor is not None
+                    else _t.from_numpy(prepared.slot.np)
+                )
+                scalars = self.session.execute_ring_and_decode(
+                    u8_tensor,
+                    w_count,
+                    start_offset=n - w_count,
+                    seed_planes=seed_planes,
+                    threshold=self.threshold,
+                    has_radius=self.model_spec.has_radius_maps,
+                )
+                self._gpu_ring_synced = True
+                self.compact_windows += w_count
+                self.compact_batches += 1
+                self.forward_calls += 1
+
+                hh = int(self.session._out_gpu.shape[2])
+                hw = int(self.session._out_gpu.shape[3])
+                for w_idx, (out_pos, center_fidx, orig_h, orig_w) in enumerate(win_meta):
+                    det = (
+                        None if scalars is None else _decode_peak_scalars(
+                            scalars[w_idx], hh, hw, self.threshold, orig_w, orig_h,
+                            has_radius=self.model_spec.has_radius_maps,
+                        )
+                    )
+                    self.eligible_frames += 1
+                    self._last_evaluated_admitted = self.admitted_frames - (n - out_pos) - self.center
+                    if det is not None:
+                        det["frame"] = center_fidx
+                        self.distinct_detections += 1
+                        per_frame[out_pos].append(det)
+                return per_frame
+
+            # Ruta estándar (non-compact, ORT CUDA/CPU, o lote > max_batch)
+            procs = u8_arr.astype(np.float32) / 255.0
+            unique = None
+            if self._compact and n <= self.session.max_batch:
+                unique = self.session.compact_input(n)
+            elif self._batch_buf is None or self._batch_buf.shape[0] < n:
+                self._batch_buf = np.empty((max(n, self.batch_size), SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
+
+            win_meta = []
+            for j, (shape_hw, fidx) in enumerate(zip(shapes, frame_indices)):
+                proc = procs[j]
+                self._push_preprocessed(proc, int(fidx), shape_hw)
+                if len(self.buffer_indices) == SEQ_LEN:
+                    w_idx = len(win_meta)
+                    if unique is None:
+                        self._batch_buf[w_idx] = self._planes[self._next:self._next + SEQ_LEN]
+                    elif w_idx == 0:
+                        unique[:SEQ_LEN] = self._planes[self._next:self._next + SEQ_LEN]
+                    else:
+                        unique[SEQ_LEN - 1 + w_idx] = proc
+                    orig_h, orig_w = self._buffer_shapes[self.center]
+                    win_meta.append((j, self.buffer_indices[self.center], orig_h, orig_w))
+
+            w_count = len(win_meta)
+            if w_count == 0:
+                return per_frame
+
+            if unique is not None:
+                output = self.session._execute(w_count, compact=True)
+                self.compact_windows += w_count
+                self.compact_batches += 1
+            else:
+                raw_out = self.session.run(None, {self.input_name: self._batch_buf[:w_count]})[0]
+                output = _validate_runtime_output(raw_out, self.model_spec, expected_batch=w_count)
+            self.forward_calls += 1
+
+            for w_idx, (out_pos, center_fidx, orig_h, orig_w) in enumerate(win_meta):
+                if self._valid_mask_empty:
+                    det = None
+                elif unique is not None:
+                    det = _postprocess_heatmap(
+                        output[w_idx, 0], threshold=self.threshold, orig_w=orig_w, orig_h=orig_h,
+                        radius_map=output[w_idx, 1], valid_mask=self._valid_mask,
+                        valid_bbox=self._valid_bbox,
+                    )
+                else:
+                    det = decode_vballnet_slot(
+                        output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
+                        batch_idx=w_idx, valid_mask=self._valid_mask, valid_bbox=self._valid_bbox,
+                    )
+                self.eligible_frames += 1
+                self._last_evaluated_admitted = self.admitted_frames - (n - out_pos) - self.center
+                if det is not None:
+                    det["frame"] = center_fidx
+                    self.distinct_detections += 1
+                    per_frame[out_pos].append(det)
+
+            return per_frame
+        finally:
+            self.release_prepared(prepared)
+
     def update_batch(self, frames: list[np.ndarray], frame_indices: list[int]) -> list[list[dict]]:
         """Procesa un lote cronológico de frames con ventanas deslizantes en UN solo forward `[W, 9, 288, 512]`.
 
@@ -1315,68 +1835,8 @@ class VballNetPredictor:
         if self.pred_step != 1 or n == 1 or not self._supports_dynamic_batch:
             return [self.update_many(f, i) for f, i in zip(frames, frame_indices)]
 
-        # 1. Preprocesado BGR->gris->288x512 en paralelo en CPU (OpenCV libera el GIL)
-        if self._prep_pool is not None and n > 1:
-            procs = list(self._prep_pool.map(_preprocess_frame, frames))
-        else:
-            procs = [_preprocess_frame(f) for f in frames]
-
-        # 2. Avanzar el anillo en orden estricto y apilar todas las ventanas completas
-        per_frame: list[list[dict]] = [[] for _ in range(n)]
-        unique = None
-        if self._compact and n <= self.session.max_batch:
-            unique = self.session.compact_input(n)
-        elif self._batch_buf is None or self._batch_buf.shape[0] < n:
-            self._batch_buf = np.empty((max(n, self.batch_size), SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
-
-        win_meta: list[tuple[int, int, int, int]] = []  # (out_pos, center_fidx, orig_h, orig_w)
-        for j, (proc, frame, fidx) in enumerate(zip(procs, frames, frame_indices)):
-            self._push_preprocessed(proc, int(fidx), (int(frame.shape[0]), int(frame.shape[1])))
-            if len(self.buffer_indices) == SEQ_LEN:
-                w_idx = len(win_meta)
-                if unique is None:
-                    self._batch_buf[w_idx] = self._planes[self._next:self._next + SEQ_LEN]
-                elif w_idx == 0:
-                    unique[:SEQ_LEN] = self._planes[self._next:self._next + SEQ_LEN]
-                else:
-                    unique[SEQ_LEN - 1 + w_idx] = proc
-                orig_h, orig_w = self._buffer_shapes[self.center]
-                win_meta.append((j, self.buffer_indices[self.center], orig_h, orig_w))
-
-        w_count = len(win_meta)
-        if w_count == 0:
-            return per_frame
-
-        # 3. Un solo forward batched [w_count, 9, 288, 512] FP32
-        if unique is not None:
-            output = self.session._execute(w_count, compact=True)
-            self.compact_windows += w_count
-            self.compact_batches += 1
-        else:
-            raw_out = self.session.run(None, {self.input_name: self._batch_buf[:w_count]})[0]
-            output = _validate_runtime_output(raw_out, self.model_spec, expected_batch=w_count)
-        self.forward_calls += 1
-
-        # 4. Decodificar el slot central (4) de cada ventana en orden cronológico
-        for w_idx, (out_pos, center_fidx, orig_h, orig_w) in enumerate(win_meta):
-            if unique is not None:
-                det = _postprocess_heatmap(
-                    output[w_idx, 0], threshold=self.threshold, orig_w=orig_w, orig_h=orig_h,
-                    radius_map=output[w_idx, 1], valid_mask=self._valid_mask,
-                )
-            else:
-                det = decode_vballnet_slot(
-                    output, self.center, self.model_spec, self.threshold, orig_w, orig_h,
-                    batch_idx=w_idx, valid_mask=self._valid_mask,
-                )
-            self.eligible_frames += 1
-            self._last_evaluated_admitted = self.admitted_frames - (n - out_pos) - self.center
-            if det is not None:
-                det["frame"] = center_fidx
-                self.distinct_detections += 1
-                per_frame[out_pos].append(det)
-
-        return per_frame
+        prepared = self.prepare_batch(frames)
+        return self.update_prepared_batch(prepared, frame_indices)
 
     def update(self, frame, frame_idx):
         """Procesa un frame admitido.
