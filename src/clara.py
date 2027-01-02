@@ -232,6 +232,7 @@ def prepare_calibration(cal, source, frame, max_reproj, *, track_court):
     return cal, gate
 
 
+
 def project(H, x, y, *, w_sign=None):
     """Proyecta un solo punto usando la homografía H (numpy 3x3).
     Valida denominador proyectivo (singularidad, NaN/Inf y signo opuesto al

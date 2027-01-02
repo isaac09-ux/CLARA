@@ -36,6 +36,44 @@ En `resumen.calibracion`, revisa `gate_score` y `seguimiento`. Se esperan 900 co
 
 En esta prueba conservadora, una actualización descartada, una advertencia de alineación o marcas o la falta de evidencia de seguimiento impiden aprobar el control técnico. Esto permite revisar el resultado sin aprobar automáticamente la precisión de las posiciones ni de los IDs.
 
+### Comprobar las marcas antes de lanzar la L4
+
+En MIRA, prioriza esquinas y cruces de líneas del piso. En vista de esquina la secuencia empieza con el fondo visible y ambos extremos de la línea de ataque cercana. Si una referencia queda fuera del cuadro, selecciona otra visible. Los rombos ámbar estiman centros en perspectiva a partir de al menos cuatro cruces y los dos extremos marcados. Solo los clics explícitos entran en el JSON. Si hay una diferencia mayor de 12 px, revisa el punto y la distribución de las marcas antes de exportar.
+
+En exportaciones nuevas con vista lateral o media cancha con red a izquierda o derecha, el eje transversal y el orden de las esquinas respetan la orientación de la imagen. Se mantiene la posición de la red. Los JSON anteriores conservan sus coordenadas. Si una vista lateral se marcó invirtiendo esquinas para evitar la advertencia de espejo, vuelve a comprobarla antes de comparar posiciones entre versiones.
+
+Con NumPy, SciPy y OpenCV puedes comprobar el mismo punto de partida del intervalo de prueba sin GPU ni llamadas de OCR. Para el video original a 60 fps, el segundo 60 corresponde al cuadro 3600. Si ya tienes el recorte de 30 s, usa el cuadro 0.
+
+```bash
+python3 src/cal_diagnose.py smoke_20261010_cal.json --video smoke_20261010_clara.mp4 --frame-index 3600
+```
+
+El diagnóstico separa el archivo original del reajuste que usa CLARA. El reajuste de puntos requiere reducir el RMS en cancha sin aumentar el RMS de imagen, tanto en modo fijo como dinámico. Sin video también puedes contrastar cada clic con las demás marcas. Una discrepancia grande orienta la revisión visual. Puede deberse a la perspectiva, la lente o varias marcas. El diagnóstico deja intacto el archivo.
+
+Con `--track-court` y marcas reales, CLARA prueba el ajuste conjunto una vez en el cuadro inicial. El campo `gate_score.points_lines` incluye las predicciones `leave_one_out`, la marca sugerida en `review` cuando hay evidencia y la decisión. Se ajustan clics y segmentos de al menos tres lados. Los segmentos interiores quedan fuera del ajuste. `held_rms_px` compara la base y el candidato sobre esos mismos segmentos en píxeles.
+
+Solo `accepted` sustituye la matriz en memoria. Requiere bajar el error de control al menos 0.25 px sin empeorar una línea individual más de 0.25 px, conservar la alineación interior y exterior, limitar el aumento del RMS de marcas a 0.5 px y el movimiento de los extremos a 12 px. Se mantienen los controles geométricos y las alertas anteriores. Una mejora parcial con `review_required` o `no_validated_gain` conserva el reajuste de partida. La validación de identidades y la revisión visual siguen aparte.
+
+### Repetir el ensayo con seis intersecciones
+
+En la toma de esquina del smoke, la opción `--cal-seis` recibe la huella del JSON original de ocho marcas. Requiere `--track-court` y Node en Cloud Shell. Conserva las dos esquinas cercanas y los cuatro cruces de las líneas de ataque con las bandas. Descarta los dos centros solo en la copia del ensayo. Mantiene los filtros de personas, la escala y la posición de la red.
+
+```bash
+original=5396baaf10ce98c481d886ed7100e04ff04c9d0eaeb8317ba26d8d7c67781ca6
+opciones=(--vcpus 32 --track-court --cal-seis "$original")
+bash scripts/gcp/run_etapa3_l4.sh --comprobar "${opciones[@]}"
+```
+
+La comprobación vuelve a calcular la matriz con MIRA desde el commit activo, sin subir archivos ni crear recursos. Si la huella del original cambió, revisa la calibración que hay en el bucket. Un error bajo en los seis clics por sí solo no demuestra que la proyección sea correcta en el fondo lejano.
+
+Para iniciar la prueba de pago en la misma sesión, tras revisar las marcas y la salida anterior, usa
+
+```bash
+ZONE=us-west1-b bash scripts/gcp/run_etapa3_l4.sh --ejecutar "${opciones[@]}"
+```
+
+Solo `--ejecutar` publica `modelos/smoke_20261010_cal_6_<sha256>.json` sin sobrescribir objetos. Comprueba su huella antes del build y otra vez en la VM. Para volver al ensayo anterior, omite `--cal-seis` y su huella.
+
 ### Consultar el resultado
 
 Al terminar, consulta el valor `vcpus_visibles` que observó el proceso, `gpu_count` y los FPS del bucle y del proceso completo.

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 usage() {
-  echo "Uso: bash scripts/gcp/run_etapa3_l4.sh (--comprobar | --ejecutar) [--vcpus 8|16|24|32] [--track-court] o --resultado" >&2
+  echo "Uso: bash scripts/gcp/run_etapa3_l4.sh (--comprobar | --ejecutar) [--vcpus 8|16|24|32] [--track-court [--cal-seis SHA256_ORIGINAL]] o --resultado" >&2
   exit 2
 }
 case "${1:-}" in

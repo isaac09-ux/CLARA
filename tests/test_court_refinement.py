@@ -1,6 +1,8 @@
 """Regresiones de MIRA y ajuste de una única ancla dinámica."""
 import copy
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -134,6 +136,35 @@ def test_diagnose_image_is_read_only(tmp_path, capsys):
     assert "Sin p6" in out and "Puntos y líneas" in out
     assert "refinement_error" not in out
     assert source.read_text() == json.dumps(cal)
+
+
+def test_mira_exports_pass_python_geometry_in_all_views():
+    # Ejecuta el módulo JS real sin Next ni dependencias npm.
+    if not shutil.which("node"):
+        import pytest
+        pytest.skip("Prueba de interoperabilidad con MIRA requiere Node")
+    script = """
+        import { readFileSync } from 'node:fs';
+        const src = readFileSync('mira/lib/homography.js').toString('base64');
+        const m = await import('data:text/javascript;base64,' + src);
+        const xy = [[100,500], [700,400], [700,200], [100,100]];
+        const points = m.CORNER_NAMES.map((id, i) => ({id, x: xy[i][0], y: xy[i][1]}));
+        const views = [[false,'esquina'], [false,'near'], [false,'lateral'],
+                       [true,'left'], [true,'right'], [true,'near'], [true,'far']];
+        console.log(JSON.stringify(views.map(([halfCourt, netSide]) => {
+            const guides = m.guiasDeCentro(points, halfCourt, netSide);
+            if (guides.length !== 2) throw new Error(netSide);
+            return m.buildCalibration({points, halfCourt, netSide, frameShape:[600,800]});
+        })));
+    """
+    result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT,
+                            text=True, check=True, capture_output=True, timeout=15)
+    for cal in json.loads(result.stdout):
+        ok, reason, metrics = cc.validate_geometry(cal, max_reproj_px=1.)
+        assert ok, reason
+        assert metrics["marked_max_residual_px"] == metrics["reprojection_error_px"] == 0
+        assert len(cal["marked_points"]) == 4
+
 
 
 def test_painted_lines_can_improve_a_self_consistent_four_click_fit():

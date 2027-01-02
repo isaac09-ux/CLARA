@@ -18,6 +18,8 @@ import {
   referenceCorners,
   referencePoints,
   sensibilidadMarcas,
+  guiasDeCentro,
+  esPuntoMedio,
   CORNER_NAMES,
   CORNER_LABELS,
   PIXEL_CORNER_ORDER,
@@ -435,22 +437,22 @@ describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () 
   test("los mapeos laterales ponen la RED en y=0 del espacio-cancha", () => {
     // left: la red es el borde s=0 de la imagen → y=0 en cancha para TODO t.
     expect(courtPointUV(true, 40, 0, 0.3, "left")[1]).toBe(0);
-    expect(courtPointUV(true, 40, 0, 0, "left")).toEqual([360, 0]);
+    expect(courtPointUV(true, 40, 0, 0, "left")).toEqual([0, 0]);
     // right: la red es el borde s=1 → y=0 para todo t.
     expect(courtPointUV(true, 40, 1, 0.7, "right")[1]).toBe(0);
-    expect(courtPointUV(true, 40, 1, 1, "right")).toEqual([360, 0]);
-    expect(courtPointUV(true, 40, 1, 0, "right")).toEqual([0, 0]);
+    expect(courtPointUV(true, 40, 1, 1, "right")).toEqual([0, 0]);
+    expect(courtPointUV(true, 40, 1, 0, "right")).toEqual([360, 0]);
   });
 
   test("mapeos laterales son ROTACIÓN, no reflexión (el gate rechaza espejos)", () => {
-    // Jacobiano [d(x,y)/d(s,t)] con determinante POSITIVO en ambos laterales.
+    // Filas de imagen crecen hacia abajo, en dirección opuesta a t.
     for (const side of ["left", "right"]) {
       const p00 = courtPointUV(true, 40, 0, 0, side);
       const p10 = courtPointUV(true, 40, 1, 0, side);
       const p01 = courtPointUV(true, 40, 0, 1, side);
       const ds = [p10[0] - p00[0], p10[1] - p00[1]];
-      const dt = [p01[0] - p00[0], p01[1] - p00[1]];
-      const det = ds[0] * dt[1] - ds[1] * dt[0];
+      const down = [p00[0] - p01[0], p00[1] - p01[1]];
+      const det = ds[0] * down[1] - ds[1] * down[0];
       expect(det).toBeGreaterThan(0);
     }
   });
@@ -466,7 +468,7 @@ describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () 
   test("pixel_corners conserva el winding canónico con red a la derecha", () => {
     // Cuadrado sintético en imagen: cercana_izq(0,100) cercana_der(100,100)
     // lejana_der(100,0) lejana_izq(0,0). Con red a la DERECHA, court TL (0,0)
-    // debe ser cercana_der = (100,100).
+    // debe ser lejana_der = (100,0).
     const cal = buildCalibration({
       points: [
         { id: "cercana_izq", x: 0, y: 100 },
@@ -480,11 +482,11 @@ describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () 
       videoReference: "lateral.mp4",
       ppm: 40,
     });
-    expect(cal.pixel_corners[0]).toEqual([100, 100]); // cercana_der → TL
-    expect(cal.pixel_corners[1]).toEqual([100, 0]);   // lejana_der → TR
+    expect(cal.pixel_corners[0]).toEqual([100, 0]);   // lejana_der → TL
+    expect(cal.pixel_corners[1]).toEqual([100, 100]); // cercana_der → TR
     expect(cal.net_side).toBe("right");
     expect(cal.net_y).toBe(0.0);
-    expect(pixelCornerOrder(true, "right")[0]).toBe("cercana_der");
+    expect(pixelCornerOrder(true, "right")[0]).toBe("lejana_der");
   });
 
   test("cancha COMPLETA lateral: rotación propia, red al centro, winding canónico", () => {
@@ -495,8 +497,8 @@ describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () 
     const p10 = courtPointUV(false, 40, 1, 0, "lateral");
     const p01 = courtPointUV(false, 40, 0, 1, "lateral");
     const ds = [p10[0] - p00[0], p10[1] - p00[1]];
-    const dt = [p01[0] - p00[0], p01[1] - p00[1]];
-    expect(ds[0] * dt[1] - ds[1] * dt[0]).toBeGreaterThan(0);
+    const down = [p00[0] - p01[0], p00[1] - p01[1]];
+    expect(ds[0] * down[1] - ds[1] * down[0]).toBeGreaterThan(0);
     // 2) la red (s=1/2) cae a media profundidad del espacio-cancha (y=ch/2)
     expect(courtPointUV(false, 40, 0.5, 0, "lateral")[1]).toBe(360); // 9m·40
     // 3) cal completo: winding canónico + net explícita
@@ -513,9 +515,9 @@ describe("media cancha: red en los 4 lados (scouting lateral desde gradas)", () 
       videoReference: "lateral_completa.mp4",
       ppm: 40,
     });
-    expect(pixelCornerOrder(false, "lateral")[0]).toBe("lejana_izq");
-    expect(cal.pixel_corners[0]).toEqual([0, 0]);     // lejana_izq → TL
-    expect(cal.pixel_corners[1]).toEqual([0, 100]);   // cercana_izq → TR
+    expect(pixelCornerOrder(false, "lateral")[0]).toBe("cercana_izq");
+    expect(cal.pixel_corners[0]).toEqual([0, 100]);   // cercana_izq → TL
+    expect(cal.pixel_corners[1]).toEqual([0, 0]);     // lejana_izq → TR
     expect(cal.net_side).toBe("lateral");
     expect(cal.net_y).toBe(9);                        // 18 m / 2, en metros
     expect(cal.court_size_m).toEqual([9, 18]);
@@ -585,7 +587,7 @@ describe("cancha COMPLETA vista en ESQUINA", () => {
         .toEqual(courtPointUV(false, 40, s, t, "near"));
     }
     // (1,0) coincide por casualidad en ambos mapeos ([360,720]); (0,0) no:
-    // frontal → [0,720] (esquina de abajo-izquierda), lateral → [360,0].
+    // frontal → [0,720] (esquina de abajo-izquierda), lateral → [0,0].
     expect(courtPointUV(false, 40, 0, 0, "esquina"))
       .not.toEqual(courtPointUV(false, 40, 0, 0, "lateral"));
   });
@@ -795,5 +797,54 @@ describe("consistencia reference_points.court_m y guarda projectPointFront", () 
     expect(projectPointFront(H, 50, 100, 1)).toBeNull();
     expect(projectPointFront(H, 50, 150, 1)).toBeNull(); // w = -0.5 < 0
     expect(projectPointFront(H, 50, 50, 1)).toEqual([100, 100]); // w = 0.5 > 0
+  });
+});
+
+describe("Centros en perspectiva", () => {
+  // Trapecio que se estrecha hacia la derecha.
+  const points = [
+    { id: "cercana_izq", x: 100, y: 500 },
+    { id: "cercana_der", x: 700, y: 400 },
+    { id: "lejana_der", x: 700, y: 200 },
+    { id: "lejana_izq", x: 100, y: 100 },
+  ];
+
+  test("la guía usa perspectiva, ignora el clic de centro y no se exporta", () => {
+    const [guide] = guiasDeCentro(points, false, "esquina");
+    expect(guide.id).toBe("fondo_cercano_medio");
+    expect(close(guide.x, 500)).toBe(true);
+    expect(guide.delta).toBeNull();
+    const clicked = [...points, { id: guide.id, x: 400, y: 450 }];
+    const [withClick] = guiasDeCentro(clicked, false, "esquina");
+    expect(withClick.x).toBe(guide.x);
+    expect(withClick.delta).toBeGreaterThan(99);
+    const config = { frameShape: [600, 800], netSide: "esquina" };
+    expect(buildCalibration({ ...config, points }).marked_points).toHaveLength(4);
+    const exportado = buildCalibration({ ...config, points: clicked });
+    expect(exportado.marked_points[4].pixel).toEqual([400, 450]);
+  });
+
+  test("faltan cruces, espejo o degeneración ocultan las guías", () => {
+    expect(guiasDeCentro(points.slice(1))).toEqual([]);
+    expect(guiasDeCentro(points.map((m) => ({ ...m, x: 800 - m.x })))).toEqual([]);
+    expect(guiasDeCentro(points.map((m) => ({ ...m, y: 10 })))).toEqual([]);
+    const partial = [...points.slice(0, 3), { id: "ataque_cerca_izq", x: 100, y: 1100/3 }];
+    expect(guiasDeCentro(partial).map((g) => g.id)).toEqual(["fondo_cercano_medio"]);
+  });
+
+  test("vista lateral y media cancha mantienen sus propios ejes", () => {
+    for (const [half, side] of [[false, "lateral"], [true, "left"], [true, "right"],
+                               [true, "far"], [true, "near"]]) {
+      const cat = referencePoints(half, side);
+      expect(sensibilidadMarcas(points, cat, half, side).espejo).toBe(false);
+      const mirrored = points.map((m) => ({ ...m, x: 800 - m.x }));
+      expect(sensibilidadMarcas(mirrored, cat, half, side).espejo).toBe(true);
+      const guides = guiasDeCentro(points, half, side);
+      expect(guides).toHaveLength(2);
+      expect(guides.every((g) => esPuntoMedio(g.id))).toBe(true);
+      if (["lateral", "left", "right"].includes(side)) {
+        expect(guides.every((g) => close(g.y, 300))).toBe(true);
+      }
+    }
   });
 });
