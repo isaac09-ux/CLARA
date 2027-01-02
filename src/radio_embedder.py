@@ -97,8 +97,9 @@ class RadioEmbedder:
         pool = getattr(self, "_prep_pool", None)
         self._prep_pool = None
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=True)
         self._pin_buf = None
+        self.model = None
 
     def __del__(self):
         try:

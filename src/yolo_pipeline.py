@@ -729,7 +729,25 @@ class CudaBatchedYoloPoseAdapter:
         pool = getattr(self, "_prep_pool", None)
         self._prep_pool = None
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=True)
+        stream = getattr(self, "_stream", None)
+        if stream is not None:
+            try:
+                stream.synchronize()
+            except Exception:
+                pass
+        self._stream = None
+        self._trt_fast = None
+        self._upload_slots = None
+        self._free_slots = None
+        self._upload = None
+        self._upload_np = None
+        self._bgr_gpu = None
+        self._input_gpu = None
+        self._out_pin = None
+        self.tracker = None
+        self.predictor = None
+        self.backend = None
 
     def __del__(self):
         try:

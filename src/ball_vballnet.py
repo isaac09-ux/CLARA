@@ -484,7 +484,7 @@ class _VballNetTrtSession:
         import torch as _t
         ring_len = self.max_batch + SEQ_LEN - 1
         planes = self._in_pin.view(-1, MODEL_H, MODEL_W)
-        if not hasattr(self, "_unique_gpu") or tuple(self._unique_gpu.shape) != (ring_len, MODEL_H, MODEL_W):
+        if getattr(self, "_unique_gpu", None) is None or tuple(self._unique_gpu.shape) != (ring_len, MODEL_H, MODEL_W):
             self._unique_gpu = self._torch.empty_like(planes[:ring_len], device=self.device)
         if getattr(self, "_ring_tmp", None) is None or tuple(self._ring_tmp.shape) != (SEQ_LEN - 1, MODEL_H, MODEL_W):
             self._ring_tmp = _t.empty((SEQ_LEN - 1, MODEL_H, MODEL_W), dtype=_t.float32, device=self.device)
@@ -616,7 +616,7 @@ class _VballNetTrtSession:
             if compact:
                 # El transporte cambia, el binding de TRT sigue siendo FP32 [B,9,H,W].
                 planes = self._in_pin.view(-1, MODEL_H, MODEL_W)
-                if not hasattr(self, "_unique_gpu"):
+                if getattr(self, "_unique_gpu", None) is None:
                     self._unique_gpu = torch.empty_like(
                         planes[:self.max_batch + SEQ_LEN - 1], device=self.device
                     )
@@ -667,6 +667,32 @@ class _VballNetTrtSession:
             for s in range(0, bsz, self.max_batch)
         ]
         return [np.concatenate(chunks, axis=0)]
+
+    def close(self) -> None:
+        """Libera stream, buffers GPU/pinned y contexto/engine TensorRT en orden seguro."""
+        stream = getattr(self, "_stream", None)
+        if stream is not None:
+            try:
+                stream.synchronize()
+            except Exception:
+                pass
+        self._stream = None
+        # En TensorRT el execution context debe soltarse antes que el engine.
+        self._context = None
+        self._engine = None
+        self._in_gpu = None
+        self._out_gpu = None
+        self._in_pin = None
+        self._out_pin = None
+        self._unique_gpu = None
+        self._ring_tmp = None
+        self._u8_gpu = None
+        self._valid_mask_gpu = None
+        self._peak_gpu = None
+        self._peak_pin = None
+        self._b_idx = None
+        self._neg_inf_gpu = None
+        self._nan_gpu = None
 
 
 def _format_shape(shape) -> str:
@@ -1428,7 +1454,26 @@ class VballNetPredictor:
         pool = getattr(self, "_prep_pool", None)
         self._prep_pool = None
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=True)
+        sess = getattr(self, "session", None)
+        self.session = None
+        if sess is not None and hasattr(sess, "close"):
+            try:
+                sess.close()
+            except Exception:
+                pass
+        self._prep_slots = None
+        self._free_prep_slots = None
+        self._planes = None
+        self._planes_u8 = None
+        self._batch_buf = None
+        self._valid_mask = None
+        tls = getattr(self, "_tls", None)
+        if tls is not None and hasattr(tls, "gray_buf"):
+            try:
+                delattr(tls, "gray_buf")
+            except Exception:
+                pass
 
     def __del__(self):
         try:
@@ -1972,60 +2017,63 @@ def detect_balls_with_metadata(
                 file_bytes=file_bytes,
                 verbose=verbose,
             )
-            if verbose:
-                print(
-                    f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
-                    f"(stride={eff_stride}, pred_step={eff_step})"
-                )
-
-            detections = []
-            frame_idx = 0
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                if eff_stride > 1 and frame_idx % eff_stride != 0:
-                    frame_idx += 1
-                    continue
-                emitted = predictor.update_many(frame, frame_idx)
-                if emitted:
-                    detections.extend(emitted)
-                frame_idx += 1
-                if verbose and frame_idx % 500 == 0:
+            try:
+                if verbose:
                     print(
-                        f"[VballNet] frame {frame_idx}/{total} | "
-                        f"detecciones: {len(detections)}"
+                        f"[VballNet] Video: {orig_w}x{orig_h}, {total} frames "
+                        f"(stride={eff_stride}, pred_step={eff_step})"
                     )
-            flushed = predictor.flush()
-            if flushed:
-                detections.extend(flushed)
 
-            expected_frames = int(total) if total > 0 else None
-            decoded_frames = int(frame_idx)
-            if expected_frames is not None:
-                decode_complete = bool(decoded_frames == expected_frames and decoded_frames > 0)
-            else:
-                decode_complete = None
+                detections = []
+                frame_idx = 0
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    if eff_stride > 1 and frame_idx % eff_stride != 0:
+                        frame_idx += 1
+                        continue
+                    emitted = predictor.update_many(frame, frame_idx)
+                    if emitted:
+                        detections.extend(emitted)
+                    frame_idx += 1
+                    if verbose and frame_idx % 500 == 0:
+                        print(
+                            f"[VballNet] frame {frame_idx}/{total} | "
+                            f"detecciones: {len(detections)}"
+                        )
+                flushed = predictor.flush()
+                if flushed:
+                    detections.extend(flushed)
 
-            meta = {
-                "model_meta": predictor.model_metadata(),
-                "decoded_frames": decoded_frames,
-                "expected_frames": expected_frames,
-                "decode_complete": decode_complete,
-                "admitted_frames": int(predictor.admitted_frames),
-                "eligible_frames": int(predictor.eligible_frames),
-                "forward_calls": int(predictor.forward_calls),
-                "distinct_detections": int(predictor.distinct_detections),
-            }
-            if verbose:
-                rate = len(detections) / max(predictor.eligible_frames, 1) * 100
-                print(
-                    f"[VballNet] ✓ {len(detections)} balones / "
-                    f"{predictor.eligible_frames} frames elegibles "
-                    f"({rate:.1f}%, {predictor.forward_calls} forwards) "
-                    f"— video={frame_idx} frames"
-                )
-            return detections, meta
+                expected_frames = int(total) if total > 0 else None
+                decoded_frames = int(frame_idx)
+                if expected_frames is not None:
+                    decode_complete = bool(decoded_frames == expected_frames and decoded_frames > 0)
+                else:
+                    decode_complete = None
+
+                meta = {
+                    "model_meta": predictor.model_metadata(),
+                    "decoded_frames": decoded_frames,
+                    "expected_frames": expected_frames,
+                    "decode_complete": decode_complete,
+                    "admitted_frames": int(predictor.admitted_frames),
+                    "eligible_frames": int(predictor.eligible_frames),
+                    "forward_calls": int(predictor.forward_calls),
+                    "distinct_detections": int(predictor.distinct_detections),
+                }
+                if verbose:
+                    rate = len(detections) / max(predictor.eligible_frames, 1) * 100
+                    print(
+                        f"[VballNet] ✓ {len(detections)} balones / "
+                        f"{predictor.eligible_frames} frames elegibles "
+                        f"({rate:.1f}%, {predictor.forward_calls} forwards) "
+                        f"— video={frame_idx} frames"
+                    )
+                return detections, meta
+            finally:
+                predictor.close()
 
         # Ruta deshake=True (solo pred_step=1): usa el mismo contrato/decodificador
         session = device_utils.make_ort_session(model_path, prefer=device)

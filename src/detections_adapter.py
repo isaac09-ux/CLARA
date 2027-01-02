@@ -261,6 +261,67 @@ def draw_ball(cv2, frame, point):
         cv2.rectangle(frame, (x-8, y-8), (x+8, y+8), (0, 0, 255), 2)
 
 
+def _smooth_observed_boxes(samples):
+    """Suavizado temporal simétrico sin retardo (3 cuadros) solo en rachas consecutivas.
+
+    Reduce el temblor cuadro a cuadro del detector sin mutar `samples` ni inventar cuadros.
+    """
+    out = []
+    n = len(samples)
+    for i, s in enumerate(samples):
+        bb = s.get("bbox")
+        fr = s.get("frame")
+        if not bb or len(bb) != 4 or fr is None:
+            continue
+        cur = [float(v) for v in bb]
+        if 0 < i < n - 1:
+            sp, sn = samples[i - 1], samples[i + 1]
+            bp, bn = sp.get("bbox"), sn.get("bbox")
+            fp, fn = sp.get("frame"), sn.get("frame")
+            if (bp and bn and len(bp) == 4 and len(bn) == 4
+                    and fp is not None and fn is not None
+                    and int(fr) - int(fp) == 1 and int(fn) - int(fr) == 1
+                    and sp.get("_fragment", sp.get("fragment")) == s.get("_fragment", s.get("fragment"))
+                    == sn.get("_fragment", sn.get("fragment"))):
+                sc = max(cur[2] - cur[0], cur[3] - cur[1], 1.0)
+                if (max(abs(cur[k] - float(bp[k])) for k in range(4)) <= 0.35 * sc
+                        and max(abs(float(bn[k]) - cur[k]) for k in range(4)) <= 0.35 * sc):
+                    cur = [
+                        0.22 * float(bp[k]) + 0.56 * cur[k] + 0.22 * float(bn[k])
+                        for k in range(4)
+                    ]
+        out.append((int(fr), cur))
+    return out
+
+
+def _draw_player_box(cv2, frame, x1: int, y1: int, x2: int, y2: int,
+                     color: tuple[int, int, int], estimated: bool) -> None:
+    """Dibuja caja de jugadora nítida con halo de contraste y esquinas reforzadas."""
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+    c_len = max(6, min(16, int(round(min(bw, bh) * 0.22))))
+    if not estimated:
+        cv2.rectangle(
+            frame,
+            (max(0, x1 - 1), max(0, y1 - 1)),
+            (min(frame.shape[1] - 1, x2 + 1), min(frame.shape[0] - 1, y2 + 1)),
+            (14, 14, 14),
+            1,
+        )
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    else:
+        soft = (int(color[0] * 0.82), int(color[1] * 0.82), int(color[2] * 0.82))
+        cv2.rectangle(frame, (x1, y1), (x2, y2), soft, 2)
+    for (px, py, dx, dy) in (
+        (x1, y1, c_len, c_len),
+        (x2, y1, -c_len, c_len),
+        (x1, y2, c_len, -c_len),
+        (x2, y2, -c_len, -c_len),
+    ):
+        cv2.line(frame, (px, py), (px + dx, py), color, 3)
+        cv2.line(frame, (px, py), (px, py + dy), color, 3)
+
+
 def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                    dorsals=None, previews=None, nvenc_gpu=None, camera_cuts=()):
     """Escribe un video anotado con supervision a partir de las detecciones que
@@ -288,10 +349,8 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
         players = defaultdict(list)
         estimated_boxes = 0
         for tid, samples in (tracks_by_id or {}).items():
-            for s in samples:
-                bb = s.get("bbox")
-                if bb and s.get("frame") is not None:
-                    players[int(s["frame"])].append((bb, int(tid), False))
+            for f, bb in _smooth_observed_boxes(samples):
+                players[f].append((bb, int(tid), False))
             for f, bb in visual_gaps(samples, fps, camera_cuts):
                 players[f].append((bb, int(tid), True))
                 estimated_boxes += 1
@@ -380,7 +439,7 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
                             x2 = max(0, min(fw - 1, int(round(bb[2]))))
                             y2 = max(0, min(fh - 1, int(round(bb[3]))))
                             color = palette_bgr[tid % n_colors]
-                            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                            _draw_player_box(cv2, frame, x1, y1, x2, y2, color, est)
                             lkey = (tid, est)
                             cached = label_cache.get(lkey)
                             if cached is None:

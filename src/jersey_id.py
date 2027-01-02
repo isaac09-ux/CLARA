@@ -375,7 +375,7 @@ def _back_view_orientation_bonus(pose: dict[str, Any] | None) -> float:
         return 0.0
     kp = pose.get("kp")
     sc = pose.get("sc")
-    if not kp or not sc or len(kp) < 7 or len(sc) < 7:
+    if kp is None or sc is None or len(kp) < 7 or len(sc) < 7:
         return 0.0
     try:
         sh_l_c, sh_r_c = float(sc[5]), float(sc[6])

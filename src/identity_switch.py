@@ -97,9 +97,10 @@ def torso_center(sample):
     if "_torso_xy" in sample:  # Offline numeric replay.
         return sample["_torso_xy"]
     pose = sample.get("pose") or {}
-    pts, conf = pose.get("kp") or [], pose.get("sc") or []
+    pts = pose.get("kp")
+    conf = pose.get("sc")
     x1, y1, x2, y2 = sample["bbox"]
-    if len(pts) >= 13 and len(conf) >= 13:
+    if pts is not None and conf is not None and len(pts) >= 13 and len(conf) >= 13:
         ids = (5, 6, 11, 12)
         if all(conf[i] >= .5 and x1 <= pts[i][0] <= x2 and y1 <= pts[i][1] <= y2 for i in ids):
             return tuple(sum(pts[i][d] for i in ids)/4 for d in (0, 1))

@@ -65,6 +65,8 @@ def _session(monkeypatch, *, trt10=True, channels=18):
         set_input_shape=shape, set_binding_shape=shape, set_tensor_address=addresses.__setitem__,
         execute_async_v3=execute, execute_async_v2=execute_v2,
     )
+    # Stub compartido entre run(False) y run(True) en la misma prueba.
+    s.close = lambda: None
     monkeypatch.setattr(vb, "_VballNetTrtSession", lambda *a, **kw: s)
     return s
 

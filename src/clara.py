@@ -398,10 +398,23 @@ class AsyncFrameReader:
             raise self.error
         return frame
 
+    def _drain_queue(self):
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+
     def stop(self):
         self.stopped.set()
-        self.thread.join()
-        self.cap.release()
+        self._drain_queue()
+        if self.thread.is_alive():
+            self.thread.join()
+        self._drain_queue()
+        cap = getattr(self, "cap", None)
+        self.cap = None
+        if cap is not None:
+            cap.release()
 
 
 class _BatchBallSlice:
@@ -1505,25 +1518,29 @@ def _compact_raw_sample(s):
     """Compacta precisión numérica de una muestra de raw_tracks.json (~55% menos disco/RAM).
 
     0.1 px en bbox/kp es 10x más fino que el ruido del detector; 0.001 m = 1 mm en cancha.
-    Nunca muta el dict original en RAM.
+    Nunca muta el dict original en RAM. Acepta tanto listas Python como arrays numpy compactos.
     """
     out = {}
     for k, v in s.items():
         if k == "vit_emb":
             continue
-        if k == "bbox" and isinstance(v, (list, tuple)) and len(v) == 4:
+        if k == "bbox" and isinstance(v, (list, tuple, np.ndarray)) and len(v) == 4:
             out[k] = [round(float(x), 1) for x in v]
-        elif k in ("court_x", "court_y", "conf") and isinstance(v, (int, float)):
+        elif k in ("court_x", "court_y", "conf") and isinstance(v, (int, float, np.floating, np.integer)):
             out[k] = round(float(v), 3)
         elif k == "pose" and isinstance(v, dict):
             p_out = {}
             kp = v.get("kp")
-            if isinstance(kp, (list, tuple)):
+            if isinstance(kp, np.ndarray):
+                p_out["kp"] = np.round(kp.astype(np.float64, copy=False), 1).tolist()
+            elif isinstance(kp, (list, tuple)):
                 p_out["kp"] = [[round(float(pt[0]), 1), round(float(pt[1]), 1)] for pt in kp]
             sc = v.get("sc")
-            if isinstance(sc, (list, tuple)):
+            if isinstance(sc, np.ndarray):
+                p_out["sc"] = np.round(sc.astype(np.float64, copy=False), 3).tolist()
+            elif isinstance(sc, (list, tuple)):
                 p_out["sc"] = [round(float(c), 3) for c in sc]
-            if "avg" in v and isinstance(v["avg"], (int, float)):
+            if "avg" in v and isinstance(v["avg"], (int, float, np.floating, np.integer)):
                 p_out["avg"] = round(float(v["avg"]), 3)
             out[k] = p_out
         else:
@@ -1796,9 +1813,18 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
             )
 
     try:
-        init_tids = list(tracks.keys())
-        for tid_a in init_tids:
-            for tid_b in init_tids:
+        # Indexar por start_frame para evaluar únicamente pares temporalmente
+        # posibles (0 < b_start - a_end <= max_gap_frames): O(K log K + E) vs O(K^2).
+        non_empty = [(tracks[tid][0]["frame"], tid) for tid in tracks if tracks[tid]]
+        non_empty.sort(key=lambda pair: (pair[0], str(pair[1])))
+        sorted_starts = [pair[0] for pair in non_empty]
+        sorted_tids = [pair[1] for pair in non_empty]
+        for tid_a in sorted_tids:
+            a_end = tracks[tid_a][-1]["frame"]
+            lo = bisect.bisect_right(sorted_starts, a_end)
+            hi = bisect.bisect_right(sorted_starts, a_end + max_gap_frames)
+            for idx_b in range(lo, hi):
+                tid_b = sorted_tids[idx_b]
                 if tid_a != tid_b:
                     _push_if_valid(tid_a, tid_b)
 
@@ -1809,10 +1835,10 @@ def stitch_tracks(raw_tracks, fps, max_gap_s=1.5, max_jump_m=2.5,
             if version[tid_a] != ver_a or version[tid_b] != ver_b:
                 continue
 
-            # Coser B dentro de A
+            # Coser B dentro de A (in-place para evitar copias cuadráticas en tracks largos)
             n_a = len(tracks[tid_a])
             n_b = len(tracks[tid_b])
-            tracks[tid_a] = tracks[tid_a] + tracks[tid_b]
+            tracks[tid_a].extend(tracks[tid_b])
             del tracks[tid_b]
             frag_chain[tid_a].extend(frag_chain.pop(tid_b, [tid_b]))
             sides.pop((tid_a, True), None)
@@ -1891,17 +1917,19 @@ def _filter_active_ball_points(pts, fps, frame_w,
 
     Requiere img_x/img_y y frame_w > 0; independiente de calibración y de fps.
     """
-    if len(pts) < 2 or not frame_w or frame_w <= 0 or not fps or fps <= 0:
+    n = len(pts)
+    if n < 2 or not frame_w or frame_w <= 0 or not fps or fps <= 0:
         return pts
 
     half_win_f = max(2.0, 0.5 * active_window_s * float(fps))
     max_pair_dt_f = max(2.0, 0.5 * float(fps))
     min_speed_px_s = float(min_speed_frac_per_s) * float(frame_w)
     min_span_px = float(min_window_span_frac) * float(frame_w)
+    min_span2 = min_span_px * min_span_px
 
-    frames = np.array([p["frame"] for p in pts], dtype=np.float64)
-    xs = np.array([float(p["img_x"]) for p in pts], dtype=np.float64)
-    ys = np.array([float(p["img_y"]) for p in pts], dtype=np.float64)
+    frames = np.fromiter((p["frame"] for p in pts), dtype=np.float64, count=n)
+    xs = np.fromiter((p["img_x"] for p in pts), dtype=np.float64, count=n)
+    ys = np.fromiter((p["img_y"] for p in pts), dtype=np.float64, count=n)
 
     # Velocidad instantánea entre detecciones reales consecutivas (px/s),
     # descartando saltos no físicos (glitches de 1 frame > 3.5 * frame_w / s).
@@ -1910,69 +1938,148 @@ def _filter_active_ball_points(pts, fps, frame_w,
     raw_speed = dist / np.maximum(df, 1e-6) * float(fps)
     max_phys_speed_px_s = 3.5 * float(frame_w)
     valid_seg = (df > 0) & (df <= max_pair_dt_f) & (raw_speed <= max_phys_speed_px_s)
-    seg_speed = np.where(valid_seg, raw_speed, np.nan)
+    # Centinela -1.0 evita despachos np.isfinite/np.median en el bucle por punto.
+    seg_speed = np.where(valid_seg, raw_speed, -1.0)
+
+    starts = np.searchsorted(frames, frames - half_win_f, side="left").tolist()
+    stops = np.searchsorted(frames, frames + half_win_f, side="right").tolist()
+    xs_l = xs.tolist()
+    ys_l = ys.tolist()
+    sp_l = seg_speed.tolist()
 
     active = []
-    n = len(pts)
-    lo = 0
-    hi = 0
-    for i in range(n):
-        fi = frames[i]
-        while lo < n and frames[lo] < fi - half_win_f:
-            lo += 1
-        while hi < n and frames[hi] <= fi + half_win_f:
-            hi += 1
+    for i, (lo, hi) in enumerate(zip(starts, stops)):
         win_len = hi - lo
         if win_len < 2:
             continue
-        wx = xs[lo:hi]
-        wy = ys[lo:hi]
+        wx = xs_l[lo:hi]
+        wy = ys_l[lo:hi]
         if win_len >= 5:
             # Recorte simétrico (drop k extremos) para que un glitch de 1-2
             # frames en medio de balón muerto no infle el desplazamiento.
             k = max(1, win_len // 10)
-            s_x = np.sort(wx)[k:-k]
-            s_y = np.sort(wy)[k:-k]
-            span_x = float(s_x[-1] - s_x[0])
-            span_y = float(s_y[-1] - s_y[0])
+            wx.sort()
+            wy.sort()
+            span_x = wx[win_len - 1 - k] - wx[k]
+            span_y = wy[win_len - 1 - k] - wy[k]
         else:
-            span_x = float(wx.max() - wx.min())
-            span_y = float(wy.max() - wy.min())
-        if float(np.hypot(span_x, span_y)) < min_span_px:
+            span_x = max(wx) - min(wx)
+            span_y = max(wy) - min(wy)
+        if span_x * span_x + span_y * span_y < min_span2:
             continue
-        win_speeds = seg_speed[lo:hi - 1]
-        win_speeds = win_speeds[np.isfinite(win_speeds)]
-        if len(win_speeds) == 0:
+        ws = [v for v in sp_l[lo:hi - 1] if v >= 0.0]
+        if not ws:
             continue
-        if float(np.median(win_speeds)) >= min_speed_px_s:
+        ws.sort()
+        m_s = len(ws)
+        mid = m_s >> 1
+        med_s = ws[mid] if (m_s & 1) else 0.5 * (ws[mid - 1] + ws[mid])
+        if med_s >= min_speed_px_s:
             active.append(pts[i])
     return active
 
 
 def _ball_pauses(pts, fps, frame_w):
-    """Sustained stillness evidenced by multiple nearby observations.
+    """Sustained dead-ball intervals evidenced by dense localized observations.
 
-    A gap in detections alone is not evidence of dead play. Avoid treating
-    a normal flight apex or a single slow contact as a rally boundary.
+    Two tiers:
+      1. Strict stillness (held/resting ball): >=5 obs, >=0.65s, radius 2.5% W,
+         max inter-obs gap <= 0.20s.
+      2. Localized dead-ball activity (pre-serve bounce / slow walk while holding):
+         non-active observations only, >=8 obs, >=0.85s, max gap <= 0.40s,
+         bounded spatial box (span_x <= 8% W, span_y <= 10% W).
+
+    A gap in detections alone is never evidence of a pause, and brief flight
+    apices (<0.4s) never satisfy either tier.
     """
-    if not pts or not frame_w or not fps:
+    if not pts or not frame_w or not fps or frame_w <= 0 or fps <= 0:
         return []
-    pauses = []
+    fps_f = float(fps)
+    fw = float(frame_w)
+
+    # Tier 1: strict stillness around anchor
+    raw_pauses = []
     start = 0
-    radius = .025 * frame_w
+    radius2 = (0.025 * fw) ** 2
+    max_gap_t1 = max(2.0, 0.20 * fps_f)
+    min_dur_t1 = 0.65 * fps_f
     for i in range(1, len(pts) + 1):
         anchor = pts[start]
         last = pts[i - 1]["frame"]
         if i < len(pts):
             p = pts[i]
-            if (p["frame"] - last <= max(2, .20 * fps)
+            if (p["frame"] - last <= max_gap_t1
                     and (p["img_x"] - anchor["img_x"]) ** 2
-                    + (p["img_y"] - anchor["img_y"]) ** 2 <= radius ** 2):
+                    + (p["img_y"] - anchor["img_y"]) ** 2 <= radius2):
                 continue
-        if i - start >= 5 and last - anchor["frame"] >= .65 * fps:
-            pauses.append((anchor["frame"], last))
+        if i - start >= 5 and last - anchor["frame"] >= min_dur_t1:
+            raw_pauses.append((int(anchor["frame"]), int(last)))
         start = i
-    return pauses
+
+    # Tier 2: localized dead-ball clusters (e.g. pre-serve bounces / slow hold)
+    # Exclude active play points so live flights / high apices are never touched.
+    active_pts = _filter_active_ball_points(pts, fps_f, fw)
+    active_frames = {int(p["frame"]) for p in active_pts}
+    inactive_pts = [p for p in pts if int(p["frame"]) not in active_frames]
+
+    if len(inactive_pts) >= 8:
+        max_gap_t2 = max(3.0, 0.40 * fps_f)
+        min_dur_t2 = 0.85 * fps_f
+        max_span_x = 0.08 * fw
+        max_span_y = 0.10 * fw
+
+        r_start = 0
+        min_x = max_x = float(inactive_pts[0]["img_x"])
+        min_y = max_y = float(inactive_pts[0]["img_y"])
+        for i in range(1, len(inactive_pts) + 1):
+            last_f = int(inactive_pts[i - 1]["frame"])
+            extend = False
+            if i < len(inactive_pts):
+                p = inactive_pts[i]
+                pf = int(p["frame"])
+                px = float(p["img_x"])
+                py = float(p["img_y"])
+                if pf - last_f <= max_gap_t2:
+                    n_min_x = px if px < min_x else min_x
+                    n_max_x = px if px > max_x else max_x
+                    n_min_y = py if py < min_y else min_y
+                    n_max_y = py if py > max_y else max_y
+                    if (n_max_x - n_min_x) <= max_span_x and (n_max_y - n_min_y) <= max_span_y:
+                        min_x, max_x, min_y, max_y = n_min_x, n_max_x, n_min_y, n_max_y
+                        extend = True
+            if not extend:
+                f0 = int(inactive_pts[r_start]["frame"])
+                if (i - r_start) >= 8 and (last_f - f0) >= min_dur_t2:
+                    raw_pauses.append((f0, last_f))
+                if i < len(inactive_pts):
+                    r_start = i
+                    min_x = max_x = float(inactive_pts[i]["img_x"])
+                    min_y = max_y = float(inactive_pts[i]["img_y"])
+
+    if not raw_pauses:
+        return []
+
+    raw_pauses.sort()
+    active_sorted = sorted(active_frames)
+    merge_gap = 0.35 * fps_f
+    merged = [raw_pauses[0]]
+    for lo, hi in raw_pauses[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi:
+            merged[-1] = (p_lo, max(p_hi, hi))
+        elif (lo - p_hi) <= merge_gap:
+            # Unir pausas adyacentes solo si NO hay cuadros activos de rally entre ellas.
+            idx_act = bisect.bisect_right(active_sorted, p_hi)
+            has_active_between = (
+                idx_act < len(active_sorted) and active_sorted[idx_act] < lo
+            )
+            if not has_active_between:
+                merged[-1] = (p_lo, max(p_hi, hi))
+            else:
+                merged.append((lo, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
 
 
 def _mark_ball_play(points, rallies, pauses):
@@ -2653,12 +2760,14 @@ def _extract_frame_yolo_keypoints(result):
     return kp_xy, kp_conf
 
 
-def _build_yolo_pose_entry(kp_xy, kp_conf, det_idx, min_avg_score=0.3):
+def _build_yolo_pose_entry(kp_xy, kp_conf, det_idx, min_avg_score=0.3, *, compact=False):
     """Construye `sample['pose']` COCO-17 usando el índice crudo `det_idx` de `r.boxes`.
 
     Indexa directamente `kp_xy[det_idx]` y `kp_conf[det_idx]` (antes de cualquier
     filtrado ROI/occluder/conf) para mantener alineación exacta 1:1. Si `kp_conf`
     es None, usa confianza binaria por coordenadas `(x, y)` finitas no-cero.
+    Con `compact=True` (usado internamente por `clara.run`) guarda arrays
+    `np.float32` (~2.9x menos RAM y 36M menos objetos GC en sets de 15 min).
     """
     if kp_xy is None or det_idx < 0 or det_idx >= kp_xy.shape[0]:
         return None
@@ -2675,6 +2784,12 @@ def _build_yolo_pose_entry(kp_xy, kp_conf, det_idx, min_avg_score=0.3):
         scs = valid_xy.astype(np.float32)
     avg_sc = float(scs.mean()) if len(scs) else 0.0
     if avg_sc >= min_avg_score:
+        if compact:
+            return {
+                "kp": np.array(kps, dtype=np.float32, copy=True),
+                "sc": np.array(scs, dtype=np.float32, copy=True),
+                "avg": avg_sc,
+            }
         return {
             "kp": kps.tolist(),
             "sc": scs.tolist(),
@@ -4160,9 +4275,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     def _w_sign_for_H(H_mat):
         if H_mat is H_base or H_mat is H:
             return court_constants.court_w_sign(H_mat, (court_w, court_h), ppm) if track_court else H_w_sign
-        key = id(H_mat)
+        arr = np.asarray(H_mat, dtype=np.float64)
+        key = arr.tobytes()
         if key not in _w_sign_cache:
-            _w_sign_cache[key] = court_constants.court_w_sign(H_mat, (court_w, court_h), ppm)
+            _w_sign_cache[key] = court_constants.court_w_sign(arr, (court_w, court_h), ppm)
         return _w_sign_cache[key]
 
     def _append_vball_detection(det, *, record_raw=True):
@@ -4327,6 +4443,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if _gc_was_enabled:
         gc.collect()
         gc.disable()
+    _yolo_snap = {}
+    _vball_snap = {}
+    _ball_yolo_snap = {}
+    _had_vball_predictor = False
+    _had_ball_model = False
+    _had_rf_ball = (rf_ball is not None)
     try:
         for frame_idx, frame_img, r, future_vball, dt_dec, dt_yolo, group_start in inference:
             if frame_idx != _prev_tracked_idx + 1:
@@ -4596,7 +4718,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                         if yolo_kp_xy is not None:
                             _t0_pose_entry = time.perf_counter()
                             _pose_entry = _build_yolo_pose_entry(
-                                yolo_kp_xy, yolo_kp_conf, i
+                                yolo_kp_xy, yolo_kp_conf, i, compact=True
                             )
                             _t_pose_cpu_s += time.perf_counter() - _t0_pose_entry
                             if _pose_entry is not None:
@@ -4690,17 +4812,116 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             identifier.close()
         raise
     finally:
+        # Capturar metadatos escalares ANTES de cerrar y soltar los modelos GPU/TRT
+        # para poder liberar VRAM y RAM pinned de inmediato al salir del bucle.
+        try:
+            _pm_pred_snap = getattr(person_model, "predictor", None)
+            _yolo_snap = {
+                "cuda_graph": (getattr(_pm_pred_snap, "graph", None) is not None),
+                "device": str(getattr(_pm_pred_snap, "device", yolo_device)),
+                "fp16_attr": getattr(getattr(_pm_pred_snap, "model", None), "fp16", None),
+                "rfdetr_device": getattr(person_model, "device", None),
+                "ckpt_path": getattr(person_model, "ckpt_path", None),
+                "name": getattr(person_model, "name", None),
+                "task": getattr(person_model, "task", None),
+                "names": _normalize_yolo_names(person_model),
+                "batch_size": (int(person_model.batch_size) if cuda_batched_pose else 1),
+                "static_hw": (
+                    list(person_model.static_hw)
+                    if (cuda_batched_pose and getattr(person_model, "static_hw", None))
+                    else None
+                ),
+            }
+            if _eff_yolo_trt and not cuda_batched_pose:
+                _yolo_snap["trt_input"] = _yolo_trt_input(person_model, False)
+        except Exception:
+            pass
+
+        _had_vball_predictor = (vballnet_predictor is not None)
+        if vballnet_predictor is not None:
+            try:
+                _vb_sess_snap = getattr(vballnet_predictor, "session", None)
+                _vb_meta_snap = (
+                    dict(vballnet_predictor.model_metadata())
+                    if hasattr(vballnet_predictor, "model_metadata")
+                    else None
+                )
+                _vb_provs_snap = (
+                    list(_vb_sess_snap.get_providers())
+                    if (_vb_sess_snap is not None and hasattr(_vb_sess_snap, "get_providers"))
+                    else []
+                )
+                _vb_in_name = _vb_in_shape = _vb_in_dtype = None
+                _vb_out_name = _vb_out_shape = _vb_out_dtype = None
+                if _vb_sess_snap is not None:
+                    if hasattr(_vb_sess_snap, "get_inputs"):
+                        _ins = list(_vb_sess_snap.get_inputs() or ())
+                        if _ins:
+                            _vb_in_name = getattr(_ins[0], "name", None)
+                            _vb_in_shape = list(getattr(_ins[0], "shape", ()) or ()) or None
+                            _vb_in_dtype = getattr(_ins[0], "type", None)
+                    if hasattr(_vb_sess_snap, "get_outputs"):
+                        _outs = list(_vb_sess_snap.get_outputs() or ())
+                        if _outs:
+                            _vb_out_name = getattr(_outs[0], "name", None)
+                            _vb_out_shape = list(getattr(_outs[0], "shape", ()) or ()) or None
+                            _vb_out_dtype = getattr(_outs[0], "type", None)
+                _vball_snap = {
+                    "admitted_frames": getattr(vballnet_predictor, "admitted_frames", None),
+                    "forward_calls": getattr(vballnet_predictor, "forward_calls", None),
+                    "eligible_frames": getattr(vballnet_predictor, "eligible_frames", None),
+                    "distinct_detections": getattr(vballnet_predictor, "distinct_detections", None),
+                    "model_metadata": _vb_meta_snap,
+                    "providers": _vb_provs_snap,
+                    "input_name": _vb_in_name,
+                    "input_shape": _vb_in_shape,
+                    "input_dtype": _vb_in_dtype,
+                    "output_name": _vb_out_name,
+                    "output_shape": _vb_out_shape,
+                    "output_dtype": _vb_out_dtype,
+                    "compact_windows": int(getattr(vballnet_predictor, "compact_windows", 0)),
+                    "compact_batches": int(getattr(vballnet_predictor, "compact_batches", 0)),
+                    "trt_active": bool(getattr(vballnet_predictor, "trt_active", False)),
+                }
+            except Exception:
+                pass
+
+        _had_ball_model = (ball_model is not None)
+        if ball_model is not None:
+            try:
+                _b_pred_snap = getattr(ball_model, "predictor", None)
+                _ball_yolo_snap = {
+                    "device": str(getattr(_b_pred_snap, "device", _ball_yolo_device)),
+                    "fp16_attr": getattr(getattr(_b_pred_snap, "model", None), "fp16", None),
+                }
+                if _is_ball_yolo_trt:
+                    _ball_yolo_snap["trt_input"] = _yolo_trt_input(ball_model, False)
+            except Exception:
+                pass
+
         inference.close()
         reader.stop()
         if hasattr(person_model, "close"):
             person_model.close()
         if vballnet_predictor is not None and hasattr(vballnet_predictor, "close"):
             vballnet_predictor.close()
+        if ball_model is not None and hasattr(ball_model, "close"):
+            ball_model.close()
+        if rf_ball is not None and hasattr(rf_ball, "close"):
+            rf_ball.close()
         if journal is not None:
             journal.close()
+        # Soltar referencias locales de decodificador y modelos GPU/TRT antes del
+        # post-bucle para devolver ~850 MiB VRAM + ~110 MiB pinned RAM a C-RADIOv4/NVENC.
+        inference = None
+        reader = None
+        person_model = None
+        vballnet_predictor = None
+        ball_model = None
+        rf_ball = None
         if _gc_was_enabled:
             gc.enable()
-            gc.collect()
+        device_utils.free_torch_memory()
 
     _t0_post = time.perf_counter()
     _loop_s = _t0_post - _prog_t0
@@ -4709,7 +4930,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _trt_precision = {}
     if _eff_yolo_trt:
         if not cuda_batched_pose:
-            _yolo_input, _yolo_source = _yolo_trt_input(person_model, False)
+            _yolo_input, _yolo_source = _yolo_snap.get("trt_input", (None, None))
             _eff_yolo_half = None if _yolo_input is None else _yolo_input == "fp16"
             print(f"[YOLO] TensorRT · entrada={(_yolo_input or 'desconocida').upper()}")
         _trt_precision = {
@@ -4722,8 +4943,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     # Contadores exactos de VballNet (separados de timing["calls"] por compatibilidad)
     if ball_detector == "vballnet":
         _vball_admitted_frames = (
-            int(getattr(vballnet_predictor, "admitted_frames", _vball_calls))
-            if vballnet_predictor is not None
+            int(_vball_snap["admitted_frames"] if _vball_snap.get("admitted_frames") is not None else _vball_calls)
+            if _had_vball_predictor
             else (
                 int(_vball_cache_admitted)
                 if _vball_cache_admitted is not None
@@ -4733,11 +4954,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _vball_executed_forwards = (
             0
             if _vball_cache_hit
-            else int(getattr(vballnet_predictor, "forward_calls", _vball_calls))
+            else int(_vball_snap["forward_calls"] if _vball_snap.get("forward_calls") is not None else _vball_calls)
         )
         _vball_eligible_frames = (
-            int(getattr(vballnet_predictor, "eligible_frames", max(0, _vball_admitted_frames - 8)))
-            if vballnet_predictor is not None
+            int(_vball_snap["eligible_frames"] if _vball_snap.get("eligible_frames") is not None else max(0, _vball_admitted_frames - 8))
+            if _had_vball_predictor
             else (
                 int(_vball_cache_eligible)
                 if _vball_cache_eligible is not None
@@ -4748,12 +4969,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             _vball_replayed_raw_dets if _vball_cache_hit else vballnet_new_raw_dets
         )
         _vball_distinct_real_dets = (
-            int(getattr(
-                vballnet_predictor,
-                "distinct_detections",
-                len({int(d["frame"]) for d in vballnet_new_raw_dets}),
-            ))
-            if vballnet_predictor is not None
+            int(
+                _vball_snap["distinct_detections"]
+                if _vball_snap.get("distinct_detections") is not None
+                else len({int(d["frame"]) for d in vballnet_new_raw_dets})
+            )
+            if _had_vball_predictor
             else len({int(d["frame"]) for d in _vball_replayed_raw_dets})
         )
         _vball_hash = hashlib.sha256(json.dumps(
@@ -4771,27 +4992,20 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     if ball_detector == "vballnet":
         _vb_raw_meta = {}
         _vb_providers = []
-        if vballnet_predictor is not None:
-            if hasattr(vballnet_predictor, "model_metadata"):
-                _vb_raw_meta = dict(vballnet_predictor.model_metadata())
+        if _had_vball_predictor:
+            if _vball_snap.get("model_metadata") is not None:
+                _vb_raw_meta = dict(_vball_snap["model_metadata"])
                 _vb_providers = list(_vb_raw_meta.get("providers") or [])
             else:
-                _vb_sess = getattr(vballnet_predictor, "session", None)
-                if _vb_sess is not None:
-                    if hasattr(_vb_sess, "get_providers"):
-                        _vb_providers = list(_vb_sess.get_providers())
-                    if hasattr(_vb_sess, "get_inputs"):
-                        _ins = list(_vb_sess.get_inputs() or ())
-                        if _ins:
-                            _vb_raw_meta["input_name"] = getattr(_ins[0], "name", None)
-                            _vb_raw_meta["input_shape"] = list(getattr(_ins[0], "shape", ()) or ()) or None
-                            _vb_raw_meta["input_dtype"] = getattr(_ins[0], "type", None)
-                    if hasattr(_vb_sess, "get_outputs"):
-                        _outs = list(_vb_sess.get_outputs() or ())
-                        if _outs:
-                            _vb_raw_meta["output_name"] = getattr(_outs[0], "name", None)
-                            _vb_raw_meta["output_shape"] = list(getattr(_outs[0], "shape", ()) or ()) or None
-                            _vb_raw_meta["output_dtype"] = getattr(_outs[0], "type", None)
+                _vb_providers = list(_vball_snap.get("providers") or [])
+                if _vball_snap.get("input_name") is not None or _vball_snap.get("input_dtype") is not None:
+                    _vb_raw_meta["input_name"] = _vball_snap.get("input_name")
+                    _vb_raw_meta["input_shape"] = _vball_snap.get("input_shape")
+                    _vb_raw_meta["input_dtype"] = _vball_snap.get("input_dtype")
+                if _vball_snap.get("output_name") is not None or _vball_snap.get("output_dtype") is not None:
+                    _vb_raw_meta["output_name"] = _vball_snap.get("output_name")
+                    _vb_raw_meta["output_shape"] = _vball_snap.get("output_shape")
+                    _vb_raw_meta["output_dtype"] = _vball_snap.get("output_dtype")
         elif _vball_cache_hit and isinstance(_vball_cache_model_meta, dict):
             _vb_raw_meta = dict(_vball_cache_model_meta)
             _vb_providers = []
@@ -4822,11 +5036,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         }
 
     # Una corrida interrumpida nunca debe dejar un caché parcial para la siguiente.
-    if (vballnet_predictor is not None and vballnet_cache
+    if (_had_vball_predictor and vballnet_cache
             and _frames_read == total_frames and total_frames > 0):
         _cache_meta_to_save = (
-            vballnet_predictor.model_metadata()
-            if hasattr(vballnet_predictor, "model_metadata")
+            _vball_snap["model_metadata"]
+            if _vball_snap.get("model_metadata") is not None
             else _vball_meta_block
         )
         if _save_vballnet_cache(
@@ -4843,6 +5057,10 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             model_sha256=_vball_model_sha256, model_bytes=_vball_model_bytes,
         ):
             print(f"[VballNet] cache guardado ({len(vballnet_new_raw_dets)} detecciones)")
+    # Liberar listas crudas de VBallNet en cuanto termina hash + caché
+    vballnet_new_raw_dets.clear()
+    _vball_replayed_raw_dets.clear()
+    vballnet_cached_dets = None
 
     # ─── Filtro local de residuales polinomiales en espacio de imagen ANTES del Kalman ───
     # Los detectores de cajas pueden emitir varios candidatos por instante.
@@ -4892,33 +5110,55 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         if _count:
             rejected_counts[_reason] += _count
 
-    # ─── Filtrado de tracks del balón (Kalman) ───
+    # ─── Filtrado de tracks del balón (suavizado sin lag + puentes parabólicos) ───
     if ball_detections:
         from ball_tracker import filter_ball_detections
         print(f"[•] Optimizando trayectoria del balón ({len(ball_detections)} pts crudos)...")
         ball_detections = filter_ball_detections(
             ball_detections, fps=fps, frame_width=W)
 
-        # Proyectar las posiciones interpoladas/suavizadas usando la H de CADA frame
-        # cuando --track-court está activo (nunca proyectar toda la corrida con la H final).
-        for d in ball_detections:
-            # Reproyectar TODOS a coords de cancha para suavidad (incluye interpolados;
-            # el flag is_interpolated se conserva aguas abajo — ver F7).
-            if calibrated:
-                _h_f = (
-                    homography_history.get(d["frame"])
-                    if homography_history is not None else H
+        # Proyección vectorizada usando la H de CADA frame cuando --track-court
+        # está activo (una sola llamada `project_batch` en cámara estática).
+        if calibrated:
+            if homography_history is None:
+                _b_xy = np.array(
+                    [[d["img_x"], d["img_y"]] for d in ball_detections],
+                    dtype=np.float64,
                 )
-                cx_m, cy_m = project(
-                    _h_f, d["img_x"], d["img_y"], w_sign=_w_sign_for_H(_h_f)
-                )
-                if cx_m is not None and cy_m is not None:
-                    d["court_x"] = float(cx_m) / ppm
-                    d["court_y"] = float(cy_m) / ppm
-                else:
-                    d["court_x"] = None
-                    d["court_y"] = None
+                _b_proj = project_batch(H, _b_xy, w_sign=_w_sign_for_H(H)) / float(ppm)
+                for d, (cx_m, cy_m) in zip(ball_detections, _b_proj.tolist()):
+                    if cx_m == cx_m and cy_m == cy_m:
+                        d["court_x"] = cx_m
+                        d["court_y"] = cy_m
+                    else:
+                        d["court_x"] = None
+                        d["court_y"] = None
             else:
+                _h_groups = {}
+                _h_mats = {}
+                for _bi, d in enumerate(ball_detections):
+                    _h_f = homography_history.get(d["frame"])
+                    _hk = np.asarray(_h_f, dtype=np.float64).tobytes()
+                    if _hk not in _h_mats:
+                        _h_mats[_hk] = _h_f
+                    _h_groups.setdefault(_hk, []).append(_bi)
+                for _hk, _idxs in _h_groups.items():
+                    _h_f = _h_mats[_hk]
+                    _b_xy = np.array(
+                        [[ball_detections[k]["img_x"], ball_detections[k]["img_y"]] for k in _idxs],
+                        dtype=np.float64,
+                    )
+                    _b_proj = project_batch(_h_f, _b_xy, w_sign=_w_sign_for_H(_h_f)) / float(ppm)
+                    for k, (cx_m, cy_m) in zip(_idxs, _b_proj.tolist()):
+                        d = ball_detections[k]
+                        if cx_m == cx_m and cy_m == cy_m:
+                            d["court_x"] = cx_m
+                            d["court_y"] = cy_m
+                        else:
+                            d["court_x"] = None
+                            d["court_y"] = None
+        else:
+            for d in ball_detections:
                 d["court_x"] = None
                 d["court_y"] = None
     _ball_post_kalman_real_frames = len({
@@ -5257,14 +5497,37 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     ball_clean = []
                     for b in ball_detections:
                         _h_b = homography_history.get(b["frame"])
-                        _hk = id(_h_b)
+                        _hk = np.asarray(_h_b, dtype=np.float64).tobytes()
                         if _hk not in _region_cache:
-                            _region_cache[_hk] = ball_valid_region_for_homography(
+                            _reg = ball_valid_region_for_homography(
                                 cal, Hf, W, H_base, _h_b
                             )
-                        if point_in_polygon(b["img_x"], b["img_y"], _region_cache[_hk]):
+                            _region_cache[_hk] = (
+                                (_reg[0][0], _reg[1][0], _reg[2][1], _reg[0][1])
+                                if (_reg is not None and len(_reg) == 4
+                                    and _reg[0][0] == _reg[3][0] and _reg[1][0] == _reg[2][0]
+                                    and _reg[0][1] == _reg[1][1] and _reg[2][1] == _reg[3][1])
+                                else _reg
+                            )
+                        _rc = _region_cache[_hk]
+                        if isinstance(_rc, tuple) and len(_rc) == 4 and isinstance(_rc[0], (int, float)):
+                            bx, by = b["img_x"], b["img_y"]
+                            if _rc[0] <= bx <= _rc[1] and _rc[2] <= by <= _rc[3]:
+                                ball_clean.append(b)
+                        elif point_in_polygon(b["img_x"], b["img_y"], _rc):
                             ball_clean.append(b)
                     _ball_region_per_frame = True
+                elif (len(ball_region) == 4
+                      and ball_region[0][0] == ball_region[3][0]
+                      and ball_region[1][0] == ball_region[2][0]
+                      and ball_region[0][1] == ball_region[1][1]
+                      and ball_region[2][1] == ball_region[3][1]):
+                    _rx0, _rx1 = ball_region[0][0], ball_region[1][0]
+                    _ry0, _ry1 = ball_region[2][1], ball_region[0][1]
+                    ball_clean = [
+                        b for b in ball_detections
+                        if _rx0 <= b["img_x"] <= _rx1 and _ry0 <= b["img_y"] <= _ry1
+                    ]
                 else:
                     ball_clean = [b for b in ball_detections
                                   if point_in_polygon(b["img_x"], b["img_y"], ball_region)]
@@ -5277,6 +5540,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                               if is_in_court(b["court_x"], b["court_y"],
                                              court_w, court_h, margin=2)]
                 ball_filter_mode = "court_projection_fallback"
+        ball_detections = None
         ball_before_tracking = len(ball_clean)
         # max_gap escala con el stride del DETECTOR DE BALÓN activo: vballnet corre
         # a vballnet_stride (típicamente 1), no al stride de personas — usar el de
@@ -5329,15 +5593,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         _ball_yolo_meta_block = None
         _ball_yolo_timing = None
         if ball_detector == "yolo":
-            if ball_model is not None:
+            if _had_ball_model:
                 _by_calls = int(_ball_yolo_calls)
                 _by_acc_frames = len(_ball_yolo_accepted_frames)
                 _by_misses = max(0, _by_calls - _by_acc_frames)
-                _b_pred = getattr(ball_model, "predictor", None)
-                _b_dev_eff = str(getattr(_b_pred, "device", _ball_yolo_device))
-                _b_fp16_attr = getattr(getattr(_b_pred, "model", None), "fp16", None)
+                _b_dev_eff = str(_ball_yolo_snap.get("device", _ball_yolo_device))
+                _b_fp16_attr = _ball_yolo_snap.get("fp16_attr")
                 if _is_ball_yolo_trt:
-                    _b_prec_eff, _ = _yolo_trt_input(ball_model, False)
+                    _b_prec_eff, _ = _ball_yolo_snap.get("trt_input", (None, None))
                 elif isinstance(_b_fp16_attr, bool):
                     _b_prec_eff = "fp16" if _b_fp16_attr else "fp32"
                 else:
@@ -5380,13 +5643,12 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 _by_acc_frames = len(_ball_yolo_accepted_frames)
                 _by_misses = max(0, _by_calls - _by_acc_frames)
                 _shared_sha, _shared_bytes = _hash_file_sha256_and_size(_yolo_ckpt)
-                _pm_pred = getattr(person_model, "predictor", None)
-                _pm_dev_eff = str(getattr(_pm_pred, "device", yolo_device))
+                _pm_dev_eff = str(_yolo_snap.get("device", yolo_device))
                 _pm_task = str(
-                    getattr(person_model, "task", None)
+                    _yolo_snap.get("task")
                     or ("pose" if pose_mode == "yolo" else "detect")
                 ).lower()
-                _pm_names = _normalize_yolo_names(person_model)
+                _pm_names = dict(_yolo_snap.get("names") or {})
                 _pm_has_ball32 = (32 in _pm_names) or (_pm_task == "detect" and not _pm_names)
                 _ball_yolo_meta_block = {
                     "mode": "shared_person_model",
@@ -5543,8 +5805,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 print(f"[C-RADIO] Recuperación de tramos: {recovery_stats['recovered']}/"
                       f"{recovery_stats['requested']} · {recovery_stats['wall_s']:.3f} s")
         finally:
-            if vit_embedder is not None and hasattr(vit_embedder, "close"):
-                vit_embedder.close()
+            if vit_embedder is not None:
+                if hasattr(vit_embedder, "close"):
+                    vit_embedder.close()
+                vit_embedder = None
+                device_utils.free_torch_memory()
 
         # Post-OCR identity merging (determinista, sin inventar movimiento).
         _t_id_merge0 = time.perf_counter()
@@ -5616,8 +5881,11 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                       f"tracks ({len(identity_merge_aliases)} fragmentos unidos, "
                       f"{len(ocr_stitch_candidates)} sugerencias restantes)")
         _post_breakdown["id_merge_s"] = time.perf_counter() - _t_id_merge0
-    elif vit_embedder is not None and hasattr(vit_embedder, "close"):
-        vit_embedder.close()
+    elif vit_embedder is not None:
+        if hasattr(vit_embedder, "close"):
+            vit_embedder.close()
+        vit_embedder = None
+        device_utils.free_torch_memory()
 
     _court_stats = None
     if _court_tracker is not None and hasattr(_court_tracker, "stats"):
@@ -5671,8 +5939,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         live_ball_rate=_live_ball_rate,
     )
 
-    # ─── Pose analytics ───
+    # ─── Pose analytics + snapshot ligero del cuadro de muestra para liberar pose RAM ───
     pose_stats = {}
+    _pose_sample_tracks = None
     if pose_enabled:
         try:
             from pose_utils import torso_lean_angle, stance_width, knee_flexion
@@ -5685,6 +5954,51 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                     pose_stats[tid] = stats
         except ImportError:
             pass
+        if save_diagnostic:
+            _pf_counts = Counter(
+                s["frame"]
+                for samples in filtered.values()
+                for s in samples
+                if s.get("pose") and s["pose"].get("kp") is not None and len(s["pose"]["kp"]) > 0
+            )
+            if _pf_counts:
+                _best_pf = _pf_counts.most_common(1)[0][0]
+                _pose_sample_tracks = {
+                    tid: [
+                        {
+                            "frame": s["frame"],
+                            "bbox": s.get("bbox"),
+                            "pose": s["pose"],
+                        }
+                        for s in samples
+                        if s["frame"] == _best_pf
+                        and s.get("pose") and s["pose"].get("kp") is not None and len(s["pose"]["kp"]) > 0
+                    ]
+                    for tid, samples in filtered.items()
+                }
+                _pose_sample_tracks = {k: v for k, v in _pose_sample_tracks.items() if v}
+
+    _tracks_after_stitch_count = len(raw_tracks)
+    _regime_block = regime_metrics(
+        fragment_lens=regime_fragment_lens,
+        sample_heights_px=[s["bbox"][3] - s["bbox"][1]
+                           for ss in raw_tracks.values() for s in ss
+                           if s.get("bbox")],
+        person_confs_prefilter=regime_confs,
+        n_person_prefilter=regime_n_prefilter,
+        n_person_postconf=regime_n_postconf,
+        samples_processed=samples_processed,
+        eff_imgsz=eff_imgsz,
+        frame_max_side=max(int(W), int(Hf)),
+    )
+    # Liberar raw_tracks, regime_confs y poses por-cuadro en RAM antes de construir/serializar JSON
+    raw_tracks.clear()
+    regime_confs.clear()
+    for _ss in filtered.values():
+        for _s in _ss:
+            _s.pop("pose", None)
+            _s.pop("vit_emb", None)
+    physical_filtered.clear()
 
     # Trayectoria del balón para la máquina de toques: detecciones reales +
     # frames interpolados por Kalman, MARCADOS con is_interpolated. touch_machine
@@ -5709,14 +6023,14 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     import run_signature
     _sig_models = {
         "vballnet": vballnet_model,
-        ("ball_rfdetr" if rf_ball is not None else "ball_yolo"): ball_model_path,
+        ("ball_rfdetr" if _had_rf_ball else "ball_yolo"): ball_model_path,
         "calibration": calibration_path,
     }
     if tracker_check:
         _sig_models["player_reid"] = deep_cfg["model"]
         _sig_models["player_tracker_config"] = tracker_arg
     if rf_pose:
-        _sig_models["pose_rfdetr"] = person_model.ckpt_path
+        _sig_models["pose_rfdetr"] = _yolo_snap.get("ckpt_path")
     elif pose_mode == "yolo":
         _sig_models["pose_yolo"] = str(_yolo_ckpt)
     metrics = {
@@ -5744,8 +6058,8 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 yolo_trt=_eff_yolo_trt,
                 yolo_input_dtype=_yolo_input,
                 yolo_trt_rect=bool(yolo_trt_rect and cuda_batched_pose),
-                yolo_trt_batch=(int(person_model.batch_size) if cuda_batched_pose else 1),
-                vballnet_trt=bool(getattr(vballnet_predictor, "trt_active", False)),
+                yolo_trt_batch=int(_yolo_snap.get("batch_size", 1)),
+                vballnet_trt=bool(_vball_snap.get("trt_active", False)),
                 vballnet_batch=(int(vballnet_batch) if ball_batch_step is not None else 1),
                 rfdetr_imgsz=eff_imgsz if rf_pose else None,
                 vballnet_pred_step=vballnet_pred_step,
@@ -5849,9 +6163,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "raw_partitions": partitions,
             "low_conf_dive_boxes": dive_boxes,
         },
-        "tracks_after_stitch": len(raw_tracks),
+        "tracks_after_stitch": _tracks_after_stitch_count,
         "tracks_stitched": n_stitched,
-        "tracks_before_identity_merge": len(physical_filtered),
+        "tracks_before_identity_merge": len(filtered) + len(identity_merge_aliases),
         "identity_merges": len(identity_merge_aliases),
         "identity_merge_aliases": {str(k): int(v) for k, v in identity_merge_aliases.items()},
         "pre_ocr_stitch_color_stats": _pre_ocr_stitch_stats,
@@ -5860,17 +6174,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         # Bloque `regime` (R1): escala efectiva del tracking en ESTA corrida.
         # Alturas post-cosido (idénticas a las pre-cosido: stitch no toca
         # bboxes); fragmentos medidos ANTES del cosido.
-        "regime": regime_metrics(
-            fragment_lens=regime_fragment_lens,
-            sample_heights_px=[s["bbox"][3] - s["bbox"][1]
-                               for ss in raw_tracks.values() for s in ss
-                               if s.get("bbox")],
-            person_confs_prefilter=regime_confs,
-            n_person_prefilter=regime_n_prefilter,
-            n_person_postconf=regime_n_postconf,
-            samples_processed=samples_processed,
-            eff_imgsz=eff_imgsz,
-            frame_max_side=max(int(W), int(Hf))),
+        "regime": _regime_block,
         "rejected_detections": dict(rejected_counts),
         "ball_detections_oncourt": len(ball_clean),
         "ball_frames_oncourt": ball_frames_oncourt,
@@ -5910,7 +6214,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         "pose_stats": pose_stats,
     }
     if rf_pose:
-        metrics["pose_model"] = person_model.name
+        metrics["pose_model"] = _yolo_snap.get("name")
         metrics["rfdetr_imgsz"] = eff_imgsz
     elif pose_mode == "yolo":
         metrics["pose_model"] = _yolo_name
@@ -6143,9 +6447,9 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             filtered_tracks=filtered, ball_detections=ball_clean,
             calibrated=calibrated, cached_frame=_diag_mid_frame,
         ))
-        if pose_enabled:
+        if pose_enabled and _pose_sample_tracks:
             _render_jobs.append(lambda: save_pose_sample(
-                video_path, filtered, out / "pose_sample.png"
+                video_path, _pose_sample_tracks, out / "pose_sample.png"
             ))
 
     if len(_render_jobs) == 1:
@@ -6158,6 +6462,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             for _rf in _render_futs:
                 _rf.result()
     _diag_mid_frame = None
+    _pose_sample_tracks = None
     _post_breakdown["render_s"] = time.perf_counter() - _t_render0
 
     if journal is not None:
@@ -6192,7 +6497,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             t_pose_cpu_s=_t_pose_cpu_s,
             t_id_harvest_s=_t_id_harvest_s,
             track_stage=_track_stage,
-            rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if rf_ball is not None else None,
+            rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if _had_rf_ball else None,
             loop_wall_s=_loop_s,
             vballnet_counters=_vball_timing_counters,
             ball_yolo_timing=_ball_yolo_timing,
@@ -6270,7 +6575,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
         t_pose_cpu_s=_t_pose_cpu_s,
         t_id_harvest_s=_t_id_harvest_s,
         track_stage=_track_stage,
-        rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if rf_ball is not None else None,
+        rf_ball_timing=(_t_rf_ball_s, _rf_ball_calls) if _had_rf_ball else None,
         loop_wall_s=_loop_s,
         vballnet_counters=_vball_timing_counters,
         ball_yolo_timing=_ball_yolo_timing,
@@ -6287,8 +6592,6 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _elapsed_s = time.perf_counter() - _prog_t0
     _loop_fps = _frames_read / max(_loop_s, 1e-6)
     _end_fps = _frames_read / max(_elapsed_s, 1e-6)
-    predictor = getattr(person_model, "predictor", None)
-    vball_session = getattr(vballnet_predictor, "session", None)
     _ms_end = metrics["timing"]["ms_per_frame"]
     _fwd_assoc_tag = (
         f" (fwd {_forward_s * 1000.0 / max(_frames_read, 1):.1f} + "
@@ -6316,22 +6619,18 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
             "player_tracker": player_tracker,
             "reid_verified": tracker_check.verified if tracker_check else None,
             "yolo_group_size": _eff_loop_batch_size,
-            "yolo_cuda_graph": getattr(predictor, "graph", None) is not None,
+            "yolo_cuda_graph": bool(_yolo_snap.get("cuda_graph", False)),
             "yolo_device": (
                 None if rf_pose
-                else str(getattr(predictor, "device", yolo_device))
+                else str(_yolo_snap.get("device", yolo_device))
             ),
-            **({"rfdetr_device": person_model.device, "rfdetr_imgsz": eff_imgsz} if rf_pose else {}),
-            "yolo_fp16": _eff_yolo_half if _eff_yolo_trt else getattr(getattr(predictor, "model", None), "fp16", None),
+            **({"rfdetr_device": _yolo_snap.get("rfdetr_device"), "rfdetr_imgsz": eff_imgsz} if rf_pose else {}),
+            "yolo_fp16": _eff_yolo_half if _eff_yolo_trt else _yolo_snap.get("fp16_attr"),
             **_trt_precision,
             "yolo_trt": _eff_yolo_trt,
             "yolo_trt_rect": bool(yolo_trt_rect and cuda_batched_pose),
-            "yolo_trt_batch": (int(person_model.batch_size) if cuda_batched_pose else 1),
-            "yolo_static_hw": (
-                list(person_model.static_hw)
-                if (cuda_batched_pose and getattr(person_model, "static_hw", None))
-                else None
-            ),
+            "yolo_trt_batch": int(_yolo_snap.get("batch_size", 1)),
+            "yolo_static_hw": _yolo_snap.get("static_hw"),
             "multi_gpu": bool(gpu_plan["multi_gpu"]),
             "gpu_assignment": (
                 {
@@ -6344,15 +6643,15 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
                 if gpu_plan["multi_gpu"]
                 else None
             ),
-            "vballnet_providers": vball_session.get_providers() if vball_session else [],
-            "vballnet_dtype": vball_session.get_inputs()[0].type if vball_session else None,
+            "vballnet_providers": list(_vball_snap.get("providers") or []),
+            "vballnet_dtype": _vball_snap.get("input_dtype"),
             "vballnet_raw_sha256": _vball_hash,
             "vballnet_pred_step": (int(vballnet_pred_step) if ball_detector == "vballnet" else None),
-            "vballnet_compact_windows": int(getattr(vballnet_predictor, "compact_windows", 0)),
-            "vballnet_compact_batches": int(getattr(vballnet_predictor, "compact_batches", 0)),
+            "vballnet_compact_windows": int(_vball_snap.get("compact_windows", 0)),
+            "vballnet_compact_batches": int(_vball_snap.get("compact_batches", 0)),
             **({"yolo_forward_s": round(_forward_s, 4), "yolo_assoc_s": round(_assoc_s, 4)}
                if cuda_batched_pose else {}),
-            "vballnet_trt": bool(getattr(vballnet_predictor, "trt_active", False)),
+            "vballnet_trt": bool(_vball_snap.get("trt_active", False)),
             "vballnet_batch": (int(vballnet_batch) if ball_batch_step is not None else 1),
             "vballnet_cache_hit": (bool(_vball_cache_hit) if ball_detector == "vballnet" else False),
             "vballnet_executed_forwards": (int(_vball_executed_forwards) if ball_detector == "vballnet" else 0),
@@ -6371,7 +6670,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
 
     print("\n┌─ Resultado ────────────────────────────")
     print(f"│ Tracks limpios: {len(filtered)} "
-          f"(de {n_tracks_before_stitch} crudos → {len(raw_tracks)} tras cosido)")
+          f"(de {n_tracks_before_stitch} crudos → {_tracks_after_stitch_count} tras cosido)")
     if n_stitched > 0:
         print(f"│ Tracks cosidos: {n_stitched} fragmentos unidos")
     print(f"│ Balones: {len(ball_clean)} ({metrics['ball_detection_rate']*100:.1f}%) "
@@ -6405,7 +6704,7 @@ def run(video_path, calibration_path, output_dir="out", stride=5,
     _rej_extra = f" (fg_occluder: {_fg_occ})" if _fg_occ else ""
     print(f"│ Rechazos: {sum(rejected_counts.values())}{_rej_extra}")
     _mpf = metrics["timing"]["ms_per_frame"]
-    _ball_timing_label = f"rfdetr_ball={_mpf['rfdetr_ball']:.2f} · " if rf_ball is not None else ""
+    _ball_timing_label = f"rfdetr_ball={_mpf['rfdetr_ball']:.2f} · " if _had_rf_ball else ""
     print(f"│ Timing (ms/f): decode={_mpf['decode']:.2f} · "
           f"{_track_stage}={_mpf[_track_stage]:.2f} · "
           f"pose_cpu={_mpf['pose_cpu']:.2f} · "
@@ -7091,6 +7390,87 @@ def _topdown_draw_serve_diamond(img, cx, cy, radius, fill_bgr, outline_bgr):
     cv2.circle(img, (cx, cy), max(1, r // 4), (225, 248, 255), -1, cv2.LINE_AA)
 
 
+def _topdown_humanize_quality_row(key, blabel, detail):
+    """Traduce las etiquetas técnicas de quality_breakdown a lenguaje claro para coach."""
+    label_map = {
+        "tracks": "Jugadoras",
+        "zonas": "Zonas activas",
+        "balon": "Balón",
+        "filtrado": "Limpieza",
+        "estabilidad": "Estabilidad ID",
+    }
+    nice_label = label_map.get(key, blabel)
+    if not detail:
+        return nice_label, ""
+    det = str(detail).strip()
+    if key == "estabilidad":
+        m_p = re.search(r"persist\s+([0-9.]+)", det)
+        m_c = re.search(r"consol\s+([0-9.]+)", det)
+        if m_p and m_c:
+            try:
+                p_pct = int(round(float(m_p.group(1)) * 100))
+                c_pct = int(round(float(m_c.group(1)) * 100))
+                return nice_label, f"Continuidad {p_pct}% · Unión {c_pct}%"
+            except ValueError:
+                pass
+    elif key == "filtrado":
+        m_r = re.search(r"rechazos:\s*([0-9,]+)", det)
+        if m_r:
+            return nice_label, f"{m_r.group(1)} descartes de fondo"
+    elif key == "tracks":
+        m_cnt = re.search(r"(\d+\s+de\s+\d+)", det)
+        if m_cnt:
+            return nice_label, f"{m_cnt.group(1)} en cancha"
+        m_obj = re.search(r"objetivo\s+(\d+)", det)
+        if m_obj:
+            return nice_label, f"Objetivo {m_obj.group(1)} simultáneas"
+    elif key == "zonas":
+        m_z = re.search(r"(\d+\s+de\s+\d+)", det)
+        if m_z:
+            return nice_label, f"{m_z.group(1)} cubiertas"
+    return nice_label, det
+
+
+def _topdown_draw_contours_on_roi(roi_bgr, grid, levels, color_bgr,
+                                  thickness=1, alpha=0.65, halo_bgr=None):
+    """Dibuja curvas de nivel limpias desde una grilla [gh, gw] en [0, 1] sobre roi_bgr."""
+    if grid is None:
+        return
+    gh, gw = grid.shape[:2]
+    out_h, out_w = roi_bgr.shape[:2]
+    sx = float(out_w) / max(gw, 1)
+    sy = float(out_h) / max(gh, 1)
+    overlay = roi_bgr.copy() if alpha < 0.999 else roi_bgr
+    drew = False
+    for lvl, thick in levels:
+        mask = (grid >= float(lvl)).astype(np.uint8) * 255
+        if not np.any(mask):
+            continue
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        scaled = []
+        for c in cnts:
+            if len(c) < 6 or cv2.contourArea(c) < 4.0:
+                continue
+            pts = c.reshape(-1, 2).astype(np.float32)
+            # Suavizado ligero de polilínea para eliminar escalonado de grilla
+            if len(pts) >= 5:
+                prev_p = np.roll(pts, 1, axis=0)
+                next_p = np.roll(pts, -1, axis=0)
+                pts = 0.25 * prev_p + 0.50 * pts + 0.25 * next_p
+            pts[:, 0] = np.clip((pts[:, 0] + 0.5) * sx, 0, out_w - 1)
+            pts[:, 1] = np.clip((pts[:, 1] + 0.5) * sy, 0, out_h - 1)
+            scaled.append(np.rint(pts).astype(np.int32).reshape(-1, 1, 2))
+        if not scaled:
+            continue
+        drew = True
+        if halo_bgr is not None:
+            cv2.polylines(overlay, scaled, True, halo_bgr,
+                          max(2, int(thick) + 2), cv2.LINE_AA)
+        cv2.polylines(overlay, scaled, True, color_bgr, int(thick), cv2.LINE_AA)
+    if drew and alpha < 0.999:
+        cv2.addWeighted(overlay, float(alpha), roi_bgr, 1.0 - float(alpha), 0, dst=roi_bgr)
+
+
 def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                  title="", metrics=None, half_court=False, net_y=0.0):
     # ── Escala High-DPI y geometría de lienzo ─────────────────────────────
@@ -7135,26 +7515,28 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
 
     # ── Paleta oscura táctica (BGR) ───────────────────────────────────────
     BG_CANVAS = (22, 17, 14)       # #0E1116
-    BG_FREEZONE = (32, 24, 19)     # #131820
-    BORDER_FREEZONE = (64, 48, 38) # #263040
+    BG_FREEZONE = (30, 23, 18)     # #12171E
+    BORDER_FREEZONE = (66, 51, 40) # #283342
     BG_COURT = (39, 30, 24)        # #181E27
     BG_CARD = (34, 25, 20)         # #141922
     BG_TILE = (29, 21, 16)         # #10151D
-    BORDER_CARD = (62, 47, 37)     # #252F3E
+    BORDER_CARD = (64, 49, 39)     # #273140
     BAR_TRACK = (52, 38, 30)       # #1E2634
     DIVIDER = (54, 40, 31)         # #1F2836
 
-    LINE_COURT = (238, 229, 220)   # #DCE5EE
-    LINE_ATTACK = (188, 168, 150)  # #96A8BC
-    LINE_ZONE = (118, 98, 84)      # #546276
-    TXT_PRIMARY = (248, 242, 236)  # #ECF2F8
-    TXT_SECOND = (194, 177, 164)   # #A4B1C2
-    TXT_MUTED = (142, 123, 108)    # #6C7B8E
-    ACCENT_A = (232, 212, 58)      # #3AD4E8 (teal/cyan)
-    ACCENT_B = (78, 152, 245)      # #F5984E (coral/amber)
-    COL_BALL_DOT = (128, 224, 255) # #FFE080 (soft gold)
-    COL_SERVE = (77, 216, 255)     # #FFD84D (bright gold)
-    COL_DARK_CORE = (19, 15, 12)   # #0C0F13
+    LINE_COURT = (242, 234, 226)   # #E2EAF2
+    LINE_ATTACK = (206, 188, 170)  # #AABCCE
+    LINE_ZONE = (132, 112, 96)     # #607084
+    TXT_PRIMARY = (248, 243, 238)  # #EEF3F8
+    TXT_SECOND = (202, 186, 172)   # #ACBACA
+    TXT_MUTED = (150, 132, 118)    # #768496
+    ACCENT_A = (234, 214, 62)      # #3ED6EA (teal/cyan)
+    ACCENT_B = (82, 156, 246)      # #F69C52 (coral/amber)
+    COL_BALL_CONTOUR = (108, 222, 255)  # #FFDE6C (crisp gold)
+    COL_BALL_DOT = (128, 224, 255)      # #FFE080 (soft gold)
+    COL_SERVE = (77, 216, 255)          # #FFD84D (bright gold)
+    COL_LIBERO = (176, 236, 255)        # #FFECB0 (light gold ring)
+    COL_DARK_CORE = (18, 14, 11)        # #0B0E12
 
     img = np.full((Hi, W, 3), BG_CANVAS, dtype=np.uint8)
     txt = _TopdownCanvasText()
@@ -7163,9 +7545,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
     img[fz_y0:fz_y1, fz_x0:fz_x1] = BG_FREEZONE
     img[cy0:cy0 + court_H, cx0:cx0 + court_W] = BG_COURT
 
-    # Límite efectivo de la red para dividir Lado A vs Lado B en cancha completa:
-    # muchas calibraciones full-court dejan net_y=0.0, así que sólo usamos net_y
-    # si cae estrictamente en el interior (0, court_h); si no, court_h / 2.
+    # Límite efectivo de la red para dividir Equipo A vs Equipo B en cancha completa
     if not is_half:
         split_net_y = (
             float(net_y)
@@ -7178,11 +7558,35 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
     x_min, x_max = -free_m, court_w_f + free_m
     y_min, y_max = -free_m, court_h_f + free_m
 
-    # ── Extracción vectorizada de tracks + medianas para anclas ───────────
+    # Metadatos por track (dorsal confirmado + bandera de líbero) cuando existen en metrics
+    track_meta = {}
+    if has_metrics and isinstance(metrics.get("tracks"), list):
+        for tr in metrics["tracks"]:
+            if not isinstance(tr, dict) or tr.get("id") is None:
+                continue
+            tid_k = tr["id"]
+            dorsal = None
+            ident = tr.get("identity")
+            if isinstance(ident, dict):
+                num = ident.get("number")
+                if (num is not None
+                        and not ident.get("mixed_identities")
+                        and not ident.get("needs_review")
+                        and not ident.get("conflict_fallback")
+                        and float(ident.get("confidence") or 0.0) >= 0.85
+                        and int(ident.get("votes") or 0) >= 2):
+                    dorsal = num
+            track_meta[tid_k] = (dorsal, bool(tr.get("is_libero", False)))
+            try:
+                track_meta[int(tid_k)] = (dorsal, bool(tr.get("is_libero", False)))
+            except (TypeError, ValueError):
+                pass
+
+    # ── Extracción vectorizada de tracks + medianas por jugadora ──────────
     all_x_parts = []
     all_y_parts = []
-    track_medians = []  # (n_samples, med_x, med_y)
-    for samples in (tracks or {}).values():
+    track_medians = []  # (n_samples, med_x, med_y, tid)
+    for tid, samples in (tracks or {}).items():
         if not samples:
             continue
         try:
@@ -7209,7 +7613,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             continue
         all_x_parts.append(ax)
         all_y_parts.append(ay)
-        track_medians.append((int(ax.size), float(np.median(ax)), float(np.median(ay))))
+        track_medians.append((int(ax.size), float(np.median(ax)), float(np.median(ay)), tid))
 
     if all_x_parts:
         px_all = np.concatenate(all_x_parts)
@@ -7245,12 +7649,14 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
         bx = np.empty(0, dtype=np.float32)
         by = np.empty(0, dtype=np.float32)
 
-    # ── Capa 1: Heatmap suave de densidad + resplandor sutil del balón ────
+    # ── Capa 1: Heatmap limpio de jugadoras (sin manchar con niebla de balón) ─
     fz_roi = img[fz_y0:fz_y1, fz_x0:fz_x1]
     grid_ppm = 20.0
     gw = max(16, int(round((x_max - x_min) * grid_ppm)))
     gh = max(16, int(round((y_max - y_min) * grid_ppm)))
     density_layers = []
+    dens_a = None
+    dens_b = None
     if px_all.size > 0:
         in_fz = ((px_all >= x_min) & (px_all <= x_max) &
                  (py_all >= y_min) & (py_all <= y_max))
@@ -7260,43 +7666,46 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             if is_half:
                 dens_a = _topdown_density_grid(
                     hx, hy, x_min, x_max, y_min, y_max, gw, gh,
-                    sigma_m=0.42, pct_clip=98.5, gamma=0.65, floor=0.04,
+                    sigma_m=0.38, pct_clip=98.5, gamma=0.68, floor=0.05,
                 )
-                density_layers.append((dens_a, _TOPDOWN_LUT_SIDE_A, 0.82, 0.85))
+                density_layers.append((dens_a, _TOPDOWN_LUT_SIDE_A, 0.80, 0.84))
             else:
                 mask_a = hy < split_net_y
                 if np.any(mask_a):
                     dens_a = _topdown_density_grid(
                         hx[mask_a], hy[mask_a], x_min, x_max, y_min, y_max,
-                        gw, gh, sigma_m=0.42, pct_clip=98.5, gamma=0.65,
-                        floor=0.04, mask_y_bounds=(y_min, split_net_y),
+                        gw, gh, sigma_m=0.38, pct_clip=98.5, gamma=0.68,
+                        floor=0.05, mask_y_bounds=(y_min, split_net_y),
                     )
-                    density_layers.append((dens_a, _TOPDOWN_LUT_SIDE_A, 0.82, 0.85))
+                    density_layers.append((dens_a, _TOPDOWN_LUT_SIDE_A, 0.80, 0.84))
                 mask_b = ~mask_a
                 if np.any(mask_b):
                     dens_b = _topdown_density_grid(
                         hx[mask_b], hy[mask_b], x_min, x_max, y_min, y_max,
-                        gw, gh, sigma_m=0.42, pct_clip=98.5, gamma=0.65,
-                        floor=0.04, mask_y_bounds=(split_net_y, y_max),
+                        gw, gh, sigma_m=0.38, pct_clip=98.5, gamma=0.68,
+                        floor=0.05, mask_y_bounds=(split_net_y, y_max),
                     )
-                    density_layers.append((dens_b, _TOPDOWN_LUT_SIDE_B, 0.82, 0.85))
-    if bx.size > 0:
-        dens_ball = _topdown_density_grid(
-            bx, by, x_min, x_max, y_min, y_max, gw, gh,
-            sigma_m=0.22, pct_clip=98.0, gamma=0.75, floor=0.12,
-        )
-        density_layers.append((dens_ball, _TOPDOWN_LUT_BALL, 0.18, 0.92))
+                    density_layers.append((dens_b, _TOPDOWN_LUT_SIDE_B, 0.80, 0.84))
     _topdown_composite_layers_onto_roi(
         fz_roi, density_layers, BG_FREEZONE, BG_COURT,
         (free_px, free_px, free_px + court_W, free_px + court_H),
     )
 
-    # ── Capa 2: Líneas de cancha, red y rejilla de zonas ENCIMA del heatmap ──
+    # Curvas de nivel sutiles de densidad de jugadoras para lectura topográfica nítida
+    if dens_a is not None:
+        _topdown_draw_contours_on_roi(
+            fz_roi, dens_a, [(0.55, 1)], ACCENT_A, alpha=0.34,
+        )
+    if dens_b is not None:
+        _topdown_draw_contours_on_roi(
+            fz_roi, dens_b, [(0.55, 1)], ACCENT_B, alpha=0.34,
+        )
+
+    # ── Capa 2: Líneas de cancha, red y rejilla FIVB ENCIMA del heatmap ────
     def _w2fz(mx, my):
         return (int(round((mx + free_m) * render_ppm)),
                 int(round((my + free_m) * render_ppm)))
 
-    # Rejilla interna de 3 columnas × 2 filas por mitad (blending por tira fina)
     col_x1 = int(round((court_w_f / 3.0 + free_m) * render_ppm))
     col_x2 = int(round((2.0 * court_w_f / 3.0 + free_m) * render_ppm))
     c_top = free_px
@@ -7311,70 +7720,90 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             strip_ov = strip.copy()
             _topdown_dashed_line(strip_ov, (cx_div - sx_a, 0),
                                  (cx_div - sx_a, c_bot - c_top),
-                                 LINE_ZONE, thickness=1, dash_len=8, gap_len=10,
+                                 LINE_ZONE, thickness=1, dash_len=8, gap_len=9,
                                  alpha=1.0)
-            cv2.addWeighted(strip_ov, 0.52, strip, 0.48, 0, dst=strip)
+            cv2.addWeighted(strip_ov, 0.56, strip, 0.44, 0, dst=strip)
 
-    # Líneas de ataque (3 m) y geometría de zonas (idéntica a zone_for_court_pos)
+    # Líneas de ataque (3 m) y geometría exacta de cada celda FIVB (x0, y0, x1, y1 en m)
     att_px = int(round(3.0 * render_ppm))
+    att_lines_fz_y = []
     if not is_half:
         net_fz_y = int(round((split_net_y + free_m) * render_ppm))
         att_a_y = max(c_top, net_fz_y - att_px)
         att_b_y = min(c_bot, net_fz_y + att_px)
-        _topdown_dashed_line(fz_roi, (c_left, att_a_y), (c_right, att_a_y),
-                             LINE_ATTACK, thickness=max(1, int(round(1.5 * ui))),
-                             dash_len=14, gap_len=9, alpha=1.0)
-        _topdown_dashed_line(fz_roi, (c_left, att_b_y), (c_right, att_b_y),
-                             LINE_ATTACK, thickness=max(1, int(round(1.5 * ui))),
-                             dash_len=14, gap_len=9, alpha=1.0)
-        # Marcas de extensión de línea de ataque en zona libre (estilo FIVB)
-        ext_tick = int(round(0.35 * render_ppm))
-        for ay in (att_a_y, att_b_y):
+        att_lines_fz_y = [att_a_y, att_b_y]
+        for ay in att_lines_fz_y:
+            _topdown_dashed_line(fz_roi, (c_left, ay), (c_right, ay),
+                                 LINE_ATTACK, thickness=max(1, int(round(1.6 * ui))),
+                                 dash_len=14, gap_len=8, alpha=1.0)
+        ext_tick = int(round(0.28 * render_ppm))
+        for ay in att_lines_fz_y:
             cv2.line(fz_roi, (c_left - ext_tick, ay), (c_left - 4, ay),
                      LINE_ATTACK, 1, cv2.LINE_AA)
             cv2.line(fz_roi, (c_right + 4, ay), (c_right + ext_tick, ay),
                      LINE_ATTACK, 1, cv2.LINE_AA)
 
-        a_front_y = (max(0.0, split_net_y - 3.0) + split_net_y) * 0.5
-        a_back_y = max(0.0, split_net_y - 3.0) * 0.5
-        b_front_y = (split_net_y + min(court_h_f, split_net_y + 3.0)) * 0.5
-        b_back_y = (min(court_h_f, split_net_y + 3.0) + court_h_f) * 0.5
-        cx_l, cx_m, cx_r = court_w_f / 6.0, court_w_f * 0.5, 5.0 * court_w_f / 6.0
-        zones_pos = {
-            "A4": (cx_l, a_front_y), "A3": (cx_m, a_front_y), "A2": (cx_r, a_front_y),
-            "A5": (cx_l, a_back_y),  "A6": (cx_m, a_back_y),  "A1": (cx_r, a_back_y),
-            "B2": (cx_l, b_front_y), "B3": (cx_m, b_front_y), "B4": (cx_r, b_front_y),
-            "B1": (cx_l, b_back_y),  "B6": (cx_m, b_back_y),  "B5": (cx_r, b_back_y),
+        a_att_m = max(0.0, split_net_y - 3.0)
+        b_att_m = min(court_h_f, split_net_y + 3.0)
+        cw3 = court_w_f / 3.0
+        zone_cells = {
+            "A5": (0.0, 0.0, cw3, a_att_m),
+            "A6": (cw3, 0.0, 2.0 * cw3, a_att_m),
+            "A1": (2.0 * cw3, 0.0, court_w_f, a_att_m),
+            "A4": (0.0, a_att_m, cw3, split_net_y),
+            "A3": (cw3, a_att_m, 2.0 * cw3, split_net_y),
+            "A2": (2.0 * cw3, a_att_m, court_w_f, split_net_y),
+            "B2": (0.0, split_net_y, cw3, b_att_m),
+            "B3": (cw3, split_net_y, 2.0 * cw3, b_att_m),
+            "B4": (2.0 * cw3, split_net_y, court_w_f, b_att_m),
+            "B1": (0.0, b_att_m, cw3, court_h_f),
+            "B6": (cw3, b_att_m, 2.0 * cw3, court_h_f),
+            "B5": (2.0 * cw3, b_att_m, court_w_f, court_h_f),
         }
         net_draw_y = net_fz_y
     elif net_y is not None and net_y > court_h_f / 2.0:
-        # Red en el borde inferior (y = court_h): zonas rotadas 180° igual que zone_for_court_pos
         att_y = max(c_top, c_bot - att_px)
+        att_lines_fz_y = [att_y]
         _topdown_dashed_line(fz_roi, (c_left, att_y), (c_right, att_y),
-                             LINE_ATTACK, thickness=max(1, int(round(1.5 * ui))),
-                             dash_len=14, gap_len=9, alpha=1.0)
-        front_y = court_h_f - min(3.0, court_h_f / 3.0) * 0.5
-        back_y = (court_h_f - min(3.0, court_h_f / 3.0)) * 0.5
-        cx_l, cx_m, cx_r = court_w_f / 6.0, court_w_f * 0.5, 5.0 * court_w_f / 6.0
-        zones_pos = {
-            "A2": (cx_l, front_y), "A3": (cx_m, front_y), "A4": (cx_r, front_y),
-            "A1": (cx_l, back_y),  "A6": (cx_m, back_y),  "A5": (cx_r, back_y),
+                             LINE_ATTACK, thickness=max(1, int(round(1.6 * ui))),
+                             dash_len=14, gap_len=8, alpha=1.0)
+        att_m = court_h_f - min(3.0, court_h_f / 3.0)
+        cw3 = court_w_f / 3.0
+        zone_cells = {
+            "A1": (0.0, 0.0, cw3, att_m),
+            "A6": (cw3, 0.0, 2.0 * cw3, att_m),
+            "A5": (2.0 * cw3, 0.0, court_w_f, att_m),
+            "A2": (0.0, att_m, cw3, court_h_f),
+            "A3": (cw3, att_m, 2.0 * cw3, court_h_f),
+            "A4": (2.0 * cw3, att_m, court_w_f, court_h_f),
         }
         net_draw_y = c_bot
     else:
-        # Red en el borde superior (y = 0): layout canónico A4-A3-A2 arriba, A5-A6-A1 abajo
         att_y = min(c_bot, c_top + att_px)
+        att_lines_fz_y = [att_y]
         _topdown_dashed_line(fz_roi, (c_left, att_y), (c_right, att_y),
-                             LINE_ATTACK, thickness=max(1, int(round(1.5 * ui))),
-                             dash_len=14, gap_len=9, alpha=1.0)
-        front_y = min(3.0, court_h_f / 3.0) * 0.5
-        back_y = (min(3.0, court_h_f / 3.0) + court_h_f) * 0.5
-        cx_l, cx_m, cx_r = court_w_f / 6.0, court_w_f * 0.5, 5.0 * court_w_f / 6.0
-        zones_pos = {
-            "A4": (cx_l, front_y), "A3": (cx_m, front_y), "A2": (cx_r, front_y),
-            "A5": (cx_l, back_y),  "A6": (cx_m, back_y),  "A1": (cx_r, back_y),
+                             LINE_ATTACK, thickness=max(1, int(round(1.6 * ui))),
+                             dash_len=14, gap_len=8, alpha=1.0)
+        att_m = min(3.0, court_h_f / 3.0)
+        cw3 = court_w_f / 3.0
+        zone_cells = {
+            "A4": (0.0, 0.0, cw3, att_m),
+            "A3": (cw3, 0.0, 2.0 * cw3, att_m),
+            "A2": (2.0 * cw3, 0.0, court_w_f, att_m),
+            "A5": (0.0, att_m, cw3, court_h_f),
+            "A6": (cw3, att_m, 2.0 * cw3, court_h_f),
+            "A1": (2.0 * cw3, att_m, court_w_f, court_h_f),
         }
         net_draw_y = c_top
+
+    # Etiquetas discretas "3m" en la zona libre junto a cada línea de ataque
+    for ay in att_lines_fz_y:
+        txt.add("3m", fz_x0 + c_left // 2, fz_y0 + ay,
+                int(round(10.5 * ui)), LINE_ATTACK, bold=True,
+                align="center", valign="middle")
+        txt.add("3m", fz_x0 + c_right + (fz_W - c_right) // 2, fz_y0 + ay,
+                int(round(10.5 * ui)), LINE_ATTACK, bold=True,
+                align="center", valign="middle")
 
     # Contorno nítido de cancha + borde exterior de zona libre
     cv2.rectangle(fz_roi, (c_left, c_top), (c_right, c_bot),
@@ -7382,7 +7811,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
     cv2.rectangle(fz_roi, (0, 0), (fz_W - 1, fz_H - 1),
                   BORDER_FREEZONE, 1, cv2.LINE_AA)
 
-    # Línea de red distintiva (PAL_OXBLOOD) con postes sutiles en zona libre
+    # Línea de red distintiva (PAL_OXBLOOD) con postes y pill compacto "RED"
     post_ext = int(round(0.32 * render_ppm))
     net_x0 = max(2, c_left - post_ext)
     net_x1 = min(fz_W - 3, c_right + post_ext)
@@ -7393,74 +7822,236 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
     post_r = max(3, int(round(4 * ui)))
     cv2.circle(fz_roi, (net_x0, net_draw_y), post_r, LINE_COURT, -1, cv2.LINE_AA)
     cv2.circle(fz_roi, (net_x1, net_draw_y), post_r, LINE_COURT, -1, cv2.LINE_AA)
+    # Badge compacto "RED" al centro de la red (deja >90% de la línea roja libre)
+    net_lbl_w = int(round(44 * ui))
+    net_lbl_h = int(round(18 * ui))
+    net_cx = (c_left + c_right) // 2
+    _topdown_rounded_rect(
+        fz_roi,
+        (net_cx - net_lbl_w // 2, net_draw_y - net_lbl_h // 2),
+        (net_cx + net_lbl_w // 2, net_draw_y + net_lbl_h // 2),
+        radius=net_lbl_h // 2,
+        fill_bgr=(26, 20, 22), border_bgr=PAL_OXBLOOD, border_thickness=1, alpha=0.92,
+    )
+    txt.add("RED", fz_x0 + net_cx, fz_y0 + net_draw_y,
+            int(round(10 * ui)), TXT_PRIMARY, bold=True,
+            align="center", valign="middle")
 
-    # Etiquetas discretas de lado dentro de zona libre (fuera del piso de cancha)
+    # Conteo por zonas (lo usamos tanto en headers de equipo como en celdas y sidebar)
+    zone_counts = _topdown_zone_counts(
+        px_all, py_all, court_w_f, court_h_f, is_half, net_y, split_net_y
+    )
+    total_a = sum(v for k, v in zone_counts.items() if k.startswith("A"))
+    total_b = sum(v for k, v in zone_counts.items() if k.startswith("B"))
+
+    def _side_split_text(prefix, s_tot):
+        if s_tot <= 0:
+            return ""
+        f_cnt = sum(zone_counts.get(f"{prefix}{z}", 0) for z in (4, 3, 2))
+        fp = int(round(100.0 * f_cnt / s_tot))
+        return f"Red {fp}%  ·  Fondo {100 - fp}%"
+
+    # Encabezados claros de equipo en la zona libre superior e inferior
+    dot_r_hdr = max(4, int(round(5 * ui)))
     if not is_half:
-        txt.add("LADO A", fz_x0 + c_left, fz_y0 + max(8, free_px // 2),
-                int(round(11 * ui)), ACCENT_A, bold=True, align="left", valign="middle")
-        txt.add("LADO B", fz_x0 + c_left, fz_y0 + c_bot + max(8, free_px // 2),
-                int(round(11 * ui)), ACCENT_B, bold=True, align="left", valign="middle")
+        y_top_lbl = max(12, free_px // 2)
+        cv2.circle(fz_roi, (c_left + dot_r_hdr, y_top_lbl), dot_r_hdr,
+                   ACCENT_A, -1, cv2.LINE_AA)
+        txt.add("EQUIPO A  (ARRIBA)", fz_x0 + c_left + dot_r_hdr * 2 + int(round(7 * ui)),
+                fz_y0 + y_top_lbl, int(round(12.5 * ui)), ACCENT_A, bold=True,
+                align="left", valign="middle")
+        sp_a = _side_split_text("A", total_a)
+        if sp_a:
+            txt.add(sp_a, fz_x0 + c_right, fz_y0 + y_top_lbl,
+                    int(round(11.5 * ui)), TXT_SECOND, bold=False,
+                    align="right", valign="middle")
+
+        y_bot_lbl = c_bot + max(12, free_px // 2)
+        cv2.circle(fz_roi, (c_left + dot_r_hdr, y_bot_lbl), dot_r_hdr,
+                   ACCENT_B, -1, cv2.LINE_AA)
+        txt.add("EQUIPO B  (ABAJO)", fz_x0 + c_left + dot_r_hdr * 2 + int(round(7 * ui)),
+                fz_y0 + y_bot_lbl, int(round(12.5 * ui)), ACCENT_B, bold=True,
+                align="left", valign="middle")
+        sp_b = _side_split_text("B", total_b)
+        if sp_b:
+            txt.add(sp_b, fz_x0 + c_right, fz_y0 + y_bot_lbl,
+                    int(round(11.5 * ui)), TXT_SECOND, bold=False,
+                    align="right", valign="middle")
     else:
-        lbl_y = (fz_y0 + max(8, free_px // 2)
-                 if net_draw_y == c_bot else fz_y0 + c_bot + max(8, free_px // 2))
-        txt.add("LADO A · HALF-COURT", fz_x0 + c_left, lbl_y,
-                int(round(11 * ui)), ACCENT_A, bold=True, align="left", valign="middle")
+        y_hc_lbl = (max(12, free_px // 2)
+                    if net_draw_y == c_bot else c_bot + max(12, free_px // 2))
+        cv2.circle(fz_roi, (c_left + dot_r_hdr, y_hc_lbl), dot_r_hdr,
+                   ACCENT_A, -1, cv2.LINE_AA)
+        txt.add("EQUIPO A  ·  MEDIA CANCHA",
+                fz_x0 + c_left + dot_r_hdr * 2 + int(round(7 * ui)),
+                fz_y0 + y_hc_lbl, int(round(12.5 * ui)), ACCENT_A, bold=True,
+                align="left", valign="middle")
+        sp_a = _side_split_text("A", total_a)
+        if sp_a:
+            txt.add(sp_a, fz_x0 + c_right, fz_y0 + y_hc_lbl,
+                    int(round(11.5 * ui)), TXT_SECOND, bold=False,
+                    align="right", valign="middle")
 
-    # ── Capa 3: Puntos finos de balón (recortados al box cancha + zona libre)
-    if bx.size > 0:
-        max_dots = 1200
-        if bx.size > max_dots:
-            idx = np.linspace(0, bx.size - 1, max_dots).astype(np.int32)
-            dx_pts, dy_pts = bx[idx], by[idx]
-        else:
-            dx_pts, dy_pts = bx, by
-        dot_r = max(2, int(round(2.2 * ui)))
-        dot_alpha = 0.34 if dx_pts.size <= 350 else (
-            0.26 if dx_pts.size <= 750 else 0.20
+    # ── Capa 3: Zona de mayor actividad del balón (contornos limpios, sin ruido) ─
+    if bx.size >= 40:
+        dens_ball = _topdown_density_grid(
+            bx, by, x_min, x_max, y_min, y_max, gw, gh,
+            sigma_m=0.52, pct_clip=97.0, gamma=0.88, floor=0.06,
         )
-        dot_mask = np.zeros((fz_H, fz_W), dtype=np.uint8)
-        lx_arr = np.rint((dx_pts + free_m) * render_ppm).astype(np.int32)
-        ly_arr = np.rint((dy_pts + free_m) * render_ppm).astype(np.int32)
+        if dens_ball is not None:
+            _topdown_draw_contours_on_roi(
+                fz_roi, dens_ball,
+                [(0.58, max(1, int(round(1.5 * ui)))),
+                 (0.82, max(2, int(round(2.0 * ui))))],
+                COL_BALL_CONTOUR, alpha=0.68, halo_bgr=COL_DARK_CORE,
+            )
+    elif bx.size > 0:
+        dot_r = max(3, int(round(3.2 * ui)))
+        lx_arr = np.rint((bx + free_m) * render_ppm).astype(np.int32)
+        ly_arr = np.rint((by + free_m) * render_ppm).astype(np.int32)
         for lpx, lpy in zip(lx_arr.tolist(), ly_arr.tolist()):
-            cv2.circle(dot_mask, (lpx, lpy), dot_r, 255, -1, cv2.LINE_AA)
-        my_i, mx_i = np.nonzero(dot_mask)
-        if my_i.size > 0:
-            a_pix = (dot_mask[my_i, mx_i].astype(np.float32) * (dot_alpha / 255.0))[:, None]
-            dst_pix = fz_roi[my_i, mx_i].astype(np.float32)
-            col_arr = np.array(COL_BALL_DOT, dtype=np.float32)[None, :]
-            fz_roi[my_i, mx_i] = np.clip(
-                dst_pix * (1.0 - a_pix) + col_arr * a_pix, 0, 255
-            ).astype(np.uint8)
+            cv2.circle(fz_roi, (lpx, lpy), dot_r + 1, COL_DARK_CORE, -1, cv2.LINE_AA)
+            cv2.circle(fz_roi, (lpx, lpy), dot_r, COL_BALL_CONTOUR, -1, cv2.LINE_AA)
 
-    # ── Capa 4: Anclas posicionales de jugadoras (mediana por track activo) ─
+    # ── Capa 4: Badges de zonas FIVB en esquina superior izquierda de cada celda ─
+    # Al ubicarse en la esquina de cada celda, nunca chocan con las fichas de jugadoras.
+    badge_font_sz = int(round(12.5 * ui))
+    badge_pad_x = int(round(9 * ui))
+    badge_h = int(round(24 * ui))
+    badge_inset = int(round(10 * ui))
+    badge_rects = []
+    for zname, (zx0_m, zy0_m, zx1_m, zy1_m) in zone_cells.items():
+        cnt = zone_counts.get(zname, 0)
+        denom = total_a if zname.startswith("A") else total_b
+        if cnt > 0 and denom > 0:
+            pct = int(round(100.0 * cnt / denom))
+            pct_str = "<1%" if pct == 0 else f"{pct}%"
+            label = f"{zname} · {pct_str}"
+            is_empty_zone = False
+        else:
+            label = zname
+            is_empty_zone = True
+
+        tw, _ = txt.measure(label, badge_font_sz, bold=not is_empty_zone)
+        bw = tw + 2 * badge_pad_x
+        cell_x0, cell_y0 = _w2fz(zx0_m, zy0_m)
+        cell_x1, cell_y1 = _w2fz(zx1_m, zy1_m)
+        bx1 = max(c_left + 4, min(cell_x1 - bw - 4, cell_x0 + badge_inset))
+        by1 = max(c_top + 4, min(cell_y1 - badge_h - 4, cell_y0 + badge_inset))
+        bx2 = min(fz_W - 3, bx1 + bw)
+        by2 = min(fz_H - 3, by1 + badge_h)
+        badge_rects.append((bx1, by1, bx2, by2))
+
+        if is_empty_zone:
+            border_c = (72, 60, 50)
+            text_c = TXT_MUTED
+            pill_alpha = 0.62
+        elif zname.startswith("A"):
+            border_c = (158, 142, 62)
+            text_c = TXT_PRIMARY
+            pill_alpha = 0.80
+        else:
+            border_c = (68, 108, 168)
+            text_c = TXT_PRIMARY
+            pill_alpha = 0.80
+
+        _topdown_rounded_rect(fz_roi, (bx1, by1), (bx2, by2),
+                              radius=int(round(7 * ui)), fill_bgr=(18, 14, 11),
+                              border_bgr=border_c, border_thickness=1,
+                              alpha=pill_alpha)
+        txt.add(label, fz_x0 + (bx1 + bx2) * 0.5, fz_y0 + (by1 + by2) * 0.5,
+                badge_font_sz, text_c, bold=not is_empty_zone,
+                align="center", valign="middle")
+
+    # ── Capa 5: Fichas identificadas de jugadoras (dorsal #N, L o T#) ───────
     if track_medians:
-        max_len = max(n for n, _, _ in track_medians)
-        min_anchor_samples = max(5, int(round(0.015 * max_len)))
+        max_len = max(n for n, _, _, _ in track_medians)
+        min_anchor_samples = max(5, int(round(0.03 * max_len)))
         anchors_a, anchors_b = [], []
-        for n_samp, mx, my in track_medians:
+        for n_samp, mx, my, tid in track_medians:
             if n_samp < min_anchor_samples:
                 continue
             if not (x_min <= mx <= x_max and y_min <= my <= y_max):
                 continue
             if is_half or my < split_net_y:
-                anchors_a.append((n_samp, mx, my))
+                anchors_a.append((n_samp, mx, my, tid))
             else:
-                anchors_b.append((n_samp, mx, my))
+                anchors_b.append((n_samp, mx, my, tid))
         anchors_a.sort(key=lambda t: -t[0])
         anchors_b.sort(key=lambda t: -t[0])
-        max_per_side = 10
-        r_outer = max(6, int(round(8.0 * ui)))
-        r_ring = max(5, int(round(6.2 * ui)))
-        r_core = max(3, int(round(4.0 * ui)))
-        for group, ring_col in ((anchors_a[:max_per_side], ACCENT_A),
-                                (anchors_b[:max_per_side], ACCENT_B)):
-            for _, mx, my in group:
-                ax_px, ay_px = _w2fz(mx, my)
-                cv2.circle(fz_roi, (ax_px, ay_px), r_outer, COL_DARK_CORE, 2, cv2.LINE_AA)
-                cv2.circle(fz_roi, (ax_px, ay_px), r_core, COL_DARK_CORE, -1, cv2.LINE_AA)
-                cv2.circle(fz_roi, (ax_px, ay_px), r_ring, ring_col, 2, cv2.LINE_AA)
 
-    # ── Capa 5: Marcadores de origen de saque (rallies con serve_pos_m) ─────
+        max_per_side = 7
+        chip_r = max(12, int(round(14.5 * ui)))
+        min_sep = float(chip_r * 2 + int(round(4 * ui)))
+
+        for side_idx, (group, ring_col) in enumerate(
+            ((anchors_a[:max_per_side], ACCENT_A),
+             (anchors_b[:max_per_side], ACCENT_B))
+        ):
+            if not group:
+                continue
+            # Coordenadas en píxeles de fz_roi + separación mínima entre fichas y badges
+            pts_px = []
+            for _, mx, my, tid in group:
+                px_c, py_c = _w2fz(mx, my)
+                pts_px.append([float(px_c), float(py_c), tid])
+
+            # Límites verticales del lado para no cruzar la red ni salir del lienzo
+            if is_half:
+                y_lo, y_hi = float(c_top + chip_r + 4), float(c_bot - chip_r - 4)
+            elif side_idx == 0:
+                y_lo, y_hi = float(c_top + chip_r + 4), float(net_draw_y - chip_r - 8)
+            else:
+                y_lo, y_hi = float(net_draw_y + chip_r + 8), float(c_bot - chip_r - 4)
+            x_lo, x_hi = float(c_left + chip_r + 4), float(c_right - chip_r - 4)
+
+            for _ in range(4):
+                # Evitar colisión entre fichas de jugadoras
+                for i_a in range(len(pts_px)):
+                    for i_b in range(i_a + 1, len(pts_px)):
+                        dx = pts_px[i_b][0] - pts_px[i_a][0]
+                        dy = pts_px[i_b][1] - pts_px[i_a][1]
+                        dist = float(np.hypot(dx, dy))
+                        if dist < min_sep:
+                            if dist < 1e-3:
+                                dx, dy, dist = 1.0, 0.0, 1.0
+                            push = 0.5 * (min_sep - dist)
+                            ux, uy = dx / dist, dy / dist
+                            pts_px[i_a][0] -= ux * push
+                            pts_px[i_a][1] -= uy * push
+                            pts_px[i_b][0] += ux * push
+                            pts_px[i_b][1] += uy * push
+                # Evitar que una ficha tape un badge de zona FIVB
+                for p in pts_px:
+                    for bx1, by1, bx2, by2 in badge_rects:
+                        if (bx1 - chip_r < p[0] < bx2 + chip_r
+                                and by1 - chip_r < p[1] < by2 + chip_r):
+                            p[1] = float(by2 + chip_r + 4)
+                    p[0] = max(x_lo, min(x_hi, p[0]))
+                    p[1] = max(y_lo, min(y_hi, p[1]))
+
+            for px_f, py_f, tid in pts_px:
+                ax_px, ay_px = int(round(px_f)), int(round(py_f))
+                dorsal, is_lib = track_meta.get(tid, (None, False))
+                if dorsal is not None:
+                    chip_txt = f"#{dorsal}"
+                elif is_lib:
+                    chip_txt = "L"
+                else:
+                    chip_txt = f"T{tid}"
+                eff_ring = COL_LIBERO if is_lib else ring_col
+                # Sombra exterior + núcleo oscuro + aro brillante de equipo
+                cv2.circle(fz_roi, (ax_px, ay_px), chip_r + 2, COL_DARK_CORE, -1, cv2.LINE_AA)
+                cv2.circle(fz_roi, (ax_px, ay_px), chip_r, (24, 19, 15), -1, cv2.LINE_AA)
+                cv2.circle(fz_roi, (ax_px, ay_px), chip_r, eff_ring,
+                           max(2, int(round(2.4 * ui))), cv2.LINE_AA)
+                chip_sz = int(round((10.0 if len(chip_txt) >= 4 else 11.2) * ui))
+                chip_fit = txt.fit_text(chip_txt, int(chip_r * 1.75), chip_sz, bold=True)
+                txt.add(chip_fit, fz_x0 + ax_px, fz_y0 + ay_px,
+                        chip_sz, TXT_PRIMARY, bold=True,
+                        align="center", valign="middle")
+
+    # ── Capa 6: Marcadores de origen de saque (rallies con serve_pos_m) ─────
     rallies_list = (metrics.get("rallies")
                     if has_metrics and isinstance(metrics.get("rallies"), list)
                     else [])
@@ -7476,99 +8067,53 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                     x_min <= float(sx) <= x_max and
                     y_min <= float(sy) <= y_max):
                 serve_pts.append((float(sx), float(sy)))
-    serve_r = max(6, int(round(7.5 * ui)))
+    serve_r = max(6, int(round(8.0 * ui)))
     for sx, sy in serve_pts:
         spx, spy = _w2fz(sx, sy)
         _topdown_draw_serve_diamond(fz_roi, spx, spy, serve_r,
                                     COL_SERVE, COL_DARK_CORE)
 
-    # ── Capa 6: Badges translúcidos de zonas con % ENCIMA de todo ───────────
-    zone_counts = _topdown_zone_counts(
-        px_all, py_all, court_w_f, court_h_f, is_half, net_y, split_net_y
-    )
-    total_a = sum(v for k, v in zone_counts.items() if k.startswith("A"))
-    total_b = sum(v for k, v in zone_counts.items() if k.startswith("B"))
-
-    badge_font_sz = int(round(13.0 * ui))
-    badge_pad_x = int(round(9 * ui))
-    badge_h = int(round(25 * ui))
-    for zname, (mx, my) in zones_pos.items():
-        cnt = zone_counts.get(zname, 0)
-        denom = total_a if zname.startswith("A") else total_b
-        if cnt > 0 and denom > 0:
-            pct = int(round(100.0 * cnt / denom))
-            pct_str = "<1%" if pct == 0 else f"{pct}%"
-            label = f"{zname} {pct_str}"
-            is_empty_zone = False
-        else:
-            label = zname
-            is_empty_zone = True
-
-        tw, _ = txt.measure(label, badge_font_sz, bold=not is_empty_zone)
-        bw = tw + 2 * badge_pad_x
-        px_fz, py_fz = _w2fz(mx, my)
-        bx1 = max(2, px_fz - bw // 2)
-        by1 = max(2, py_fz - badge_h // 2)
-        bx2 = min(fz_W - 3, bx1 + bw)
-        by2 = min(fz_H - 3, by1 + badge_h)
-
-        if is_empty_zone:
-            border_c = (66, 54, 46)
-            text_c = TXT_MUTED
-            pill_alpha = 0.58
-        elif zname.startswith("A"):
-            border_c = (118, 106, 52)
-            text_c = TXT_PRIMARY
-            pill_alpha = 0.74
-        else:
-            border_c = (58, 86, 128)
-            text_c = TXT_PRIMARY
-            pill_alpha = 0.74
-
-        _topdown_rounded_rect(fz_roi, (bx1, by1), (bx2, by2),
-                              radius=badge_h // 2, fill_bgr=(20, 15, 12),
-                              border_bgr=border_c, border_thickness=1,
-                              alpha=pill_alpha)
-        txt.add(label, fz_x0 + (bx1 + bx2) * 0.5, fz_y0 + (by1 + by2) * 0.5,
-                badge_font_sz, text_c, bold=not is_empty_zone,
-                align="center", valign="middle")
-
-    # ── Header (encima de la cancha, nunca superpuesto) ─────────────────────
+    # ── Header con subtítulo explicativo en español claro ───────────────────
     bar_x = outer_x
-    bar_y1 = int(round(20 * ui))
-    bar_y2 = int(round(52 * ui))
+    bar_y1 = int(round(14 * ui))
+    bar_y2 = int(round(58 * ui))
     cv2.rectangle(img, (bar_x, bar_y1), (bar_x + max(4, int(round(4 * ui))), bar_y2),
                   PAL_OXBLOOD, -1)
-    hdr_title = title.strip() if isinstance(title, str) and title.strip() else "Vista Cenital"
-    txt.add("CLARA", bar_x + int(round(14 * ui)), (bar_y1 + bar_y2) * 0.5,
-            int(round(21 * ui)), TXT_PRIMARY, bold=True, align="left", valign="middle")
-    clara_w, _ = txt.measure("CLARA", int(round(21 * ui)), bold=True)
-    sep_x = bar_x + int(round(14 * ui)) + clara_w + int(round(12 * ui))
-    sep_w, _ = txt.measure("·", int(round(21 * ui)), bold=True)
-    txt.add("·", sep_x, (bar_y1 + bar_y2) * 0.5,
-            int(round(21 * ui)), TXT_MUTED, bold=True, align="left", valign="middle")
-    txt.add(hdr_title, sep_x + sep_w + int(round(12 * ui)), (bar_y1 + bar_y2) * 0.5,
-            int(round(19 * ui)), TXT_SECOND, bold=False, align="left", valign="middle")
+    hdr_title = title.strip() if isinstance(title, str) and title.strip() else "Mapa Táctico"
+    title_y = int(round(25 * ui))
+    sub_y = int(round(49 * ui))
+    txt.add("CLARA", bar_x + int(round(14 * ui)), title_y,
+            int(round(19.5 * ui)), TXT_PRIMARY, bold=True, align="left", valign="middle")
+    clara_w, _ = txt.measure("CLARA", int(round(19.5 * ui)), bold=True)
+    sep_x = bar_x + int(round(14 * ui)) + clara_w + int(round(10 * ui))
+    sep_w, _ = txt.measure("·", int(round(19.5 * ui)), bold=True)
+    txt.add("·", sep_x, title_y,
+            int(round(19.5 * ui)), TXT_MUTED, bold=True, align="left", valign="middle")
+    txt.add(hdr_title, sep_x + sep_w + int(round(10 * ui)), title_y,
+            int(round(18 * ui)), TXT_PRIMARY, bold=False, align="left", valign="middle")
+    sub_txt = "Dónde pasa más tiempo cada equipo por zona FIVB (% del tiempo en cancha)"
+    txt.add(sub_txt, bar_x + int(round(14 * ui)), sub_y,
+            int(round(11.5 * ui)), TXT_SECOND, bold=False, align="left", valign="middle")
 
     # Pill derecha en header con dimensiones de cancha
     dim_txt = (f"{court_w_f:g} × {court_h_f:g} m"
-               + (" · HALF-COURT" if is_half_badge else ""))
-    dim_sz = int(round(12 * ui))
+               + (" · MEDIA CANCHA" if is_half_badge else " · CANCHA COMPLETA"))
+    dim_sz = int(round(11.5 * ui))
     dim_w, _ = txt.measure(dim_txt, dim_sz, bold=True)
     dp_x2 = W - outer_x
     dp_x1 = dp_x2 - dim_w - int(round(22 * ui))
-    dp_y1 = int(round(22 * ui))
-    dp_y2 = int(round(50 * ui))
+    dp_y1 = int(round(20 * ui))
+    dp_y2 = int(round(48 * ui))
     _topdown_rounded_rect(img, (dp_x1, dp_y1), (dp_x2, dp_y2),
                           radius=int(round(13 * ui)), fill_bgr=BG_CARD,
                           border_bgr=BORDER_CARD, border_thickness=1)
     txt.add(dim_txt, (dp_x1 + dp_x2) * 0.5, (dp_y1 + dp_y2) * 0.5,
             dim_sz, TXT_SECOND, bold=True, align="center", valign="middle")
-    cv2.line(img, (outer_x, header_h - int(round(10 * ui))),
-             (W - outer_x, header_h - int(round(10 * ui))),
+    cv2.line(img, (outer_x, header_h - int(round(8 * ui))),
+             (W - outer_x, header_h - int(round(8 * ui))),
              DIVIDER, 1, cv2.LINE_AA)
 
-    # ── Panel lateral ejecutivo (cuando metrics está presente) ──────────────
+    # ── Panel lateral para coach (cuando metrics está presente) ─────────────
     if has_metrics:
         sx0 = fz_x1 + gap_x
         sx1 = sx0 + sidebar_w
@@ -7576,9 +8121,9 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
         card_rad = int(round(12 * ui))
         sidebar_bottom_target = fz_y0 + body_h
         compact = (body_h < int(round(1150 * ui)))
-        card_gap = int(round((14 if compact else 20) * ui))
+        card_gap = int(round((14 if compact else 18) * ui))
 
-        # --- Card 1: Calidad ---
+        # --- Card 1: Calidad del análisis ---
         score_raw = metrics.get("quality_score", 0)
         try:
             score_val = int(round(float(score_raw)))
@@ -7602,37 +8147,35 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             badge_bg = (28, 25, 56)
 
         bd_rows = _topdown_parse_quality_breakdown(metrics.get("quality_breakdown"))
-        row_step = int(round((27 if compact else 42) * ui))
+        row_step = int(round((26 if compact else 40) * ui))
         q_top = fz_y0
-        q_header_h = int(round((88 if compact else 108) * ui))
+        q_header_h = int(round((84 if compact else 102) * ui))
         q_bars_h = (len(bd_rows) * row_step + int(round(6 * ui))) if bd_rows else 0
-        q_bot = q_top + q_header_h + q_bars_h + int(round(12 * ui))
+        q_bot = q_top + q_header_h + q_bars_h + int(round(10 * ui))
 
         _topdown_rounded_rect(img, (sx0, q_top), (sx1, q_bot),
                               radius=card_rad, fill_bgr=BG_CARD,
                               border_bgr=BORDER_CARD, border_thickness=1)
-        # Franja superior sutil con el color del veredicto
         cv2.line(img, (sx0 + card_rad, q_top + 1), (sx1 - card_rad, q_top + 1),
                  score_col, 2, cv2.LINE_AA)
 
-        txt.add("CALIDAD DEL SCOUTING", sx0 + card_pad, q_top + int(round(16 * ui)),
+        txt.add("CALIDAD DEL ANÁLISIS", sx0 + card_pad, q_top + int(round(14 * ui)),
                 int(round(11 * ui)), TXT_MUTED, bold=True)
 
-        score_y = q_top + int(round((76 if compact else 84) * ui))
+        score_y = q_top + int(round((72 if compact else 80) * ui))
         score_str = str(score_val)
-        score_sz = int(round((38 if compact else 44) * ui))
+        score_sz = int(round((36 if compact else 42) * ui))
         txt.add(score_str, sx0 + card_pad, score_y,
                 score_sz, score_col, bold=True, align="left", valign="baseline")
         sw_num, _ = txt.measure(score_str, score_sz, bold=True)
         txt.add("/100", sx0 + card_pad + sw_num + int(round(4 * ui)), score_y,
                 int(round(17 * ui)), TXT_MUTED, bold=False, align="left", valign="baseline")
 
-        # Badge de estado a la derecha
         bsz = int(round(12 * ui))
         btw, _ = txt.measure(status_lbl, bsz, bold=True)
         bp_x2 = sx1 - card_pad
         bp_x1 = bp_x2 - btw - int(round(24 * ui))
-        bp_y1 = q_top + int(round((44 if compact else 50) * ui))
+        bp_y1 = q_top + int(round((40 if compact else 46) * ui))
         bp_y2 = bp_y1 + int(round(28 * ui))
         _topdown_rounded_rect(img, (bp_x1, bp_y1), (bp_x2, bp_y2),
                               radius=int(round(14 * ui)), fill_bgr=badge_bg,
@@ -7648,29 +8191,30 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             bar_x2 = sx1 - card_pad
             bar_w = bar_x2 - bar_x1
             bar_h = int(round((7 if compact else 8) * ui))
-            ry = q_top + q_header_h + int(round(6 * ui))
-            for _, blabel, pts, max_pts, detail in bd_rows:
+            ry = q_top + q_header_h + int(round(4 * ui))
+            for bkey, blabel, pts, max_pts, detail in bd_rows:
+                nice_lbl, nice_det = _topdown_humanize_quality_row(bkey, blabel, detail)
                 frac = max(0.0, min(1.0, pts / max(max_pts, 1e-6)))
                 bcol = ((138, 199, 90) if frac >= 0.75 else
                         (60, 173, 232) if frac >= 0.45 else (91, 91, 226))
                 pts_txt = (f"{int(round(pts))}/{int(round(max_pts))}"
                            if abs(pts - round(pts)) < 1e-3
                            else f"{pts:.1f}/{max_pts:g}")
-                txt.add(blabel, bar_x1, ry, int(round(12.5 * ui)),
+                txt.add(nice_lbl, bar_x1, ry, int(round(12.2 * ui)),
                         TXT_PRIMARY, bold=True)
-                if not compact and detail:
-                    lbl_w, _ = txt.measure(blabel, int(round(12.5 * ui)), bold=True)
+                if not compact and nice_det:
+                    lbl_w, _ = txt.measure(nice_lbl, int(round(12.2 * ui)), bold=True)
                     pts_w, _ = txt.measure(pts_txt, int(round(12 * ui)), bold=True)
-                    avail_d = bar_w - lbl_w - pts_w - int(round(20 * ui))
+                    avail_d = bar_w - lbl_w - pts_w - int(round(18 * ui))
                     if avail_d > int(round(40 * ui)):
-                        det_fit = txt.fit_text(detail, avail_d, int(round(10.5 * ui)))
+                        det_fit = txt.fit_text(nice_det, avail_d, int(round(10.5 * ui)))
                         txt.add(det_fit, bar_x1 + lbl_w + int(round(8 * ui)),
                                 ry + int(round(2 * ui)), int(round(10.5 * ui)),
                                 TXT_MUTED, bold=False)
                 txt.add(pts_txt, bar_x2, ry, int(round(12 * ui)),
                         TXT_SECOND, bold=True, align="right")
 
-                by_bar = ry + int(round((17 if compact else 21) * ui))
+                by_bar = ry + int(round((16 if compact else 20) * ui))
                 _topdown_rounded_rect(img, (bar_x1, by_bar),
                                       (bar_x2, by_bar + bar_h),
                                       radius=bar_h // 2, fill_bgr=BAR_TRACK)
@@ -7684,7 +8228,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                                   (bar_x1 + fill_w, by_bar + bar_h), bcol, -1)
                 ry += row_step
 
-        # --- Card 2: Resumen del partido y ritmo de juego ---
+        # --- Card 2: Resumen del partido ---
         ps = metrics.get("play_summary")
         if not isinstance(ps, dict):
             ps = {}
@@ -7707,10 +8251,11 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                       if total_play_raw is not None else "—")
 
         n_serves = ps.get("n_serves", n_rallies)
+        serves_kpi_str = str(int(n_serves)) if n_serves is not None else "—"
         serves_by_side = ps.get("serves_by_side")
         if isinstance(serves_by_side, dict) and serves_by_side:
-            side_parts = [f"{k}: {v}" for k, v in sorted(serves_by_side.items())]
-            serves_str = f"{int(n_serves)}  ({' · '.join(side_parts)})"
+            side_parts = [f"Equipo {k}: {v}" for k, v in sorted(serves_by_side.items())]
+            serves_str = " · ".join(side_parts)
         elif n_serves is not None:
             serves_str = str(int(n_serves))
         else:
@@ -7719,7 +8264,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
         avg_r = ps.get("avg_rally_s")
         max_r = ps.get("longest_rally_s")
         if avg_r is not None and max_r is not None and (n_rallies or 0) > 0:
-            rally_dur_str = f"{float(avg_r):.1f}s / {float(max_r):.1f}s"
+            rally_dur_str = f"{float(avg_r):.1f}s prom. · {float(max_r):.1f}s máx."
         else:
             rally_dur_str = "—"
 
@@ -7727,52 +8272,52 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
         ball_rate = metrics.get("ball_detection_rate")
         if ball_cnt is not None and ball_rate is not None:
             try:
-                ball_str = f"{int(ball_cnt):,}  ({float(ball_rate) * 100:.0f}%)"
+                ball_str = f"{int(ball_cnt):,} cuadros ({float(ball_rate) * 100:.0f}%)"
             except (TypeError, ValueError):
                 ball_str = str(ball_cnt)
         elif ball_cnt is not None:
-            ball_str = f"{int(ball_cnt):,}"
+            ball_str = f"{int(ball_cnt):,} cuadros"
         else:
-            ball_str = f"{len(ball or ())}"
+            ball_str = f"{len(ball or ())} puntos"
 
         detector_str = str(metrics.get("ball_detector") or "—")
         pose_str = str(_format_topdown_pose_label(metrics))
+        motor_str = f"{detector_str} · {pose_str}"
 
         kv_rows = [
-            ("Saques", serves_str),
-            ("Rally prom. / máx.", rally_dur_str),
-            ("Balones en cancha", ball_str),
-            ("Detector", detector_str),
-            ("Pose", pose_str),
+            ("Saques por equipo", serves_str),
+            ("Duración de rally", rally_dur_str),
+            ("Balón visible", ball_str),
+            ("Trayectorias activas", f"{n_tracks_str} pistas"),
+            ("Modelos", motor_str),
         ]
 
         m_top = q_bot + card_gap
         tile_gap = int(round((8 if compact else 10) * ui))
-        tile_h = int(round((48 if compact else 64) * ui))
-        kv_step = int(round((24 if compact else 32) * ui))
-        half_badge_h = int(round(32 * ui)) if is_half_badge else 0
-        m_h = (int(round((38 if compact else 44) * ui)) + 2 * tile_h + tile_gap
+        tile_h = int(round((46 if compact else 60) * ui))
+        kv_step = int(round((23 if compact else 30) * ui))
+        half_badge_h = int(round(30 * ui)) if is_half_badge else 0
+        m_h = (int(round((36 if compact else 42) * ui)) + 2 * tile_h + tile_gap
                + int(round((12 if compact else 14) * ui)) + len(kv_rows) * kv_step
-               + half_badge_h + int(round((12 if compact else 16) * ui)))
+               + half_badge_h + int(round((10 if compact else 14) * ui)))
         m_bot = m_top + m_h
 
         _topdown_rounded_rect(img, (sx0, m_top), (sx1, m_bot),
                               radius=card_rad, fill_bgr=BG_CARD,
                               border_bgr=BORDER_CARD, border_thickness=1)
-        txt.add("RESUMEN Y RITMO DE JUEGO", sx0 + card_pad,
-                m_top + int(round(16 * ui)), int(round(11 * ui)),
+        txt.add("RESUMEN DEL PARTIDO", sx0 + card_pad,
+                m_top + int(round(14 * ui)), int(round(11 * ui)),
                 TXT_MUTED, bold=True)
 
-        # Grid 2×2 de KPIs principales
         inner_w = sidebar_w - 2 * card_pad
         tile_w = (inner_w - tile_gap) // 2
         kpis = [
             ("DURACIÓN", dur_str),
-            ("TRACKS LIMPIOS", n_tracks_str),
             ("RALLIES", n_rallies_str),
-            ("TIEMPO ACTIVO", active_str),
+            ("TIEMPO EN JUEGO", active_str),
+            ("SAQUES", serves_kpi_str),
         ]
-        ty0 = m_top + int(round((36 if compact else 40) * ui))
+        ty0 = m_top + int(round((34 if compact else 38) * ui))
         for idx_k, (klbl, kval) in enumerate(kpis):
             col_k = idx_k % 2
             row_k = idx_k // 2
@@ -7781,18 +8326,17 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
             _topdown_rounded_rect(img, (tx1, ty1), (tx1 + tile_w, ty1 + tile_h),
                                   radius=int(round(8 * ui)), fill_bgr=BG_TILE,
                                   border_bgr=DIVIDER, border_thickness=1)
-            txt.add(klbl, tx1 + int(round(12 * ui)), ty1 + int(round(8 * ui)),
-                    int(round(10 * ui)), TXT_MUTED, bold=True)
+            txt.add(klbl, tx1 + int(round(12 * ui)), ty1 + int(round(7 * ui)),
+                    int(round(9.8 * ui)), TXT_MUTED, bold=True)
             val_fit = txt.fit_text(kval, tile_w - int(round(20 * ui)),
-                                   int(round((17 if compact else 20) * ui)), bold=True)
+                                   int(round((17 if compact else 19.5) * ui)), bold=True)
             txt.add(val_fit, tx1 + int(round(12 * ui)),
-                    ty1 + int(round((24 if compact else 28) * ui)),
-                    int(round((17 if compact else 20) * ui)), TXT_PRIMARY, bold=True)
+                    ty1 + int(round((23 if compact else 27) * ui)),
+                    int(round((17 if compact else 19.5) * ui)), TXT_PRIMARY, bold=True)
 
-        # Filas detalle clave-valor
         ky = ty0 + 2 * tile_h + tile_gap + int(round(12 * ui))
-        kv_lbl_sz = int(round(12.5 * ui))
-        kv_val_sz = int(round(12.5 * ui))
+        kv_lbl_sz = int(round(12 * ui))
+        kv_val_sz = int(round(12 * ui))
         for idx_r, (klbl, kval) in enumerate(kv_rows):
             if idx_r > 0:
                 cv2.line(img, (sx0 + card_pad, ky - int(round(6 * ui))),
@@ -7800,7 +8344,7 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                          DIVIDER, 1, cv2.LINE_AA)
             txt.add(klbl, sx0 + card_pad, ky, kv_lbl_sz, TXT_SECOND, bold=False)
             lw, _ = txt.measure(klbl, kv_lbl_sz, bold=False)
-            avail_v = inner_w - lw - int(round(14 * ui))
+            avail_v = inner_w - lw - int(round(12 * ui))
             vfit = txt.fit_text(kval, avail_v, kv_val_sz, bold=True)
             txt.add(vfit, sx1 - card_pad, ky, kv_val_sz, TXT_PRIMARY,
                     bold=True, align="right")
@@ -7808,41 +8352,42 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
 
         if is_half_badge:
             hb_y1 = ky + int(round(2 * ui))
-            hb_y2 = hb_y1 + int(round(26 * ui))
+            hb_y2 = hb_y1 + int(round(24 * ui))
             _topdown_rounded_rect(img, (sx0 + card_pad, hb_y1),
                                   (sx1 - card_pad, hb_y2),
                                   radius=int(round(7 * ui)),
                                   fill_bgr=(44, 38, 22),
                                   border_bgr=ACCENT_A, border_thickness=1)
-            txt.add("MODO: HALF-COURT", (sx0 + sx1) * 0.5, (hb_y1 + hb_y2) * 0.5,
+            txt.add("MODO: MEDIA CANCHA", (sx0 + sx1) * 0.5, (hb_y1 + hb_y2) * 0.5,
                     int(round(11.5 * ui)), ACCENT_A, bold=True,
                     align="center", valign="middle")
 
-        # --- Card 3 (solo cancha completa con espacio): Distribución táctica ---
+        # --- Card 3 (cancha completa): Ocupación por zona FIVB (Delanteras vs Zagueras) ---
         has_serve_legend = bool(rallies_list) or bool(serve_pts)
         leg_rows_n = (2 if not is_half else 1) + 2 + (1 if has_serve_legend else 0)
-        leg_row_h = int(round((26 if compact else 34) * ui))
-        leg_needed_h = int(round((42 if compact else 46) * ui)) + leg_rows_n * leg_row_h + int(round(12 * ui))
+        leg_row_h = int(round((26 if compact else 35) * ui))
+        leg_needed_h = int(round((44 if compact else 48) * ui)) + leg_rows_n * leg_row_h + int(round(14 * ui))
 
         spare_h = sidebar_bottom_target - (m_bot + card_gap) - (leg_needed_h + card_gap)
         next_top = m_bot + card_gap
-        if not compact and spare_h >= int(round(210 * ui)):
+        if not compact and spare_h >= int(round(220 * ui)):
             t_top = next_top
             t_bot = sidebar_bottom_target - leg_needed_h - card_gap
             _topdown_rounded_rect(img, (sx0, t_top), (sx1, t_bot),
                                   radius=card_rad, fill_bgr=BG_CARD,
                                   border_bgr=BORDER_CARD, border_thickness=1)
-            txt.add("DISTRIBUCIÓN POR ZONAS", sx0 + card_pad,
-                    t_top + int(round(16 * ui)), int(round(11 * ui)),
+            txt.add("OCUPACIÓN POR ZONA FIVB (% DEL TIEMPO)", sx0 + card_pad,
+                    t_top + int(round(14 * ui)), int(round(10.8 * ui)),
                     TXT_MUTED, bold=True)
 
-            side_blocks = [("LADO A", "A", total_a, ACCENT_A)]
+            side_blocks = [("EQUIPO A (ARRIBA)", "A", total_a, ACCENT_A)]
             if not is_half:
-                side_blocks.append(("LADO B", "B", total_b, ACCENT_B))
+                side_blocks.append(("EQUIPO B (ABAJO)", "B", total_b, ACCENT_B))
 
-            avail_t = (t_bot - t_top) - int(round(48 * ui))
+            avail_t = (t_bot - t_top) - int(round(46 * ui))
             block_h = avail_t // max(len(side_blocks), 1)
-            by_cur = t_top + int(round(42 * ui))
+            by_cur = t_top + int(round(40 * ui))
+            col_w = (inner_w - int(round(16 * ui))) // 2
             for b_i, (s_title, prefix, s_tot, s_col) in enumerate(side_blocks):
                 if b_i > 0:
                     cv2.line(img, (sx0 + card_pad, by_cur - int(round(8 * ui))),
@@ -7856,30 +8401,35 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                 else:
                     split_str = "Sin muestras"
                 txt.add(s_title, sx0 + card_pad, by_cur,
-                        int(round(12 * ui)), s_col, bold=True)
+                        int(round(11.8 * ui)), s_col, bold=True)
                 txt.add(split_str, sx1 - card_pad, by_cur,
-                        int(round(11.5 * ui)), TXT_SECOND, bold=False, align="right")
+                        int(round(11.2 * ui)), TXT_SECOND, bold=False, align="right")
 
-                # Mini barras horizontales para las 6 zonas del lado (top 3 ordenadas)
+                # Encabezados claros de columnas: Delanteras (Red) | Zagueras (Fondo)
+                sub_y_z = by_cur + int(round(20 * ui))
+                txt.add("DELANTERAS (RED)", sx0 + card_pad, sub_y_z,
+                        int(round(9.2 * ui)), TXT_MUTED, bold=True)
+                txt.add("ZAGUERAS (FONDO)", sx0 + card_pad + col_w + int(round(16 * ui)),
+                        sub_y_z, int(round(9.2 * ui)), TXT_MUTED, bold=True)
+
                 z_order = [f"{prefix}{z}" for z in (4, 3, 2, 5, 6, 1)]
                 max_zc = max([zone_counts.get(z, 0) for z in z_order] + [1])
-                grid_y = by_cur + int(round(24 * ui))
-                col_w = (inner_w - int(round(14 * ui))) // 2
-                row_sp = max(int(round(22 * ui)),
-                             (block_h - int(round(34 * ui))) // 3)
+                grid_y = sub_y_z + int(round(16 * ui))
+                row_sp = max(int(round(20 * ui)),
+                             (block_h - int(round(44 * ui))) // 3)
                 for zi, zkey in enumerate(z_order):
                     zc = zone_counts.get(zkey, 0)
                     zpct = int(round(100.0 * zc / s_tot)) if s_tot > 0 else 0
                     c_col = zi // 3
                     c_row = zi % 3
-                    zx = sx0 + card_pad + c_col * (col_w + int(round(14 * ui)))
+                    zx = sx0 + card_pad + c_col * (col_w + int(round(16 * ui)))
                     zy = grid_y + c_row * row_sp
-                    txt.add(zkey, zx, zy, int(round(11.5 * ui)), TXT_SECOND, bold=True)
+                    txt.add(zkey, zx, zy, int(round(11.5 * ui)), TXT_PRIMARY, bold=True)
                     pct_lbl = f"{zpct}%" if s_tot > 0 else "—"
                     txt.add(pct_lbl, zx + col_w, zy, int(round(11 * ui)),
-                            TXT_MUTED if zc == 0 else TXT_PRIMARY, bold=False,
+                            TXT_MUTED if zc == 0 else TXT_PRIMARY, bold=True,
                             align="right")
-                    bx_bar1 = zx + int(round(30 * ui))
+                    bx_bar1 = zx + int(round(28 * ui))
                     bx_bar2 = zx + col_w - int(round(36 * ui))
                     if bx_bar2 > bx_bar1 + 8:
                         bar_y = zy + int(round(5 * ui))
@@ -7896,10 +8446,9 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                 by_cur += block_h
             next_top = t_bot + card_gap
 
-        # --- Card final: Leyenda (alineada al fondo de la cancha) ---
+        # --- Card final: Cómo leer este mapa (Leyenda clara para coach) ---
         leg_top = next_top
         leg_bot = max(leg_top + leg_needed_h, sidebar_bottom_target)
-        # Si el cálculo superara el lienzo, expandir canvas de forma segura
         if leg_bot + outer_b > img.shape[0]:
             extra = (leg_bot + outer_b) - img.shape[0]
             pad_arr = np.full((extra, img.shape[1], 3), BG_CANVAS, dtype=np.uint8)
@@ -7908,63 +8457,71 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
         _topdown_rounded_rect(img, (sx0, leg_top), (sx1, leg_bot),
                               radius=card_rad, fill_bgr=BG_CARD,
                               border_bgr=BORDER_CARD, border_thickness=1)
-        txt.add("LEYENDA", sx0 + card_pad, leg_top + int(round(16 * ui)),
+        txt.add("CÓMO LEER ESTE MAPA", sx0 + card_pad, leg_top + int(round(14 * ui)),
                 int(round(11 * ui)), TXT_MUTED, bold=True)
 
         leg_avail = max(leg_rows_n * leg_row_h,
-                        (leg_bot - leg_top) - int(round(48 * ui)))
+                        (leg_bot - leg_top) - int(round(46 * ui)))
         leg_step = min(int(round(40 * ui)), max(leg_row_h, leg_avail // max(leg_rows_n, 1)))
         leg_content_h = (leg_rows_n - 1) * leg_step
-        ly = leg_top + int(round(40 * ui)) + max(
+        ly = leg_top + int(round(38 * ui)) + max(
             int(round(10 * ui)),
-            ((leg_bot - leg_top) - int(round(52 * ui)) - leg_content_h) // 2,
+            ((leg_bot - leg_top) - int(round(50 * ui)) - leg_content_h) // 2,
         )
         icon_x = sx0 + card_pad
         sw_w = int(round(44 * ui))
         sw_h = int(round(10 * ui))
         lbl_x = icon_x + sw_w + int(round(14 * ui))
-        leg_sz = int(round(12.5 * ui))
+        leg_sz = int(round(12 * ui))
+        leg_max_w = (sx1 - card_pad) - lbl_x
 
-        # Lado A heatmap
+        # Equipo A heatmap
         _topdown_draw_gradient_bar(img, icon_x, ly - sw_h // 2,
                                    icon_x + sw_w, ly + sw_h // 2,
                                    _TOPDOWN_LUT_SIDE_A, border_bgr=BORDER_CARD)
-        txt.add("Densidad Lado A" if not is_half else "Densidad de jugadoras",
+        lbl_a = ("Equipo A (arriba): más brillo = más tiempo"
+                 if not is_half else "Jugadoras: más brillo = más tiempo")
+        txt.add(txt.fit_text(lbl_a, leg_max_w, leg_sz),
                 lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
         ly += leg_step
 
-        # Lado B heatmap (solo cancha completa)
+        # Equipo B heatmap (solo cancha completa)
         if not is_half:
             _topdown_draw_gradient_bar(img, icon_x, ly - sw_h // 2,
                                        icon_x + sw_w, ly + sw_h // 2,
                                        _TOPDOWN_LUT_SIDE_B, border_bgr=BORDER_CARD)
-            txt.add("Densidad Lado B", lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
+            lbl_b = "Equipo B (abajo): más brillo = más tiempo"
+            txt.add(txt.fit_text(lbl_b, leg_max_w, leg_sz),
+                    lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
             ly += leg_step
 
-        # Jugadora (centroide)
+        # Ficha de jugadora
         ic_cx = icon_x + sw_w // 2
-        cv2.circle(img, (ic_cx, ly), max(6, int(round(7 * ui))),
-                   COL_DARK_CORE, 2, cv2.LINE_AA)
-        cv2.circle(img, (ic_cx, ly), max(3, int(round(4 * ui))),
-                   COL_DARK_CORE, -1, cv2.LINE_AA)
-        cv2.circle(img, (ic_cx, ly), max(5, int(round(5.5 * ui))),
-                   ACCENT_A, 2, cv2.LINE_AA)
-        txt.add("Jugadora (centroide)", lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
+        ic_r = max(8, int(round(10 * ui)))
+        cv2.circle(img, (ic_cx, ly), ic_r + 1, COL_DARK_CORE, -1, cv2.LINE_AA)
+        cv2.circle(img, (ic_cx, ly), ic_r, (24, 19, 15), -1, cv2.LINE_AA)
+        cv2.circle(img, (ic_cx, ly), ic_r, ACCENT_A, 2, cv2.LINE_AA)
+        txt.add("T1", ic_cx, ly, int(round(8.5 * ui)), TXT_PRIMARY,
+                bold=True, align="center", valign="middle")
+        txt.add(txt.fit_text("Posición promedio de jugadora (dorsal o ID)", leg_max_w, leg_sz),
+                lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
         ly += leg_step
 
-        # Balón (actividad)
-        cv2.circle(img, (ic_cx, ly), max(6, int(round(7 * ui))),
-                   (44, 96, 128), -1, cv2.LINE_AA)
-        cv2.circle(img, (ic_cx, ly), max(2, int(round(3 * ui))),
-                   COL_BALL_DOT, -1, cv2.LINE_AA)
-        txt.add("Balón (actividad)", lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
+        # Zona de mayor actividad del balón (contorno dorado limpio)
+        cv2.ellipse(img, (ic_cx, ly), (int(round(14 * ui)), int(round(7 * ui))),
+                    0, 0, 360, COL_DARK_CORE, 4, cv2.LINE_AA)
+        cv2.ellipse(img, (ic_cx, ly), (int(round(14 * ui)), int(round(7 * ui))),
+                    0, 0, 360, COL_BALL_CONTOUR, 2, cv2.LINE_AA)
+        txt.add(txt.fit_text("Zona con mayor actividad del balón", leg_max_w, leg_sz),
+                lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
         ly += leg_step
 
         # Saque (cuando existen rallies)
         if has_serve_legend:
             _topdown_draw_serve_diamond(img, ic_cx, ly, max(6, int(round(8.0 * ui))),
                                         COL_SERVE, COL_DARK_CORE)
-            txt.add("Saque (origen)", lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
+            txt.add(txt.fit_text("Punto de origen de saque", leg_max_w, leg_sz),
+                    lbl_x, ly, leg_sz, TXT_PRIMARY, valign="middle")
 
     else:
         # ── Leyenda compacta debajo de la cancha (metrics=None) ───────────
@@ -7974,17 +8531,17 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                               radius=int(round(10 * ui)), fill_bgr=BG_CARD,
                               border_bgr=BORDER_CARD, border_thickness=1)
 
-        items = [("A", "Lado A" if not is_half else "Jugadoras")]
+        items = [("A", "Equipo A (arriba)" if not is_half else "Jugadoras")]
         if not is_half:
-            items.append(("B", "Lado B"))
-        items.append(("anchor", "Centroide"))
-        items.append(("ball", "Balón"))
+            items.append(("B", "Equipo B (abajo)"))
+        items.append(("anchor", "Jugadora (T#)"))
+        items.append(("ball", "Zona balón"))
 
         cy_leg = (leg_y1 + leg_y2) // 2
         slot_w = fz_W / len(items)
-        sw_w = int(round(34 * ui))
+        sw_w = int(round(32 * ui))
         sw_h = int(round(9 * ui))
-        leg_sz = int(round(12.5 * ui))
+        leg_sz = int(round(12 * ui))
         for idx_i, (kind, lbl) in enumerate(items):
             slot_cx = fz_x0 + int(round((idx_i + 0.5) * slot_w))
             tw, _ = txt.measure(lbl, leg_sz)
@@ -8000,18 +8557,18 @@ def save_topdown(tracks, ball, court_w, court_h, ppm, path,
                                            _TOPDOWN_LUT_SIDE_B, border_bgr=BORDER_CARD)
             elif kind == "anchor":
                 acx = ix + sw_w // 2
-                cv2.circle(img, (acx, cy_leg), max(6, int(round(6.5 * ui))),
-                           COL_DARK_CORE, 2, cv2.LINE_AA)
-                cv2.circle(img, (acx, cy_leg), max(3, int(round(3.5 * ui))),
-                           COL_DARK_CORE, -1, cv2.LINE_AA)
-                cv2.circle(img, (acx, cy_leg), max(5, int(round(5.2 * ui))),
-                           ACCENT_A, 2, cv2.LINE_AA)
+                ar = max(8, int(round(9.5 * ui)))
+                cv2.circle(img, (acx, cy_leg), ar + 1, COL_DARK_CORE, -1, cv2.LINE_AA)
+                cv2.circle(img, (acx, cy_leg), ar, (24, 19, 15), -1, cv2.LINE_AA)
+                cv2.circle(img, (acx, cy_leg), ar, ACCENT_A, 2, cv2.LINE_AA)
+                txt.add("T1", acx, cy_leg, int(round(8 * ui)), TXT_PRIMARY,
+                        bold=True, align="center", valign="middle")
             else:
                 bcx = ix + sw_w // 2
-                cv2.circle(img, (bcx, cy_leg), max(6, int(round(6.5 * ui))),
-                           (44, 96, 128), -1, cv2.LINE_AA)
-                cv2.circle(img, (bcx, cy_leg), max(2, int(round(2.8 * ui))),
-                           COL_BALL_DOT, -1, cv2.LINE_AA)
+                cv2.ellipse(img, (bcx, cy_leg), (int(round(12 * ui)), int(round(6.5 * ui))),
+                            0, 0, 360, COL_DARK_CORE, 3, cv2.LINE_AA)
+                cv2.ellipse(img, (bcx, cy_leg), (int(round(12 * ui)), int(round(6.5 * ui))),
+                            0, 0, 360, COL_BALL_CONTOUR, 2, cv2.LINE_AA)
             txt.add(lbl, ix + sw_w + int(round(10 * ui)), cy_leg,
                     leg_sz, TXT_PRIMARY, valign="middle")
 
@@ -8204,7 +8761,7 @@ def save_pose_sample(video_path, filtered_tracks, path):
         s["frame"]
         for samples in filtered_tracks.values()
         for s in samples
-        if s.get("pose") and s["pose"].get("kp")
+        if s.get("pose") and s["pose"].get("kp") is not None and len(s["pose"]["kp"]) > 0
     )
     if not frame_counts:
         return
@@ -8220,7 +8777,7 @@ def save_pose_sample(video_path, filtered_tracks, path):
         for tid, samples in filtered_tracks.items():
             for s in samples:
                 if (s["frame"] == best_frame_idx
-                        and s.get("pose") and s["pose"].get("kp")):
+                        and s.get("pose") and s["pose"].get("kp") is not None and len(s["pose"]["kp"]) > 0):
                     bb = s.get("bbox")
                     bbox_h = (float(bb[3]) - float(bb[1])) if bb else None
                     try:

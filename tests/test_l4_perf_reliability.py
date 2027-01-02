@@ -278,6 +278,8 @@ def _make_vball_trt_stub(monkeypatch, *, trt10=True, h=8, w=12):
         set_tensor_address=lambda *a: None,
         execute_async_v3=execute, execute_async_v2=execute_v2,
     )
+    # Stub compartido entre múltiples instancias de VballNetPredictor en el mismo test.
+    s.close = lambda: None
     monkeypatch.setattr(vb, "_VballNetTrtSession", lambda *a, **kw: s)
     return s
 

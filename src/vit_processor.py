@@ -45,6 +45,10 @@ class ViTEmbedder:
         self._torch = torch
         self.dim = int(getattr(self.model.config, "hidden_size", 768))
 
+    def close(self):
+        self.model = None
+        self.processor = None
+
     def embed_batch(self, crops):
         """crops: lista de recortes BGR (np.uint8) o None.
 

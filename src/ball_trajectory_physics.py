@@ -24,6 +24,7 @@ TOPSPIN serves & attacks; the prior will be unreliable for float serves.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
+import math
 import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.optimize import least_squares
@@ -336,14 +337,257 @@ def gate_box_candidates(detections, *, fps, stride, frame_width, evaluated_frame
     }
 
 
+def _inv3x3_sym(a00, a01, a02, a11, a12, a22):
+    """Exact analytic inverse of a 3x3 symmetric matrix; None if singular/ill-conditioned."""
+    c00 = a11 * a22 - a12 * a12
+    c01 = -(a01 * a22 - a12 * a02)
+    c02 = a01 * a12 - a11 * a02
+    c11 = a00 * a22 - a02 * a02
+    c12 = -(a00 * a12 - a01 * a02)
+    c22 = a00 * a11 - a01 * a01
+    det = a00 * c00 + a01 * c01 + a02 * c02
+    frob2 = a00 * a00 + a11 * a11 + a22 * a22 + 2.0 * (a01 * a01 + a02 * a02 + a12 * a12)
+    if frob2 <= 0.0 or det <= 1e-12 * (frob2 * math.sqrt(frob2)):
+        return None
+    inv_det = 1.0 / det
+    return (
+        c00 * inv_det, c01 * inv_det, c02 * inv_det,
+        c11 * inv_det, c12 * inv_det, c22 * inv_det,
+    )
+
+
+def _fast_median_small(vals):
+    """Exact median on small Python sequences without NumPy dispatch overhead."""
+    s = sorted(vals)
+    n = len(s)
+    mid = n >> 1
+    if n & 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _fit_line_predict_zero(tt_list, xs_list, ys_list):
+    """Linear OLS predictor at dt=0 (1+ DOF even for m=3, safe at one-sided edges)."""
+    m = len(tt_list)
+    if m < 2:
+        return None
+    s0 = float(m)
+    s1 = sum(tt_list)
+    s2 = sum(t * t for t in tt_list)
+    det = s0 * s2 - s1 * s1
+    if abs(det) <= 1e-12:
+        return None
+    bx0 = sum(xs_list)
+    bx1 = sum(t * x for t, x in zip(tt_list, xs_list))
+    by0 = sum(ys_list)
+    by1 = sum(t * y for t, y in zip(tt_list, ys_list))
+    return (s2 * bx0 - s1 * bx1) / det, (s2 * by0 - s1 * by1) / det
+
+
+def _linear_subset_sse(tt_list, xs_list, ys_list, drop_k):
+    """Degree-1 SSE over m-1 points excluding `drop_k` (disambiguates m=4 LOO where deg-2 has 0 DOF)."""
+    s0 = s1 = s2 = bx0 = bx1 = by0 = by1 = 0.0
+    for j in range(len(tt_list)):
+        if j == drop_k:
+            continue
+        t = tt_list[j]
+        s0 += 1.0
+        s1 += t
+        s2 += t * t
+        bx0 += xs_list[j]
+        bx1 += t * xs_list[j]
+        by0 += ys_list[j]
+        by1 += t * ys_list[j]
+    det = s0 * s2 - s1 * s1
+    if abs(det) <= 1e-12:
+        return float("inf")
+    ax0 = (s2 * bx0 - s1 * bx1) / det
+    ax1 = (-s1 * bx0 + s0 * bx1) / det
+    ay0 = (s2 * by0 - s1 * by1) / det
+    ay1 = (-s1 * by0 + s0 * by1) / det
+    sse = 0.0
+    for j in range(len(tt_list)):
+        if j == drop_k:
+            continue
+        t = tt_list[j]
+        dx = xs_list[j] - (ax0 + ax1 * t)
+        dy = ys_list[j] - (ay0 + ay1 * t)
+        sse += dx * dx + dy * dy
+    return sse
+
+
+def _robust_poly2_predict_zero_fast(tt_list, xs_list, ys_list, clean_thresh_px=4.0):
+    """Closed-form 3x3 symmetric robust degree-2 predictor at dt=0 (zero SVD/LAPACK).
+
+    - Uses OLS early-exit when all neighbor residuals are already tiny (`<= clean_thresh_px`).
+    - For `m == 3` (0 DOF in deg-2), uses linear fit (1 DOF) so a single outlier cannot hide.
+    - For `m == 4` (where every 3-pt LOO subset has med==0 in deg-2), identifies the outlier
+      using 3-pt linear SSE (1 DOF) before fitting the 3 clean inliers.
+    - For `m >= 5`, uses exact Sherman-Morrison LOO + 5 Tukey biweight IRLS iterations.
+    """
+    m = len(tt_list)
+    if m < 3:
+        return None
+    if m == 3:
+        if len(set(tt_list)) < 3:
+            return None
+        return _fit_line_predict_zero(tt_list, xs_list, ys_list)
+
+    t_scale = max(max(abs(t) for t in tt_list), 1.0)
+    inv_s = 1.0 / t_scale
+    u = [t * inv_s for t in tt_list]
+    u2 = [ui * ui for ui in u]
+
+    s0 = float(m)
+    s1 = sum(u)
+    s2 = sum(u2)
+    s3 = sum(ui * u2i for ui, u2i in zip(u, u2))
+    s4 = sum(u2i * u2i for u2i in u2)
+
+    inv = _inv3x3_sym(s0, s1, s2, s2, s3, s4)
+    if inv is None:
+        return None
+    i00, i01, i02, i11, i12, i22 = inv
+
+    bx0 = sum(xs_list)
+    bx1 = sum(ui * xi for ui, xi in zip(u, xs_list))
+    bx2 = sum(u2i * xi for u2i, xi in zip(u2, xs_list))
+    by0 = sum(ys_list)
+    by1 = sum(ui * yi for ui, yi in zip(u, ys_list))
+    by2 = sum(u2i * yi for u2i, yi in zip(u2, ys_list))
+
+    cx0 = i00 * bx0 + i01 * bx1 + i02 * bx2
+    cx1 = i01 * bx0 + i11 * bx1 + i12 * bx2
+    cx2 = i02 * bx0 + i12 * bx1 + i22 * bx2
+
+    cy0 = i00 * by0 + i01 * by1 + i02 * by2
+    cy1 = i01 * by0 + i11 * by1 + i12 * by2
+    cy2 = i02 * by0 + i12 * by1 + i22 * by2
+
+    ex = [xi - (cx0 + cx1 * ui + cx2 * u2i) for xi, ui, u2i in zip(xs_list, u, u2)]
+    ey = [yi - (cy0 + cy1 * ui + cy2 * u2i) for yi, ui, u2i in zip(ys_list, u, u2)]
+    r = [math.hypot(exi, eyi) for exi, eyi in zip(ex, ey)]
+
+    if max(r) <= clean_thresh_px:
+        return cx0, cy0
+
+    if m == 4:
+        # Every 3-pt LOO deg-2 fit has 0 residual; disambiguate the outlier via 3-pt linear SSE.
+        best_k = min(range(4), key=lambda k: _linear_subset_sse(tt_list, xs_list, ys_list, k))
+        sub_t = [tt_list[j] for j in range(4) if j != best_k]
+        sub_x = [xs_list[j] for j in range(4) if j != best_k]
+        sub_y = [ys_list[j] for j in range(4) if j != best_k]
+        if min(sub_t) < 0.0 < max(sub_t):
+            # Exact deg-2 on the 3 clean bilateral inliers
+            ts3 = max(max(abs(t) for t in sub_t), 1.0)
+            u3 = [t / ts3 for t in sub_t]
+            q3 = [ui * ui for ui in u3]
+            inv3 = _inv3x3_sym(
+                3.0, sum(u3), sum(q3), sum(q3),
+                sum(a * b for a, b in zip(u3, q3)), sum(b * b for b in q3),
+            )
+            if inv3 is not None:
+                j00, j01, j02, _, _, _ = inv3
+                px = j00 * sum(sub_x) + j01 * sum(a * b for a, b in zip(u3, sub_x)) + j02 * sum(a * b for a, b in zip(q3, sub_x))
+                py = j00 * sum(sub_y) + j01 * sum(a * b for a, b in zip(u3, sub_y)) + j02 * sum(a * b for a, b in zip(q3, sub_y))
+                return px, py
+        return _fit_line_predict_zero(sub_t, sub_x, sub_y)
+
+    best_cx = (cx0, cx1, cx2)
+    best_cy = (cy0, cy1, cy2)
+    best_r = r
+    best_med = _fast_median_small(r)
+    for k in range(m):
+        uk = u[k]
+        u2k = u2[k]
+        p0 = i00 + i01 * uk + i02 * u2k
+        p1 = i01 + i11 * uk + i12 * u2k
+        p2 = i02 + i12 * uk + i22 * u2k
+        h_kk = p0 + uk * p1 + u2k * p2
+        denom = 1.0 - h_kk
+        if denom <= 1e-6:
+            continue
+        inv_d = 1.0 / denom
+        exk = ex[k] * inv_d
+        eyk = ey[k] * inv_d
+        kx0, kx1, kx2 = cx0 - p0 * exk, cx1 - p1 * exk, cx2 - p2 * exk
+        ky0, ky1, ky2 = cy0 - p0 * eyk, cy1 - p1 * eyk, cy2 - p2 * eyk
+        rk = [
+            math.hypot(xi - (kx0 + kx1 * ui + kx2 * u2i), yi - (ky0 + ky1 * ui + ky2 * u2i))
+            for xi, yi, ui, u2i in zip(xs_list, ys_list, u, u2)
+        ]
+        med_k = _fast_median_small(rk)
+        if med_k < best_med:
+            best_med = med_k
+            best_cx = (kx0, kx1, kx2)
+            best_cy = (ky0, ky1, ky2)
+            best_r = rk
+
+    cx0, cx1, cx2 = best_cx
+    cy0, cy1, cy2 = best_cy
+    r = best_r
+    for _ in range(5):
+        med = _fast_median_small(r)
+        scale = max(1.4826 * med, 1e-3)
+        inv_c = 1.0 / (4.685 * scale)
+        w0 = w1 = w2 = w3 = w4 = 0.0
+        wx0 = wx1 = wx2 = 0.0
+        wy0 = wy1 = wy2 = 0.0
+        active = 0
+        for ri, ui, u2i, xi, yi in zip(r, u, u2, xs_list, ys_list):
+            z = ri * inv_c
+            if z < 1.0:
+                t = 1.0 - z * z
+                wi = t * t
+                if wi > 1e-6:
+                    active += 1
+                w0 += wi
+                wu = wi * ui
+                wu2 = wi * u2i
+                w1 += wu
+                w2 += wu2
+                w3 += wu * u2i
+                w4 += wu2 * u2i
+                wx0 += wi * xi
+                wx1 += wu * xi
+                wx2 += wu2 * xi
+                wy0 += wi * yi
+                wy1 += wu * yi
+                wy2 += wu2 * yi
+        if active < 3:
+            break
+        winv = _inv3x3_sym(w0, w1, w2, w2, w3, w4)
+        if winv is None:
+            break
+        j00, j01, j02, j11, j12, j22 = winv
+        cx0 = j00 * wx0 + j01 * wx1 + j02 * wx2
+        cx1 = j01 * wx0 + j11 * wx1 + j12 * wx2
+        cx2 = j02 * wx0 + j12 * wx1 + j22 * wx2
+        cy0 = j00 * wy0 + j01 * wy1 + j02 * wy2
+        cy1 = j01 * wy0 + j11 * wy1 + j12 * wy2
+        cy2 = j02 * wy0 + j12 * wy1 + j22 * wy2
+        r = [
+            math.hypot(xi - (cx0 + cx1 * ui + cx2 * u2i), yi - (cy0 + cy1 * ui + cy2 * u2i))
+            for xi, yi, ui, u2i in zip(xs_list, ys_list, u, u2)
+        ]
+
+    return float(cx0), float(cy0)
+
+
 def _robust_local_poly_predict_zero(tt, xs, ys, poly_deg=2):
     """Predict (x, y) at dt=0 via a robust local polynomial fit resistant to
     single/edge outliers in the neighbor window.
 
-    Uses exact Sherman-Morrison leave-one-out initialization (which neutralizes
-    high-leverage edge outliers that mask themselves in plain OLS) followed by
-    Tukey biweight IRLS so all clean inliers contribute with full efficiency.
+    Uses closed-form 3x3 symmetric normal equations + OLS early-exit for the
+    production `poly_deg == 2` path (~30x faster than SVD-based cond/pinv),
+    falling back to generic Vandermonde linear algebra for other degrees.
     """
+    if poly_deg == 2:
+        tt_list = tt.tolist() if isinstance(tt, np.ndarray) else list(tt)
+        xs_list = xs.tolist() if isinstance(xs, np.ndarray) else list(xs)
+        ys_list = ys.tolist() if isinstance(ys, np.ndarray) else list(ys)
+        return _robust_poly2_predict_zero_fast(tt_list, xs_list, ys_list)
+
     m = len(tt)
     if m < poly_deg + 1 or len(np.unique(tt)) < poly_deg + 1:
         return None
@@ -398,7 +642,7 @@ def _robust_local_poly_predict_zero(tt, xs, ys, poly_deg=2):
 
 def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
                              max_gap_frames=6, max_resid_px=None, poly_deg=2,
-                             min_resid_px=0.0):
+                             min_resid_px=0.0, _valid_mask=None):
     """Time-aware local degree-2 polynomial residual filter in 2D
     image space using ACTUAL source frame indices `frames`.
 
@@ -418,20 +662,17 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
     if n == 0:
         return keep
     valid = np.isfinite(pts).all(axis=1) & np.isfinite(frs)
+    if _valid_mask is not None:
+        valid = valid & np.asarray(_valid_mask, dtype=bool)
     keep[~valid] = False
 
     # Partition into contiguous temporal segments separated by gaps > max_gap_frames
     segments = []
     cur = []
     last_f = None
-    for idx in range(n):
-        if not valid[idx]:
-            if cur:
-                segments.append(cur)
-                cur = []
-                last_f = None
-            continue
-        fi = frs[idx]
+    fs_all = frs.tolist()
+    for idx in np.flatnonzero(valid).tolist():
+        fi = fs_all[idx]
         if last_f is not None and (fi - last_f > max_gap_frames or fi < last_f):
             segments.append(cur)
             cur = [idx]
@@ -443,36 +684,133 @@ def gate_outliers_time_aware(points_px, frames, *, window_frames=9,
 
     half_win = float(window_frames) / 2.0
     resid = np.full(n, np.nan)
+    xs_all = pts[:, 0].tolist()
+    ys_all = pts[:, 1].tolist()
+    use_fast_poly2 = (poly_deg == 2)
+
     for seg in segments:
         seg_arr = np.asarray(seg, dtype=int)
         seg_f = frs[seg_arr]
-        # Each segment is sorted. Avoid a full-segment scan per frame on long matches.
-        starts = np.searchsorted(seg_f, seg_f - half_win, side="left")
-        stops = np.searchsorted(seg_f, seg_f + half_win, side="right")
-        for idx, start, stop in zip(seg_arr, starts, stops):
-            fi = frs[idx]
-            neighbors = seg_arr[start:stop]
-            in_win = neighbors[neighbors != idx]
-            if len(in_win) < poly_deg + 1:
-                continue
-            tt = frs[in_win] - fi
-            pred = _robust_local_poly_predict_zero(
-                tt, pts[in_win, 0], pts[in_win, 1], poly_deg=poly_deg
-            )
-            if pred is None:
-                continue
-            rx, ry = pred
-            resid[idx] = np.hypot(pts[idx, 0] - rx, pts[idx, 1] - ry)
+        starts = np.searchsorted(seg_f, seg_f - half_win, side="left").tolist()
+        stops = np.searchsorted(seg_f, seg_f + half_win, side="right").tolist()
+        for idx, start, stop in zip(seg, starts, stops):
+            fi = fs_all[idx]
+            if use_fast_poly2:
+                tt_b = []
+                xb = []
+                yb = []
+                has_l = False
+                has_r = False
+                for p_i in range(start, stop):
+                    j = seg[p_i]
+                    if j == idx:
+                        continue
+                    dt = fs_all[j] - fi
+                    if dt < 0.0:
+                        has_l = True
+                    else:
+                        has_r = True
+                    tt_b.append(dt)
+                    xb.append(xs_all[j])
+                    yb.append(ys_all[j])
+                if len(tt_b) < 3:
+                    continue
+                xi, yi = xs_all[idx], ys_all[idx]
+                if not has_l or not has_r:
+                    # One-sided segment edge: take min(linear, poly2) to prevent quadratic edge blowup.
+                    edge_t = tt_b[:3] if not has_l else tt_b[-3:]
+                    edge_x = xb[:3] if not has_l else xb[-3:]
+                    edge_y = yb[:3] if not has_l else yb[-3:]
+                    pl = _fit_line_predict_zero(edge_t, edge_x, edge_y)
+                    pp = _robust_poly2_predict_zero_fast(tt_b, xb, yb)
+                    err_l = math.hypot(xi - pl[0], yi - pl[1]) if pl is not None else float("inf")
+                    err_p = math.hypot(xi - pp[0], yi - pp[1]) if pp is not None else float("inf")
+                    best_e = min(err_l, err_p)
+                    if math.isfinite(best_e):
+                        resid[idx] = best_e
+                else:
+                    pred = _robust_poly2_predict_zero_fast(tt_b, xb, yb)
+                    if pred is not None:
+                        resid[idx] = math.hypot(xi - pred[0], yi - pred[1])
+            else:
+                neighbors = seg_arr[start:stop]
+                in_win = neighbors[neighbors != idx]
+                if len(in_win) < poly_deg + 1:
+                    continue
+                tt = frs[in_win] - fi
+                pred = _robust_local_poly_predict_zero(
+                    tt, pts[in_win, 0], pts[in_win, 1], poly_deg=poly_deg
+                )
+                if pred is None:
+                    continue
+                rx, ry = pred
+                resid[idx] = math.hypot(xs_all[idx] - rx, ys_all[idx] - ry)
 
     if max_resid_px is None:
         r = resid[np.isfinite(resid)]
         if len(r):
-            med = np.median(r)
-            mad = np.median(np.abs(r - med)) + 1e-6
+            med = float(np.median(r))
+            mad = float(np.median(np.abs(r - med))) + 1e-6
             max_resid_px = max(min_resid_px, med + 4.0 * 1.4826 * mad)
         else:
             max_resid_px = np.inf
     keep[np.isfinite(resid) & (resid > max_resid_px)] = False
+    return keep
+
+
+def _gross_outlier_mask(pts, frs, valid_mask, *, fps, stride, frame_width):
+    """O(N) kinematic consensus pre-screen before poly2 fitting.
+
+    Rejects unmistakable gross jumps that exceed physical volleyball speed
+    from both the local temporal window median and every nearby frame so that
+    1-2 gross outliers never poison neighboring true ball measurements.
+    """
+    keep = np.asarray(valid_mask, dtype=bool).copy()
+    idx_valid = np.flatnonzero(keep)
+    m = len(idx_valid)
+    if m < 3 or fps <= 0 or frame_width <= 0:
+        return keep
+
+    half_win = max(4.0 * float(stride), 0.08 * float(fps))
+    max_speed_px_f = (3.5 * float(frame_width)) / float(fps)
+    reach_med = max_speed_px_f * half_win + 0.04 * float(frame_width)
+    margin_pair = 0.025 * float(frame_width)
+
+    vf = frs[idx_valid].tolist()
+    vx = pts[idx_valid, 0].tolist()
+    vy = pts[idx_valid, 1].tolist()
+    idx_list = idx_valid.tolist()
+
+    lo = 0
+    hi = 0
+    for i in range(m):
+        fi = vf[i]
+        while lo < m and vf[lo] < fi - half_win:
+            lo += 1
+        while hi < m and vf[hi] <= fi + half_win:
+            hi += 1
+        cnt = hi - lo
+        if cnt < 3:
+            continue
+        xi, yi = vx[i], vy[i]
+        if cnt >= 4:
+            mx = _fast_median_small(vx[lo:hi])
+            my = _fast_median_small(vy[lo:hi])
+            if math.hypot(xi - mx, yi - my) > reach_med:
+                keep[idx_list[i]] = False
+                continue
+        supported = False
+        for j in range(lo, hi):
+            if j == i:
+                continue
+            dt = abs(vf[j] - fi)
+            if dt <= 0.0:
+                continue
+            if math.hypot(xi - vx[j], yi - vy[j]) <= max_speed_px_f * dt + margin_pair:
+                supported = True
+                break
+        if not supported:
+            keep[idx_list[i]] = False
     return keep
 
 
@@ -511,37 +849,100 @@ def _detours(pts, fr, keep, fps, width):
 
 
 def gate_v4c_points(points_px, frames, *, fps, stride, frame_width, detours=None):
-    """Preserve sharp contacts when BOTH flight legs predict the same vertex."""
+    """Preserve sharp contacts when flight legs support the vertex while filtering outliers fast."""
     pts = np.asarray(points_px, dtype=float)
     fr = np.asarray(frames, dtype=float)
+    n = len(pts)
+    if n == 0:
+        return np.ones(0, dtype=bool)
+    valid = np.isfinite(pts).all(axis=1) & np.isfinite(fr)
+
+    # Pass 0a: detect 1-2 frame detours first so they are reported in `detours`
+    # AND removed before poly2 fitting so they never poison adjacent flight points.
+    early_detours = _detours(pts, fr, valid, fps, frame_width)
+    pre_valid = valid.copy()
+    if early_detours:
+        pre_valid[early_detours] = False
+
+    # Pass 0b: remove unmistakable gross kinematic jumps before poly2 fitting.
+    pass0_valid = _gross_outlier_mask(
+        pts, fr, pre_valid, fps=fps, stride=stride, frame_width=frame_width
+    )
+
+    # Pass 1: fast time-aware robust local poly2 MAD gate over gross-clean points.
     keep = gate_outliers_time_aware(
         pts, fr, window_frames=8 * stride + 1,
-        max_gap_frames=6 * stride, min_resid_px=.01 * frame_width)
-    # Freeze the mask: a restored point must not justify its neighbor.
+        max_gap_frames=6 * stride, min_resid_px=.01 * frame_width,
+        _valid_mask=pass0_valid,
+    )
+
+    # Pass 2: freeze mask and restore sharp contacts & immediate c+-1 leg points
+    # supported by incoming/outgoing flight legs (never restore Pass-0 gross jumps).
     original = keep.copy()
-    for i in np.flatnonzero(~original):
-        if i < 2 or i + 2 >= len(fr):
-            continue
-        if not (original[i-2:i].all() and original[i+1:i+3].all()):
-            continue
-        dt = np.diff(fr[i-2:i+3])
-        if not np.all((dt > 0) & (dt <= 2 * stride)):
-            continue
-        incoming = (pts[i-1] - pts[i-2]) / dt[0]
-        outgoing = (pts[i+2] - pts[i+1]) / dt[3]
-        if max(np.linalg.norm(incoming), np.linalg.norm(outgoing)) * fps > 3.5 * frame_width:
-            continue
-        predicted_left = pts[i-1] + incoming * dt[1]
-        predicted_right = pts[i+1] - outgoing * dt[2]
-        tolerance = max(3., .006 * frame_width)
-        if (np.linalg.norm(predicted_left - pts[i]) <= tolerance
-                and np.linalg.norm(predicted_right - pts[i]) <= tolerance):
-            keep[i] = True
-    dropped = _detours(pts, fr, keep, fps, frame_width)
-    if dropped:
-        keep[dropped] = False
-        if detours is not None:
-            detours.extend(int(fr[j]) for j in dropped)
+    kept_idx = np.flatnonzero(original)
+    if len(kept_idx) >= 4:
+        xs_all = pts[:, 0].tolist()
+        ys_all = pts[:, 1].tolist()
+        fs_all = fr.tolist()
+        max_speed = 3.5 * float(frame_width)
+        tol_vertex = max(4.0, 0.008 * float(frame_width))
+        tol_leg = max(3.5, 0.005 * float(frame_width))
+        max_dt_leg = 3.0 * float(stride)
+
+        for i in np.flatnonzero((~original) & pass0_valid).tolist():
+            pos = int(np.searchsorted(kept_idx, i))
+            if pos < 2 or pos + 2 > len(kept_idx):
+                continue
+            l1, l2 = int(kept_idx[pos - 2]), int(kept_idx[pos - 1])
+            r1, r2 = int(kept_idx[pos]), int(kept_idx[pos + 1])
+            dt_l0 = fs_all[l2] - fs_all[l1]
+            dt_l1 = fs_all[i] - fs_all[l2]
+            dt_r1 = fs_all[r1] - fs_all[i]
+            dt_r0 = fs_all[r2] - fs_all[r1]
+            if not (0.0 < dt_l0 <= max_dt_leg and 0.0 < dt_l1 <= max_dt_leg
+                    and 0.0 < dt_r1 <= max_dt_leg and 0.0 < dt_r0 <= max_dt_leg):
+                continue
+            v_in_x = (xs_all[l2] - xs_all[l1]) / dt_l0
+            v_in_y = (ys_all[l2] - ys_all[l1]) / dt_l0
+            v_out_x = (xs_all[r2] - xs_all[r1]) / dt_r0
+            v_out_y = (ys_all[r2] - ys_all[r1]) / dt_r0
+            if max(math.hypot(v_in_x, v_in_y), math.hypot(v_out_x, v_out_y)) * float(fps) > max_speed:
+                continue
+            xi, yi = xs_all[i], ys_all[i]
+            err_l = math.hypot(xs_all[l2] + v_in_x * dt_l1 - xi, ys_all[l2] + v_in_y * dt_l1 - yi)
+            err_r = math.hypot(xs_all[r1] - v_out_x * dt_r1 - xi, ys_all[r1] - v_out_y * dt_r1 - yi)
+            if err_l <= tol_vertex and err_r <= tol_vertex:
+                keep[i] = True
+            elif min(err_l, err_r) <= tol_leg:
+                if err_l <= err_r and pos >= 3:
+                    l0 = int(kept_idx[pos - 3])
+                    if 0.0 < fs_all[l1] - fs_all[l0] <= max_dt_leg:
+                        pq = _robust_poly2_predict_zero_fast(
+                            [fs_all[l0] - fs_all[i], fs_all[l1] - fs_all[i], fs_all[l2] - fs_all[i]],
+                            [xs_all[l0], xs_all[l1], xs_all[l2]],
+                            [ys_all[l0], ys_all[l1], ys_all[l2]],
+                            clean_thresh_px=1e9,
+                        )
+                        if pq is not None and math.hypot(xi - pq[0], yi - pq[1]) <= tol_vertex:
+                            keep[i] = True
+                elif err_r < err_l and pos + 3 <= len(kept_idx):
+                    r3 = int(kept_idx[pos + 2])
+                    if 0.0 < fs_all[r3] - fs_all[r2] <= max_dt_leg:
+                        pq = _robust_poly2_predict_zero_fast(
+                            [fs_all[r1] - fs_all[i], fs_all[r2] - fs_all[i], fs_all[r3] - fs_all[i]],
+                            [xs_all[r1], xs_all[r2], xs_all[r3]],
+                            [ys_all[r1], ys_all[r2], ys_all[r3]],
+                            clean_thresh_px=1e9,
+                        )
+                        if pq is not None and math.hypot(xi - pq[0], yi - pq[1]) <= tol_vertex:
+                            keep[i] = True
+
+    late_detours = _detours(pts, fr, keep, fps, frame_width)
+    if late_detours:
+        keep[late_detours] = False
+    all_detours = sorted(set(early_detours) | set(late_detours))
+    if all_detours and detours is not None:
+        detours.extend(int(fr[j]) for j in all_detours)
     return keep
 
 

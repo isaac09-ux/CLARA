@@ -86,6 +86,13 @@ class SiglipEmbedder:
             except Exception as e:
                 print(f"⚠ [Team] sin co-ejecución CPU ({e}); solo {device}.")
 
+    def close(self):
+        self._coexec = False
+        self.model = None
+        self.processor = None
+        self.cpu_model = None
+        self.cpu_processor = None
+
     # --- inferencia de un lote en un device dado -----------------------------
     def _embed_on(self, model, device, processor, pil_batch):
         """Lote de PIL -> features [n, dim] L2-norm (mean-pool del SigLIP)."""
