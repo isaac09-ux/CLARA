@@ -14,3 +14,6 @@ safetensors>=0.5
 pillow>=10.0.0
 numpy>=1.26,<2
 torch>=2.5.0
+
+# Extracción por tiempo del original VFR cuando el tracking se normalizó a CFR.
+av>=14,<21

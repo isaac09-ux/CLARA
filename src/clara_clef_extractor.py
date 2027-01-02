@@ -14,7 +14,9 @@ de la nariz cuando hay pose):
          de un mismo track (`tracking_continuity.identity_switches`, `mixed_identities`
          o saltos físicos).
 
-Todos los casos se emiten con `targets = null` listos para etiquetado manual o cascada
+Sin dorsales observados ni plantilla, o con --solo-recortes, solo se guarda el índice
+privado para revisión. El MP4 original debe corresponder al mismo intervalo y encuadre.
+Si faltan imágenes sin --video se devuelve un plan. Los casos para Clef se emiten con `targets = null` listos para etiquetado manual o cascada
 Clef, con cero claves prohibidas dentro de `record.state`. El mapeo privado
 (`caso -> track_id`) se guarda en un archivo índice separado `<partido>_clef_index.json`.
 """
@@ -157,39 +159,113 @@ def _torso_crop_box(
     return ix1, iy1, ix2, iy2
 
 
-def _extract_crops_from_video(
-    video_path: Path,
-    requests_by_frame: dict[int, list[tuple[Path, dict[str, Any]]]],
-) -> set[Path]:
-    """Decodifica en una sola pasada ordenada los cuadros solicitados y escribe recortes JPG."""
-    import cv2
+def _attach_raw_samples(requests, wanted, raw_tracks):
+    """Cruce exacto por pista de origen y cuadro, incluso si cambió el ID final."""
+    if not wanted:
+        return
+    if raw_tracks is None:
+        raise ValueError("Faltan cajas de torso. Proporciona raw_tracks.json de la misma corrida.")
+    if not isinstance(raw_tracks, dict):
+        from rally_engine.poses import load_raw_tracks_for_frames
+        raw_tracks = load_raw_tracks_for_frames(raw_tracks, {k[1] for k in wanted}, max_gap=0)
+    hits = {}
+    for raw_id, samples in raw_tracks.items():
+        for sample in samples:
+            key = (int(raw_id), int(sample["frame"]))
+            if key in wanted:
+                if key in hits:
+                    raise ValueError(f"Muestra de raw_tracks.json duplicada {key}")
+                hits[key] = sample
+    for key, paths in wanted.items():
+        if key not in hits:
+            raise ValueError(f"Falta la muestra original {key} en raw_tracks.json")
+        for path in paths:
+            requests[key[1]].append((path, hits[key]))
 
-    written: set[Path] = set()
-    if not requests_by_frame:
-        return written
+
+def _frames_by_time(video_path, frames, fps, total_frames):
+    """El original VFR puede tener otro número de cuadros. Buscar el PTS más próximo."""
+    try:
+        import av
+    except ImportError as exc:
+        raise RuntimeError("Para el MP4 original instala PyAV o usa el video procesado a los FPS de CLARA.") from exc
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_count = 2
+        origin, unit = stream.start_time or 0, float(stream.time_base)
+        if total_frames and stream.duration and abs(stream.duration * unit - total_frames / fps) > 2 / fps:
+            raise ValueError("El intervalo del original no coincide con el del tracking")
+        decoded = before = after = None
+        previous = -1.
+        for idx in frames:
+            t = idx / fps
+            if decoded is None or t - previous > .6:
+                container.seek(origin + int(t / unit), stream=stream, backward=True)
+                decoded = container.decode(stream)
+                before = after = None
+            while after is None or after[0] < t - 1e-7:
+                frame = next(decoded, None)
+                if frame is None:
+                    break
+                if frame.pts is not None:
+                    before, after = after, ((frame.pts - origin) * unit, frame)
+            choices = [x for x in (before, after) if x is not None]
+            if not choices:
+                raise ValueError(f"No se pudo decodificar el cuadro {idx}")
+            sec, nearest = min(choices, key=lambda x: abs(x[0] - t))
+            if abs(sec - t) * fps > 1.05:
+                raise ValueError(f"Desfase de más de un cuadro al extraer la muestra {idx}")
+            previous = t
+            yield idx, nearest.to_ndarray(format="bgr24")
+
+
+def _tracking_frames(video_path, indices, fps, total_frames, size):
+    import cv2
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        raise RuntimeError(f"No se pudo abrir el video para extraer recortes: {video_path}")
+        raise RuntimeError(f"No se pudo abrir el video para extraer recortes de {video_path}")
     try:
-        for frame_idx in sorted(requests_by_frame.keys()):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        wh = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        if (size and tuple(size) != wh) or abs(cap.get(cv2.CAP_PROP_FPS) - fps) > .001:
+            cap.release()
+            yield from _frames_by_time(video_path, indices, fps, total_frames)
+            return
+        if total_frames and int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) != total_frames:
+            raise ValueError("El número de cuadros del video no coincide con el tracking")
+        for idx in indices:
+            if not cap.set(cv2.CAP_PROP_POS_FRAMES, idx):
+                raise ValueError(f"No se pudo buscar el cuadro {idx}")
             ok, img = cap.read()
-            if not ok or img is None:
-                continue
-            fh, fw = img.shape[:2]
-            for dest_path, sample in requests_by_frame[frame_idx]:
-                box = _torso_crop_box(sample, fw, fh)
-                if box is None:
-                    continue
-                x1, y1, x2, y2 = box
-                crop = img[y1:y2, x1:x2]
-                if crop.size == 0:
-                    continue
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                if cv2.imwrite(str(dest_path), crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95]):
-                    written.add(dest_path)
+            if not ok or img is None or abs(cap.get(cv2.CAP_PROP_POS_FRAMES) - idx - 1) > .5:
+                raise ValueError(f"No se pudo verificar el cuadro {idx}")
+            yield idx, img
     finally:
         cap.release()
+
+
+def _extract_crops_from_video(video_path, requests_by_frame, *, fps, total_frames, size):
+    """Validar las referencias antes de publicar el índice de la corrida."""
+    import cv2
+
+    written = set()
+    indices = sorted(requests_by_frame)
+    if not math.isfinite(fps) or fps <= 0 or indices[0] < 0 or (total_frames and indices[-1] >= total_frames):
+        raise ValueError("Tiempo de tracking inválido para extraer recortes")
+    for idx, img in _tracking_frames(video_path, indices, fps, total_frames, size):
+        fh, fw = img.shape[:2]
+        w, h = size or (fw, fh)
+        if min(w, h) <= 0 or fw * h != fh * w:
+            raise ValueError("El encuadre del video difiere del tracking")
+        for dest_path, sample in requests_by_frame[idx]:
+            box = _torso_crop_box(sample, w, h)
+            if box is None:
+                raise ValueError(f"Falta una caja de torso válida en el cuadro {idx}")
+            x1, y1, x2, y2 = box
+            crop = img[round(y1*fh/h):round(y2*fh/h), round(x1*fw/w):round(x2*fw/w)]
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            if not crop.size or not cv2.imwrite(str(dest_path), crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95]):
+                raise RuntimeError(f"No se pudo escribir el recorte {dest_path}")
+            written.add(dest_path)
     return written
 
 
@@ -253,10 +329,6 @@ def _build_candidate_shortlist(
     for n in scope_pool.get("__global__", ()):
         if n not in candidates:
             candidates.append(n)
-
-    # Respaldo mínimo si el partido aún no tiene dorsales conocidos
-    if not candidates:
-        candidates = [1, 2, 3, 6, 11, 16, 18, 19]
 
     return sorted(candidates[:max_candidates])
 
@@ -345,6 +417,8 @@ def extract_clef_cases(
     out_dir: str | Path,
     partido: str | None = None,
     video_path: str | Path | None = None,
+    raw_tracks: str | Path | dict | None = None,
+    crops_only: bool = False,
     roster_numbers: Sequence[int] = (),
     max_dorsal_cases: int = 40,
     max_continuity_pairs: int = 40,
@@ -357,7 +431,6 @@ def extract_clef_cases(
 ) -> dict[str, Any]:
     """Extrae casos `dorsal` y `continuidad` (`clara_clef_v1`, `targets=null`) y valida el JSONL."""
     dest = Path(out_dir)
-    crops_dir = dest / "crops"
     dest.mkdir(parents=True, exist_ok=True)
 
     match_name = _sanitize_id(
@@ -381,15 +454,30 @@ def extract_clef_cases(
 
     scope_pool = _collect_match_dorsal_pool(tracks, roster_numbers=roster_numbers)
 
-    # Cola de recortes a extraer si hay video disponible
+    # Mantener separadas las imágenes de revisión y las destinadas a clasificación.
     crop_requests: dict[int, list[tuple[Path, dict[str, Any]]]] = defaultdict(list)
-    use_video = video_path is not None and Path(video_path).is_file()
+    use_video = video_path is not None
+    if use_video and not Path(video_path).is_file():
+        raise FileNotFoundError(video_path)
+    if crops_only and not use_video:
+        raise ValueError("--solo-recortes requiere --video")
+    review_only = crops_only or not scope_pool["__global__"]
+    crop_folder = "review_crops" if review_only else "crops"
+    wanted = defaultdict(list)
 
-    def _register_crop(caso: str, v_idx: int, sample: dict[str, Any]) -> str:
-        rel_path = f"crops/{caso}_v{v_idx}.jpg"
+    def _register_crop(caso: str, v_idx: int, sample: dict[str, Any], tid: int) -> str:
+        rel_path = f"{crop_folder}/{caso}_v{v_idx}.jpg"
         abs_path = dest / rel_path
         if use_video:
-            crop_requests[int(sample["frame"])].append((abs_path, sample))
+            frame = int(sample["frame"])
+            if sample.get("bbox") or (sample.get("pose") or {}).get("kp"):
+                crop_requests[frame].append((abs_path, sample))
+            else:
+                ids = [int(raw) for raw, first, last in rows_by_id[tid].get("raw_spans", [])
+                       if first <= frame <= last]
+                if len(ids) != 1:
+                    raise ValueError(f"Se requiere un origen único en raw_spans para T{tid}, cuadro {frame}")
+                wanted[ids[0], frame].append(abs_path)
         return rel_path
 
     records: list[dict[str, Any]] = []
@@ -409,17 +497,15 @@ def extract_clef_cases(
 
     n_dorsal = 0
     for tid, row, ss in dorsal_candidates[:max_dorsal_cases]:
-        pool_ss = [s for s in ss if s.get("bbox") or (s.get("pose") or {}).get("kp")] if use_video else ss
-        picked = _select_evenly_spaced(pool_ss or ss, views_per_dorsal)
+        picked = _select_evenly_spaced(ss, views_per_dorsal)
         if not picked:
             continue
         caso = f"{match_name}_dorsal_{n_dorsal:04d}"
         ambito = _resolve_ambito(row)
-        cands = _build_candidate_shortlist(row, scope_pool)
         vistas: list[dict[str, Any]] = []
         image_refs: list[str] = []
         for idx_v, s in enumerate(picked):
-            ref = _register_crop(caso, idx_v, s)
+            ref = _register_crop(caso, idx_v, s, tid)
             image_refs.append(ref)
             vista: dict[str, Any] = {
                 "indice": idx_v,
@@ -430,16 +516,12 @@ def extract_clef_cases(
                 vista["cerca_red"] = abs(float(s["court_y"]) - eff_net_y) <= 1.6
             vistas.append(vista)
 
-        rec = build_dorsal_record(
-            caso=caso,
-            partido=match_name,
-            vistas=vistas,
-            image_refs=image_refs,
-            candidate_numbers=cands,
-            ambito=ambito,
-            targets=None,
-        )
-        records.append(rec)
+        if not review_only:
+            records.append(build_dorsal_record(
+                caso=caso, partido=match_name, vistas=vistas, image_refs=image_refs,
+                candidate_numbers=_build_candidate_shortlist(row, scope_pool),
+                ambito=ambito, targets=None,
+            ))
         private_index[caso] = {
             "tarea": "dorsal",
             "track_id": tid,
@@ -523,11 +605,11 @@ def extract_clef_cases(
         image_refs = []
         idx_v = 0
         for s in left_picks:
-            image_refs.append(_register_crop(caso, idx_v, s))
+            image_refs.append(_register_crop(caso, idx_v, s, ta))
             vistas.append({"indice": idx_v, "tramo": "antes", "cuadro": int(s["frame"])})
             idx_v += 1
         for s in right_picks:
-            image_refs.append(_register_crop(caso, idx_v, s))
+            image_refs.append(_register_crop(caso, idx_v, s, tb))
             vistas.append({"indice": idx_v, "tramo": "despues", "cuadro": int(s["frame"])})
             idx_v += 1
 
@@ -582,11 +664,11 @@ def extract_clef_cases(
             image_refs = []
             idx_v = 0
             for s in left_picks:
-                image_refs.append(_register_crop(caso, idx_v, s))
+                image_refs.append(_register_crop(caso, idx_v, s, tid))
                 vistas.append({"indice": idx_v, "tramo": "antes", "cuadro": int(s["frame"])})
                 idx_v += 1
             for s in right_picks:
-                image_refs.append(_register_crop(caso, idx_v, s))
+                image_refs.append(_register_crop(caso, idx_v, s, tid))
                 vistas.append({"indice": idx_v, "tramo": "despues", "cuadro": int(s["frame"])})
                 idx_v += 1
 
@@ -612,24 +694,38 @@ def extract_clef_cases(
             }
             n_frontera += 1
 
-    # Validación obligatoria con el módulo `clara_clef_data` antes de escribir a disco
-    validate_jsonl_records(records)
-
+    if not review_only:
+        validate_jsonl_records(records)
+    refs = set()
+    for key, entry in private_index.items():
+        entry["image_refs"] = [f"{crop_folder}/{key}_v{i}.jpg" for i in range(len(entry["frames"]))]
+        refs.update(dest / name for name in entry["image_refs"])
     crops_written = 0
-    if use_video and crop_requests:
-        crops_dir.mkdir(parents=True, exist_ok=True)
-        written = _extract_crops_from_video(Path(video_path), crop_requests)  # type: ignore[arg-type]
+    if use_video and refs:
+        _attach_raw_samples(crop_requests, wanted, raw_tracks)
+        written = _extract_crops_from_video(
+            Path(video_path), crop_requests, fps=fps, total_frames=scouting_data.get("total_frames"),
+            size=scouting_data.get("frame_size_px"))
+        if written != refs:
+            raise RuntimeError("Los archivos de recortes no coinciden con las vistas solicitadas")
         crops_written = len(written)
 
-    jsonl_path = save_jsonl(dest / f"{match_name}_clef_cases.jsonl", records, validate=True)
-    index_path = dest / f"{match_name}_clef_index.json"
+    # Sin evidencia de números, entregar solo el índice privado para revisión.
+    # Un plan sin video ni recortes previos tampoco debe circular como entrada de Clef.
+    ready = use_video or all(p.is_file() and p.stat().st_size for p in refs)
+    jsonl_path = None
+    if not review_only and ready:
+        jsonl_path = save_jsonl(dest / f"{match_name}_clef_cases.jsonl", records, validate=True)
+    suffix = "clef_review" if review_only else "clef_index"
+    index_path = dest / f"{match_name}_{suffix}.json"
     index_path.write_text(json.dumps(private_index, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "partido": match_name,
-        "jsonl_path": str(jsonl_path),
+        "jsonl_path": str(jsonl_path) if jsonl_path is not None else None,
         "index_path": str(index_path),
-        "n_total": len(records),
+        "mode": "plan" if not ready else ("review" if review_only else "clef"),
+        "n_total": len(private_index),
         "n_dorsal": n_dorsal,
         "n_continuidad_entre_tramos": n_entre,
         "n_continuidad_frontera_interna": n_frontera,
@@ -645,6 +741,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", required=True, help="Directorio destino para JSONL, índice privado y recortes")
     ap.add_argument("--partido", default=None, help="Identificador de partido (default: stem del video)")
     ap.add_argument("--video", default=None, help="Video fuente opcional para extraer recortes de torso JPG")
+    ap.add_argument("--raw-tracks", help="raw_tracks.json de la corrida (por defecto, junto al scouting)")
+    ap.add_argument("--solo-recortes", action="store_true", help="Revisión privada sin candidatos ni JSONL")
     ap.add_argument("--roster", default=None, help="roster.json opcional para enriquecer candidatos reales")
     ap.add_argument("--max-dorsal", type=int, default=40)
     ap.add_argument("--max-entre-tramos", type=int, default=40)
@@ -654,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
 
     scouting_data = json.loads(Path(args.scouting_json).read_text(encoding="utf-8"))
     roster_nums: list[int] = []
-    if args.roster and Path(args.roster).is_file():
+    if args.roster:
         r_raw = json.loads(Path(args.roster).read_text(encoding="utf-8"))
         players = r_raw.get("players", r_raw) if isinstance(r_raw, dict) else {}
         for k in players:
@@ -665,11 +763,14 @@ def main(argv: list[str] | None = None) -> int:
             except (TypeError, ValueError):
                 continue
 
+    raw_path = Path(args.raw_tracks) if args.raw_tracks else Path(args.scouting_json).with_name("raw_tracks.json")
     summary = extract_clef_cases(
         scouting_data,
         out_dir=args.out_dir,
         partido=args.partido,
         video_path=args.video,
+        raw_tracks=raw_path if args.raw_tracks or raw_path.is_file() else None,
+        crops_only=args.solo_recortes,
         roster_numbers=roster_nums,
         max_dorsal_cases=args.max_dorsal,
         max_continuity_pairs=args.max_entre_tramos,

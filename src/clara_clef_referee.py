@@ -387,6 +387,10 @@ class ClaraClefReferee:
         self.local_processor_loaded: bool = False
         self.head_loaded: bool = False
         self._infer_fn = infer_fn
+        if runtime_loader is not None or infer_fn is None:
+            head_path = self.bundle_dir / self.manifest.head_weights_file
+            if not head_path.is_file() or not head_path.stat().st_size:
+                raise FileNotFoundError(f"Faltan los pesos de la cabeza Clef o están vacíos en {head_path}")
 
         if self._enforce_guard:
             self._acquire_single_model_guard()
@@ -397,6 +401,8 @@ class ClaraClefReferee:
                 self._apply_bundle_overlays()
             elif infer_fn is None:
                 self._load_official_bundle(backbone_dir=backbone_dir, hf_token=hf_token)
+            if (runtime_loader is not None or infer_fn is None) and not self.head_loaded:
+                raise RuntimeError(f"Clef no pudo cargar la cabeza de {self.bundle_dir}")
         except Exception:
             self.close()
             raise
@@ -645,6 +651,8 @@ class ClaraClefReferee:
             "tarea": "dorsal",
             "model": self.model_name,
             "base_model_id": self.base_model_id,
+            "head_loaded": self.head_loaded,
+            "head_weights": self.manifest.head_weights_file if self.head_loaded else None,
             "latency_ms": latency_ms,
             "temperatures_used": {
                 "lectura": t_lect,
@@ -697,6 +705,8 @@ class ClaraClefReferee:
             "modo": record["state"]["modo"],
             "model": self.model_name,
             "base_model_id": self.base_model_id,
+            "head_loaded": self.head_loaded,
+            "head_weights": self.manifest.head_weights_file if self.head_loaded else None,
             "latency_ms": latency_ms,
             "temperatures_used": {
                 "relacion": t_rel,

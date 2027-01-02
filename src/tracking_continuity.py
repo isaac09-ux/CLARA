@@ -1,7 +1,7 @@
 """Conservative identity boundaries in image space. No new detector calls."""
 from collections import defaultdict
 from dataclasses import dataclass
-from math import hypot
+from math import hypot, isfinite
 
 
 @dataclass
@@ -164,22 +164,35 @@ def dive_continuation(last, box, frame, fps, stride):
     return hypot(dx, bb[3] - box[3]) < .45 * max(bb[2] - bb[0], bb[3] - bb[1])
 
 
-def visual_gaps(samples, fps):
-    """Visual estimates only, between nearby observations of one raw fragment."""
+def visual_gaps(samples, fps, camera_cuts=()):
+    """Rellena huecos breves del mismo fragmento solo al dibujar, sin extrapolar."""
+    if not isfinite(fps) or fps <= 0:
+        return
     for a, b in zip(samples, samples[1:]):
         gap = b["frame"] - a["frame"]
-        if gap <= 1:
+        if gap <= 1 or gap - 1 > round(.40 * fps):
             continue
-        if a.get("_fragment") != b.get("_fragment"):
+        fragment = a.get("_fragment", a.get("fragment"))
+        if fragment != b.get("_fragment", b.get("fragment")):
+            continue
+        if any(a["frame"] < cut <= b["frame"] for cut in camera_cuts):
             continue
         p, q = a.get("bbox"), b.get("bbox")
-        if not p or not q:
+        if any(box is None or len(box) != 4 or not all(map(isfinite, box)) for box in (p, q)):
             continue
-        floor = all(bb[2] - bb[0] >= 1.15 * (bb[3] - bb[1]) > 0 for bb in (p, q))
-        if gap > round((.4 if floor else .2) * fps):
+        w1, h1 = p[2] - p[0], p[3] - p[1]
+        w2, h2 = q[2] - q[0], q[3] - q[1]
+        if min(w1, w2, h1, h2) <= 0:
             continue
-        scale = max(p[2]-p[0], p[3]-p[1])
-        if max(abs(x-y) for x, y in zip(p, q)) > .65 * scale:
+        floor = w1 >= 1.15 * h1 and w2 >= 1.15 * h2
+        if gap - 1 > round((.40 if floor else .35) * fps):
+            continue
+        # Con una oclusión más larga exigimos tamaños compatibles y menor desplazamiento.
+        extended = gap - 1 > round(.20 * fps)
+        if extended and (min(h1, h2) < .70 * max(h1, h2) or min(w1, w2) < .50 * max(w1, w2)):
+            continue
+        scale = min(max(w1, h1), max(w2, h2)) if extended else max(w1, h1)
+        if max(abs(x-y) for x, y in zip(p, q)) > (.50 if extended else .65) * scale:
             continue
         for i in range(1, gap):
             yield a["frame"] + i, [x + (y-x) * i / gap for x, y in zip(p, q)]

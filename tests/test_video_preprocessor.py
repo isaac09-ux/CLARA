@@ -1140,6 +1140,37 @@ class TestPreprocessorV2AccelerationAndQuality(unittest.TestCase):
         self.assertNotIn("-hwaccel", v1_cmd)
         self.assertIn("tonemap=hable:desat=0", " ".join(v1_cmd))
 
+    def test_exact_trim_between_keyframes_and_cache(self):
+        import shutil
+        import subprocess
+        import tempfile
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("Falta ffmpeg o ffprobe")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "match.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=black:s=160x90:r=30:d=6,drawbox=color=white:t=fill:enable='gte(t,3)'",
+                "-c:v", "libx264", "-threads", "2", "-g", "120", "-sc_threshold", "0",
+                "-bf", "0", str(src),
+            ], check=True, timeout=30)
+            stats = {}
+            args = dict(start_s=3, end_s=5, encoder="cpu", workers=1, stats=stats)
+            out = vp.preprocess_video(src, **args)
+            self.assertNotEqual(stats["used_tier"], "stream_copy")
+            info = vp.get_video_info(out)
+            self.assertEqual(info["frame_count"], 60)
+            self.assertAlmostEqual(info["duration"], 2.0, places=2)
+            first = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-i", str(out), "-frames:v", "1",
+                "-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo", "-",
+            ], timeout=30)
+            self.assertGreater(first[0], 240)
+            self.assertEqual(vp.preprocess_video(src, **args), out)
+            self.assertEqual(stats["used_tier"], "cache")
+            for bad in (dict(frame_count=65), dict(start_time=.2), dict(duration=2.2)):
+                self.assertFalse(vp._matches_trim({**info, **bad}, 2., 30))
+
     def test_integracion_sintetica_real_hdr_y_chunks_si_hay_ffmpeg(self):
         """Prueba real con ffmpeg/ffprobe sintético: HDR→SDR 720p→360p + concat 2 workers."""
         import shutil

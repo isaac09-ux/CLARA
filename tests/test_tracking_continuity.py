@@ -104,6 +104,21 @@ class TestCrossing(unittest.TestCase):
         self.assertEqual([t["track_id"] for t in touches], [None, None, None, 10])
         self.assertEqual([t["candidate_track_id"] for t in touches[:3]], [10, 33, 10])
 
+    def test_visual_persistence_preserves_identity_and_measurements(self):
+        for fps in (30, 60):
+            a, b = sample(0, 12), sample(round(.35 * fps) + 1, 32)
+            filled = list(visual_gaps([a, b], fps))
+            self.assertEqual(len(filled), b["frame"] - 1)
+            self.assertTrue(all(12 < bb[0] < 32 for _, bb in filled))
+            self.assertEqual(a, sample(0, 12))
+            self.assertEqual(b["bbox"], [32, 0, 72, 100])
+            self.assertFalse(list(visual_gaps([a], fps)))
+            self.assertFalse(list(visual_gaps([a, b], fps, [b["frame"]])))
+            self.assertFalse(list(visual_gaps([dict(a, fragment=1), dict(b, fragment=2)], fps)))
+            for other in (dict(b, frame=b["frame"] + 1), sample(b["frame"], 180),
+                          dict(b, bbox=[12, 0, 28, 100]), dict(b, bbox=[12, 0, 52, float("nan")])):
+                self.assertFalse(list(visual_gaps([a, other], fps)))
+
     def test_dive_and_visual_gap_are_bounded(self):
         a = sample(0, 12)
         self.assertTrue(dive_continuation([a], [0, 55, 80, 100], 1, 60, 1))

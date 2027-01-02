@@ -535,7 +535,7 @@ def _compute_letterbox_params(
 class _UploadSlot:
     """Buffer pinned reutilizable pre-relleno con 114 para letterbox zero-copy."""
 
-    __slots__ = ("tensor", "np", "dirty_partial")
+    __slots__ = ("tensor", "np", "dirty_partial", "geometry")
 
     def __init__(self, shape: tuple[int, int, int, int], *, pin_memory: bool):
         self.tensor = torch.full(
@@ -543,6 +543,7 @@ class _UploadSlot:
         )
         self.np = self.tensor.numpy()
         self.dirty_partial = False
+        self.geometry = None
 
 
 class _PreparedYoloBatch:
@@ -820,7 +821,14 @@ class CudaBatchedYoloPoseAdapter:
             self._trt_fast = False
             return False
 
-        out_ptrs = [(name, int(bindings[name].ptr)) for name in out_names]
+        # Ultralytics guarda el tensor en Binding.data. Su dirección pertenece al tensor.
+        out_ptrs = []
+        for name in out_names:
+            data = getattr(bindings[name], "data", None)
+            if not isinstance(data, torch.Tensor) or not data.data_ptr():
+                self._trt_fast = False
+                return False
+            out_ptrs.append((name, int(data.data_ptr())))
         primary_out = bindings[out_names[0]].data
         binding_addrs = getattr(trt_be, "binding_addrs", None)
         addr_keys = list(binding_addrs.keys()) if isinstance(binding_addrs, Mapping) else None
@@ -890,14 +898,17 @@ class CudaBatchedYoloPoseAdapter:
 
     def _fill_upload_slot(self, slot: _UploadSlot, chunk: list[np.ndarray]) -> None:
         n = len(chunk)
-        if slot.dirty_partial:
-            slot.np.fill(114)
-            slot.dirty_partial = False
         dst = slot.np
         lb = self._letterbox
         exp_hw = getattr(self, "_lb_params_hw", None)
         lb_params = getattr(self, "_lb_params", None)
         assert lb is not None
+
+        # El relleno de cada slot depende de su último uso, incluso tras lotes completos.
+        if slot.dirty_partial or slot.geometry != lb_params:
+            dst.fill(114)
+        slot.geometry = lb_params
+        slot.dirty_partial = n < self.batch_size or any(img.shape[:2] != exp_hw for img in chunk)
 
         def _resize_one(pair):
             idx, img = pair
@@ -928,7 +939,6 @@ class CudaBatchedYoloPoseAdapter:
 
         if n < self.batch_size:
             dst[n:] = 0
-            slot.dirty_partial = True
 
     def _upload_slot_to_input_gpu(self, slot: _UploadSlot) -> torch.Tensor:
         assert self._bgr_gpu is not None and self._input_gpu is not None
@@ -993,9 +1003,11 @@ class CudaBatchedYoloPoseAdapter:
             ctx = trt_fast["context"]
             stream_ptr = int(self._stream.cuda_stream)
             if trt_fast["is_trt10"]:
-                ctx.set_tensor_address(trt_fast["in_name"], int(x.data_ptr()))
+                if ctx.set_tensor_address(trt_fast["in_name"], int(x.data_ptr())) is False:
+                    raise RuntimeError("TensorRT rechazó la entrada de YOLO")
                 for name, ptr in trt_fast["out_ptrs"]:
-                    ctx.set_tensor_address(name, ptr)
+                    if ctx.set_tensor_address(name, ptr) is False:
+                        raise RuntimeError(f"TensorRT rechazó la salida {name} de YOLO")
                 if not ctx.execute_async_v3(stream_ptr):
                     raise RuntimeError("TensorRT execute_async_v3 falló en YOLO")
             else:
@@ -1012,11 +1024,11 @@ class CudaBatchedYoloPoseAdapter:
         hw = self._ensure_static_buffers((int(frame_shape[0]), int(frame_shape[1])))
         self._ensure_cuda_fast_path()
         assert self._input_gpu is not None
-        self._input_gpu.zero_()
         stream = getattr(self, "_stream", None)
         with torch.no_grad():
             if stream is not None:
                 with torch.cuda.device(self.device), torch.cuda.stream(stream):
+                    self._input_gpu.zero_()
                     for _ in range(2):
                         out = self._run_backend_on_input(self._input_gpu)
                         if getattr(self, "_out_pin", None) is None or tuple(self._out_pin.shape) != tuple(out.shape):
@@ -1026,9 +1038,13 @@ class CudaBatchedYoloPoseAdapter:
                         self._out_pin[:1].copy_(out[:1], non_blocking=True)
                 stream.synchronize()
             else:
+                self._input_gpu.zero_()
                 for _ in range(2):
                     out = _prediction(self.backend(self._input_gpu))
                     _ = out[:1].detach().to(device="cpu", dtype=torch.float32)
+        from ultralytics import __version__
+        mode = "TensorRT directo" if self._trt_fast else "AutoBackend"
+        print(f"[YOLO] Ultralytics {__version__} · {mode} · lote {self.batch_size} · {hw}", flush=True)
         self.warmed_up = True
         return True
 

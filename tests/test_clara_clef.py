@@ -267,6 +267,16 @@ class TestClefSchemaAndAntiLeakValidation(unittest.TestCase):
 class TestClefRefereeBundleLoadingAndConservativeGates(unittest.TestCase):
     """Criterio 2: Bundle loader (FP32 head, offload_ngram, guard), Temperature Scaling y compuertas."""
 
+    def test_missing_joint_head_fails_before_backbone(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("clef-flash", "clef-2"):
+                folder = _make_manifest_bundle(Path(td), name=name, base_model_id=f"Cloudflare/{name}")
+                loader = Mock()
+                with self.assertRaisesRegex(FileNotFoundError, "joint_head"):
+                    ClaraClefReferee(folder, device="cpu", runtime_loader=loader)
+                loader.assert_not_called()
+
     def test_bundle_loading_offload_ngram_fp32_head_no_grad_and_single_model_guard(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -590,6 +600,68 @@ class TestClefCascadeEndToEnd(unittest.TestCase):
 
 class TestClefExtractorAndDependencyIsolation(unittest.TestCase):
     """Criterios 4 y 5: Extractor validado con `clara_clef_data` y aislamiento de dependencias."""
+
+    def test_calibrated_crops_follow_raw_spans_and_reject_missing_samples(self):
+        import cv2
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "court.avi"
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30., (160, 120))
+            frame = np.zeros((120, 160, 3), np.uint8)
+            frame[:, 80:] = 230
+            for _ in range(8):
+                writer.write(frame)
+            writer.release()
+            rows = [{"id": 7, "side": "A", "raw_spans": [[8, 0, 3], [9, 4, 7]]}]
+            samples = [dict(frame=f, court_x=2., court_y=6.) for f in range(8)]
+            data = dict(fps=30., total_frames=8, frame_size_px=[160, 120], tracks=rows,
+                        track_samples=[dict(id=7, samples=samples)], calibrated=True)
+            boxes = {str(i): [dict(frame=f, bbox=[x, 10, x+40, 110]) for f in range(8)]
+                     for i, x in ((8, 10), (9, 100))}
+            raw = root / "raw_tracks.json"
+            raw.write_text(json.dumps(boxes))
+            out = root / "out"
+            opts = dict(out_dir=out, video_path=video, raw_tracks=raw)
+            result = extract_clef_cases(data, **opts)
+            self.assertEqual(result["mode"], "review")
+            self.assertIsNone(result["jsonl_path"])
+            self.assertEqual(result["crops_written"], 4)
+            self.assertEqual([cv2.imread(str(p)).mean() > 128 for p in sorted(out.rglob("*.jpg"))],
+                             [False, False, True, True])
+            self.assertNotIn("bbox", samples[0])
+            rows[0]["raw_spans"].append([9, 0, 1])
+            with self.assertRaisesRegex(ValueError, "origen"):
+                extract_clef_cases(data, **opts)
+            rows[0]["raw_spans"].pop()
+            del boxes["9"]
+            raw.write_text(json.dumps(boxes))
+            with self.assertRaisesRegex(ValueError, "muestra original"):
+                extract_clef_cases(data, roster_numbers=[19], **opts)
+            self.assertFalse(list(out.glob("*.jsonl")))
+
+    def test_original_scaled_by_size_and_time(self):
+        import cv2
+        import importlib.util
+        if not importlib.util.find_spec("av"):
+            self.skipTest("La lectura por PTS requiere PyAV")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "court.avi"
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30., (320, 240))
+            for i in range(30):
+                frame = np.zeros((240, 320, 3), np.uint8)
+                frame[:, 160:] = i * 8
+                writer.write(frame)
+            writer.release()
+            data = dict(fps=60., frame_size_px=[160, 120], total_frames=60, tracks=[dict(id=1)],
+                        track_samples=[dict(id=1, samples=[dict(frame=f, bbox=[90, 10, 130, 110])
+                                                          for f in (0, 42)])])
+            result = extract_clef_cases(data, out_dir=root, video_path=video,
+                                        roster_numbers=[19], crops_only=True)
+            self.assertIsNone(result["jsonl_path"])
+            last = cv2.imread(str(sorted(root.rglob("*.jpg"))[-1]))
+            self.assertEqual(last.shape[:2], (100, 80))
+            self.assertAlmostEqual(float(last.mean()), 21 * 8, delta=3.)
 
     def test_extractor_emits_validated_dorsal_and_continuity_jsonl_and_crops(self):
         import cv2

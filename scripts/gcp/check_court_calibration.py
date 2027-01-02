@@ -15,7 +15,9 @@ def check(raw):
         raise ValueError("se requiere un objeto JSON")
     if cal.get("court_size_m") != [9, 18] or cal.get("half_court", False) is not False:
         raise ValueError("el smoke requiere cancha completa de 9 × 18 m")
-    if cal.get("frame_size_px", [1920, 1080]) != [1920, 1080]:
+    shape = cal.get("frame_shape", [1080, 1920])
+    if (cal.get("frame_size_px", [1920, 1080]) != [1920, 1080]
+            or not isinstance(shape, list) or shape[:2] != [1080, 1920]):
         raise ValueError("el smoke requiere calibración de 1920 × 1080")
     ppm = cal.get("pixels_per_meter")
     if not _number(ppm) or ppm <= 0:

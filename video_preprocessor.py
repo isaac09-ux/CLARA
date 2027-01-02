@@ -303,6 +303,10 @@ def get_video_info(video_path: Path) -> dict:
         "duration": duration,
         "fps": fps,
         "r_fps": r_fps,
+        "frame_count": (int(video_stream["nb_frames"])
+                        if str(video_stream.get("nb_frames", "")).isdigit() else None),
+        "start_time": (float(video_stream["start_time"])
+                       if video_stream.get("start_time") not in (None, "N/A") else None),
         "is_vfr": is_vfr,
         "codec": codec,
         "size_mb": size_mb,
@@ -1078,6 +1082,16 @@ def _run_ffmpeg_process(
         )
 
 
+def _matches_trim(info: dict, duration: float | None, fps: float) -> bool:
+    """Para un corte CFR, comprobar inicio, duración y cuadros antes de reutilizarlo."""
+    if not duration or fps <= 0 or not info.get("duration") or info.get("start_time") is None:
+        return False
+    count = info.get("frame_count")
+    return (abs(info["start_time"]) * fps <= .5
+            and abs(info["duration"] - duration) * fps <= 1.01
+            and count is not None and abs(count - duration * fps) <= 1.01)
+
+
 def _execute_tiers_with_fallback(
     tiers: list[TranscodeTier],
     *,
@@ -1143,6 +1157,8 @@ def _execute_tiers_with_fallback(
                     f"ffmpeg terminó sin error pero {output_path.name} no existe "
                     f"o está vacío."
                 )
+            if tier.stream_copy and not _matches_trim(get_video_info(output_path), expected_duration, target_fps):
+                raise RuntimeError("Copia directa fuera del intervalo solicitado. Se recodificará el corte.")
             return tier
         except RuntimeError as exc:
             last_err = exc
@@ -1333,6 +1349,7 @@ def preprocess_video(
     fix_vfr: bool = True,
     allow_stream_copy: bool = True,
     workers: int | str = "auto",
+    stats: dict | None = None,
 ) -> Path:
     """Corrige un video para el pipeline con UNA pasada de ffmpeg: recorte
     opcional (--desde/--hasta), tonemap HDR→SDR, escalado y normalización VFR→CFR.
@@ -1358,7 +1375,8 @@ def preprocess_video(
         strict_disk: Si True aborta si el espacio libre es < 2x el tamaño esperado.
         nvenc_gpu: Índice de GPU NVIDIA para NVDEC/NVENC (-gpu N).
         fix_vfr: Si True normaliza videos VFR a CFR automáticamente.
-        allow_stream_copy: Si True usa -c:v copy en recortes SDR H.264 8-bit CFR.
+        allow_stream_copy: Permite copia directa solo para cortes SDR H.264 CFR desde el inicio.
+        stats: Recibe la ruta y los trabajadores utilizados tras cualquier recuperación.
         workers: 'auto' o entero 1..8 para transcodificación paralela por segmentos.
 
     Returns:
@@ -1405,6 +1423,8 @@ def preprocess_video(
                 expected_duration is not None
                 and existing_duration is not None
                 and abs(expected_duration - existing_duration) <= _DURATION_TOLERANCE_S
+                and ((start_s is None and end_s is None)
+                     or _matches_trim(existing_info, expected_duration, _resolve_target_fps(info)))
             ):
                 logger.warning(
                     "⚠ [preprocessor] %s ya existe con la misma duración "
@@ -1413,6 +1433,8 @@ def preprocess_video(
                     expected_duration,
                     existing_duration,
                 )
+                if stats is not None:
+                    stats.update(used_tier="cache", used_workers=0)
                 return output_path
         except Exception:
             logger.warning(
@@ -1436,6 +1458,8 @@ def preprocess_video(
             "[preprocessor] El video ya es SDR y dentro de los límites. "
             "No necesita pre-proceso."
         )
+        if stats is not None:
+            stats.update(used_tier="original", used_workers=0)
         return video_path
 
     # ── Verificar espacio en disco ────────────────────────────────────────
@@ -1474,7 +1498,8 @@ def preprocess_video(
         max_height=max_height,
         preferred_codec=codec,
         caps=caps,
-        allow_stream_copy=allow_stream_copy,
+        # Con -ss antes de -i, la copia puede conservar todo el GOP anterior.
+        allow_stream_copy=allow_stream_copy and not start_s,
         nvenc_gpu=eff_nvenc_gpu,
     )
     primary_tier = tiers[0]
@@ -1559,6 +1584,8 @@ def preprocess_video(
 
     wall_s = max(1e-6, time.monotonic() - t_start)
     output_info = get_video_info(output_path)
+    if stats is not None:
+        stats.update(used_tier=used_tier_name, used_workers=eff_workers)
     out_dur = output_info.get("duration") or expected_duration or 0.0
     out_fps = output_info.get("fps") or info.get("fps") or 0.0
     realtime_x = (out_dur / wall_s) if out_dur > 0 else 0.0

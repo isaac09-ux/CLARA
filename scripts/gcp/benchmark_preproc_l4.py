@@ -303,12 +303,14 @@ def _run_scenario(
         max_height=max_height,
         preferred_codec=resolved_codec,
         caps=caps,
-        allow_stream_copy=True,
+        allow_stream_copy=not start_s,
     )[0].name
 
     t_start = time.perf_counter()
+    stats_w1 = {}
     v2_w1_out = vp.preprocess_video(
         v2_w1_in,
+        stats=stats_w1,
         max_height=max_height,
         start_s=start_s,
         end_s=end_s,
@@ -343,6 +345,7 @@ def _run_scenario(
         },
         "v2_workers1": {
             "planned_tier": planned_tier,
+            **stats_w1,
             "wall_s": round(v2_w1_wall, 3),
             "preproc_fps": round(frames / v2_w1_wall, 2),
             "realtime_x": round(clip_dur / v2_w1_wall, 2),
@@ -361,15 +364,17 @@ def _run_scenario(
     }
 
     # ── Nuevo v2 (workers=2) cuando no es stream_copy y dura >=10 s ───────
-    if run_w2 and planned_tier != "stream_copy" and clip_dur >= 10.0:
+    if run_w2 and stats_w1["used_tier"] != "stream_copy" and clip_dur >= 10.0:
         v2_w2_dir = scen_dir / "v2_w2"
         v2_w2_dir.mkdir(exist_ok=True)
         v2_w2_in = v2_w2_dir / src_video.name
         _link_or_copy(src_video, v2_w2_in)
 
         t_start = time.perf_counter()
+        stats_w2 = {}
         v2_w2_out = vp.preprocess_video(
             v2_w2_in,
+            stats=stats_w2,
             max_height=max_height,
             start_s=start_s,
             end_s=end_s,
@@ -382,6 +387,7 @@ def _run_scenario(
         v2_w2_info = vp.get_video_info(v2_w2_out)
         result["v2_workers2"] = {
             "planned_tier": planned_tier,
+            **stats_w2,
             "wall_s": round(v2_w2_wall, 3),
             "preproc_fps": round(frames / v2_w2_wall, 2),
             "realtime_x": round(clip_dur / v2_w2_wall, 2),
@@ -513,7 +519,7 @@ def main() -> None:
         v2 = sc["v2_workers1"]
         w2 = sc.get("v2_workers2")
         line = (
-            f"  {sc['scenario']:20s} | tier={v2['planned_tier']:16s} | "
+            f"  {sc['scenario']:20s} | tier={v2['used_tier']:16s} | "
             f"v1={v1['wall_s']:6.2f}s ({v1['preproc_fps']:6.1f} fps) -> "
             f"v2(w1)={v2['wall_s']:6.2f}s ({v2['preproc_fps']:6.1f} fps, {v2['speedup_vs_v1']:.2f}x)"
         )

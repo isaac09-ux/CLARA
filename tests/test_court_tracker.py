@@ -90,7 +90,9 @@ class TestCourtTrackerEdgeCases(unittest.TestCase):
         minority[n // 4:] = 0
         shift = np.eye(3)
         shift[0, 2] = 3
-        with patch.object(cv2, "calcOpticalFlowPyrLK", return_value=(pts, valid, None)), \
+        # Aislar LK. La relocalización ORB también llama a findHomography.
+        with patch.object(tracker, "_try_relocalize", return_value=False), \
+                patch.object(cv2, "calcOpticalFlowPyrLK", return_value=(pts, valid, None)), \
                 patch.object(cv2, "findHomography", side_effect=[
                     (shift, minority), (np.zeros((3, 3)), valid), (shift, valid)]):
             np.testing.assert_array_equal(tracker.update(frame), np.eye(3))
@@ -103,6 +105,16 @@ class TestCourtTrackerEdgeCases(unittest.TestCase):
         self.assertEqual((stats["updates"], stats["accepted"], stats["held"]), (3, 1, 2))
         self.assertEqual(stats["max_consecutive_held"], 2)
         self.assertFalse(stats["lost"])
+
+    def test_relocalize_when_flow_fails(self):
+        # Textura no periódica para que ORB recupere el ancla sin ambigüedad.
+        frame = np.random.default_rng(7).integers(0, 256, (400, 400), np.uint8)
+        tracker = ct.CourtTracker(frame, np.eye(3))
+        with patch.object(cv2, "calcOpticalFlowPyrLK", return_value=(None, None, None)):
+            recovered = tracker.update(frame)
+        np.testing.assert_allclose(recovered, np.eye(3), atol=1e-5)
+        self.assertEqual(tracker.stats()["recoveries"], 1)
+        self.assertFalse(tracker.lost)
 
     def test_unusable_reseed_preserves_anchor(self):
         frame = _create_synthetic_frame()

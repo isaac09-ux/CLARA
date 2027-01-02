@@ -262,7 +262,7 @@ def draw_ball(cv2, frame, point):
 
 
 def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
-                   dorsals=None, previews=None, nvenc_gpu=None):
+                   dorsals=None, previews=None, nvenc_gpu=None, camera_cuts=()):
     """Escribe un video anotado con supervision a partir de las detecciones que
     CLARA YA calculó (jugadoras con tracker_id + balón). CONECTA supervision al
     pipeline: usa sv.Detections + BoxAnnotator/LabelAnnotator + VideoSink (API
@@ -286,13 +286,16 @@ def annotate_video(video_path, tracks_by_id, ball_track, out_path, *,
         width, height = int(info.width), int(info.height)
         fps = float(info.fps) if getattr(info, "fps", None) else 30.0
         players = defaultdict(list)
+        estimated_boxes = 0
         for tid, samples in (tracks_by_id or {}).items():
             for s in samples:
                 bb = s.get("bbox")
                 if bb and s.get("frame") is not None:
                     players[int(s["frame"])].append((bb, int(tid), False))
-            for f, bb in visual_gaps(samples, fps):
+            for f, bb in visual_gaps(samples, fps, camera_cuts):
                 players[f].append((bb, int(tid), True))
+                estimated_boxes += 1
+        print(f"[supervision] {estimated_boxes} cuadros de jugadora estimados (~T), solo para video")
         ball = {int(b["frame"]): b for b in (ball_track or [])
                 if b.get("img_x") is not None and b.get("img_y") is not None
                 and np.isfinite([b["img_x"], b["img_y"]]).all()}

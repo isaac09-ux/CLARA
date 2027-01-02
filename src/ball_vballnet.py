@@ -1365,7 +1365,7 @@ class VballNetPredictor:
         # C-contigua. Solo se escribe el plano nuevo en vez de apilar los nueve.
         self._planes = np.empty((2 * SEQ_LEN, MODEL_H, MODEL_W), dtype=np.float32)
         self._planes_u8 = np.empty((2 * SEQ_LEN, MODEL_H, MODEL_W), dtype=np.uint8)
-        self._planes_f32_dirty = False
+        self._planes_f32_dirty: set[int] = set()
         self._gpu_ring_synced = False
         self._next = 0
         self.buffer_indices = []
@@ -1467,9 +1467,11 @@ class VballNetPredictor:
         return True
 
     def _ensure_planes_f32(self) -> None:
-        if getattr(self, "_planes_f32_dirty", False):
-            np.divide(self._planes_u8, 255.0, out=self._planes, dtype=np.float32)
-            self._planes_f32_dirty = False
+        # Los cuadros recuperados tras Spot pueden existir únicamente en FP32.
+        for i in self._planes_f32_dirty:
+            np.divide(self._planes_u8[i], 255.0, out=self._planes[i], dtype=np.float32)
+            self._planes[i + SEQ_LEN] = self._planes[i]
+        self._planes_f32_dirty.clear()
 
     def _run_current_window(self) -> np.ndarray:
         self._ensure_planes_f32()
@@ -1502,7 +1504,7 @@ class VballNetPredictor:
             )
         self._planes_u8[self._next] = proc_u8
         self._planes_u8[self._next + SEQ_LEN] = proc_u8
-        self._planes_f32_dirty = True
+        self._planes_f32_dirty.add(self._next)
         self._next = (self._next + 1) % SEQ_LEN
         self.buffer_indices.append(int(frame_idx))
         self._buffer_shapes.append((int(shape_hw[0]), int(shape_hw[1])))
@@ -1690,6 +1692,8 @@ class VballNetPredictor:
                 return []
             if n != len(frame_indices):
                 raise ValueError("frames y frame_indices deben tener la misma longitud")
+            if n > 1 and not self._supports_dynamic_batch:
+                raise ValueError("El modelo requiere lote fijo de 1. Usa update_batch para procesarlo en serie.")
             per_frame: list[list[dict]] = [[] for _ in range(n)]
             u8_arr = prepared.slot.np[:n]
             shapes = prepared.shapes

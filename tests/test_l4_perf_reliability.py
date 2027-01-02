@@ -116,6 +116,12 @@ def test_direct_letterbox_falls_back_cleanly_if_resolution_changes():
             ref_np = ref_lb(image=img)[..., ::-1].copy()
             ref_t = torch.from_numpy(ref_np).permute(2, 0, 1).float() / 255.0
             assert torch.equal(x[i], ref_t)
+
+        full = np.full((*ad.static_hw, 3), 255, dtype=np.uint8)
+        for _ in range(4):
+            ad._prepare_batch_tensor([full, full])
+        after = ad._prepare_batch_tensor([f_a, f_a])
+        assert torch.equal(after[0], x[0])
     finally:
         ad.close()
 
@@ -146,8 +152,8 @@ def test_yolo_trt_fast_path_async_execution_and_fail_loud(monkeypatch, trt10):
     ctx = _FakeCtx()
     in_dummy = torch.empty((2, 3, 96, 128), dtype=torch.float32)
     bindings = {
-        "images": SimpleNamespace(dtype=np.float32, shape=(2, 3, 96, 128), data=in_dummy, ptr=in_dummy.data_ptr()),
-        "output0": SimpleNamespace(dtype=np.float32, shape=(2, 4, 57), data=out_tensor, ptr=out_tensor.data_ptr()),
+        "images": SimpleNamespace(dtype=np.float32, shape=(2, 3, 96, 128), data=in_dummy),
+        "output0": SimpleNamespace(dtype=np.float32, shape=(2, 4, 57), data=out_tensor),
     }
     trt_be = SimpleNamespace(
         context=ctx,
@@ -402,6 +408,8 @@ def test_ordered_inference_async_prep_parity_and_no_deadlock_on_errors():
 
     def b_prep(batch, abort_ev):
         threads["bprep"].add(threading.get_ident())
+        if int(batch[0][0, 0, 0]) == 12:
+            time.sleep(.03)  # El generador puede terminar antes que el último lote de balón.
         with lock:
             slots_in_use["b"] += 1
         return SimpleNamespace(batch=batch, n=len(batch), released=False)
@@ -535,12 +543,10 @@ def test_indexed_bytetrack_vectorized_kalman_exact_parity_and_checkpoint():
     img = np.zeros((1080, 1920, 3), dtype=np.uint8)
 
     # Referencia: BYTETracker puro de Ultralytics
-    BYTETracker.reset_id()
     ref_trk = BYTETracker(args=SimpleNamespace(**cfg))
     ref_outs = [ref_trk.update(yp._IndexedBoxes(a, (1080, 1920)), img) for a in frames_arr]
 
     # Candidato: IndexedByteTracker con actualización Kalman vectorizada por bloques
-    BYTETracker.reset_id()
     fast_trk = yp._build_indexed_tracker(cfg)
     fast_outs = [fast_trk.update(yp._IndexedBoxes(a, (1080, 1920)), img) for a in frames_arr]
 
@@ -553,7 +559,6 @@ def test_indexed_bytetrack_vectorized_kalman_exact_parity_and_checkpoint():
 
     # Verificar snapshot + restore de spot_checkpoint sobre IndexedByteTracker
     snap = spot_checkpoint.snapshot(fast_trk, len(frames_arr), False)
-    BYTETracker.reset_id()
     restored = yp._build_indexed_tracker(cfg)
     spot_checkpoint.restore(restored, snap)
     next_arr = frames_arr[-1].copy()
@@ -591,3 +596,23 @@ def test_main_loop_helpers_polygon_cache_unpack_boxes_and_gcp_compact_scripts():
 
     # GC debe seguir habilitado en el entorno normal
     assert gc.isenabled()
+
+
+def test_spot_replay_compact_then_single_preserves_fp32_history(monkeypatch):
+    session = _make_vball_trt_stub(monkeypatch)
+    monkeypatch.setenv("CLARA_VBALLNET_COMPACT", "1")
+    p = vb.VballNetPredictor("v4c.onnx", model_contract=vb.CONTRACT_V4C_PROB9_RADIUS9,
+                             batch_size=4, use_trt=True, verbose=False)
+    try:
+        frames = [np.full((48, 72, 3), i, np.uint8) for i in range(17)]
+        p._planes_u8.fill(0)
+        for i in range(12):
+            p.replay_step1(frames[i], i, [], materialize_pixels=i >= 3)
+        p.update_batch(frames[12:16], list(range(12, 16)))
+        p.update(frames[16], 16)
+        assert (session.received[-1][0, :, 0, 0] * 255).round().tolist() == list(range(8, 17))
+        p._supports_dynamic_batch = False
+        with pytest.raises(ValueError, match="lote fijo"):
+            p.update_prepared_batch(p.prepare_batch(frames[:4]), list(range(4)))
+    finally:
+        p.close()
