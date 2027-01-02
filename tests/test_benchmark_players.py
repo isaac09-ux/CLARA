@@ -175,6 +175,7 @@ class TestBenchmarkPlayers(unittest.TestCase):
             home = Path(temp)
             repo = home / "CLARA"
             for name in ("scripts/gcp/check_court_calibration.py",
+                         "scripts/gcp/cal_seis.mjs", "mira/lib/homography.js",
                          "scripts/gcp/launch_match.sh", "scripts/gcp/startup_clara.sh",
                          "scripts/gcp/run_etapa1_l4.sh", "scripts/gcp/run_etapa3_l4.sh",
                          "scripts/gcp/benchmark_players.py", "src/player_registry.py",
@@ -191,6 +192,8 @@ class TestBenchmarkPlayers(unittest.TestCase):
             fake.write_text('#!/bin/bash\necho "$*" >> "$HOME/log"\n')
             with fake.open("a") as handle:
                 handle.write('if [[ "$*" == "storage cat gs://bucket/modelos/smoke_20261010_cal.json" ]]; then cat "$HOME/cal.json"; fi\n')
+                handle.write('if [[ "$*" == "storage cp --no-clobber "* ]]; then cp -n "$4" "$HOME/candidate.json"; fi\n')
+                handle.write('if [[ "$*" == "storage cat gs://bucket/modelos/smoke_20261010_cal_6_"* ]]; then cat "$HOME/candidate.json"; fi\n')
             fake.chmod(0o755)
             env = dict(os.environ, HOME=temp, PROJECT_ID="demo", BUCKET="bucket", ZONE="us-west1-b",
                        MACHINE_TYPE="g2-standard-24", CLARA_VISIBLE_CORES="7",
@@ -264,6 +267,65 @@ class TestBenchmarkPlayers(unittest.TestCase):
                     extract.assert_not_called()
                 self.assertIn("no coincide", json.loads((home/"wrong"/"benchmark.json").read_text())["error"])
 
+    @unittest.skipUnless(shutil.which("node"), "El ensayo de seis cruces usa Node de Cloud Shell")
+    def test_six_intersections_are_pinned_and_never_replace_the_original(self):
+        with self.simulated_launch() as (home, repo, env, cmd):
+            source = home / "cal.json"
+            positions = [
+                ("cercana_izq", 0, 720), ("cercana_der", 360, 720),
+                ("ataque_cerca_izq", 0, 480), ("ataque_cerca_der", 360, 480),
+                ("ataque_lejos_izq", 0, 240), ("ataque_lejos_der", 360, 240),
+                ("fondo_cercano_medio", 180, 720), ("fondo_lejano_medio", 180, 0),
+            ]
+            marks = [dict(name=name, pixel=[x+100, y+60], court_px=[x, y])
+                     for name, x, y in positions]
+            original = dict(court_size_m=[9, 18], pixels_per_meter=40, net_y=9,
+                            half_court=False, max_person_width_ratio=.28,
+                            frame_shape=[1080, 1920], marked_points=marks,
+                            homography_matrix=[[1, 0, -100], [0, 1, -60], [0, 0, 1]])
+            source.write_text(json.dumps(original))
+            sha = bench._digest(source)
+            flags = ["--vcpus", "32", "--track-court", "--cal-seis", sha]
+
+            def run(mode, args):
+                (home / "log").write_text("")
+                return subprocess.run(cmd + [mode, *args], cwd=repo, env=env, capture_output=True, text=True)
+
+            for invalid in (flags[:-1] + ["a"*64], flags[:-1], flags[3:], flags + flags[3:]):
+                self.assertNotEqual(run("--ejecutar", invalid).returncode, 0)
+                self.assertNotIn("storage cp", (home/"log").read_text())
+                self.assertNotIn("builds submit", (home/"log").read_text())
+            dry = run("--comprobar", flags)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertTrue(all(s.startswith(("storage ls ", "storage cat "))
+                                for s in (home/"log").read_text().splitlines()))
+            self.assertFalse((home / "candidate.json").exists())
+            # Simular una colisión y comprobar que no hay build ni VM.
+            copy_path = home / "candidate.json"
+            copy_path.write_text(source.read_text())
+            self.assertNotEqual(run("--ejecutar", flags).returncode, 0)
+            self.assertNotIn("builds submit", (home/"log").read_text())
+            self.assertNotIn("instances create", (home/"log").read_text())
+            copy_path.unlink()
+            launch = run("--ejecutar", flags)
+            self.assertEqual(launch.returncode, 0, launch.stderr)
+            candidate = json.loads(copy_path.read_text())
+            self.assertEqual(candidate["marked_points"], marks[:6])
+            self.assertEqual(candidate["max_person_width_ratio"], .28)
+            self.assertEqual(candidate["calibration_trial"]["source_sha256"], sha)
+            self.assertEqual(bench._digest(source), sha)
+            digest = bench._digest(copy_path)
+            name = f"smoke_20261010_cal_6_{digest}.json"
+            self.assertIn(name, dry.stdout)
+            calls = (home/"log").read_text().splitlines()
+            cp, = [s for s in calls if s.startswith("storage cp --no-clobber ")]
+            self.assertTrue(cp.endswith("gs://bucket/modelos/" + name))
+            vm, = [s for s in calls if s.startswith("compute instances create")]
+            self.assertIn("--calibration /mnt/scratch/modelos/" + name, vm)
+            self.assertIn("--bench-cal-sha256=" + digest, vm)
+            self.assertIn("--machine-type=g2-standard-32", vm)
+            self.assertIn("--track-court", vm)
+
     @staticmethod
     def _dynamic(d, sha):
         d.update(calibrated=True, track_court=True, court_tracking=dict(
@@ -299,7 +361,10 @@ class TestBenchmarkPlayers(unittest.TestCase):
         valid = dict(court_size_m=[9, 18], pixels_per_meter=40,
                      homography_matrix=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])
         check(json.dumps(dict(valid, homography_matrix=[[-1, 0, 0], [0, -1, 0], [0, 0, -1]])).encode())
+        check(json.dumps(dict(valid, frame_shape=[1080, 1920])).encode())
         for bad in (dict(homography_matrix=[[1, 2, 3]]*3), dict(homography_matrix=[]),
+                    dict(frame_shape=[1920, 1080]), dict(frame_shape=None),
+                    dict(frame_shape=[720, 1280], frame_size_px=[1920, 1080]),
                     dict(homography_matrix=[[-1, 0, 0], [0, 1, 0], [0, 0, 1]]),
                     dict(homography_matrix=[[1, 0, 0], [0, 1, 0], [0, .01, 1]]),
                     dict(half_court=True), dict(pixels_per_meter=float("nan")),

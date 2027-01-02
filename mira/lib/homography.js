@@ -406,17 +406,18 @@ export const REFERENCE_POINTS_FULL_ESQUINA = [
   // por el lado de la cancha al que pertenecen y el detector de espejo avisa si
   // el par quedó al revés. (Isaac, 2026-10-18: en Cuauhtémoc la esquina junto a
   // la cámara es la 2, no la 1 — por eso la etiqueta vieja mentía.)
+  // Alternar las bandas evita tres marcas colineales en los primeros cuatro clics.
   { id: "cercana_izq", label: "Fondo visible ∩ banda VISIBLE", short: "1", s: 0, t: 0, corner: 0 },
   { id: "cercana_der", label: "Fondo visible ∩ banda que SE SALE", short: "2", s: 1, t: 0, corner: 1 },
-  { id: "fondo_cercano_medio", label: "Medio del fondo VISIBLE", short: "Fv", s: 1 / 2, t: 0, corner: null },
   { id: "ataque_cerca_izq", label: "Ataque de ESTE lado ∩ banda visible", short: "Aev", s: 0, t: 1 / 3, corner: null },
-  { id: "central_izq", label: "RED (central) ∩ banda visible", short: "Rv", s: 0, t: 1 / 2, corner: null },
-  { id: "ataque_lejos_izq", label: "Ataque del OTRO lado ∩ banda visible", short: "Aov", s: 0, t: 2 / 3, corner: null },
   { id: "ataque_cerca_der", label: "Ataque de ESTE lado ∩ banda que se sale", short: "Aes", s: 1, t: 1 / 3, corner: null },
-  { id: "central_der", label: "RED (central) ∩ banda que se sale", short: "Rs", s: 1, t: 1 / 2, corner: null },
+  { id: "ataque_lejos_izq", label: "Ataque del OTRO lado ∩ banda visible", short: "Aov", s: 0, t: 2 / 3, corner: null },
   { id: "ataque_lejos_der", label: "Ataque del OTRO lado ∩ banda que se sale", short: "Aos", s: 1, t: 2 / 3, corner: null },
+  { id: "central_izq", label: "RED (central) ∩ banda visible", short: "Rv", s: 0, t: 1 / 2, corner: null },
+  { id: "central_der", label: "RED (central) ∩ banda que se sale", short: "Rs", s: 1, t: 1 / 2, corner: null },
   { id: "lejana_izq", label: "Fondo OPUESTO ∩ banda visible", short: "4", s: 0, t: 1, corner: 3 },
   { id: "lejana_der", label: "Fondo OPUESTO ∩ banda que se sale", short: "3", s: 1, t: 1, corner: 2 },
+  { id: "fondo_cercano_medio", label: "Medio del fondo VISIBLE", short: "Fv", s: 1 / 2, t: 0, corner: null },
   { id: "fondo_lejano_medio", label: "Medio del fondo OPUESTO", short: "Fo", s: 1 / 2, t: 1, corner: null },
 ];
 
@@ -551,19 +552,14 @@ export function referenceCorners(halfCourt = false, ppm = 40) {
 export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
   const cw = 9 * ppm;
   const ch = (halfCourt ? 9 : 18) * ppm;
-  if (halfCourt && netSide === "left") {
-    // Rotación 90° propia (det>0): la red (s=0 en imagen) cae en y=0.
-    return [(1 - t) * cw, s * ch];
+  // s crece a la derecha y t hacia ARRIBA. En píxeles la fila crece
+  // hacia abajo. Para conservar orientación imagen → cancha hay que usar
+  // el signo de ese cambio de base también en las vistas laterales.
+  if ((halfCourt && netSide === "left") || (!halfCourt && netSide === "lateral")) {
+    return [t * cw, s * ch];
   }
   if (halfCourt && netSide === "right") {
-    // Rotación -90° propia: la red (s=1 en imagen) cae en y=0.
-    return [t * cw, (1 - s) * ch];
-  }
-  if (!halfCourt && netSide === "lateral") {
-    // Cancha COMPLETA lateral: s corre a lo largo (18 m → y), t a lo
-    // profundo (9 m → x). Rotación propia (det = +cw·ch > 0): la banda
-    // cercana (t=0) cae en x=cw, la red (s=1/2) queda en y=ch/2.
-    return [(1 - t) * cw, s * ch];
+    return [(1 - t) * cw, (1 - s) * ch];
   }
   // OJO con "esquina": NO lleva mapeo propio — cae al de abajo (s=ancho,
   // t=profundidad), el mismo de la cancha completa frontal. El primer intento
@@ -577,6 +573,50 @@ export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
   return [s * cw, (1 - t) * ch];
 }
 
+/** Los centros sin señal pintada son guías. Solo los clics explícitos son mediciones. */
+export const esPuntoMedio = (id) => id.endsWith("_medio");
+
+export function guiasDeCentro(marks, halfCourt = false, netSide = "near", ppm = 40) {
+  const catalog = referencePoints(halfCourt, netSide);
+  const clicks = new Map(marks.map((m) => [m.id, m]));
+  const anchors = catalog.filter((p) => !esPuntoMedio(p.id) && clicks.has(p.id));
+  if (anchors.length < 4) return [];
+  const uv = (p) => courtPointUV(halfCourt, ppm, p.s, p.t, netSide);
+  const pixels = anchors.map(({ id }) => [clicks.get(id).x, clicks.get(id).y]);
+  try {
+    // Ajustar cancha → imagen sin usar ningún centro, incluso si fue marcado.
+    const H = solveHomography(anchors.map(uv), pixels);
+    const project = ([u, v]) => projectPointFront(H, u, v, 1);
+    const corners = referenceCorners(halfCourt, ppm).map(project);
+    if (corners.some((p) => !p)) return [];
+    const [a, b, c] = corners;
+    // En referenceCorners el primer lado va de abajo a la derecha.
+    if ((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]) >= 0) return [];
+    for (const p of anchors) {
+      const q = project(uv(p));
+      const m = clicks.get(p.id);
+      if (!q || Math.hypot(q[0] - m.x, q[1] - m.y) > 12) return [];
+    }
+    const guides = [];
+    for (const p of catalog.filter((p) => esPuntoMedio(p.id))) {
+      // Exigir los dos extremos reales del fondo o de la línea central.
+      const ends = anchors.filter((r) => r.corner !== null &&
+        (p.s === 0.5 ? r.t === p.t : r.s === p.s));
+      if (ends.length !== 2) continue;
+      const xy = project(uv(p));
+      if (!xy) continue;
+      const [x, y] = xy;
+      const m = clicks.get(p.id);
+      guides.push({ id: p.id, label: p.label, x, y,
+        delta: m ? Math.hypot(m.x - x, m.y - y) : null });
+    }
+    return guides;
+  } catch {
+    // El dibujo debe seguir funcionando mientras las marcas estén incompletas.
+    return [];
+  }
+}
+
 /**
  * Orden de ids de esquina cuyo mapeo (s,t)→cancha produce el winding CANÓNICO
  * [court TL(0,0), TR(cw,0), BR(cw,ch), BL(0,ch)] que exige el gate de CLARA.
@@ -584,16 +624,11 @@ export function courtPointUV(halfCourt, ppm, s, t, netSide = "near") {
  * esquina de cancha CAMBIA — usar el orden fijo produciría un cal rechazado.
  */
 export function pixelCornerOrder(halfCourt = false, netSide = "near") {
-  if (!halfCourt && netSide === "lateral")
-    // Mismo mapeo rotado que half-left: TL(0,0)=lejana_izq, TR(cw,0)=
-    // cercana_izq, BR(cw,ch)=cercana_der, BL(0,ch)=lejana_der.
-    return ["lejana_izq", "cercana_izq", "cercana_der", "lejana_der"];
-  // "esquina" comparte el mapeo frontal, así que hereda PIXEL_CORNER_ORDER.
-  if (!halfCourt || netSide === "near" || netSide === "far")
-    return PIXEL_CORNER_ORDER;
-  return netSide === "left"
-    ? ["lejana_izq", "cercana_izq", "cercana_der", "lejana_der"]
-    : ["cercana_der", "lejana_der", "lejana_izq", "cercana_izq"];
+  if ((halfCourt && netSide === "left") || (!halfCourt && netSide === "lateral"))
+    return ["cercana_izq", "lejana_izq", "lejana_der", "cercana_der"];
+  if (halfCourt && netSide === "right")
+    return ["lejana_der", "cercana_der", "cercana_izq", "lejana_izq"];
+  return PIXEL_CORNER_ORDER;
 }
 
 /**
@@ -656,8 +691,8 @@ export function buildCalibration({
   const H = solveHomography(src, dst);
   const Hinv = invert3x3(H);
 
-  // pixel_corners en winding CANÓNICO [TL,TR,BR,BL] = lejana_izq, lejana_der,
-  // cercana_der, cercana_izq — el MISMO orden que canonical_corners del gate de
+  // pixel_corners en orden canónico de cancha [TL,TR,BR,BL]. La esquina
+  // de imagen correspondiente depende de la vista. Mismo orden que el de
   // CLARA y que los generadores SAM/keypoints. (El orden inverso de
   // setup_calibration lo rechaza el gate de reproyección, que solo tolera
   // rotación cíclica, no reflexión.) Si la esquina se marcó, usa el píxel real;
